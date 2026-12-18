@@ -587,8 +587,12 @@ pub(crate) fn apply_post_install(studio: &mut Studio) -> AppResult<()> {
         // The offline install starts with the network off; bring it back once
         // the installer is out, as upstream's `eject` guidance says. The eject
         // itself has already succeeded, so a failure here is logged only.
-        let network = CtlClient::for_studio(studio)
-            .and_then(|client| client.run(&["set", &studio.vm_name, "--network", "true"]));
+        let network = CtlClient::for_studio(studio).and_then(|client| {
+            client.run(crate::actions::ctl::argv::set_network_args(
+                &studio.vm.name,
+                true,
+            ))
+        });
         if let Err(error) = network {
             studio.push_log(
                 studio

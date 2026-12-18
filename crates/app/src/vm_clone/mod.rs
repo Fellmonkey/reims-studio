@@ -637,12 +637,13 @@ fn clone_vm_sync_impl(
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         // The guest agent inside the clone already knows the source's bridge
         // token, so it is copied when present; a source without one gets a
-        // freshly generated token (the boot sequence's spelling).
+        // freshly generated token (the boot sequence's spelling). Owner-only:
+        // it is a bearer credential.
         let token_bytes = std::fs::read(source_dir.join("bridge.token"))
             .ok()
             .filter(|bytes| !bytes.is_empty())
             .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()).into_bytes());
-        std::fs::write(clone_dir.join("bridge.token"), &token_bytes)
+        crate::fsutil::write_atomic_private(&clone_dir.join("bridge.token"), &token_bytes)
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         if do_register {
             let client = CtlClient::at(root.to_path_buf(), engine_id.clone());

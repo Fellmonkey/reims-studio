@@ -167,7 +167,7 @@ pub fn probe(ctl: Option<&Path>) -> Probe {
                     let removes = [OsString::from("VK_LOADER_DEVICE_ID_FILTER")];
                     let Some(output) = reims_platform::run_bounded_output_env(
                         ctl,
-                        &["__vulkan-probe"],
+                        &crate::actions::ctl::argv::vulkan_probe_args(),
                         &sets,
                         &removes,
                         crate::output::PROBE_TIMEOUT,

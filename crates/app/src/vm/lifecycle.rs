@@ -329,7 +329,7 @@ pub(crate) fn vm_start_job_for_entry(
 pub(crate) fn start_vm_task(studio: &Studio, register: bool) -> Task<Message> {
     let job = VmStartJob {
         root: studio.portable_root.clone(),
-        name: studio.vm_name.clone(),
+        name: studio.vm.name.clone(),
         engine_id: studio.engine_id().unwrap_or_default().to_owned(),
         installer_kind: studio.installer.kind,
         gpu_select: studio.gpu.select.clone(),
@@ -380,7 +380,7 @@ pub(crate) fn start_disk_import_task(studio: &mut Studio) -> Task<Message> {
     );
     let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
     let src = PathBuf::from(studio.installer.source.trim());
-    let dst_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let dst_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let enable_extended_l2 = studio.form.disk_extended_l2;
     let locale = studio.locale.active;
     Task::perform(

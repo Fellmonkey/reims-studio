@@ -17,13 +17,21 @@ mod pure;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(crate) use fetch::{download_update, fetch_latest_candidate};
+pub(crate) use fetch::{download_update, fetch_candidate};
 pub(crate) use install::{cache_update_dir, prepare_install};
-pub(crate) use pure::{is_dismissed, ring_fraction, ring_percent, should_check};
+pub(crate) use pure::{UpdateChannel, is_dismissed, ring_fraction, ring_percent, should_check};
 
 /// Endpoint returning the newest published release, checksums included.
 pub(crate) const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Fellmonkey/reims-studio/releases/latest";
+
+/// Endpoint listing recent releases for the prerelease channels: the
+/// `latest` endpoint never returns a prerelease, so `alpha`/`dev` filter
+/// this list by tag suffix instead. Only the newest page is read: a
+/// channel tracks recent builds by design, so an older prerelease beyond
+/// the page is not offered.
+pub(crate) const RELEASES_URL: &str =
+    "https://api.github.com/repos/Fellmonkey/reims-studio/releases?per_page=30";
 
 /// How often a background check may run once the first one has happened.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -595,3 +603,6 @@ mod tests {
         assert!(error.to_string().contains("SHA256SUMS"), "{error}");
     }
 }
+
+#[cfg(test)]
+mod channel_tests;

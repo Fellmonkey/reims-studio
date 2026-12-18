@@ -39,7 +39,7 @@ fn current_snapshot(studio: &Studio) -> Option<&crate::autoinstall::StatusView> 
         .autoinstall
         .snapshot
         .as_ref()
-        .filter(|_| studio.autoinstall.vm_name == studio.vm_name)
+        .filter(|_| studio.autoinstall.vm_name == studio.vm.name)
 }
 
 /// Whether the dashboard should render the automatic-installation panel.
@@ -55,12 +55,12 @@ pub(crate) fn should_show_autoinstall_panel(studio: &Studio) -> bool {
 
     // A worker registered for the active VM is live regardless of the
     // last adopted snapshot or the cached launch flag.
-    if crate::autoinstall::worker(&studio.vm_name).is_some() {
+    if crate::autoinstall::worker(&studio.vm.name).is_some() {
         return true;
     }
     // A snapshot adopted for another VM (or seeded before a VM switch)
     // never belongs on this dashboard.
-    if studio.autoinstall.vm_name != studio.vm_name {
+    if studio.autoinstall.vm_name != studio.vm.name {
         return false;
     }
     // Nothing can drive a stopped or suspended guest.
@@ -310,7 +310,7 @@ mod tests {
     /// A configured, SLA-accepted, launched studio — the Start fixture.
     fn ready_studio(root: &std::path::Path) -> crate::Studio {
         let mut studio = crate::test_support::boot_with_root(root);
-        let mut config = VmConfig::new(studio.vm_name.clone());
+        let mut config = VmConfig::new(studio.vm.name.clone());
         config.autoinstall = Some(AutoInstallConfig::recovery_only());
         studio.vm_config = Some(config);
         studio.form.autoinstall_enabled = true;
@@ -323,7 +323,7 @@ mod tests {
     fn buttons_follow_the_snapshot_state_table() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = ready_studio(directory.path());
-        let name = studio.vm_name.clone();
+        let name = studio.vm.name.clone();
 
         // No snapshot yet: Start only.
         let buttons = autoinstall_buttons(&studio);
@@ -374,7 +374,7 @@ mod tests {
 
         studio.vm.launched = true;
         studio.form.autoinstall_enabled = false;
-        studio.vm_config = Some(VmConfig::new(studio.vm_name.clone()));
+        studio.vm_config = Some(VmConfig::new(studio.vm.name.clone()));
         assert!(
             !autoinstall_buttons(&studio).start,
             "not configured, no start"
@@ -385,7 +385,7 @@ mod tests {
     fn panel_is_hidden_for_a_stopped_vm_with_a_stale_checkpoint() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = ready_studio(directory.path());
-        let name = studio.vm_name.clone();
+        let name = studio.vm.name.clone();
         studio.vm.launched = false;
 
         // The screenshot case: configured and stopped, with a
@@ -410,7 +410,7 @@ mod tests {
     fn panel_is_shown_when_a_launched_vm_makes_it_current() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = ready_studio(directory.path());
-        let name = studio.vm_name.clone();
+        let name = studio.vm.name.clone();
 
         // Launched + configured with no snapshot yet: Start is offered.
         assert!(should_show_autoinstall_panel(&studio));

@@ -335,8 +335,8 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             match result {
                 Ok(()) => {
                     studio.suspend.info = None;
-                    let config = load_vm_config(&studio.portable_root, &studio.vm_name)
-                        .unwrap_or_else(|| VmConfig::new(studio.vm_name.clone()));
+                    let config = load_vm_config(&studio.portable_root, &studio.vm.name)
+                        .unwrap_or_else(|| VmConfig::new(studio.vm.name.clone()));
                     let message = studio.locale.tr("act-vm-resumed-msg");
                     vm_started_effects(studio, &config, &message)
                 }
@@ -504,7 +504,7 @@ fn on_stop_vm(studio: &mut Studio, kind: CtlReplyKind) -> Task<Message> {
         studio.portable_root.clone(),
         studio.installed_engine_id.clone().unwrap_or_default(),
     );
-    let name = studio.vm_name.clone();
+    let name = studio.vm.name.clone();
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || match kind {
@@ -542,7 +542,7 @@ fn on_restart_vm(studio: &mut Studio) -> Task<Message> {
     let job = crate::VmRestartJob {
         start: crate::VmStartJob {
             root: studio.portable_root.clone(),
-            name: studio.vm_name.clone(),
+            name: studio.vm.name.clone(),
             engine_id: studio.engine_id().unwrap_or_default().to_owned(),
             installer_kind: studio.installer.kind,
             gpu_select: studio.gpu.select.clone(),
@@ -639,8 +639,8 @@ fn on_delete_vm(studio: &mut Studio) -> Task<Message> {
         .toasts
         .busy(studio.locale.tr("act-deleting-vm"), None);
     let root = studio.portable_root.clone();
-    let name = studio.vm_name.clone();
-    let engine = crate::catalog::recorded_engine_id(&studio.portable_root, &studio.vm_name);
+    let name = studio.vm.name.clone();
+    let engine = crate::catalog::recorded_engine_id(&studio.portable_root, &studio.vm.name);
     let keep_files = studio.vm.delete_keep_files;
     Task::perform(
         async move {
@@ -776,7 +776,7 @@ fn on_pipe_vm_event(studio: &mut Studio, event: u8) -> Task<Message> {
         1 => apply_vm_deleted(studio, false),
         2 => apply_vm_deleted(studio, true),
         3 => {
-            let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+            let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
             studio.vm.launched = true;
             studio.vm.started_at = Some(
                 crate::adopted_vm_started_at(&ctl_dir).unwrap_or_else(std::time::Instant::now),
@@ -798,7 +798,7 @@ fn on_vm_status(studio: &mut Studio) -> Task<Message> {
         studio.portable_root.clone(),
         studio.installed_engine_id.clone().unwrap_or_default(),
     );
-    let name = studio.vm_name.clone();
+    let name = studio.vm.name.clone();
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || client.show(&name)).await {
@@ -916,7 +916,7 @@ fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     let root = studio.portable_root.clone();
-    let name = format!("{}-arm64", studio.vm_name);
+    let name = format!("{}-arm64", studio.vm.name);
     studio.status = Notice::info(studio.locale.tr("act-creating-arm"));
     let client = CtlClient::at(root.clone(), engine_id);
     Task::perform(

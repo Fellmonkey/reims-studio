@@ -50,7 +50,11 @@ pub(crate) fn key_tool(
     }
     let flags = Flags {
         vm: optional_vm(arguments)?,
-        keymap: optional_keymap(arguments)?,
+        options: crate::cli_cmd::CommandOptions::Keymap {
+            keymap: optional_keymap(arguments)?,
+            // `optional_keymap` rejects anything but `raw`/`mac` up front.
+            invalid: false,
+        },
         ..Flags::default()
     };
     outcome_to_tool_result(exec.execute(&["key"], vec![chord], &flags))

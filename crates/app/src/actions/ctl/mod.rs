@@ -20,6 +20,7 @@ use crate::host_setup::set_portable_env;
 use crate::output::{combined, stderr, stdout};
 use crate::state::Studio;
 
+pub(crate) mod argv;
 mod env;
 mod launch;
 mod lifecycle;
@@ -331,91 +332,68 @@ fn plan_registration(
             }
         },
     };
+    let opencore_path = vm_dir.join("OpenCore.qcow2");
+    let installer_path = vm_dir.join("installer.img");
     // Path components go in as native `OsString`s (never lossy-decoded),
     // non-path values as owned strings; each element is exactly one
     // argv entry, so a root containing spaces stays a single argument.
-    let mut argv: Vec<OsString> = vec![
-        OsString::from("create"),
-        OsString::from(&config.name),
-        OsString::from("--dir"),
-        ctl_dir.into_os_string(),
-        OsString::from("--disk"),
-        disk_path,
-        OsString::from("--disk-mode"),
-        OsString::from("in-place"),
-        OsString::from("--opencore"),
-        vm_dir.join("OpenCore.qcow2").into_os_string(),
-        OsString::from("--cpus"),
-        OsString::from(config.vcpus.to_string()),
-        OsString::from("--memory"),
-        OsString::from(format!("{}M", config.ram_mib)),
-        OsString::from("--resolution"),
-        // The reduced shape when locked, supported and the probe says
-        // this tool understands shapes; the plain size otherwise (the
-        // legacy env at start covers a pre-shape tool).
-        OsString::from(resolution_setting(
-            config.resolution,
-            config.lock_aspect_ratio,
-            config.graphics.supports_aspect_lock(),
-            flags.shape_supported,
-        )),
-        OsString::from("--audio"),
+    let forwards: Vec<String> =
+        if flags.forwards_supported && matches!(network_mode, NetworkMode::Nat) {
+            config
+                .forwards
+                .iter()
+                .map(|forward| forward.hostfwd())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let gpu_select = gpu_select.trim();
+    // The reduced shape when locked, supported and the probe says this
+    // tool understands shapes; the plain size otherwise (the legacy env
+    // at start covers a pre-shape tool).
+    let resolution = resolution_setting(
+        config.resolution,
+        config.lock_aspect_ratio,
+        config.graphics.supports_aspect_lock(),
+        flags.shape_supported,
+    );
+    let spec = argv::CreateSpec {
+        name: &config.name,
+        ctl_dir: &ctl_dir,
+        disk_path: &disk_path,
+        opencore_path: &opencore_path,
+        vcpus: config.vcpus,
+        ram_mib: config.ram_mib,
+        resolution: &resolution,
         // The configured choice (`create --audio` exists on current
         // tools): a VM saved without sound registers without sound
         // devices instead of the old unconditional `true`.
-        OsString::from(if config.audio { "true" } else { "false" }),
-        OsString::from("--network"),
+        audio: config.audio,
         // Upstream: an offline installer must not fetch a second copy of
         // the release while it installs. Bridge/off modes also register
         // `--network false`: the tool's own main NIC would collide with
         // the owned fragments applied by the post-register `set`.
-        OsString::from(if offline || !matches!(network_mode, NetworkMode::Nat) {
-            "false"
-        } else {
-            "true"
-        }),
-        OsString::from("--mac"),
-        OsString::from(mac),
-    ];
-    if let Some(graphics) = graphics_flag {
-        argv.push(OsString::from("--graphics"));
-        argv.push(OsString::from(graphics));
-    }
-    // Static display count: passed only above one (the tool's default),
-    // as a single count — it replicates the one `--resolution` entry
-    // above to every display.
-    if config.displays > 1 {
-        argv.push(OsString::from("--displays"));
-        argv.push(OsString::from(config.displays.to_string()));
-    }
-    // Forwards are hostfwd listeners on the user netdev: NAT only. The
-    // contract already refuses forwards outside NAT at load time; the
-    // gate here keeps a hand-built config from silently emitting them.
-    if flags.forwards_supported && matches!(network_mode, NetworkMode::Nat) {
-        for forward in &config.forwards {
-            argv.push(OsString::from("--forward"));
-            argv.push(OsString::from(forward.hostfwd()));
-        }
-    }
-    if !gpu_select.trim().is_empty() {
-        argv.push(OsString::from("--gpu"));
-        argv.push(OsString::from(gpu_select.trim()));
-    }
-    // A non-default disk cache rides `create` only when the tool
-    // advertises the flag; on a set-only tool it is applied after
-    // registration (the plan already refused a tool offering neither).
-    // The default cache passes no flag at all.
-    if config.disk_cache != DiskCache::Default && flags.disk_cache_supported {
-        argv.push(OsString::from("--disk-cache"));
-        argv.push(OsString::from(config.disk_cache.ctl_value()));
-    }
-    // Only an attached installer belongs into the registration; after an
-    // eject the VM must boot the installed system, not the installer.
-    if config.installer_attached {
-        argv.push(OsString::from("--installer"));
-        argv.push(vm_dir.join("installer.img").into_os_string());
-    }
-    Ok(RegistrationPlan { argv })
+        network: !offline && matches!(network_mode, NetworkMode::Nat),
+        mac,
+        graphics: graphics_flag,
+        displays: config.displays,
+        forwards: &forwards,
+        gpu_select: (!gpu_select.is_empty()).then_some(gpu_select),
+        // A non-default disk cache rides `create` only when the tool
+        // advertises the flag; on a set-only tool it is applied after
+        // registration (the plan already refused a tool offering neither).
+        // The default cache passes no flag at all.
+        disk_cache: (config.disk_cache != DiskCache::Default && flags.disk_cache_supported)
+            .then(|| config.disk_cache.ctl_value()),
+        // Only an attached installer belongs into the registration; after an
+        // eject the VM must boot the installed system, not the installer.
+        installer_path: config
+            .installer_attached
+            .then_some(installer_path.as_path()),
+    };
+    Ok(RegistrationPlan {
+        argv: argv::create_args(&spec),
+    })
 }
 
 /// Sequences the two registration preflight refusals in their pinned
@@ -496,7 +474,11 @@ impl CtlClient {
         }
     }
 
-    fn output(&self, args: &[&str]) -> std::io::Result<Output> {
+    fn output<I, S>(&self, args: I) -> std::io::Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         self.command().args(args).output()
     }
 
@@ -506,7 +488,11 @@ impl CtlClient {
     ///
     /// Returns the tool's stderr (or the spawn failure) when it does not exit
     /// successfully.
-    pub(crate) fn run(&self, args: &[&str]) -> AppResult<String> {
+    pub(crate) fn run<I, S>(&self, args: I) -> AppResult<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         self.ensure_bin()?;
         let output = self
             .output(args)
@@ -672,7 +658,7 @@ impl CtlClient {
         // Removing the directory is not enough: reims-ctl keeps a registry
         // entry. Drop it first; "not found" is the normal first-registration
         // answer, so the exit code carries no information here.
-        let _ = self.output(&["delete", &config.name, "--yes"]);
+        let _ = self.output(argv::delete_cleanup_args(&config.name));
         if ctl_dir.exists() {
             std::fs::remove_dir_all(&ctl_dir).map_err(AppError::io)?;
         }
@@ -721,7 +707,7 @@ impl CtlClient {
         );
         if !extra_args.is_empty() {
             let mut set = self.command();
-            set.args(["set", &config.name, "--extra-args", &extra_args]);
+            set.args(argv::set_extra_args(&config.name, &extra_args));
             let result = set
                 .output()
                 .map_err(|error| AppError::Ctl(format!("cannot set QEMU data dir: {error}")))?;
@@ -796,7 +782,7 @@ impl CtlClient {
         set_portable_env(&mut command, root);
         command
             .current_dir(root)
-            .args(["create", name, "--ipsw", "latest", "--start"])
+            .args(argv::arm_create_args(name))
             .env(crate::constants::CTL_UTIL_ENV, util)
             .env("XDG_DATA_HOME", root.join("reims-ctl-data"));
         command

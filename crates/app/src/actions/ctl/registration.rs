@@ -36,14 +36,8 @@ pub(crate) const TOOL_DEFAULT_DISK_CACHE: DiskCache = DiskCache::Default;
 /// controller is the tool default and no `set` is needed. Pure: pinned by
 /// unit tests, executed by [`CtlClient::register`] after `create`.
 pub(crate) fn controller_set_args(config: &VmConfig) -> Option<Vec<String>> {
-    (config.disk_bus != TOOL_DEFAULT_DISK_CONTROLLER).then(|| {
-        vec![
-            String::from("set"),
-            config.name.clone(),
-            String::from("--disk-controller"),
-            config.disk_bus.ctl_value().to_owned(),
-        ]
-    })
+    (config.disk_bus != TOOL_DEFAULT_DISK_CONTROLLER)
+        .then(|| super::argv::disk_controller_set_args(&config.name, config.disk_bus.ctl_value()))
 }
 
 /// The post-register `reims-ctl set` argv that moves a freshly registered
@@ -55,14 +49,8 @@ pub(crate) fn disk_cache_set_args(
     config: &VmConfig,
     create_supported: bool,
 ) -> Option<Vec<String>> {
-    (config.disk_cache != TOOL_DEFAULT_DISK_CACHE && !create_supported).then(|| {
-        vec![
-            String::from("set"),
-            config.name.clone(),
-            String::from("--disk-cache"),
-            config.disk_cache.ctl_value().to_owned(),
-        ]
-    })
+    (config.disk_cache != TOOL_DEFAULT_DISK_CACHE && !create_supported)
+        .then(|| super::argv::disk_cache_set_args(&config.name, config.disk_cache.ctl_value()))
 }
 
 /// The post-register `reims-ctl usb` argv that hands the configured USB
@@ -77,12 +65,12 @@ pub(crate) fn usb_set_args(config: &VmConfig) -> Option<Vec<String>> {
     if config.usb_devices.is_empty() {
         return None;
     }
-    let mut args = vec![String::from("usb"), config.name.clone()];
-    for device in &config.usb_devices {
-        args.push(String::from("--add"));
-        args.push(device.canonical_id());
-    }
-    Some(args)
+    let ids: Vec<String> = config
+        .usb_devices
+        .iter()
+        .map(UsbDevice::canonical_id)
+        .collect();
+    Some(super::argv::usb_set_args(&config.name, &ids))
 }
 
 /// Whether the forwards a `reims-ctl` settings file holds are the ones this

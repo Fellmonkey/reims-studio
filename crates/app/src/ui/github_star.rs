@@ -351,7 +351,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
         assert_eq!(studio.github_star.phase, GithubStarPhase::Hidden);
-        let config = VmConfig::new(studio.vm_name.clone());
+        let config = VmConfig::new(studio.vm.name.clone());
         let _ = update(&mut studio, Message::VmStarted(Ok(config)));
         assert!(studio.github_star.milestone_seen);
         assert_eq!(studio.github_star.phase, GithubStarPhase::Entering);
@@ -365,7 +365,7 @@ mod tests {
         // successful start in the same session cannot re-show it.
         let _ = update(&mut studio, Message::DismissGithubStarPopup);
         assert_eq!(studio.github_star.phase, GithubStarPhase::Exiting);
-        let config = VmConfig::new(studio.vm_name.clone());
+        let config = VmConfig::new(studio.vm.name.clone());
         let _ = update(&mut studio, Message::VmStarted(Ok(config)));
         assert!(matches!(
             studio.github_star.phase,
@@ -376,7 +376,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
         studio.github_star.starred = true;
-        let config = VmConfig::new(studio.vm_name.clone());
+        let config = VmConfig::new(studio.vm.name.clone());
         let _ = update(&mut studio, Message::VmStarted(Ok(config)));
         assert!(studio.github_star.milestone_seen);
         assert_eq!(studio.github_star.phase, GithubStarPhase::Hidden);
@@ -385,7 +385,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
         studio.github_star.popup_dismissed_unix = crate::ui::github_star::now_unix() - 3600;
-        let config = VmConfig::new(studio.vm_name.clone());
+        let config = VmConfig::new(studio.vm.name.clone());
         let _ = update(&mut studio, Message::VmStarted(Ok(config)));
         assert_eq!(studio.github_star.phase, GithubStarPhase::Hidden);
     }

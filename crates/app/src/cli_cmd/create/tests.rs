@@ -209,6 +209,78 @@ fn disk_over_free_space_is_a_warning_not_a_block() {
 }
 
 #[test]
+fn create_accepts_every_macos_selector_form_and_normalizes_it() {
+    let cases = [
+        ("latest", "latest"),
+        ("Tahoe", "tahoe"),
+        ("big-sur", "big-sur"),
+        ("26", "26"),
+        ("26.4", "26.4"),
+        ("26.4.1", "26.4.1"),
+        ("25G83", "25G83"),
+        ("macOS 26.4", "26.4"),
+        (" 26.4.1 ", "26.4.1"),
+    ];
+    for (input, expected) in cases {
+        let parsed = parse_create_args(&args(&["vm1", "--macos-version", input]))
+            .unwrap_or_else(|error| panic!("{input:?}: {error}"));
+        assert_eq!(
+            parsed.macos_version.as_deref(),
+            Some(expected),
+            "input {input:?}"
+        );
+    }
+}
+
+#[test]
+fn create_rejects_invalid_macos_selectors_naming_the_accepted_forms() {
+    for input in ["bogus", "", "26.x", "26.4.1.2", "25g83"] {
+        let error = parse_create_args(&args(&["vm1", "--macos-version", input]))
+            .expect_err("invalid selector");
+        assert!(
+            error.contains("invalid --macos-version"),
+            "{input:?}: {error}"
+        );
+        for form in ["latest", "tahoe", "26.4.1", "25G83"] {
+            assert!(error.contains(form), "{input:?}: {error}");
+        }
+    }
+}
+
+#[test]
+fn engine_range_check_names_the_engine_range_and_refuses_releases_below_it() {
+    let engine_id = String::from("test-engine");
+    let mut engine = reims_testkit::release();
+    engine.engine_id = engine_id.clone();
+    engine.supported_macos_range = String::from("26.4+");
+    let preflight = super::sizing::EnginePreflight {
+        settings: reims_core::prelude::Settings::for_host(reims_core::prelude::HostOs::current()),
+        engines: vec![engine],
+        engine_id: engine_id.clone(),
+    };
+    for version in ["26.4", "26.4.1", "latest", "tahoe", "25G83"] {
+        assert!(
+            super::sizing::check_engine_supports_macos(&preflight, version).is_ok(),
+            "{version}"
+        );
+    }
+    for version in ["26.3", "25", "10.15"] {
+        let error = super::sizing::check_engine_supports_macos(&preflight, version)
+            .expect_err("unsupported release");
+        assert!(
+            error.contains(&format!(
+                "macOS {version} is not supported by engine {engine_id}"
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("26.4+"),
+            "error must name the range: {error}"
+        );
+    }
+}
+
+#[test]
 fn import_parses_disk_and_rejects_create_only_flags() {
     let parsed: ImportArgs =
         parse_import_args(&args(&["vm1", "--disk", "src.qcow2", "--cpus=2"])).expect("import");

@@ -22,12 +22,13 @@ use crate::datamigrate::{MigrateOptions, MigrationError};
 /// `data migrate <DST> [--check] [--skip-cache] [--delete-old] [--yes]`,
 /// or `data migrate --repair-only` against the current root.
 pub(super) fn data_migrate_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOutcome {
-    if flags.delete_old && !flags.yes {
+    let options = flags.options.data_migrate();
+    if options.delete_old && !flags.yes {
         return CmdOutcome::usage(
             "data migrate --delete-old is destructive; pass --yes to confirm",
         );
     }
-    if flags.repair_only {
+    if options.repair_only {
         if let Some(extra) = args.first() {
             return CmdOutcome::usage(format!(
                 "data migrate --repair-only takes no destination argument (got '{extra}')"
@@ -49,10 +50,10 @@ pub(super) fn data_migrate_outcome(root: &Path, args: &[String], flags: &Flags) 
         }
     };
     let opts = MigrateOptions {
-        skip_cache: flags.skip_cache,
-        delete_old: flags.delete_old,
+        skip_cache: options.skip_cache,
+        delete_old: options.delete_old,
     };
-    if flags.check {
+    if options.check {
         return check_outcome(root, &dst, &opts, flags);
     }
     migrate_outcome(root, &dst, &opts, flags)
@@ -113,8 +114,8 @@ fn check_outcome(root: &Path, dst: &Path, opts: &MigrateOptions, flags: &Flags) 
                 } else {
                     "does not exist yet"
                 },
-                flags.skip_cache,
-                flags.delete_old,
+                opts.skip_cache,
+                opts.delete_old,
             );
             if let Some(available) = summary.available_bytes {
                 human.push_str(&format!(
@@ -274,8 +275,22 @@ fn migration_error_outcome(error: MigrationError, _flags: &Flags) -> CmdOutcome 
 #[cfg(test)]
 mod tests {
     use super::data_migrate_outcome;
-    use crate::cli_cmd::{Flags, execute};
+    use crate::cli_cmd::options::DataMigrateOptions;
+    use crate::cli_cmd::{CommandOptions, Flags, execute};
     use std::path::Path;
+
+    /// Flags carrying a `data migrate` option group.
+    fn migrate_flags(check: bool, skip_cache: bool, delete_old: bool, repair_only: bool) -> Flags {
+        Flags {
+            options: CommandOptions::DataMigrate(DataMigrateOptions {
+                check,
+                skip_cache,
+                delete_old,
+                repair_only,
+            }),
+            ..Flags::default()
+        }
+    }
 
     /// A minimal live-looking root: settings plus one VM disk and a
     /// ctl registration naming `old_root` (written by the caller).
@@ -304,10 +319,7 @@ mod tests {
         let root = directory.path().join("srcdata");
         write_root(&root, &root);
         let dst = directory.path().join("dstdata");
-        let flags = Flags {
-            delete_old: true,
-            ..Flags::default()
-        };
+        let flags = migrate_flags(false, false, true, false);
         let outcome = data_migrate_outcome(&root, &[dst.display().to_string()], &flags);
         assert_eq!(outcome.code, 2, "{}", outcome.human);
         assert!(outcome.human.contains("--yes"), "{}", outcome.human);
@@ -328,10 +340,7 @@ mod tests {
         let root = directory.path().join("srcdata");
         write_root(&root, &root);
         let dst = directory.path().join("dstdata");
-        let flags = Flags {
-            check: true,
-            ..Flags::default()
-        };
+        let flags = migrate_flags(true, false, false, false);
         let outcome = data_migrate_outcome(&root, &[dst.display().to_string()], &flags);
         assert_eq!(outcome.code, 0, "{}", outcome.human);
         assert_eq!(outcome.data["check"], true);
@@ -356,10 +365,7 @@ mod tests {
         let root = directory.path().join("newdata");
         let old_root = directory.path().join("olddata");
         write_root(&root, &old_root);
-        let flags = Flags {
-            repair_only: true,
-            ..Flags::default()
-        };
+        let flags = migrate_flags(false, false, false, true);
         let outcome = data_migrate_outcome(&root, &[], &flags);
         assert_eq!(outcome.code, 0, "{}", outcome.human);
         assert_eq!(outcome.data["repaired"], true);
@@ -381,10 +387,7 @@ mod tests {
         let root = directory.path().join("srcdata");
         write_root(&root, &root);
         let dst = directory.path().join("dstdata");
-        let flags = Flags {
-            check: true,
-            ..Flags::default()
-        };
+        let flags = migrate_flags(true, false, false, false);
         let outcome = execute(
             &root,
             &["data".to_owned(), "migrate".to_owned()],

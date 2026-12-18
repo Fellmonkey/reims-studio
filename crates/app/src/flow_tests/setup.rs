@@ -74,7 +74,7 @@ fn apply_edit_routes_every_field_to_its_own_state() {
         apply_edit(&mut studio, field, value.to_owned());
     }
     assert_eq!(studio.form.macos_version, "26.4");
-    assert_eq!(studio.vm_name, "vm-name");
+    assert_eq!(studio.vm.name, "vm-name");
     assert_eq!(studio.form.ram, "16384");
     assert_eq!(studio.form.vcpus, "8");
     assert_eq!(studio.form.resolution, "2560x1440");
@@ -342,14 +342,14 @@ fn notify_updates_status_and_appends_even_while_paused() {
     // Pause freezes the view, never the ingest: the line is appended
     // underneath and becomes visible again on resume.
     let _ = update(&mut studio, Message::Pause);
-    assert!(studio.paused);
+    assert!(studio.logs_ui.paused);
     assert_eq!(studio.logs_ui.frozen_len, Some(before + 1));
     studio.notify(Tone::Error, "still shown");
     assert_eq!(studio.status, Notice::error("still shown"));
     assert_eq!(studio.logs.len(), before + 3);
     assert!(studio.logs.page(before + 2, 1).contains("still shown"));
     let _ = update(&mut studio, Message::Pause);
-    assert!(!studio.paused);
+    assert!(!studio.logs_ui.paused);
     assert_eq!(studio.logs_ui.frozen_len, None);
     assert!(studio.logs.page(before + 2, 1).contains("still shown"));
 }
@@ -358,14 +358,14 @@ fn notify_updates_status_and_appends_even_while_paused() {
 fn unseen_errors_grow_only_while_the_panel_is_collapsed() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    assert!(!studio.show_logs);
+    assert!(!studio.logs_ui.show_logs);
     studio.push_log("ordinary line");
     assert_eq!(studio.logs_ui.unseen_errors, 0);
     studio.push_log("fatal: something failed");
     assert_eq!(studio.logs_ui.unseen_errors, 1);
     // Expanding the panel acknowledges the badge.
     let _ = update(&mut studio, Message::ToggleLogs);
-    assert!(studio.show_logs);
+    assert!(studio.logs_ui.show_logs);
     assert_eq!(studio.logs_ui.unseen_errors, 0);
     studio.push_log("another fatal failure");
     assert_eq!(studio.logs_ui.unseen_errors, 0);
@@ -604,7 +604,7 @@ fn vm_step_writes_vm_and_token() {
     assert!(vm_dir.join("vm.toml").exists());
     assert_eq!(
         std::fs::read_to_string(vm_dir.join("bridge.token")).expect("token"),
-        studio.bridge_token
+        studio.bridge.token
     );
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
     assert!(studio.form.vm_created);
@@ -924,7 +924,7 @@ fn one_edit_never_touches_another_field() {
     let mut studio = boot_with_root(directory.path());
     studio.form.ram = String::from("16384");
     apply_edit(&mut studio, Field::VmName, String::from("other"));
-    assert_eq!(studio.vm_name, "other");
+    assert_eq!(studio.vm.name, "other");
     assert_eq!(studio.form.ram, "16384");
     assert_eq!(studio.form.vcpus, "4");
     assert_eq!(studio.form.bridge_port, "8080");

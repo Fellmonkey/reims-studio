@@ -91,14 +91,14 @@ pub(crate) fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectatio
             (id.to_owned(), revision)
         })
         .unwrap_or_default();
-    let config = read_vm_config(&studio.portable_root, &studio.vm_name)
+    let config = read_vm_config(&studio.portable_root, &studio.vm.name)
         .ok()
         .or_else(|| studio.vm_config.clone())
         .or_else(|| crate::vm::form::vm_config(studio).ok());
     match config {
         Some(config) => suspend::SuspendExpectation::from_config(&config, engine_id, qemu_revision),
         None => suspend::SuspendExpectation {
-            vm_name: studio.vm_name.clone(),
+            vm_name: studio.vm.name.clone(),
             ram_mib: studio.form.ram.trim().parse().unwrap_or(0),
             vcpus: studio.form.vcpus.trim().parse().unwrap_or(0),
             resolution: suspend::resolution_label(&studio.form.resolution),
@@ -187,12 +187,12 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
     let (disk_kind, raw_disk_path) = studio_disk_kind(studio);
     Ok(VmCreateJob {
         root: studio.portable_root.clone(),
-        name: studio.vm_name.clone(),
+        name: studio.vm.name.clone(),
         ram: studio.form.ram.clone(),
         vcpus: studio.form.vcpus.clone(),
         disk_size_gib: studio.form.disk_size_gib.clone(),
         resolution: studio.form.resolution.clone(),
-        token: studio.bridge_token.clone(),
+        token: studio.bridge.token.clone(),
         bridge_port: studio.form.bridge_port.clone(),
         forwards: preset_forwards(
             studio.form.forward_ssh,
@@ -287,8 +287,9 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
     fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
     // The bridge token is written here so the install step can inject it into
-    // the guest LaunchAgent later.
-    std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes()).map_err(AppError::io)?;
+    // the guest LaunchAgent later. Owner-only: it is a bearer credential.
+    fsutil::write_atomic_private(&vm_dir.join("bridge.token"), job.token.as_bytes())
+        .map_err(AppError::io)?;
     // With an existing-disk import the system disk arrives after
     // provisioning (the import renames it into place), so provisioning
     // must not create a fresh placeholder disk first; a raw VM never
@@ -400,7 +401,11 @@ pub(crate) fn provision_vm(
         for kext in kexts_in_order(&guest, &tr)? {
             command.arg("--add-kext").arg(kext);
         }
-        let output = command.output().map_err(|error| {
+        let output = reims_platform::run_bounded_output_command(
+            &mut command,
+            crate::installer::BUNDLED_TOOL_TIMEOUT,
+        )
+        .map_err(|error| {
             AppError::Task(tr.format_args(
                 "inst-cannot-run-util",
                 Some(&crate::i18n::make_args([(
@@ -461,22 +466,23 @@ pub(crate) fn provision_vm(
     if img.is_file() {
         let mut command = Command::new(&img);
         host_setup::no_console_window(&mut command);
-        let output = command
-            .args(disk_create_args_with_l2(
+        let output = reims_platform::run_bounded_output_command(
+            command.args(disk_create_args_with_l2(
                 &disk,
                 config.disk_size_gib,
                 config.disk_extended_l2,
+            )),
+            crate::installer::BUNDLED_TOOL_TIMEOUT,
+        )
+        .map_err(|error| {
+            AppError::Task(tr.format_args(
+                "vm-disk-create-run",
+                Some(&crate::i18n::make_args([(
+                    "error",
+                    crate::i18n::owned_arg(error.to_string()),
+                )])),
             ))
-            .output()
-            .map_err(|error| {
-                AppError::Task(tr.format_args(
-                    "vm-disk-create-run",
-                    Some(&crate::i18n::make_args([(
-                        "error",
-                        crate::i18n::owned_arg(error.to_string()),
-                    )])),
-                ))
-            })?;
+        })?;
         if !output.status.success() {
             return Err(AppError::Task(tr.format_args(
                 "vm-disk-create-failed",

@@ -87,7 +87,7 @@ pub(crate) fn evaluate_engine_update(studio: &mut Studio) {
         return;
     }
     ensure_cached_extras(studio);
-    let Some(recorded_id) = catalog::recorded_engine_id(&studio.portable_root, &studio.vm_name)
+    let Some(recorded_id) = catalog::recorded_engine_id(&studio.portable_root, &studio.vm.name)
     else {
         clear_offer(studio);
         return;

@@ -17,12 +17,7 @@ use crate::host_setup::set_portable_env;
 /// asked for. Pinned field-by-field by the unit tests below, as
 /// [`plan_registration`] pins `create`.
 pub(crate) fn delete_args(name: &str, keep_files: bool) -> Vec<String> {
-    let mut args = vec![String::from("delete"), name.to_owned()];
-    if keep_files {
-        args.push(String::from("--keep-files"));
-    }
-    args.push(String::from("-y"));
-    args
+    super::argv::delete_args(name, keep_files)
 }
 
 /// Whether a `delete --help` text advertises `--keep-files` — the same

@@ -6,6 +6,72 @@ use std::time::Instant;
 
 use super::ago;
 use super::vm_cards::{GRAPHICS_OPTIONS, GraphicsOption, graphics_selector_value};
+use crate::i18n::Locale;
+use crate::ui::screens::setup::configure::{macos_label_stacks, macos_version_options};
+
+fn macos_engine(range: &str) -> reims_core::prelude::EngineRelease {
+    let mut engine = reims_testkit::release();
+    engine.supported_macos_range = range.to_owned();
+    engine
+}
+
+/// Values of the `(value, label)` suggestion pairs.
+fn values(options: Vec<(String, String)>) -> Vec<String> {
+    options.into_iter().map(|(value, _)| value).collect()
+}
+
+#[test]
+fn macos_version_options_follow_the_engine_range() {
+    let engine = macos_engine("26.4+");
+    let options = values(macos_version_options(Some(&engine), "26.4"));
+    assert_eq!(options.first().map(String::as_str), Some("26.4"));
+    assert!(options.iter().any(|version| version == "26.5"));
+    assert!(options.iter().any(|version| version == "27.0"));
+    assert!(options.iter().any(|version| version == "latest"));
+    assert!(options.len() <= 13, "{options:?}");
+    assert_eq!(options.last().map(String::as_str), Some("latest"));
+}
+
+#[test]
+fn macos_version_options_keep_a_current_value_outside_the_range() {
+    let engine = macos_engine("26.4+");
+    let options = values(macos_version_options(Some(&engine), "tahoe"));
+    assert!(
+        options.iter().any(|version| version == "tahoe"),
+        "{options:?}"
+    );
+    assert_eq!(options.last().map(String::as_str), Some("tahoe"));
+    // A current value already covered by the derived list is not duplicated.
+    let options = values(macos_version_options(Some(&engine), "latest"));
+    assert_eq!(
+        options
+            .iter()
+            .filter(|version| *version == "latest")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn macos_version_options_handle_exact_ranges_and_no_engine() {
+    let engine = macos_engine("26.4");
+    assert_eq!(
+        values(macos_version_options(Some(&engine), "")),
+        vec![String::from("26.4"), String::from("latest")]
+    );
+    assert_eq!(
+        values(macos_version_options(None, "26.6.2")),
+        vec![String::from("latest"), String::from("26.6.2")]
+    );
+}
+
+#[test]
+fn macos_version_label_stacks_above_the_input_in_rtl() {
+    let arabic = Locale::from_tag("ar").expect("arabic registered");
+    assert!(arabic.is_rtl());
+    assert!(macos_label_stacks(arabic.is_rtl()));
+    assert!(!macos_label_stacks(Locale::ENGLISH.is_rtl()));
+}
 
 #[test]
 fn disk_cache_windows_warning_fires_only_on_windows_without_native_aio() {

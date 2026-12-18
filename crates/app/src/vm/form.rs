@@ -66,6 +66,18 @@ pub(crate) struct VmForm<'a> {
     pub(crate) locale: crate::i18n::Locale,
 }
 
+/// Whether a macOS selector field is valid for the selected engine.
+///
+/// Every form `reims-ctl create --macos` accepts is valid; numeric releases
+/// must also fall inside the engine's advertised range.
+pub(crate) fn macos_version_supported(
+    engine: Option<&reims_core::prelude::EngineRelease>,
+    value: &str,
+) -> bool {
+    !value.trim().is_empty()
+        && engine.is_some_and(|engine| crate::catalog::supports_macos(engine, value))
+}
+
 /// The forwards the wizard's three network toggles ask for, in a fixed order:
 /// SSH on this host alone, then file sharing and Screen Sharing on the host's
 /// network. All off is the empty list, and the command line is unchanged.
@@ -185,7 +197,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
     );
     let (disk_kind, raw_disk_path) = studio_disk_kind(studio);
     VmForm {
-        name: &studio.vm_name,
+        name: &studio.vm.name,
         ram: &studio.form.ram,
         vcpus: &studio.form.vcpus,
         disk_size_gib: &studio.form.disk_size_gib,

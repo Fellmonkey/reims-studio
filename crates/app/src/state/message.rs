@@ -680,7 +680,14 @@ pub(crate) enum Message {
     Exit,
     /// Result of the periodic GitHub release check: a candidate when a newer
     /// release exists for this OS, `None` when up to date.
-    UpdateCheckFinished(Result<Option<update_check::UpdateCandidate>, String>),
+    /// Result of a release check: the channel it ran for (a result from a
+    /// channel the user switched away from is dropped) plus the outcome.
+    UpdateCheckFinished {
+        /// Channel the check ran on.
+        channel: update_check::UpdateChannel,
+        /// Candidate found, or the check failure.
+        result: Result<Option<update_check::UpdateCandidate>, String>,
+    },
     /// Result of the update download: the verified file in the update cache.
     UpdateDownloadFinished(Result<PathBuf, AppError>),
     /// Start downloading the available update.
@@ -702,6 +709,8 @@ pub(crate) enum Message {
     ToggleUpdateCard,
     /// Enable or disable the periodic update check.
     SetAutoUpdate(bool),
+    /// Switch the launcher release channel used by update checks.
+    SetUpdateChannel(crate::update_check::UpdateChannel),
     /// Result of fetching subscribed channels' catalogs beyond the current
     /// catalog channel, used only to evaluate engine update offers.
     EngineCatalogsRefreshed(Result<Vec<EngineRelease>, AppError>),

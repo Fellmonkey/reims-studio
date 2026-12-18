@@ -33,6 +33,9 @@ mod tools_lifecycle;
 mod tools_schema;
 mod tools_session;
 
+#[cfg(test)]
+mod contract_tests;
+
 use serde_json::{Map, Value, json};
 
 use reims_core::contracts::is_safe_name;

@@ -7,16 +7,17 @@ use iced::Task;
 use super::current_ui_prefs;
 use crate::error::AppError;
 use crate::ui::theme::Notice;
-use crate::update_check::{self, UpdateState};
+use crate::update_check::{self, UpdateChannel, UpdateState};
 use crate::{Message, Studio};
 
 /// One GitHub release check on a blocking thread; the result lands as
 /// [`Message::UpdateCheckFinished`].
-pub(super) fn update_check_task() -> Task<Message> {
+pub(super) fn update_check_task(channel: UpdateChannel) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(|| {
-                update_check::fetch_latest_candidate(
+            match tokio::task::spawn_blocking(move || {
+                update_check::fetch_candidate(
+                    channel,
                     std::env::consts::OS,
                     std::env::consts::ARCH,
                     env!("CARGO_PKG_VERSION"),
@@ -28,18 +29,24 @@ pub(super) fn update_check_task() -> Task<Message> {
                 Err(error) => Err(format!("update check task failed: {error}")),
             }
         },
-        Message::UpdateCheckFinished,
+        move |result| Message::UpdateCheckFinished { channel, result },
     )
 }
 
 /// Applies a finished release check: offers a genuinely newer candidate
 /// (collapsed, unless this exact version was dismissed), and stays quiet
-/// for every other outcome so a background failure never nags.
+/// for every other outcome so a background failure never nags. A result
+/// from a channel the user already switched away from is dropped: the
+/// offer would otherwise surface under the wrong channel.
 pub(super) fn on_update_check_finished(
     studio: &mut Studio,
+    channel: UpdateChannel,
     result: Result<Option<update_check::UpdateCandidate>, String>,
 ) -> Task<Message> {
     studio.update.check_pending = false;
+    if studio.update.channel != channel {
+        return Task::none();
+    }
     match result {
         Ok(Some(candidate)) => {
             if update_check::is_dismissed(&candidate, studio.update.dismissed_version.as_deref()) {
@@ -253,6 +260,43 @@ pub(super) fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Mess
             } else {
                 "act-autoupdate-off"
             }));
+        }
+        Err(error) => {
+            studio.status =
+                Notice::error(studio.locale.tr_error("act-autoupdate-not-saved", error));
+        }
+    }
+    Task::none()
+}
+
+/// Switches the launcher release channel, persists it and re-arms the
+/// check: an offer from the previous channel is hidden (the next check
+/// decides what the new channel offers), and a pending download is kept
+/// because its candidate is already verified.
+pub(super) fn on_set_update_channel(studio: &mut Studio, channel: UpdateChannel) -> Task<Message> {
+    if studio.update.channel == channel {
+        return Task::none();
+    }
+    studio.update.channel = channel;
+    studio.update.last_check = None;
+    if !studio.update.state.is_downloading()
+        && matches!(
+            studio.update.state,
+            UpdateState::Available { .. } | UpdateState::Failed { .. }
+        )
+    {
+        // The offer belonged to the previous channel; it is hidden, not
+        // dismissed - a check on the old channel may offer it again later.
+        studio.update.state = UpdateState::Idle;
+        studio.update.card_open = false;
+    }
+    let prefs = current_ui_prefs(studio);
+    match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
+        Ok(()) => {
+            studio.status = Notice::success(studio.locale.tr_args(
+                "act-update-channel",
+                &crate::i18n::make_args([("channel", crate::i18n::str_arg(channel.label()))]),
+            ));
         }
         Err(error) => {
             studio.status =

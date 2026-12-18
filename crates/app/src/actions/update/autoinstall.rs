@@ -45,7 +45,7 @@ pub(super) fn spawn_autoinstall_worker(studio: &mut Studio) -> Result<(), &'stat
         return Err("act-autoinstall-no-engine");
     };
     let root = studio.portable_root.clone();
-    let name = studio.vm_name.clone();
+    let name = studio.vm.name.clone();
     let vm_dir = root.join("vms").join(&name);
     let disk = studio.vm_config.as_ref().map_or_else(
         || vm_dir.join("disk.qcow2"),
@@ -80,14 +80,14 @@ pub(super) fn spawn_autoinstall_worker(studio: &mut Studio) -> Result<(), &'stat
 pub(super) fn autostart_pending(studio: &Studio) -> bool {
     studio.vm.launched
         && studio.suspend.info.is_none()
-        && crate::autoinstall::worker(&studio.vm_name).is_none()
+        && crate::autoinstall::worker(&studio.vm.name).is_none()
         && studio
             .vm_config
             .as_ref()
             .and_then(|config| config.autoinstall.as_ref())
             .is_some_and(|config| config.sla_accepted)
         && !crate::autoinstall::checkpoint_path(
-            &studio.portable_root.join("vms").join(&studio.vm_name),
+            &studio.portable_root.join("vms").join(&studio.vm.name),
         )
         .exists()
 }
@@ -160,7 +160,7 @@ pub(super) fn on_autoinstall(studio: &mut Studio, message: Message) -> Task<Mess
             }
             match spawn_autoinstall_worker(studio) {
                 Ok(()) => {
-                    let name = studio.vm_name.clone();
+                    let name = studio.vm.name.clone();
                     studio.status = Notice::success(studio.locale.tr("act-autoinstall-started"));
                     studio.push_log(studio.locale.tr_args(
                         "act-autoinstall-started-log",
@@ -176,7 +176,7 @@ pub(super) fn on_autoinstall(studio: &mut Studio, message: Message) -> Task<Mess
             Task::none()
         }
         Message::AutoInstallPause => {
-            if crate::autoinstall::set_paused(&studio.vm_name, true) {
+            if crate::autoinstall::set_paused(&studio.vm.name, true) {
                 studio.status = Notice::info(studio.locale.tr("act-autoinstall-paused"));
             } else {
                 studio.status = Notice::error(studio.locale.tr("act-autoinstall-no-worker"));
@@ -184,7 +184,7 @@ pub(super) fn on_autoinstall(studio: &mut Studio, message: Message) -> Task<Mess
             Task::none()
         }
         Message::AutoInstallResume => {
-            let name = studio.vm_name.clone();
+            let name = studio.vm.name.clone();
             let gate_paused =
                 crate::autoinstall::worker(&name).is_some_and(|handle| handle.is_paused());
             if crate::autoinstall::set_paused(&name, false) && gate_paused {
@@ -208,7 +208,7 @@ pub(super) fn on_autoinstall(studio: &mut Studio, message: Message) -> Task<Mess
             Task::none()
         }
         Message::AutoInstallStop => {
-            if crate::autoinstall::request_cancel(&studio.vm_name) {
+            if crate::autoinstall::request_cancel(&studio.vm.name) {
                 studio.status = Notice::info(studio.locale.tr("act-autoinstall-stopped"));
             } else {
                 studio.status = Notice::error(studio.locale.tr("act-autoinstall-no-worker"));
@@ -216,7 +216,7 @@ pub(super) fn on_autoinstall(studio: &mut Studio, message: Message) -> Task<Mess
             Task::none()
         }
         Message::AutoInstallProgress { vm_name, view } => {
-            if vm_name == studio.vm_name {
+            if vm_name == studio.vm.name {
                 studio.autoinstall.apply_view(vm_name, view);
             }
             Task::none()
@@ -239,7 +239,7 @@ mod tests {
     /// needed beyond the recorded id the spawn only names in a path.
     fn autoinstall_ready_studio(root: &std::path::Path) -> crate::Studio {
         let mut studio = crate::test_support::boot_with_root(root);
-        let mut config = VmConfig::new(studio.vm_name.clone());
+        let mut config = VmConfig::new(studio.vm.name.clone());
         config.autoinstall = Some(AutoInstallConfig::recovery_only());
         studio.vm_config = Some(config);
         studio.vm.launched = true;
@@ -262,7 +262,7 @@ mod tests {
     fn progress_adopts_the_snapshot_and_clears_busy_at_rest() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = crate::test_support::boot_with_root(directory.path());
-        let name = studio.vm_name.clone();
+        let name = studio.vm.name.clone();
 
         let _ = on_autoinstall(
             &mut studio,
@@ -315,8 +315,8 @@ mod tests {
         let mut studio = autoinstall_ready_studio(directory.path());
         // A VM-unique registry key: the registry is process-global and
         // tests run in parallel threads.
-        studio.vm_name = String::from("autoinstall-start-test");
-        let name = studio.vm_name.clone();
+        studio.vm.name = String::from("autoinstall-start-test");
+        let name = studio.vm.name.clone();
         // A previous test's worker for the same default VM name must not
         // leak its paused/cancelled flags into this one.
         let _ = crate::autoinstall::unregister(&name);
@@ -342,8 +342,8 @@ mod tests {
     fn start_refuses_a_stopped_vm_without_registering() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = autoinstall_ready_studio(directory.path());
-        studio.vm_name = String::from("autoinstall-refuse-test");
-        let name = studio.vm_name.clone();
+        studio.vm.name = String::from("autoinstall-refuse-test");
+        let name = studio.vm.name.clone();
         let _ = crate::autoinstall::unregister(&name);
         studio.vm.launched = false;
 
@@ -359,8 +359,8 @@ mod tests {
     fn autostart_pending_only_for_a_never_started_launched_vm() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = autoinstall_ready_studio(directory.path());
-        studio.vm_name = String::from("autoinstall-pending-test");
-        let name = studio.vm_name.clone();
+        studio.vm.name = String::from("autoinstall-pending-test");
+        let name = studio.vm.name.clone();
         let _ = crate::autoinstall::unregister(&name);
 
         // Launched + saved SLA-accepted intent + no checkpoint: pending.

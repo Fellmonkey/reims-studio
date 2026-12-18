@@ -27,6 +27,12 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     reims_core::fsutil::write_atomic(path, contents)
 }
 
+/// Replaces `path` with `contents` atomically and owner-only (`0600` on
+/// Unix): for bearer tokens and other credentials under the portable root.
+pub(crate) fn write_atomic_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    reims_core::fsutil::write_atomic_private(path, contents)
+}
+
 /// `path` with `.{suffix}` appended: `disk.qcow2` + `compact.tmp` is
 /// `disk.qcow2.compact.tmp`.
 pub(crate) fn sibling_path(path: &Path, suffix: &str) -> PathBuf {

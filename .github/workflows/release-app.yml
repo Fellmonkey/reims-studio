@@ -305,7 +305,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/make_build_report.py \
+          cargo run --quiet -p xtask --locked -- build-report \
             --kind leg-fragment \
             --dist dist \
             --suffix "${{ matrix.suffix }}" \
@@ -352,9 +352,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/rust-gates
         with:
-          python-version: "3.12"
+          gates: "false"
 
       - name: Collect the built assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -413,7 +413,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/make_build_report.py \
+          cargo run --quiet -p xtask --locked -- build-report \
             --kind release-notes \
             --changelog CHANGELOG.md \
             --commits-file COMMITS.tmp \
@@ -435,7 +435,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/make_build_report.py \
+          cargo run --quiet -p xtask --locked -- build-report \
             --kind release-report \
             --dist dist \
             --fragments fragments \
@@ -474,9 +474,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # A single job owns release creation, so the build legs can no
         # longer race on `gh release create`.
+        # A tag with a prerelease suffix (`v0.7.0-alpha.1`) is published as a
+        # GitHub prerelease, so the stable `releases/latest` endpoint keeps
+        # ignoring it while the alpha/dev update channels can find it.
         run: |
           set -euo pipefail
+          prerelease=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
           gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "Reims Studio $TAG" --notes-file RELEASE_NOTES.tmp
+            gh release create "$TAG" --title "Reims Studio $TAG" "${prerelease[@]}" --notes-file RELEASE_NOTES.tmp
           gh release edit "$TAG" --notes-file RELEASE_NOTES.tmp
           gh release upload "$TAG" dist/* --clobber

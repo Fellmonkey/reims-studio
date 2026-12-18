@@ -68,7 +68,7 @@ pub(super) fn apply_engine_to_vm(
             ));
         }
     }
-    let config = read_vm_config(&studio.portable_root, &studio.vm_name).map_err(|error| {
+    let config = read_vm_config(&studio.portable_root, &studio.vm.name).map_err(|error| {
         studio
             .locale
             .tr_error("act-no-vm-to-update", error.to_string())

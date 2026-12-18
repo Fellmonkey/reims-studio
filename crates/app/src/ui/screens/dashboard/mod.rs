@@ -401,7 +401,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 })
             }),
             {
-                let name_el: Ui<'a> = text(&studio.vm_name).size(20.0)._boxed();
+                let name_el: Ui<'a> = text(&studio.vm.name).size(20.0)._boxed();
                 let badge_el: Ui<'a> = t::badge(state_text, state_tone);
                 let items = if studio.locale.rtl() {
                     vec![badge_el, name_el]
@@ -566,7 +566,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         // log in the middle column with the inspector under the
         // guest tools instead.
         cards.push((
-            23.0 + if studio.show_logs {
+            23.0 + if studio.logs_ui.show_logs {
                 8.0 + studio.logs_ui.height_px / 24.0
             } else {
                 3.0
@@ -826,7 +826,7 @@ mod tests {
 
     fn installed_studio(root: &std::path::Path) -> Studio {
         let mut studio = crate::test_support::boot_with_root(root);
-        let mut config = VmConfig::new(studio.vm_name.clone());
+        let mut config = VmConfig::new(studio.vm.name.clone());
         config.installer_attached = true;
         studio.vm_config = Some(config);
         studio.snapshots.list = Load::Ready(crate::snapshot::SnapshotList {
@@ -976,9 +976,9 @@ mod tests {
         // Ejecting from the dialog clears the flag on the success path.
         let _ = crate::update(&mut studio, Message::StartVm);
         assert!(studio.snapshots.start_confirm_installer);
-        let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+        let vm_dir = directory.path().join("vms").join(&studio.vm.name);
         std::fs::create_dir_all(&vm_dir).expect("vm dir");
-        let config = VmConfig::new(studio.vm_name.clone());
+        let config = VmConfig::new(studio.vm.name.clone());
         std::fs::write(
             vm_dir.join("vm.toml"),
             toml::to_string(&config).expect("serialize vm.toml"),

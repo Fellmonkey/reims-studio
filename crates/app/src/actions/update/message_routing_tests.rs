@@ -365,7 +365,10 @@ fn every_message() -> Vec<Message> {
         Message::CopyLargeAnyway,
         Message::Pause,
         Message::Exit,
-        Message::UpdateCheckFinished(Ok(None)),
+        Message::UpdateCheckFinished {
+            channel: crate::update_check::UpdateChannel::Stable,
+            result: Ok(None),
+        },
         Message::UpdateDownloadFinished(Err(crate::error::AppError::Task(String::from("x")))),
         Message::DownloadUpdate,
         Message::InstallUpdate,
@@ -375,6 +378,7 @@ fn every_message() -> Vec<Message> {
         Message::DismissGithubStarPopup,
         Message::ToggleUpdateCard,
         Message::SetAutoUpdate(true),
+        Message::SetUpdateChannel(crate::update_check::UpdateChannel::Alpha),
         Message::TrayOpen,
         Message::TrayEvent(crate::tray::TrayEvent::Open),
         Message::WindowCloseRequested(iced::window::Id::unique()),
@@ -452,7 +456,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::CopyLargeAnyway
         | Message::Pause
         | Message::Exit
-        | Message::UpdateCheckFinished(_)
+        | Message::UpdateCheckFinished { .. }
         | Message::UpdateDownloadFinished(_)
         | Message::DownloadUpdate
         | Message::InstallUpdate
@@ -462,6 +466,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::DismissGithubStarPopup
         | Message::ToggleUpdateCard
         | Message::SetAutoUpdate(_)
+        | Message::SetUpdateChannel(_)
         | Message::TrayOpen
         | Message::TrayEvent(_)
         | Message::WindowCloseRequested(_)

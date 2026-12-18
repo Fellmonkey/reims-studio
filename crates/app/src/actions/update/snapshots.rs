@@ -28,7 +28,7 @@ fn snapshot_paths(studio: &Studio) -> Option<(std::path::PathBuf, std::path::Pat
     let engine_id = studio.engine_id()?;
     Some(snapshot_paths_for(
         &studio.portable_root,
-        &studio.vm_name,
+        &studio.vm.name,
         engine_id,
     ))
 }
@@ -144,7 +144,7 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
         studio.status = Notice::error(studio.locale.tr("act-suspend-unsupported"));
         return Task::none();
     }
-    let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+    let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
     let ram_bytes = studio
         .form
         .ram
@@ -206,7 +206,7 @@ pub(super) fn on_resume_vm(studio: &mut Studio) -> Task<Message> {
     };
     let job = crate::VmResumeJob {
         root: studio.portable_root.clone(),
-        name: studio.vm_name.clone(),
+        name: studio.vm.name.clone(),
         engine_id,
         expected: crate::suspend_expectation(studio),
         progress: studio.suspend.progress.clone(),
@@ -234,7 +234,7 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
     if studio.vm.launched || studio.suspend.busy {
         return Task::none();
     }
-    let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+    let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
     let socket = vm_qmp_socket(studio);
     match crate::suspend::discard_suspend_state(&socket, &dir) {
         Ok(()) => {
@@ -316,7 +316,7 @@ pub(super) fn on_mark_guest_expanded(studio: &mut Studio) -> Task<Message> {
     let disk = studio
         .portable_root
         .join("vms")
-        .join(&studio.vm_name)
+        .join(&studio.vm.name)
         .join("disk.qcow2");
     crate::disk::clear_pending_resize(&disk);
     studio.snapshots.pending_resize = None;

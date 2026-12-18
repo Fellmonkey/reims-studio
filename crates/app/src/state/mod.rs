@@ -51,7 +51,6 @@ pub(crate) struct Studio {
     /// whose cadence must not depend on the (adaptive) tick rate.
     pub(crate) booted_at: std::time::Instant,
     pub(crate) channel: Channel,
-    pub(crate) bridge_token: String,
     pub(crate) stage: Stage,
     /// Whether the portable root already held VMs at boot. Gates the
     /// setup wizard's exit-to-dashboard door (and boot skips the
@@ -64,15 +63,11 @@ pub(crate) struct Studio {
     pub(crate) pending_action: Option<Job<()>>,
     pub(crate) last_action: Option<ActionFeedback>,
     pub(crate) installed_engine_id: Option<String>,
-    pub(crate) vm_name: String,
     pub(crate) status: Notice,
     pub(crate) toasts: Store,
     pub(crate) logs: LogBuffer,
     /// Log panel view state (tabs, search, follow, tails); see [`LogUiState`].
     pub(crate) logs_ui: LogUiState,
-    pub(crate) paused: bool,
-    /// The launcher log starts collapsed: guest tools own the home screen.
-    pub(crate) show_logs: bool,
     /// Cached `vm.toml` so rendering never touches the disk.
     pub(crate) vm_config: Option<VmConfig>,
     pub(crate) form: VmFormState,
@@ -207,7 +202,7 @@ impl Studio {
     /// unseen-errors badge.
     pub(crate) fn push_log(&mut self, line: impl Into<String>) {
         let line = line.into();
-        if !self.show_logs
+        if !self.logs_ui.show_logs
             && crate::log_view::classify_line(&line) == crate::log_view::LogLevel::Error
         {
             self.logs_ui.unseen_errors = self.logs_ui.unseen_errors.saturating_add(1);

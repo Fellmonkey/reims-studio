@@ -5,7 +5,8 @@ use reims_core::prelude::{DiskBus, GraphicsMode, Resolution};
 pub(crate) const CREATE_USAGE: &str = "\
 usage: vm create <name> [--cpus N] [--memory SIZE] [--disk-size SIZE] \
 [--resolution WxH] [--displays 1..4] [--graphics reims|svga-safe] \
-[--disk-controller nvme|ahci] [--audio|--no-audio] [--macos-version X.Y] \
+[--disk-controller nvme|ahci] [--audio|--no-audio] \
+[--macos-version latest|NAME|26|26.4|26.4.1|25G83] \
 [--installer-kind online|offline] [--installer <path>] [--skip-installer] \
 [--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] [--start]";
 
@@ -295,26 +296,12 @@ pub(crate) fn parse_gpu(value: &str) -> Result<String, String> {
     ))
 }
 
-/// A `X.Y` macOS version (an optional `macos` prefix is forgiven).
+/// Parses any macOS selector (`latest`, a marketing name, `26`, `26.4`,
+/// `26.4.1` or a build such as `25G83`) and returns its canonical spelling.
+/// An optional `macOS` prefix is forgiven.
 pub(crate) fn parse_macos_version(value: &str) -> Result<String, String> {
-    let invalid = || format!("invalid --macos-version '{value}' (expected X.Y, e.g. 26.4)");
-    let trimmed = value.trim();
-    let version = trimmed
-        .strip_prefix("macOS")
-        .or_else(|| trimmed.strip_prefix("macos"))
-        .unwrap_or(trimmed)
-        .trim();
-    let mut parts = version.split('.');
-    let major = parts.next().ok_or_else(invalid)?;
-    let minor = parts.next();
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
-    let numeric = |part: &str| !part.is_empty() && part.parse::<u32>().is_ok();
-    if !numeric(major) || minor.is_some_and(|part| !numeric(part)) {
-        return Err(invalid());
-    }
-    Ok(version.to_owned())
+    crate::macos_version::MacOsVersion::normalize(value)
+        .map_err(|error| format!("invalid --macos-version {error}"))
 }
 
 // ---------------------------------------------------------------------

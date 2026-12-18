@@ -260,16 +260,19 @@ pub(super) fn check_engine_supports_macos(
     preflight: &EnginePreflight,
     version: &str,
 ) -> Result<(), String> {
-    if let Some(engine) = preflight
+    let Some(engine) = preflight
         .engines
         .iter()
         .find(|engine| engine.engine_id == preflight.engine_id)
-        && !crate::catalog::supports_macos(engine, version)
-    {
-        return Err(format!(
-            "macOS {version} is not supported by engine {}",
-            preflight.engine_id
-        ));
+    else {
+        return Ok(());
+    };
+    if crate::catalog::supports_macos(engine, version) {
+        return Ok(());
     }
-    Ok(())
+    Err(format!(
+        "macOS {version} is not supported by engine {} (engine supports {})",
+        preflight.engine_id,
+        engine.supported_macos_range.trim()
+    ))
 }

@@ -23,7 +23,7 @@ fn dashboard_studio(root: &Path) -> Studio {
 }
 
 fn start_vm(studio: &mut Studio) {
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     let _ = update(studio, Message::VmStarted(Ok(config)));
     // Ticks are synthetic, so put the start in the past to cross the wall-clock
     // grace without sleeping through real seconds in every test.
@@ -150,7 +150,7 @@ fn a_dead_pidfile_falls_back_to_the_legacy_tcp_qmp_port() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = dashboard_studio(directory.path());
     let pid_file =
-        crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm_name).join("qemu.pid");
+        crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm.name).join("qemu.pid");
     std::fs::create_dir_all(pid_file.parent().expect("vm dir")).expect("create vm dir");
     // A pid no process can own: the pidfile must not be trusted on its own.
     std::fs::write(&pid_file, "4294967295").expect("write stale pidfile");

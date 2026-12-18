@@ -1,5 +1,5 @@
 //! Packetbridge sessions for a VM's network mode: the open
-//! bridge/management-relay registry, bridge counters, and the
+//! bridge/relay-listener registry, bridge counters, and the
 //! Linux TAP preparation for bridge mode. Split out of `vm.rs`
 //! (now `vm/mod.rs`) by concern; the TAP counters and session
 //! handling here are byte-for-byte the pre-split code.
@@ -20,6 +20,12 @@ use std::sync::{Mutex, OnceLock};
 /// Linux).
 struct PacketBridgeSession {
     bridge: Option<reims_packetbridge::Bridge>,
+    /// The management relay: it binds the two AF_UNIX listeners the
+    /// rendered QEMU management chardevs (`reimstools-out-chardev` /
+    /// `reimstools-in-chardev`) connect to as clients before start.
+    /// No QEMU object references those chardevs, so the relay forwards
+    /// no frames in the current shape; its listeners are still needed
+    /// because QEMU aborts the launch when a chardev cannot connect.
     relay: Option<reims_packetbridge::relay::ManagementRelay>,
     /// Windows direct-TAP holder key (the normalized TAP adapter
     /// GUID) when this session's main NIC is a QEMU tap netdev on
@@ -191,18 +197,21 @@ pub(super) fn tap_prepare_decision(bridged: Option<bool>) -> TapPrepare {
 }
 
 /// Opens `name`'s packetbridge session for `config`'s network mode,
-/// replacing any previous one: NAT opens nothing, off opens only the
-/// management relay, bridge additionally opens the main bridge on the
-/// configured uplink. Listeners bind before QEMU starts, so the
-/// guest chardevs can connect as clients. On Linux bridge mode opens
-/// no listener at all: it prepares the VM's kernel TAP device on the
-/// selected bridge instead (see `prepare_linux_bridge_tap`), and only
-/// the relay binds. On Windows a TAP-Windows uplink opens no hub at
-/// all (QEMU's tap netdev owns the adapter; this session only records
-/// the holder and checks the OS bridge membership). An unavailable
-/// capture driver (on Windows hub paths), an unbridged or doubly-held
-/// TAP adapter, or a down/wireless/missing uplink (everywhere) is
-/// refused here, before QEMU exists.
+/// replacing any previous one: NAT opens nothing, off binds only the
+/// management relay's two listeners, bridge additionally opens the
+/// main bridge on the configured uplink (or prepares the kernel TAP on
+/// Linux). Listeners bind before QEMU starts, so the guest chardevs can
+/// connect as clients; in the current shape no QEMU object references
+/// the management chardevs, so the relay forwards no frames and only
+/// its bound listeners matter. On Linux bridge mode opens no
+/// main-bridge listener at all: it prepares the VM's kernel TAP device
+/// on the selected bridge instead (see `prepare_linux_bridge_tap`), and
+/// only the relay binds. On Windows a TAP-Windows uplink opens no hub
+/// at all (QEMU's tap netdev owns the adapter; this session only
+/// records the holder and checks the OS bridge membership). An
+/// unavailable capture driver (on Windows hub paths), an unbridged or
+/// doubly-held TAP adapter, or a down/wireless/missing uplink
+/// (everywhere) is refused here, before QEMU exists.
 pub(super) fn open_network_session(
     root: &Path,
     name: &str,
@@ -321,6 +330,12 @@ pub(super) fn open_network_session(
             }
         }
     }
+    // Bridge and off both render the management chardevs, so their
+    // listeners must be bound before QEMU starts (a socket chardev
+    // whose connect fails aborts the launch). The relay supplies them;
+    // since no QEMU object references those chardevs in the current
+    // shape, it receives no frames — the guest-bridge portal rides the
+    // management netdev's guestfwd instead.
     match reims_packetbridge::relay::ManagementRelay::open(&sockets.mgmt_out, &sockets.mgmt_in) {
         Ok(relay) => session.relay = Some(relay),
         Err(error) => {
@@ -881,5 +896,74 @@ mod tests {
         ] {
             assert_eq!(tap_prepare_decision(bridged), expected, "{bridged:?}");
         }
+    }
+
+    /// The management relay's runtime role in the current shape:
+    /// bridge/off starts bind its two listeners (the rendered QEMU
+    /// management chardevs connect as clients and abort the launch
+    /// without them), while NAT binds nothing. No QEMU object attaches
+    /// those chardevs, so no frames are asserted — the guest-bridge
+    /// portal rides the management netdev's `guestfwd`.
+    #[test]
+    fn off_mode_session_binds_the_management_relay_listeners() {
+        use super::{close_network_session, open_network_session};
+        use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "relay-listener-off";
+        let mut config = VmConfig::new(name);
+        config.set_network_config(NetworkConfig {
+            mode: NetworkMode::Off,
+            uplink_guid: None,
+            uplink_name: None,
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        let sockets = crate::actions::ctl::network_socket_paths(root, name);
+        open_network_session(root, name, &config).expect("off-mode session opens");
+        assert!(
+            sockets.mgmt_out.exists(),
+            "the relay binds the output chardev listener: {}",
+            sockets.mgmt_out.display()
+        );
+        assert!(
+            sockets.mgmt_in.exists(),
+            "the relay binds the input chardev listener: {}",
+            sockets.mgmt_in.display()
+        );
+        assert!(
+            !sockets.bridge.exists(),
+            "off mode has no main-bridge listener: {}",
+            sockets.bridge.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            UnixStream::connect(&sockets.mgmt_out).expect("listener accepts the chardev client");
+            UnixStream::connect(&sockets.mgmt_in).expect("listener accepts the chardev client");
+        }
+        close_network_session(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            assert!(
+                UnixStream::connect(&sockets.mgmt_out).is_err(),
+                "the output listener must close with the session"
+            );
+            assert!(
+                UnixStream::connect(&sockets.mgmt_in).is_err(),
+                "the input listener must close with the session"
+            );
+        }
+
+        // NAT binds no listener at all.
+        let mut nat = VmConfig::new("relay-listener-nat");
+        nat.set_network_config(NetworkConfig::nat());
+        let nat_sockets = crate::actions::ctl::network_socket_paths(root, "relay-listener-nat");
+        open_network_session(root, "relay-listener-nat", &nat).expect("NAT session");
+        assert!(!nat_sockets.mgmt_out.exists());
+        assert!(!nat_sockets.mgmt_in.exists());
+        assert!(!nat_sockets.bridge.exists());
+        close_network_session("relay-listener-nat");
     }
 }

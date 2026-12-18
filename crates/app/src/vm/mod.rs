@@ -133,7 +133,7 @@ pub(crate) fn vm_is_running(studio: &Studio) -> bool {
     if let Some(result) = studio.vm.liveness_override {
         return result;
     }
-    if vm_is_running_for(&studio.portable_root, &studio.vm_name) {
+    if vm_is_running_for(&studio.portable_root, &studio.vm.name) {
         return true;
     }
     let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {
@@ -148,7 +148,7 @@ pub(crate) fn vm_is_running(studio: &Studio) -> bool {
 
 /// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
 pub(crate) fn vm_qmp_socket(studio: &Studio) -> PathBuf {
-    crate::actions::ctl::qmp_socket_path(&studio.portable_root, &studio.vm_name)
+    crate::actions::ctl::qmp_socket_path(&studio.portable_root, &studio.vm.name)
 }
 
 /// Whether this build can create arm64 VMs: the bundled `reims-ctl`
@@ -184,7 +184,7 @@ fn ensure_x86_64_vm_host(supported: bool) -> Result<(), String> {
 
 /// Builds the full QEMU invocation, including the environment, for the current VM.
 pub(crate) fn render_command(studio: &Studio) -> AppResult<String> {
-    CtlClient::for_studio(studio)?.run(&["command", &studio.vm_name])
+    CtlClient::for_studio(studio)?.run(crate::actions::ctl::argv::command_args(&studio.vm.name))
 }
 
 #[cfg(test)]

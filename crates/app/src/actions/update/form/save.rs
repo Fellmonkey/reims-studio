@@ -129,7 +129,7 @@ pub(super) fn apply_vm_network(studio: &mut Studio) {
         return;
     }
     let root = studio.portable_root.clone();
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let result = set_vm_network(&root, &vm_name, |network| {
         network.mode = mode;
         network.uplink_guid = guid.clone();

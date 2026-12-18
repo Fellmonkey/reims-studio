@@ -13,7 +13,7 @@ use super::save::{SaveTiming, announce_vm_save};
 /// when the dashboard reaches the editor before anything else did.
 fn current_forwards(studio: &mut Studio) -> Vec<GuestForward> {
     if studio.vm_config.is_none() {
-        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm_name.clone());
+        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm.name.clone());
     }
     studio
         .vm_config
@@ -26,7 +26,7 @@ fn current_forwards(studio: &mut Studio) -> Vec<GuestForward> {
 /// first when the editor reaches them before anything else did.
 fn current_shared_folders(studio: &mut Studio) -> Vec<reims_core::prelude::SharedFolder> {
     if studio.vm_config.is_none() {
-        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm_name.clone());
+        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm.name.clone());
     }
     studio
         .vm_config
@@ -39,7 +39,7 @@ fn current_shared_folders(studio: &mut Studio) -> Vec<reims_core::prelude::Share
 /// like [`current_shared_folders`] when needed.
 fn current_usb_devices(studio: &mut Studio) -> Vec<reims_core::contracts::UsbDevice> {
     if studio.vm_config.is_none() {
-        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm_name.clone());
+        studio.vm_config = crate::load_vm_config(&studio.portable_root, &studio.vm.name.clone());
     }
     studio
         .vm_config

@@ -102,9 +102,9 @@ pub(crate) fn start_ime_hook(studio: &mut Studio) -> Result<bool, String> {
         .trim()
         .parse::<u16>()
         .map_err(|_| String::from("bridge port is not a number"))?;
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
-        .unwrap_or_else(|_| studio.bridge_token.clone());
+        .unwrap_or_else(|_| studio.bridge.token.clone());
     let (tx, rx) = std::sync::mpsc::channel::<ImeHookEvent>();
     let hook = reims_platform::ImeHookHandle::start(tx)?;
     let probe = hook.probe();

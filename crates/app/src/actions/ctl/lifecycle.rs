@@ -39,7 +39,7 @@ impl CtlClient {
         }
         self.heal_clone_backing(name)?;
         let mut command = self.command();
-        command.arg("start").arg(name);
+        command.args(super::argv::start_args(name));
         if set_legacy_aspect_lock_env {
             command.env(ASPECT_LOCK_ENV, "1");
         }
@@ -158,7 +158,7 @@ impl CtlClient {
         let Some(pid) = self.qemu_pid(name) else {
             // No pidfile to poll: keep the tool's own bounded wait.
             let output = self
-                .output(&["stop", name])
+                .output(super::argv::stop_args(name))
                 .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
             return if output.status.success() {
                 crate::vm::close_network_session(name);
@@ -169,7 +169,7 @@ impl CtlClient {
         };
         let mut child = self
             .command()
-            .args(["stop", name])
+            .args(super::argv::stop_args(name))
             .spawn()
             .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
         let deadline = Instant::now() + STOP_GRACE;
@@ -241,7 +241,7 @@ impl CtlClient {
         self.ensure_bin()?;
         let mut child = self
             .command()
-            .args(["stop", name, "--force"])
+            .args(super::argv::stop_force_args(name))
             .spawn()
             .map_err(|error| AppError::Ctl(format!("cannot force-stop VM: {error}")))?;
         if !wait_qemu_dead(pid, FORCE_STOP_TIMEOUT) {
@@ -303,7 +303,7 @@ impl CtlClient {
     /// Returns the tool's stderr when the query fails.
     pub(crate) fn show(&self, name: &str) -> AppResult<String> {
         let output = self
-            .output(&["show", name])
+            .output(super::argv::show_args(name))
             .map_err(|error| AppError::Ctl(format!("cannot query VM: {error}")))?;
         if output.status.success() {
             Ok(stdout(&output))
@@ -345,7 +345,7 @@ impl CtlClient {
         if self.ensure_bin().is_err() {
             return false;
         }
-        let output = self.output(&["delete", "--help"]);
+        let output = self.output(super::argv::delete_help_args());
         let text = output.map_or_else(|_| String::new(), |output| combined(&output));
         delete_help_supports_keep_files(&text)
     }
@@ -363,7 +363,7 @@ impl CtlClient {
     pub(crate) fn set_extra_args(&self, name: &str, args: &str) -> AppResult<()> {
         self.ensure_bin()?;
         let output = self
-            .output(&["set", name, "--extra-args", args])
+            .output(super::argv::set_extra_args(name, args))
             .map_err(|error| AppError::Ctl(format!("cannot set extra args: {error}")))?;
         if output.status.success() {
             Ok(())
@@ -387,7 +387,7 @@ impl CtlClient {
     pub(crate) fn set_resolution(&self, name: &str, resolution: &str) -> AppResult<()> {
         self.ensure_bin()?;
         let output = self
-            .output(&["set", name, "--resolution", resolution])
+            .output(super::argv::set_resolution_args(name, resolution))
             .map_err(|error| AppError::Ctl(format!("cannot set resolution: {error}")))?;
         if output.status.success() {
             Ok(())

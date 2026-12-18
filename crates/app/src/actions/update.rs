@@ -80,11 +80,12 @@ pub(crate) fn current_ui_prefs(studio: &Studio) -> crate::ui::UiPrefs {
         accent: studio.theme.accent,
         radius: studio.theme.radius,
         autoupdate: studio.update.autoupdate,
+        update_channel: studio.update.channel,
         tray_hide: studio.tray.hide,
         autostart_app: studio.tray.autostart_app,
         autostart_vm: studio.tray.autostart_vm,
         language: studio.locale.stored(),
-        active_vm: Some(studio.vm_name.clone()),
+        active_vm: Some(studio.vm.name.clone()),
         engine_update_channels: studio.engine_update.subscribed.clone(),
         log_height_px: Some(crate::ui::clamp_log_height(studio.logs_ui.height_px)),
         fullscreen_hotkey_enabled: studio.fullscreen_hotkey.enabled,
@@ -200,7 +201,7 @@ fn domain(message: &Message) -> Domain {
         | Message::CopyLargeAnyway
         | Message::Pause
         | Message::Exit
-        | Message::UpdateCheckFinished(_)
+        | Message::UpdateCheckFinished { .. }
         | Message::UpdateDownloadFinished(_)
         | Message::DownloadUpdate
         | Message::InstallUpdate
@@ -210,6 +211,7 @@ fn domain(message: &Message) -> Domain {
         | Message::DismissGithubStarPopup
         | Message::ToggleUpdateCard
         | Message::SetAutoUpdate(_)
+        | Message::SetUpdateChannel(_)
         | Message::TrayOpen
         | Message::TrayEvent(_)
         | Message::WindowCloseRequested(_)

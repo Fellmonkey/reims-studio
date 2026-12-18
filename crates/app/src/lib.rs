@@ -37,6 +37,7 @@ mod http;
 pub mod i18n;
 mod installer;
 mod log_view;
+mod macos_version;
 mod mcp;
 mod output;
 mod pipe_proto;
@@ -58,6 +59,7 @@ mod vm_delete;
 mod vm_inventory;
 
 pub use crate::ui::toast::{Kind, Toast};
+pub use macos_version::{MacOsVersion, MacOsVersionError, offered_versions, supports_macos_range};
 
 use crate::actions::{
     CtlClient, CtlReplyKind, engine_catalogs_task, evaluate_engine_update, update,

@@ -76,7 +76,7 @@ fn vm_restarted_success_marks_the_vm_running() {
     let mut studio = boot_with_root(directory.path());
     studio.pending_action = Some(Job::start(ActionKind::Restart));
 
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     let _ = update(
         &mut studio,
         Message::VmRestarted(Ok(crate::VmRestartOutcome {
@@ -309,7 +309,7 @@ fn registers_vm_with_bundled_reims_ctl() {
     }
     let mut studio = boot_with_root(root);
     studio.installed_engine_id = Some(String::from(id));
-    studio.vm_name = String::from("macos-tahoe");
+    studio.vm.name = String::from("macos-tahoe");
     let config = vm_config(&studio).expect("valid config");
     let client = CtlClient::for_studio(&studio).expect("ctl client");
     client
@@ -334,7 +334,7 @@ fn registers_vm_with_bundled_reims_ctl() {
     assert!(config_text.contains("\"-L\""));
     assert!(
         client
-            .run(&["show", "macos-tahoe"])
+            .run(["show", "macos-tahoe"])
             .expect("show")
             .contains("macos-tahoe")
     );

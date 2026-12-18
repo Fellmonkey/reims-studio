@@ -193,22 +193,23 @@ fn parses_data_migrate_and_extended_l2_flags_anywhere() {
     ]);
     assert_eq!(path, ["data", "migrate"]);
     assert_eq!(args, ["D:/new-zone"]);
-    assert!(flags.check && flags.skip_cache && flags.delete_old && flags.yes);
-    assert!(!flags.repair_only);
-    assert_eq!(flags.extended_l2, None);
+    let migrate = flags.options.data_migrate();
+    assert!(migrate.check && migrate.skip_cache && migrate.delete_old && flags.yes);
+    assert!(!migrate.repair_only);
+    assert_eq!(flags.options.extended_l2(), None);
 
     let (_, path, args, flags) =
         parse_cli(&[String::from("--extended-l2"), String::from("compact")]);
     assert_eq!(path, ["compact"]);
     assert!(args.is_empty());
-    assert_eq!(flags.extended_l2, Some(true));
+    assert_eq!(flags.options.extended_l2(), Some(true));
 
     let (_, _, _, flags) = parse_cli(&[
         String::from("disk"),
         String::from("compact"),
         String::from("--no-extended-l2"),
     ]);
-    assert_eq!(flags.extended_l2, Some(false));
+    assert_eq!(flags.options.extended_l2(), Some(false));
 
     let (_, path, args, _) = parse_cli(&[String::from("host"), String::from("raw-disks")]);
     assert_eq!(path, ["host", "raw-disks"]);
@@ -892,16 +893,21 @@ fn parses_keymap_flag_and_rejects_bad_values() {
     ]);
     assert_eq!(path, ["key"]);
     assert_eq!(args, ["ctrl+c"]);
-    assert_eq!(flags.keymap, Some(KeymapConfig::macos()));
-    assert!(!flags.keymap_invalid);
+    assert_eq!(flags.options.keymap(), Some(&KeymapConfig::macos()));
+    assert!(flags.options.usage_error().is_none());
 
     let (_, _, _, flags) = parse_cli(&[
         String::from("key"),
         String::from("--keymap=bogus"),
         String::from("ctrl+c"),
     ]);
-    assert_eq!(flags.keymap, None);
-    assert!(flags.keymap_invalid);
+    assert_eq!(flags.options.keymap(), None);
+    assert!(
+        flags
+            .options
+            .usage_error()
+            .is_some_and(|message| message.contains("--keymap"))
+    );
 
     let directory = tempfile::tempdir().expect("temp dir");
     let outcome = execute(
@@ -912,6 +918,106 @@ fn parses_keymap_flag_and_rejects_bad_values() {
     );
     assert_eq!(outcome.code, 2);
     assert!(outcome.human.contains("--keymap"), "{}", outcome.human);
+}
+
+#[test]
+fn parses_channel_flag_and_rejects_bad_values() {
+    use crate::update_check::UpdateChannel;
+
+    let (_, path, _, flags) = parse_cli(&[
+        String::from("update"),
+        String::from("check"),
+        String::from("--channel"),
+        String::from("alpha"),
+    ]);
+    assert_eq!(path, ["update", "check"]);
+    assert_eq!(flags.options.update_channel(), Some(UpdateChannel::Alpha));
+    assert!(flags.options.usage_error().is_none());
+
+    let (_, _, _, flags) = parse_cli(&[
+        String::from("update"),
+        String::from("check"),
+        String::from("--channel=bogus"),
+    ]);
+    assert_eq!(flags.options.update_channel(), None);
+    assert!(
+        flags
+            .options
+            .usage_error()
+            .is_some_and(|message| message.contains("--channel"))
+    );
+    let directory = tempfile::tempdir().expect("temp dir");
+    let outcome = execute(
+        directory.path(),
+        &["update".to_owned(), "check".to_owned()],
+        &[],
+        &flags,
+    );
+    assert_eq!(outcome.code, 2);
+    assert!(outcome.human.contains("--channel"), "{}", outcome.human);
+}
+
+/// Flags of one option group combine (the last one wins inside the group);
+/// two different groups on one command line are a usage error naming both
+/// instead of letting the last group silently win.
+#[test]
+fn conflicting_option_groups_are_a_usage_error() {
+    let (_, path, _, flags) = parse_cli(&[
+        String::from("--keymap"),
+        String::from("mac"),
+        String::from("--channel"),
+        String::from("alpha"),
+        String::from("update"),
+        String::from("check"),
+    ]);
+    assert_eq!(path, ["update", "check"]);
+    assert!(matches!(
+        flags.options,
+        crate::cli_cmd::CommandOptions::Conflict { .. }
+    ));
+    let directory = tempfile::tempdir().expect("temp dir");
+    let outcome = execute(directory.path(), &path, &[], &flags);
+    assert_eq!(outcome.code, 2);
+    assert!(outcome.human.contains("--keymap"), "{}", outcome.human);
+    assert!(outcome.human.contains("--channel"), "{}", outcome.human);
+
+    // Same group twice: the last flag decides `compact`.
+    let (_, _, _, flags) = parse_cli(&[
+        String::from("compact"),
+        String::from("--extended-l2"),
+        String::from("--no-extended-l2"),
+    ]);
+    assert_eq!(flags.options.extended_l2(), Some(false));
+
+    let (_, _, _, flags) = parse_cli(&[
+        String::from("data"),
+        String::from("migrate"),
+        String::from("--check"),
+        String::from("--skip-cache"),
+        String::from("--delete-old"),
+        String::from("--repair-only"),
+    ]);
+    let migrate = flags.options.data_migrate();
+    assert!(migrate.check && migrate.skip_cache && migrate.delete_old && migrate.repair_only);
+}
+
+/// A single option group that does not apply to the chosen command is still
+/// accepted and ignored, as before.
+#[test]
+fn an_option_group_for_another_command_is_ignored() {
+    use crate::update_check::UpdateChannel;
+
+    let (_, path, _, flags) = parse_cli(&[
+        String::from("vm"),
+        String::from("start"),
+        String::from("--channel"),
+        String::from("alpha"),
+    ]);
+    assert_eq!(path, ["vm", "start"]);
+    assert_eq!(flags.options.update_channel(), Some(UpdateChannel::Alpha));
+    assert_eq!(flags.options.keymap(), None);
+    assert_eq!(flags.options.extended_l2(), None);
+    assert!(flags.options.usage_error().is_none());
 }
 
 #[test]

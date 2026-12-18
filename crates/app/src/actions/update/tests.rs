@@ -240,15 +240,15 @@ fn host_drop_refusals_name_the_reason_and_never_write() {
 fn bridge_credentials_use_the_portable_vm_token() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+    let vm_dir = directory.path().join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("create vm dir");
     std::fs::write(vm_dir.join("bridge.token"), "portable-token").expect("token");
     // A stale reims-ctl copy must not win: the bridge is started with the
     // token from the portable VM folder.
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm_name);
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm.name);
     std::fs::create_dir_all(&ctl_dir).expect("create ctl dir");
     std::fs::write(ctl_dir.join("bridge.token"), "ctl-token").expect("ctl token");
-    studio.bridge_token = String::from("generated-token");
+    studio.bridge.token = String::from("generated-token");
     let (_, token) = bridge_credentials(&studio).expect("credentials");
     assert_eq!(token, "portable-token");
 }
@@ -339,9 +339,9 @@ fn resize_with_an_invalid_draft_never_spawns() {
 fn resize_finished_updates_the_saved_disk_size_and_shows_pending() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = resize_ready_studio(directory.path());
-    let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+    let vm_dir = directory.path().join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     std::fs::write(
         vm_dir.join("vm.toml"),
         toml::to_string(&config).expect("config toml"),
@@ -382,7 +382,7 @@ fn resize_finished_updates_the_saved_disk_size_and_shows_pending() {
 fn mark_guest_expanded_clears_the_marker_and_banner() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = resize_ready_studio(directory.path());
-    let vm_dir = directory.path().join("vms").join(&studio.vm_name);
+    let vm_dir = directory.path().join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let disk = vm_dir.join("disk.qcow2");
     std::fs::write(&disk, b"qcow2").expect("disk");
@@ -501,10 +501,10 @@ fn eject_installer_rewrites_vm_toml() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     assert!(config.installer_attached);
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = None;
@@ -555,10 +555,10 @@ fn dashboard_keymap_edits_save_vm_toml() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = Some(config);
 
@@ -604,10 +604,10 @@ fn dashboard_display_count_saves_vm_toml_and_clamps() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = Some(config);
 
@@ -631,9 +631,9 @@ fn dashboard_display_count_saves_vm_toml_and_clamps() {
 /// the shape every Settings-saver form test needs.
 fn saved_vm_studio(root: &std::path::Path) -> crate::Studio {
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&vm_dir.join("vm.toml"), &config).expect("vm.toml");
     studio.vm_config = Some(config);
     studio
@@ -665,7 +665,7 @@ fn next_start_save_on_running_vm_pops_the_toast() {
         &directory
             .path()
             .join("vms")
-            .join(&studio.vm_name)
+            .join(&studio.vm.name)
             .join("vm.toml"),
     )
     .expect("rewritten vm.toml");
@@ -758,10 +758,10 @@ fn keymap_custom_tab_forces_selection_until_a_preset_is_picked() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = Some(config);
 
@@ -787,10 +787,10 @@ fn keymap_binding_edits_persist_and_invalid_rows_do_not() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = Some(config);
 
@@ -848,10 +848,10 @@ fn keymap_shift_none_persists() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = Some(config);
 
@@ -875,10 +875,10 @@ fn dashboard_forward_edits_save_vm_toml() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let path = vm_dir.join("vm.toml");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&path, &config).expect("vm.toml");
     studio.vm_config = Some(config);
 
@@ -923,7 +923,7 @@ fn dashboard_forward_edits_save_vm_toml() {
 fn automatic_guest_setup_tries_once_when_opted_in() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let mut config = VmConfig::new(studio.vm_name.clone());
+    let mut config = VmConfig::new(studio.vm.name.clone());
     config.auto_guest_setup = true;
     studio.vm_config = Some(config);
     studio.vm.launched = true;
@@ -1079,7 +1079,10 @@ fn update_check_offers_a_collapsed_pill_and_dismiss_suppresses_that_version() {
 
     let _ = update(
         &mut studio,
-        Message::UpdateCheckFinished(Ok(Some(update_candidate("9.9.9")))),
+        Message::UpdateCheckFinished {
+            channel: crate::update_check::UpdateChannel::Stable,
+            result: Ok(Some(update_candidate("9.9.9"))),
+        },
     );
     assert!(matches!(studio.update.state, UpdateState::Available { .. }));
     assert!(!studio.update.card_open, "a fresh update starts collapsed");
@@ -1097,12 +1100,18 @@ fn update_check_offers_a_collapsed_pill_and_dismiss_suppresses_that_version() {
     // The same version stays suppressed; only a newer one re-offers.
     let _ = update(
         &mut studio,
-        Message::UpdateCheckFinished(Ok(Some(update_candidate("9.9.9")))),
+        Message::UpdateCheckFinished {
+            channel: crate::update_check::UpdateChannel::Stable,
+            result: Ok(Some(update_candidate("9.9.9"))),
+        },
     );
     assert_eq!(studio.update.state, UpdateState::Idle);
     let _ = update(
         &mut studio,
-        Message::UpdateCheckFinished(Ok(Some(update_candidate("10.0.0")))),
+        Message::UpdateCheckFinished {
+            channel: crate::update_check::UpdateChannel::Stable,
+            result: Ok(Some(update_candidate("10.0.0"))),
+        },
     );
     assert!(matches!(studio.update.state, UpdateState::Available { .. }));
     assert_eq!(studio.update.state.version(), Some("10.0.0"));
@@ -1198,11 +1207,68 @@ fn set_autoupdate_persists_the_kill_switch() {
 }
 
 #[test]
+fn update_result_from_another_channel_is_dropped() {
+    use crate::update_check::UpdateChannel;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.update.channel = UpdateChannel::Alpha;
+    studio.update.check_pending = true;
+    let _ = update(
+        &mut studio,
+        Message::UpdateCheckFinished {
+            channel: UpdateChannel::Stable,
+            result: Ok(Some(update_candidate("9.9.9"))),
+        },
+    );
+    assert!(
+        matches!(studio.update.state, UpdateState::Idle),
+        "a result from the channel the user left must not surface"
+    );
+    assert!(!studio.update.check_pending);
+}
+
+#[test]
+fn set_update_channel_persists_and_rearms_the_check() {
+    use crate::update_check::UpdateChannel;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    assert_eq!(studio.update.channel, UpdateChannel::Stable);
+
+    studio.update.state = UpdateState::Available {
+        candidate: update_candidate("1.0.0"),
+    };
+    studio.update.last_check = Some(std::time::Instant::now());
+    let _ = update(&mut studio, Message::SetUpdateChannel(UpdateChannel::Alpha));
+    assert_eq!(studio.update.channel, UpdateChannel::Alpha);
+    assert_eq!(
+        crate::ui::load_ui_prefs(directory.path()).update_channel,
+        UpdateChannel::Alpha
+    );
+    assert!(
+        studio.update.last_check.is_none(),
+        "switching channel re-arms the boot check"
+    );
+    assert!(
+        matches!(studio.update.state, UpdateState::Idle),
+        "an offer from the old channel is hidden"
+    );
+    assert_eq!(
+        studio.update.dismissed_version, None,
+        "switching channels does not dismiss the version for the session"
+    );
+
+    // Selecting the current channel changes nothing (no save, no reset).
+    studio.update.last_check = Some(std::time::Instant::now());
+    let _ = update(&mut studio, Message::SetUpdateChannel(UpdateChannel::Alpha));
+    assert!(studio.update.last_check.is_some());
+}
+
+#[test]
 fn engine_update_offer_dismiss_and_reoffer_on_newer_build() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1265,7 +1331,7 @@ fn engine_update_subscription_persists_and_gates_offers() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1342,7 +1408,7 @@ fn engine_update_applies_when_stopped_and_waits_when_running_or_suspended() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1444,7 +1510,7 @@ fn engine_update_download_finish_applies_the_pending_candidate() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1502,7 +1568,7 @@ fn engine_update_failed_download_keeps_the_offer_without_pending_apply() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1557,7 +1623,7 @@ fn engine_update_incompatible_newest_build_is_skipped_and_logged_once() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1613,7 +1679,7 @@ fn engine_update_incompatible_newest_still_offers_next_compatible_build() {
     use crate::state::EngineUpdateState;
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
         Channel::Master,
@@ -1650,7 +1716,7 @@ fn engine_update_incompatible_newest_still_offers_next_compatible_build() {
 fn apply_engine_refuses_incompatible_release_and_manifest() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     studio.vm.liveness_override = Some(false);
     let old = engine_release_at(
         "win64-master-20261201T000000Z",
@@ -1734,7 +1800,7 @@ fn post_unpack_mismatch_is_refused_and_cleaned_up() {
     // index entry is compatible, the manifest inside the archive is not.
     let directory = tempfile::tempdir().expect("temp dir");
     let studio = boot_with_root(directory.path());
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let release = engine_release_at(
         "win64-master-20261202T000000Z",
         Channel::Master,

@@ -21,8 +21,8 @@ use std::path::Path;
 /// Applies `update` to the saved VM config, validates and persists it, and
 /// refreshes the in-memory copy — the shared tail of every `set_vm_*` saver.
 fn update_saved_config(studio: &mut Studio, update: impl FnOnce(&mut VmConfig)) -> AppResult<()> {
-    let path = vm_toml(&studio.portable_root, &studio.vm_name);
-    let mut config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    let path = vm_toml(&studio.portable_root, &studio.vm.name);
+    let mut config = read_vm_config(&studio.portable_root, &studio.vm.name)?;
     update(&mut config);
     config.validate()?;
     fsutil::write_toml(&path, &config)?;
@@ -176,7 +176,7 @@ pub(crate) fn set_vm_sizing(studio: &mut Studio, ram_mib: u64, vcpus: u32) -> Ap
 /// installer is ejected (upstream's `set` guidance says the same). The
 /// change applies at the next start.
 pub(crate) fn set_vm_disk_bus(studio: &mut Studio, bus: DiskBus) -> AppResult<()> {
-    let config = read_vm_config(&studio.portable_root, &studio.vm_name)?;
+    let config = read_vm_config(&studio.portable_root, &studio.vm.name)?;
     if config.installer_attached {
         return Err(AppError::Invalid(
             studio.locale.tr("act-vm-disk-bus-installer"),

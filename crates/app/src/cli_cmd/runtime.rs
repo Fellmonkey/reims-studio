@@ -89,8 +89,24 @@ pub(super) fn runtime_check_outcome(root: &Path) -> CmdOutcome {
     }
 }
 
-pub(super) fn update_check_outcome() -> CmdOutcome {
-    match crate::update_check::fetch_latest_candidate(
+/// Channel an `update check` follows: the explicit `--channel` value from
+/// [`CommandOptions::update_channel`](super::CommandOptions::update_channel),
+/// else the channel saved in `ui_settings.toml` (the same one the GUI uses).
+pub(super) fn update_channel(
+    root: &std::path::Path,
+    explicit: Option<crate::update_check::UpdateChannel>,
+) -> crate::update_check::UpdateChannel {
+    explicit.unwrap_or_else(|| crate::ui::load_ui_prefs(root).update_channel)
+}
+
+/// Reports whether a newer launcher release exists on `channel`.
+///
+/// An unparseable `--channel` never reaches this function: the shared
+/// [`super::CommandOptions::usage_error`] check in `dispatch`/`execute`
+/// answers it before any command runs.
+pub(super) fn update_check_outcome(channel: crate::update_check::UpdateChannel) -> CmdOutcome {
+    match crate::update_check::fetch_candidate(
+        channel,
         std::env::consts::OS,
         std::env::consts::ARCH,
         env!("CARGO_PKG_VERSION"),
@@ -98,19 +114,56 @@ pub(super) fn update_check_outcome() -> CmdOutcome {
         Ok(Some(candidate)) => CmdOutcome::ok(
             json!({
                 "update_available": true,
+                "channel": channel.as_str(),
                 "version": candidate.version,
                 "asset": candidate.asset_name,
                 "size": candidate.asset_size,
             }),
             format!(
-                "Update available: {} (asset {}). Open the GUI to download it.",
-                candidate.version, candidate.asset_name
+                "Update available on the {} channel: {} (asset {}). Open the GUI to download it.",
+                channel.as_str(),
+                candidate.version,
+                candidate.asset_name
             ),
         ),
         Ok(None) => CmdOutcome::ok(
-            json!({ "update_available": false, "version": env!("CARGO_PKG_VERSION") }),
-            String::from("Reims Studio is up to date."),
+            json!({
+                "update_available": false,
+                "channel": channel.as_str(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+            format!(
+                "Reims Studio is up to date on the {} channel.",
+                channel.as_str()
+            ),
         ),
         Err(error) => CmdOutcome::fail(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_channel;
+    use crate::ui::{UiPrefs, save_ui_prefs};
+    use crate::update_check::UpdateChannel;
+
+    #[test]
+    fn update_check_follows_the_saved_channel_unless_overridden() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        assert_eq!(
+            update_channel(directory.path(), None),
+            UpdateChannel::Stable
+        );
+        let prefs = UiPrefs {
+            update_channel: UpdateChannel::Alpha,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &prefs).expect("save prefs");
+        assert_eq!(update_channel(directory.path(), None), UpdateChannel::Alpha);
+        // An explicit flag always wins over the saved channel.
+        assert_eq!(
+            update_channel(directory.path(), Some(UpdateChannel::Dev)),
+            UpdateChannel::Dev
+        );
     }
 }

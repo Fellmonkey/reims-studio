@@ -17,7 +17,7 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
     match message {
         Message::PrepareInstaller => prepare_installer_task(studio),
         Message::RetryInstaller => {
-            let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+            let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
             for name in ["installer.img", "installer.img.part"] {
                 let path = vm_dir.join(name);
                 // A stale image would make the retry look like a no-op, so a

@@ -154,7 +154,7 @@ pub(crate) fn spawn_tail_read(
     tab: crate::log_view::LogTab,
     initial: bool,
 ) -> Task<Message> {
-    let paths = crate::diagnostics::log_paths(&studio.portable_root, &studio.vm_name);
+    let paths = crate::diagnostics::log_paths(&studio.portable_root, &studio.vm.name);
     let path = match tab {
         crate::log_view::LogTab::App => paths.vm_launch,
         crate::log_view::LogTab::Qemu => paths.qemu,

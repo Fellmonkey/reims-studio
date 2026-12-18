@@ -194,7 +194,7 @@ fn boot_binds_the_running_vm_instead_of_the_default() {
     let (studio, _task) =
         super::boot_from_with_probe(root.to_path_buf(), settings, None, &|pid| pid == own_pid);
 
-    assert_eq!(studio.vm_name, "running-vm", "a running VM wins at boot");
+    assert_eq!(studio.vm.name, "running-vm", "a running VM wins at boot");
     assert!(
         studio.vm.launched,
         "the running VM is adopted at boot, so its bridge can start"
@@ -217,7 +217,7 @@ fn boot_keeps_the_remembered_vm_when_nothing_runs() {
     .expect("save prefs");
 
     let studio = crate::test_support::boot_with_root(root);
-    assert_eq!(studio.vm_name, "macos-27");
+    assert_eq!(studio.vm.name, "macos-27");
     assert!(!studio.vm.launched, "nothing is running");
 }
 
@@ -237,7 +237,7 @@ fn boot_ignores_an_unsafe_remembered_vm() {
     .expect("save prefs");
 
     let studio = crate::test_support::boot_with_root(root);
-    assert_eq!(studio.vm_name, reims_engine_mgr::DEFAULT_VM);
+    assert_eq!(studio.vm.name, reims_engine_mgr::DEFAULT_VM);
 }
 
 #[test]

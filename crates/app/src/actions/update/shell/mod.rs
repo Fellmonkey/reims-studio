@@ -10,7 +10,7 @@ use iced::{Task, clipboard};
 
 use super::autoupdate::{
     on_dismiss_update, on_download_update, on_install_update, on_set_autoupdate,
-    on_update_check_finished, on_update_download_finished,
+    on_set_update_channel, on_update_check_finished, on_update_download_finished,
 };
 use super::list_snapshots_task;
 use super::tick::{on_guest_window_discovered, on_tick};
@@ -79,7 +79,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             let dashboard = matches!(stage, Stage::Dashboard);
             let vms = matches!(stage, Stage::Vms);
             if dashboard {
-                studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+                studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
             }
             studio.stage = stage;
             if dashboard {
@@ -175,7 +175,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             }
             write_setup_done_flag(studio);
             studio.stage = Stage::Dashboard;
-            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
             studio.status = Notice::success(studio.locale.tr("act-setup-complete"));
             studio.push_log(studio.locale.tr("act-setup-complete-log"));
             Task::none()
@@ -188,7 +188,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             // already-launched VM).
             write_setup_done_flag(studio);
             studio.stage = Stage::Dashboard;
-            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm_name);
+            studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
             studio.status = Notice::success(studio.locale.tr("act-setup-skipped"));
             studio.push_log(studio.locale.tr("act-setup-skipped"));
             let doctor = run_doctor(studio);
@@ -235,7 +235,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::LogJumpLatest => {
-            studio.paused = false;
+            studio.logs_ui.paused = false;
             studio.logs_ui.frozen_len = None;
             studio.logs_ui.follow = true;
             studio.logs_ui.unseen_errors = 0;
@@ -332,7 +332,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 .as_ref()
                 .map(|report| report.findings.clone());
             let app_log = studio.logs.page(0, studio.logs.len());
-            let vm_name = studio.vm_name.clone();
+            let vm_name = studio.vm.name.clone();
             let agent_state = crate::guest_agent_state(
                 studio.bridge.network_report.as_deref(),
                 crate::vm::GUEST_AGENT_EXPECTED_VERSION,
@@ -434,8 +434,8 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ToggleLogs => {
-            studio.show_logs = !studio.show_logs;
-            if studio.show_logs {
+            studio.logs_ui.show_logs = !studio.logs_ui.show_logs;
+            if studio.logs_ui.show_logs {
                 studio.logs_ui.unseen_errors = 0;
                 recompute_log_filter(studio);
                 // Opening the panel refreshes the vm-launch section and
@@ -453,8 +453,8 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             }
         }
         Message::Pause => {
-            studio.paused = !studio.paused;
-            if studio.paused {
+            studio.logs_ui.paused = !studio.logs_ui.paused;
+            if studio.logs_ui.paused {
                 // Freeze the App view where it stands; ingest keeps
                 // appending underneath and shows again on resume.
                 studio.logs_ui.frozen_len = Some(app_view_len(studio));
@@ -462,7 +462,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 studio.logs_ui.frozen_len = None;
                 recompute_log_filter(studio);
             }
-            studio.push_log(studio.locale.tr(if studio.paused {
+            studio.push_log(studio.locale.tr(if studio.logs_ui.paused {
                 "act-log-paused"
             } else {
                 "act-log-resumed"
@@ -473,7 +473,9 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             stop_bridge(studio);
             iced::exit()
         }
-        Message::UpdateCheckFinished(result) => on_update_check_finished(studio, result),
+        Message::UpdateCheckFinished { channel, result } => {
+            on_update_check_finished(studio, channel, result)
+        }
         Message::UpdateDownloadFinished(result) => on_update_download_finished(studio, result),
         Message::DownloadUpdate => on_download_update(studio),
         Message::InstallUpdate => on_install_update(studio),
@@ -498,6 +500,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SetAutoUpdate(enabled) => on_set_autoupdate(studio, enabled),
+        Message::SetUpdateChannel(channel) => on_set_update_channel(studio, channel),
         Message::TrayOpen => crate::tray::tray_open_task(studio),
         Message::TrayEvent(event) => match crate::tray::message_for_tray_event(studio, event) {
             Some(message) => Task::done(message),

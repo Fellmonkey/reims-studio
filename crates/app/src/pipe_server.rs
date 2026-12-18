@@ -217,17 +217,7 @@ fn handle_line(
         }
         .encode_or_error_frame();
     }
-    let flags = crate::cli_cmd::Flags {
-        json: request.json,
-        yes: request.yes,
-        force: request.force,
-        keep_files: request.keep_files,
-        keymap: request.keymap,
-        keymap_invalid: request.keymap_invalid,
-        vm: request.vm,
-        vm_invalid: false,
-        ..Default::default()
-    };
+    let flags = crate::cli_cmd::flags_from_request(&request);
     let op = vm_pipe_op(&request.cmd, request.force);
     if op.is_some() {
         op_inflight.store(true, Ordering::Relaxed);

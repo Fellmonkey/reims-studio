@@ -56,6 +56,9 @@ pub(crate) struct PendingFrontmostPaste {
 
 /// In-process guest bridge and clipboard sync.
 pub(crate) struct BridgeUiState {
+    /// Shared secret the in-process guest bridge authenticates with
+    /// (minted at boot, handed to the guest agent on start).
+    pub(crate) token: String,
     /// Sender that stops the in-process guest bridge with the VM.
     pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// Whether the bridge answered its last loopback health probe.
@@ -448,6 +451,9 @@ pub(crate) struct UpdateUiState {
     pub(crate) check_pending: bool,
     /// Kill-switch from `ui_settings.toml`: check for updates automatically.
     pub(crate) autoupdate: bool,
+    /// Release channel the checks follow (`stable`, `alpha` or `dev`),
+    /// from `ui_settings.toml`.
+    pub(crate) channel: update_check::UpdateChannel,
     /// Update download progress in bytes, shared with the download task.
     pub(crate) downloaded: Arc<AtomicU64>,
     /// Expected update size in bytes (0 when the release did not say).
@@ -555,6 +561,12 @@ pub(crate) struct LogUiState {
     pub(crate) follow: bool,
     /// Log pane height in pixels, clamped 120..=520 (persisted).
     pub(crate) height_px: f32,
+    /// Whether log ingest display is paused (the App tab freezes at
+    /// `frozen_len`; ingest itself never stops).
+    pub(crate) paused: bool,
+    /// Whether the log panel is expanded. The launcher log starts
+    /// collapsed: guest tools own the home screen.
+    pub(crate) show_logs: bool,
     /// Error lines appended while the panel was collapsed.
     pub(crate) unseen_errors: usize,
     /// App-tab freeze point while paused: the view shows only the first
@@ -605,6 +617,8 @@ impl LogUiState {
             errors_only: false,
             follow: true,
             height_px,
+            paused: false,
+            show_logs: false,
             unseen_errors: 0,
             frozen_len: None,
             filtered_cache: Vec::new(),

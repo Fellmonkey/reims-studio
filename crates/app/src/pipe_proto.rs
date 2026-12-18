@@ -2,19 +2,28 @@
 //!
 //! Leaf module: envelope types, endpoint naming and the bounded-wait
 //! client side (`try_request`). The serving side lives in `pipe_server`
-//! and the command executor in `cli_cmd`; keeping the protocol separate
-//! means neither depends on the other.
+//! and the command executor in `cli_cmd`; keeping the transport separate
+//! means the client side never depends on the serving side. The one piece
+//! of CLI vocabulary the envelope names is
+//! [`crate::cli_cmd::CommandOptions`], the typed per-command option group
+//! carried by [`Request::options`].
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::Duration;
 
 /// Protocol version of the pipe request/response envelope written by
-/// this build. Version 2 adds the optional `vm` request field;
-/// [`Request::decode`] accepts both 1 and 2 (a v1 request simply has
-/// no VM target), while an older GUI rejects a v2 request with its
+/// this build. Version 2 adds the optional `vm` request field; version 3
+/// adds the per-command option groups: the `options` field carries a
+/// [`crate::cli_cmd::CommandOptions`] (`keymap` preset, `update check`
+/// channel, `compact` extended-L2 choice and the `data migrate` switches),
+/// replacing the older per-field encoding that silently dropped options
+/// the client had parsed.
+/// [`Request::decode`] accepts every version from
+/// [`MIN_PROTOCOL_VERSION`] to this one (older requests simply lack the
+/// newer fields), while an older GUI rejects a newer request with its
 /// existing version-gate error.
-pub(crate) const PROTOCOL_VERSION: u32 = 2;
+pub(crate) const PROTOCOL_VERSION: u32 = 3;
 /// The oldest pipe protocol version this build accepts on decode.
 pub(crate) const MIN_PROTOCOL_VERSION: u32 = 1;
 /// How long a client waits for the pipe to appear before giving up and
@@ -61,16 +70,22 @@ pub(crate) struct Request {
     /// Keep the VM's own folder on delete (`--keep-files`).
     #[serde(default)]
     pub keep_files: bool,
-    /// Explicit `--keymap` preset for the `key` command, when given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keymap: Option<reims_core::prelude::KeymapConfig>,
-    /// `--keymap` carried a value that is neither preset.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub keymap_invalid: bool,
     /// Explicit `--vm` target (protocol v2); `None` (also the v1
     /// default when the field is absent) means the default VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm: Option<String>,
+    /// Per-command option group (protocol v3): the parsed `--keymap`,
+    /// `--channel`, `--extended-l2`/`--no-extended-l2` or `data migrate`
+    /// switches, including an invalid value or a conflict of two groups, so
+    /// the serving side can rebuild the executor's flags exactly as the
+    /// client parsed them. Internally tagged by `kind` (see
+    /// [`crate::cli_cmd::CommandOptions`]); `None` is skipped on the wire, so
+    /// requests without per-command options match the older encoding.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::cli_cmd::CommandOptions::is_none"
+    )]
+    pub options: crate::cli_cmd::CommandOptions,
 }
 
 /// The reply to a [`Request`].
@@ -103,9 +118,8 @@ impl Request {
             yes,
             force: false,
             keep_files: false,
-            keymap: None,
-            keymap_invalid: false,
             vm: None,
+            options: crate::cli_cmd::CommandOptions::None,
         }
     }
 
@@ -789,13 +803,111 @@ mod tests {
         assert_eq!(decoded.vm, None);
     }
 
-    /// Protocol v2 round-trips the optional VM target, and a v2
-    /// request without one omits the field on the wire (keeping the
-    /// encoding byte-compatible for the fields v1 had).
+    /// Protocol v3 carries every per-command option group the client
+    /// parses: dropping one would silently run the default inside the GUI.
+    /// The wire shape stays readable: an internally tagged `kind` object
+    /// with the variant's own fields.
     #[test]
-    fn a_v2_request_round_trips_its_vm_target() {
+    fn per_command_flags_round_trip_through_the_pipe() {
+        use crate::cli_cmd::CommandOptions;
+        use crate::cli_cmd::options::DataMigrateOptions;
+        use crate::update_check::UpdateChannel;
+
+        let cases = [
+            (
+                CommandOptions::Keymap {
+                    keymap: reims_core::prelude::KeymapConfig::from_preset_name("mac").ok(),
+                    invalid: false,
+                },
+                r#"{"kind":"keymap","keymap":"#,
+            ),
+            (
+                CommandOptions::UpdateCheck {
+                    channel: Some(UpdateChannel::Alpha),
+                    invalid: false,
+                },
+                r#"{"kind":"update-check","channel":"alpha","invalid":false}"#,
+            ),
+            (
+                CommandOptions::Compact {
+                    extended_l2: Some(false),
+                },
+                r#"{"kind":"compact","extended_l2":false}"#,
+            ),
+            (
+                CommandOptions::DataMigrate(DataMigrateOptions {
+                    check: true,
+                    skip_cache: false,
+                    delete_old: true,
+                    repair_only: false,
+                }),
+                r#"{"kind":"data-migrate","check":true,"skip_cache":false,"delete_old":true,"repair_only":false}"#,
+            ),
+            (
+                CommandOptions::Conflict {
+                    first: String::from("--keymap"),
+                    second: String::from("--channel"),
+                },
+                r#"{"kind":"conflict","first":"--keymap","second":"--channel"}"#,
+            ),
+        ];
+        for (options, wire) in cases {
+            let mut request = Request::new(&["update", "check"], Vec::new(), true, false);
+            request.options = options.clone();
+            let encoded = request.encode().expect("request encodes");
+            assert!(
+                encoded.contains(wire),
+                "{wire} must appear in the encoded request: {encoded}"
+            );
+            let decoded = Request::decode(&encoded).expect("decode request");
+            assert_eq!(decoded, request);
+            assert_eq!(decoded.options, options);
+            assert_eq!(
+                decoded.options.update_channel(),
+                match options {
+                    CommandOptions::UpdateCheck { channel, .. } => channel,
+                    _ => None,
+                }
+            );
+        }
+        let mut request = Request::new(&["update", "check"], Vec::new(), true, false);
+        request.options = CommandOptions::UpdateCheck {
+            channel: Some(UpdateChannel::Alpha),
+            invalid: false,
+        };
+        assert_eq!(
+            Request::decode(&request.encode().expect("request encodes"))
+                .expect("decode request")
+                .options
+                .update_channel(),
+            Some(UpdateChannel::Alpha)
+        );
+
+        // A request without per-command options (v1/v2, or a v3 client
+        // that set none) omits the field and decodes with `None`.
+        for line in [
+            r#"{"v":2,"id":1,"cmd":["update","check"],"args":[],"vm":"a"}"#,
+            r#"{"v":3,"id":1,"cmd":["update","check"],"args":[]}"#,
+        ] {
+            let decoded = Request::decode(line).expect("request decodes");
+            assert_eq!(decoded.options, CommandOptions::None, "{line}");
+        }
+        let bare = Request::new(&["vm", "status"], Vec::new(), true, false)
+            .encode()
+            .expect("request encodes");
+        assert!(
+            !bare.contains("\"options\":"),
+            "no per-command option is skipped on the wire: {bare}"
+        );
+    }
+
+    /// The optional VM target round-trips, and a request without one omits
+    /// the field on the wire (keeping the encoding byte-compatible for the
+    /// fields older versions had).
+    #[test]
+    fn a_request_round_trips_its_vm_target() {
         let mut request = Request::new(&["vm", "status"], Vec::new(), true, false);
-        assert_eq!(request.v, 2);
+        assert_eq!(request.v, PROTOCOL_VERSION);
         assert_eq!(request.vm, None);
         assert!(
             !request

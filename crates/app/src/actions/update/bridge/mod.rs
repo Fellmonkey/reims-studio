@@ -73,9 +73,9 @@ pub(super) fn bridge_credentials(studio: &Studio) -> Option<(u16, String)> {
     // Must be the same file `start_bridge` reads. reims-ctl keeps its own copy
     // of the VM config under `reims-ctl/vms`, but the bridge token lives in the
     // portable VM folder; reading the wrong copy produced a 401 on every sync.
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
-        .unwrap_or_else(|_| studio.bridge_token.clone());
+        .unwrap_or_else(|_| studio.bridge.token.clone());
     Some((port, token.trim().to_owned()))
 }
 

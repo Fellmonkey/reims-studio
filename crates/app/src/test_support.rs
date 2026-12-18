@@ -55,7 +55,7 @@ pub(crate) fn host_drop_ready_studio(root: &Path) -> Studio {
 pub(crate) fn suspended_info(studio: &Studio) -> crate::suspend::SuspendInfo {
     crate::suspend::SuspendInfo {
         schema_version: 1,
-        vm_name: studio.vm_name.clone(),
+        vm_name: studio.vm.name.clone(),
         ram_mib: 8192,
         vcpus: 4,
         resolution: String::from("1920x1080"),

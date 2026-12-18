@@ -99,7 +99,7 @@ pub(crate) fn key_chord_command(chord: &str, keymap: &KeymapConfig) -> Result<Va
 pub(super) fn resolve_keymap(root: &Path, vm: &str, flags: &Flags) -> KeymapConfig {
     let mut keymap = super::super::vm_config_for(root, vm)
         .map_or_else(|_| KeymapConfig::default(), |config| config.keymap);
-    if let Some(preset) = &flags.keymap {
+    if let Some(preset) = flags.options.keymap() {
         keymap.ctrl = preset.ctrl;
         keymap.alt = preset.alt;
         keymap.super_key = preset.super_key;

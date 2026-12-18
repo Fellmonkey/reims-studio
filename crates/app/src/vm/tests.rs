@@ -565,7 +565,7 @@ fn set_vm_network_refuses_bridge_without_uplink_and_saves_modes() {
 
     let (_root, mut studio) = crate::test_support::test_studio();
     let root = studio.portable_root.clone();
-    let name = studio.vm_name.clone();
+    let name = studio.vm.name.clone();
     let vm_dir = root.join("vms").join(&name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     let mut saved = VmConfig::new(name.clone());
@@ -939,9 +939,9 @@ fn vm_savers_refuse_without_writing_when_the_config_would_not_validate() {
     use super::{set_vm_disk_bus, set_vm_sizing};
     use reims_core::prelude::DiskBus;
     let (_root, mut studio) = crate::test_support::test_studio();
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
-    let mut saved = VmConfig::new(studio.vm_name.clone());
+    let mut saved = VmConfig::new(studio.vm.name.clone());
     saved.installer_attached = true;
     crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &saved).expect("saved vm");
     studio.vm_config = Some(saved.clone());
@@ -953,13 +953,13 @@ fn vm_savers_refuse_without_writing_when_the_config_would_not_validate() {
         "refusal names the installer: {error}"
     );
     let on_disk =
-        crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        crate::vm::read_vm_config(&studio.portable_root, &studio.vm.name).expect("read back");
     assert_eq!(on_disk, saved, "a refused disk-bus save writes nothing");
 
     let error = set_vm_sizing(&mut studio, 1, 4).expect_err("1 MiB of RAM must not validate");
     assert!(!error.to_string().is_empty());
     let on_disk =
-        crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        crate::vm::read_vm_config(&studio.portable_root, &studio.vm.name).expect("read back");
     assert_eq!(on_disk, saved, "a refused sizing save writes nothing");
 
     // Once no installer is attached the same save goes through.
@@ -969,11 +969,11 @@ fn vm_savers_refuse_without_writing_when_the_config_would_not_validate() {
     studio.vm_config = Some(detached);
     set_vm_disk_bus(&mut studio, DiskBus::SataLegacy).expect("sata save");
     let on_disk =
-        crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        crate::vm::read_vm_config(&studio.portable_root, &studio.vm.name).expect("read back");
     assert_eq!(on_disk.disk_bus, DiskBus::SataLegacy);
     set_vm_sizing(&mut studio, 4096, 2).expect("sizing save");
     let on_disk =
-        crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        crate::vm::read_vm_config(&studio.portable_root, &studio.vm.name).expect("read back");
     assert_eq!((on_disk.ram_mib, on_disk.vcpus), (4096, 2));
 }
 
@@ -1013,15 +1013,15 @@ fn set_vm_disk_cache_saves_and_the_default_writes_nothing() {
     use super::set_vm_disk_cache;
     use reims_core::prelude::DiskCache;
     let (_root, mut studio) = crate::test_support::test_studio();
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
-    let saved = VmConfig::new(studio.vm_name.clone());
+    let saved = VmConfig::new(studio.vm.name.clone());
     crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &saved).expect("saved vm");
     studio.vm_config = Some(saved);
 
     set_vm_disk_cache(&mut studio, DiskCache::None).expect("none save");
     let on_disk =
-        crate::vm::read_vm_config(&studio.portable_root, &studio.vm_name).expect("read back");
+        crate::vm::read_vm_config(&studio.portable_root, &studio.vm.name).expect("read back");
     assert_eq!(on_disk.disk_cache, DiskCache::None);
     let raw = std::fs::read_to_string(vm_dir.join("vm.toml")).expect("toml");
     assert!(raw.contains("disk_cache = \"none\""), "{raw}");

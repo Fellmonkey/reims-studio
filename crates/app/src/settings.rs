@@ -7,7 +7,6 @@ use crate::InstallerKind;
 use crate::InstallerState;
 use crate::SetupStep;
 use crate::Studio;
-use crate::catalog;
 use crate::engine_ready;
 use crate::fsutil;
 use crate::selected;
@@ -37,7 +36,7 @@ pub(crate) fn setup_succeeded(studio: &Studio) -> bool {
 pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
     match field {
         Field::MacVersion => studio.form.macos_version = value,
-        Field::VmName => studio.vm_name = value,
+        Field::VmName => studio.vm.name = value,
         Field::Ram => studio.form.ram = value,
         Field::Vcpus => studio.form.vcpus = value,
         Field::DiskSize => studio.form.disk_size_gib = value,
@@ -144,11 +143,11 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                 // check, beside the ordinary guest-settings validation
                 // (which also refuses a blanked-out source via the path).
                 let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
-                let version = studio.form.macos_version.trim();
                 let version_ok = existing_disk
-                    || (!version.is_empty()
-                        && selected(studio)
-                            .is_some_and(|engine| catalog::supports_macos(engine, version)));
+                    || crate::vm::macos_version_supported(
+                        selected(studio),
+                        &studio.form.macos_version,
+                    );
                 // A raw passthrough names a device, not a file: its
                 // check is the device spelling (the contract validation
                 // behind `vm_config` judges it again, with the path).

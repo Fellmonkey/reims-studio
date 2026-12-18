@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use reims_core::prelude::{Channel, KeymapConfig, Settings as StudioSettings, VmConfig, load_toml};
+use reims_core::prelude::{Channel, Settings as StudioSettings, VmConfig, load_toml};
 
 mod autoinstall;
 mod capture;
@@ -21,14 +21,21 @@ mod datamigrate;
 mod doctor;
 mod export;
 mod input;
+pub(crate) mod options;
 mod provision;
 mod runtime;
 mod snapshot;
 mod vm;
 
 pub(crate) use input::{pointer_commands, release_all_local};
+pub(crate) use options::CommandOptions;
 
 /// Flags shared by every command.
+///
+/// The per-command options live in the single [`CommandOptions`] value (one
+/// variant per option group, [`CommandOptions::None`] by default), so a new
+/// option flag cannot be silently dropped by the parser, the pipe request or
+/// a consumer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Flags {
     /// Render machine-readable JSON instead of the human layout.
@@ -39,32 +46,13 @@ pub(crate) struct Flags {
     pub force: bool,
     /// Keep the VM's own folder when deleting it (`vm delete --keep-files`).
     pub keep_files: bool,
-    /// Explicit `--keymap` preset for the `key` command; overrides the
-    /// VM's saved keymap when given.
-    pub keymap: Option<KeymapConfig>,
-    /// `--keymap` carried a value that is neither `raw` nor `mac`.
-    pub keymap_invalid: bool,
     /// Explicit `--vm=<name>` target for the per-VM commands; `None` means
     /// the default VM, so existing scripts are unaffected.
     pub vm: Option<String>,
     /// `--vm` carried a value that is not a safe single path component.
     pub vm_invalid: bool,
-    /// Only preflight `data migrate` (`--check`): plan, gates and
-    /// sizes, no copying.
-    pub check: bool,
-    /// Drop the downloadable engine archives from a `data migrate`
-    /// copy (`--skip-cache`).
-    pub skip_cache: bool,
-    /// Delete the old data folder after a verified `data migrate`
-    /// (`--delete-old`; requires `--yes`).
-    pub delete_old: bool,
-    /// `data migrate --repair-only`: only [`crate::datamigrate::repair_paths_at`]
-    /// against the current root, no destination.
-    pub repair_only: bool,
-    /// Explicit extended-L2 choice for `compact`: `Some(true)` from
-    /// `--extended-l2`, `Some(false)` from `--no-extended-l2`,
-    /// `None` (the default) defers to the saved `vm.toml` preference.
-    pub extended_l2: Option<bool>,
+    /// The option group of the command being run (see [`CommandOptions`]).
+    pub options: CommandOptions,
 }
 
 /// The VM a per-VM command targets: the `--vm` value, else the default VM.
@@ -147,9 +135,63 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
 /// reached-but-silent instance is a failure *without* a local re-run:
 /// the instance may still be executing the command, and a second run
 /// would open a second QMP session against the same VM.
+/// Builds the pipe request for one command from the caller's flags.
+///
+/// The destructuring has no `..` on purpose: a new flag fails to compile
+/// here until it is either carried in [`crate::pipe_proto::Request`] or
+/// explicitly listed as local-only, so the pipe can never silently drop it.
+fn request_for(path: &[String], args: &[String], flags: &Flags) -> crate::pipe_proto::Request {
+    let Flags {
+        json,
+        yes,
+        force,
+        keep_files,
+        vm,
+        // `--vm` is validated before this point; the request carries the name.
+        vm_invalid: _,
+        options,
+    } = flags;
+    let mut request = crate::pipe_proto::Request::new(&path_strs(path), args.to_vec(), *json, *yes);
+    request.force = *force;
+    request.keep_files = *keep_files;
+    request.vm = vm.clone();
+    request.options = options.clone();
+    request
+}
+
+/// Rebuilds the executor's flags from a pipe request.
+///
+/// Like [`request_for`], the destructuring is exhaustive: a request field
+/// added without a flag (or the reverse) fails to compile.
+pub(crate) fn flags_from_request(request: &crate::pipe_proto::Request) -> Flags {
+    let crate::pipe_proto::Request {
+        v: _,
+        id: _,
+        cmd: _,
+        args: _,
+        json,
+        yes,
+        force,
+        keep_files,
+        vm,
+        options,
+    } = request;
+    Flags {
+        json: *json,
+        yes: *yes,
+        force: *force,
+        keep_files: *keep_files,
+        vm: vm.clone(),
+        vm_invalid: false,
+        options: options.clone(),
+    }
+}
+
 pub(crate) fn dispatch(root: &Path, path: &[String], args: &[String], flags: &Flags) -> CmdOutcome {
-    if flags.keymap_invalid {
-        return CmdOutcome::usage("--keymap requires a value: raw or mac");
+    // An unparseable option value or two conflicting option groups is a
+    // usage error before anything runs or is sent to the running instance.
+    if let Some(message) = flags.options.usage_error() {
+        return CmdOutcome::usage(message);
     }
     if flags.vm_invalid {
         return CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
@@ -157,13 +199,7 @@ pub(crate) fn dispatch(root: &Path, path: &[String], args: &[String], flags: &Fl
     let local_only = is_local_only(path);
     // A live GUI instance owns the VM lifecycle state; ask it first so
     // status/start/stop/suspend agree with the window the user sees.
-    let mut request =
-        crate::pipe_proto::Request::new(&path_strs(path), args.to_vec(), flags.json, flags.yes);
-    request.vm = flags.vm.clone();
-    request.keymap = flags.keymap.clone();
-    request.keymap_invalid = flags.keymap_invalid;
-    request.force = flags.force;
-    request.keep_files = flags.keep_files;
+    let request = request_for(path, args, flags);
     if !local_only {
         match crate::pipe_proto::try_request(root, &request) {
             crate::pipe_proto::PipeAttempt::Answered(response) => {
@@ -236,14 +272,22 @@ fn path_strs(path: &[String]) -> Vec<&str> {
 ///
 /// `--portable <dir>`, `--json`, `--yes`, `--force`, `--keep-files`,
 /// `--check`, `--skip-cache`, `--delete-old`, `--repair-only`,
-/// `--extended-l2`/`--no-extended-l2` and
-/// `--keymap <raw|mac>` are accepted anywhere; everything else is positional: command words first,
-/// then the trailing arguments for the command (see [`split_command`]). A
-/// `--keymap` value that is neither preset sets `keymap_invalid` instead
-/// of failing here, so the caller can answer with a usage error.
+/// `--extended-l2`/`--no-extended-l2`, `--keymap <raw|mac>` and
+/// `--channel <stable|alpha|dev>` are accepted anywhere; everything else is
+/// positional: command words first, then the trailing arguments for the
+/// command (see [`split_command`]).
+///
+/// The per-command flags build one [`CommandOptions`] group: flags of the
+/// same group combine (last one wins inside the group), while flags of two
+/// *different* groups on one command line become
+/// [`CommandOptions::Conflict`] — a usage error naming both instead of a
+/// silent last-group-wins. An unparseable `--keymap`/`--channel` value (or a
+/// missing one) marks its group invalid instead of failing here, so the
+/// caller can answer with the same usage error for both entry points.
 pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<String>, Flags) {
     let mut root: Option<PathBuf> = None;
     let mut flags = Flags::default();
+    let mut options = options::OptionsBuilder::default();
     let mut path: Vec<String> = Vec::new();
     let mut iter = arguments.iter().peekable();
     while let Some(arg) = iter.next() {
@@ -252,16 +296,30 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
             "--yes" | "-y" => flags.yes = true,
             "--force" => flags.force = true,
             "--keep-files" => flags.keep_files = true,
-            "--check" => flags.check = true,
-            "--skip-cache" => flags.skip_cache = true,
-            "--delete-old" => flags.delete_old = true,
-            "--repair-only" => flags.repair_only = true,
-            "--extended-l2" => flags.extended_l2 = Some(true),
-            "--no-extended-l2" => flags.extended_l2 = Some(false),
-            "--keymap" => match iter.next() {
-                Some(value) => apply_keymap(&mut flags, value),
-                None => flags.keymap_invalid = true,
-            },
+            "--check" => {
+                if let Some(migrate) = options.data_migrate("--check") {
+                    migrate.check = true;
+                }
+            }
+            "--skip-cache" => {
+                if let Some(migrate) = options.data_migrate("--skip-cache") {
+                    migrate.skip_cache = true;
+                }
+            }
+            "--delete-old" => {
+                if let Some(migrate) = options.data_migrate("--delete-old") {
+                    migrate.delete_old = true;
+                }
+            }
+            "--repair-only" => {
+                if let Some(migrate) = options.data_migrate("--repair-only") {
+                    migrate.repair_only = true;
+                }
+            }
+            "--extended-l2" => options.extended_l2(true),
+            "--no-extended-l2" => options.extended_l2(false),
+            "--keymap" => options.keymap(iter.next().map(String::as_str)),
+            "--channel" => options.channel(iter.next().map(String::as_str)),
             "--vm" => match iter.next() {
                 Some(value) => apply_vm(&mut flags, value),
                 None => flags.vm_invalid = true,
@@ -272,7 +330,10 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
                 }
             }
             other if other.starts_with("--keymap=") => {
-                apply_keymap(&mut flags, other.trim_start_matches("--keymap="));
+                options.keymap(Some(other.trim_start_matches("--keymap=")));
+            }
+            other if other.starts_with("--channel=") => {
+                options.channel(Some(other.trim_start_matches("--channel=")));
             }
             other if other.starts_with("--vm=") => {
                 apply_vm(&mut flags, other.trim_start_matches("--vm="));
@@ -283,6 +344,7 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
             other => path.push(other.to_owned()),
         }
     }
+    flags.options = options.finish();
     let (path, args) = split_command(path);
     (
         root.unwrap_or_else(crate::fsutil::portable_root),
@@ -301,15 +363,6 @@ fn apply_vm(flags: &mut Flags, value: &str) {
         flags.vm = Some(value.to_owned());
     } else {
         flags.vm_invalid = true;
-    }
-}
-
-/// Records one `--keymap` value on the flags, marking the parse invalid
-/// when it names neither preset.
-fn apply_keymap(flags: &mut Flags, value: &str) {
-    match KeymapConfig::from_preset_name(value) {
-        Ok(keymap) => flags.keymap = Some(keymap),
-        Err(_) => flags.keymap_invalid = true,
     }
 }
 
@@ -366,8 +419,8 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// remainder. This is the single implementation behind both the pipe
 /// server and direct `--cli` runs, so behavior cannot drift between them.
 pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Flags) -> CmdOutcome {
-    if flags.keymap_invalid {
-        return CmdOutcome::usage("--keymap requires a value: raw or mac");
+    if let Some(message) = flags.options.usage_error() {
+        return CmdOutcome::usage(message);
     }
     if flags.vm_invalid {
         return CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
@@ -429,11 +482,66 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["click", ..] => input::pointer_outcome(root, target_vm(flags), args, true),
         ["mouse", ..] => input::pointer_outcome(root, target_vm(flags), args, false),
         ["drag", ..] => input::drag_outcome(root, target_vm(flags), args),
-        ["update", "check"] => runtime::update_check_outcome(),
+        ["update", "check"] => runtime::update_check_outcome(runtime::update_channel(
+            root,
+            flags.options.update_channel(),
+        )),
         ["focus"] => {
             CmdOutcome::fail("focus only works against a running instance (start the GUI first)")
         }
         _ => CmdOutcome::usage(format!("unknown command: {}\n{}", cmd.join(" "), HELP)),
+    }
+}
+
+#[cfg(test)]
+mod pipe_flag_tests {
+    use super::options::DataMigrateOptions;
+    use super::{CommandOptions, Flags, flags_from_request, request_for};
+    use crate::update_check::UpdateChannel;
+
+    /// Every carried flag and every option group survives the pipe, in both
+    /// directions. The destructuring in [`request_for`] and
+    /// [`flags_from_request`] has no `..`, so a new flag or option group
+    /// cannot be added without a compile error there.
+    #[test]
+    fn pipe_request_round_trips_every_carried_flag() {
+        let groups = [
+            CommandOptions::None,
+            CommandOptions::Keymap {
+                keymap: reims_core::prelude::KeymapConfig::from_preset_name("mac").ok(),
+                invalid: true,
+            },
+            CommandOptions::UpdateCheck {
+                channel: Some(UpdateChannel::Alpha),
+                invalid: true,
+            },
+            CommandOptions::Compact {
+                extended_l2: Some(false),
+            },
+            CommandOptions::DataMigrate(DataMigrateOptions {
+                check: true,
+                skip_cache: true,
+                delete_old: true,
+                repair_only: true,
+            }),
+            CommandOptions::Conflict {
+                first: String::from("--keymap"),
+                second: String::from("--channel"),
+            },
+        ];
+        for options in groups {
+            let flags = Flags {
+                json: true,
+                yes: true,
+                force: true,
+                keep_files: true,
+                vm: Some(String::from("a-vm")),
+                vm_invalid: false,
+                options,
+            };
+            let request = request_for(&[String::from("update")], &[], &flags);
+            assert_eq!(flags_from_request(&request), flags, "{request:?}");
+        }
     }
 }
 
@@ -472,7 +580,8 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   vm clone [NAME]         clone the VM as a CoW overlay on its disk (NAME optional, auto-generated; --vm picks the source)
   vm create NAME          create a VM (--cpus N --memory SIZE --disk-size SIZE --resolution WxH --displays 1..4
                             --graphics reims|svga-safe --disk-controller nvme|ahci --audio|--no-audio
-                            --macos-version X.Y --installer-kind online|offline --installer <path> --skip-installer
+                            --macos-version latest|NAME|26|26.4|26.4.1|25G83
+                            --installer-kind online|offline --installer <path> --skip-installer
                             --forward-ssh|--forward-smb|--forward-screen-sharing --gpu VID:DID --start)
   vm import NAME --disk P import an existing disk image as a new VM (sizing flags like create, no --disk-size)
   vm set                  update settings in vm.toml (--cpus/--memory/--resolution/--displays/--graphics/
@@ -508,7 +617,9 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   mouse <x> <y>           absolute pointer move to (x, y)
   drag <x1> <y1> <x2> <y2> press at (x1, y1), move to (x2, y2), release
   focus                   focus the running GUI instance (running instance only)
-  update check            report whether a newer GitHub release exists
+  update check [--channel stable|alpha|dev]
+                          report whether a newer GitHub release exists on the
+                          launcher release channel (default: the saved one)
 
 Without --cli the GUI opens; a second launch focuses the running instance
 instead. The portable folder comes from --portable, REIMS_PORTABLE_DIR,

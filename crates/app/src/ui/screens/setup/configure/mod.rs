@@ -15,7 +15,7 @@ use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::widgets::field;
 use crate::ui::{tokens, widgets};
-use crate::{Field, InstallerKind, Message, Studio, catalog, selected};
+use crate::{Field, InstallerKind, Message, Studio, selected};
 use iced::advanced::Widget as _;
 use iced::widget::{checkbox, column, container, row, text};
 use iced::{Background, Border, Length, Theme};
@@ -69,7 +69,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let mut system_fields: Vec<Ui<'a>> = vec![field(
         rtl,
         tr.tr("cfg-name"),
-        &studio.vm_name,
+        &studio.vm.name,
         tr.tr("cfg-name-placeholder"),
         |value| Message::Edit(Field::VmName, value),
     )];
@@ -361,37 +361,75 @@ fn raw_disk_fields<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     column(items).spacing(tokens::GAP_XS)._boxed()
 }
 
-/// macOS version select whose options come from the selected engine.
+/// Width of the version combobox. The input accepts free text (a version
+/// number, marketing name, `latest`, release or build); the list only
+/// offers suggestions derived from the selected engine's range.
+const MACOS_COMBO_WIDTH: f32 = 320.0;
+
+/// Whether the version field stacks its label above the input. RTL
+/// stacks, mirroring [`crate::ui::widgets::field`], so long Arabic labels
+/// never squeeze the combobox.
+pub(crate) const fn macos_label_stacks(rtl: bool) -> bool {
+    rtl
+}
+
+/// macOS version suggestions from the selected engine's range: the shared
+/// model in [`crate::macos_version`] owns the grammar and the bounds, and
+/// returns `(value, display label)` pairs the combobox renders directly.
+pub(crate) fn macos_version_options(
+    engine: Option<&EngineRelease>,
+    current: &str,
+) -> Vec<(String, String)> {
+    crate::macos_version::offered_versions(engine, current)
+}
+
+/// Editable macOS version combobox: accepts any version spelling and
+/// offers the engine range as suggestions, with the supported range and
+/// the form hint underneath.
 fn macos_select<'a>(
     studio: &'a Studio,
     engine: Option<&EngineRelease>,
     theme: &'a Theme,
 ) -> Ui<'a> {
     let tr = &studio.locale;
-    let mut select =
-        shadcn_iced::select::select(Some(studio.form.macos_version.clone()), |value| {
-            Message::Edit(Field::MacVersion, value)
-        })
-        .placeholder(tr.tr("cfg-version-placeholder"))
-        .label(tr.tr("cfg-version-label"));
-    let mut added = 0;
-    for version in ["26.4", "26.5", "27.0", "27.1", "27.2"] {
-        if engine.is_none_or(|engine| catalog::supports_macos(engine, version)) {
-            select = select.option(String::from(version), format!("macOS {version}"));
-            added += 1;
+    let current = studio.form.macos_version.as_str();
+    let mut combo = shadcn_iced::combobox::combobox(
+        Some(studio.form.macos_version.clone()),
+        |value| Message::Edit(Field::MacVersion, value),
+        current,
+        |value| Message::Edit(Field::MacVersion, value),
+    )
+    .placeholder(tr.tr("cfg-version-placeholder"))
+    .empty(tr.tr("cfg-version-empty"))
+    .width(MACOS_COMBO_WIDTH);
+    for (version, label) in macos_version_options(engine, current) {
+        combo = combo.option(version, label);
+    }
+    let label = || text(tr.tr("cfg-version-label")).size(13.0);
+    let control: Ui<'a> = combo.into();
+    let field: Ui<'a> = if macos_label_stacks(studio.locale.rtl()) {
+        let label: Ui<'a> = label().width(Length::Fill)._boxed();
+        column![label, control].spacing(tokens::GAP_XS)._boxed()
+    } else {
+        let label: Ui<'a> = label().width(Length::Fixed(tokens::LABEL_W))._boxed();
+        row![label, control]
+            .spacing(tokens::GAP_SM)
+            .align_y(iced::Alignment::Center)
+            ._boxed()
+    };
+    let mut rows: Vec<Ui<'a>> = vec![field];
+    if let Some(engine) = engine {
+        let range = engine.supported_macos_range.trim();
+        if !range.is_empty() {
+            rows.push(t::muted(
+                theme,
+                tr.tr_args(
+                    "cfg-version-range",
+                    &crate::i18n::make_args([("range", crate::i18n::str_arg(range))]),
+                ),
+            ));
         }
     }
-    // An engine without any listed match still needs at least one supported
-    // option; fall back to its advertised minimum.
-    if added == 0
-        && let Some(engine) = engine
-    {
-        let base = engine.supported_macos_range.trim().trim_end_matches('+');
-        if !base.is_empty() {
-            select = select.option(String::from(base), format!("macOS {base}"));
-        }
-    }
-    column![Ui::from(select), t::muted(theme, tr.tr("cfg-version-hint"))]
-        .spacing(tokens::GAP_XS)
-        ._boxed()
+    rows.push(t::muted(theme, tr.tr("cfg-version-hint")));
+    column(rows).spacing(tokens::GAP_XS)._boxed()
 }

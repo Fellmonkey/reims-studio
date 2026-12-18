@@ -13,9 +13,9 @@ use reims_core::prelude::{SharedFolder, VmConfig, load_toml};
 /// memory, the shape every Settings-saver form test needs.
 fn studio_with_saved_vm(root: &std::path::Path) -> Studio {
     let mut studio = boot_with_root(root);
-    let vm_dir = root.join("vms").join(&studio.vm_name);
+    let vm_dir = root.join("vms").join(&studio.vm.name);
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
-    let config = VmConfig::new(studio.vm_name.clone());
+    let config = VmConfig::new(studio.vm.name.clone());
     fsutil::write_toml(&vm_dir.join("vm.toml"), &config).expect("vm.toml");
     studio.vm_config = Some(config);
     studio
@@ -26,7 +26,7 @@ fn saved_config(studio: &Studio) -> VmConfig {
         &studio
             .portable_root
             .join("vms")
-            .join(&studio.vm_name)
+            .join(&studio.vm.name)
             .join("vm.toml"),
     )
     .expect("rewritten vm.toml")
@@ -388,7 +388,7 @@ fn dns_endpoint_save_validates_at_the_ui_level_without_writing() {
         studio
             .portable_root
             .join("vms")
-            .join(&studio.vm_name)
+            .join(&studio.vm.name)
             .join("vm.toml"),
     )
     .expect("vm.toml before the refused save");
@@ -406,7 +406,7 @@ fn dns_endpoint_save_validates_at_the_ui_level_without_writing() {
             studio
                 .portable_root
                 .join("vms")
-                .join(&studio.vm_name)
+                .join(&studio.vm.name)
                 .join("vm.toml"),
         )
         .expect("vm.toml after the refused save"),

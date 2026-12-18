@@ -164,6 +164,9 @@ pub(crate) struct VmFormState {
 
 /// Runtime state of the configured VM process.
 pub(crate) struct VmRuntimeState {
+    /// Name of the active VM: its `vms/<name>` directory and the identity
+    /// every config, ctl and bridge call addresses it by.
+    pub(crate) name: String,
     pub(crate) launched: bool,
     pub(crate) launch_error: Option<String>,
     /// Last QMP status reply for the running VM.

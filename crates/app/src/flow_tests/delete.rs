@@ -17,7 +17,7 @@ fn vm_delete_confirmation_gates_then_full_delete_resets_to_setup() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     studio.stage = Stage::Dashboard;
-    studio.vm_config = Some(VmConfig::new(studio.vm_name.clone()));
+    studio.vm_config = Some(VmConfig::new(studio.vm.name.clone()));
     let flag = directory.path().join("setup_done.flag");
     std::fs::write(&flag, b"done").expect("setup flag");
     studio.vm.liveness_override = Some(false);
@@ -45,7 +45,7 @@ fn vm_delete_confirmation_gates_then_full_delete_resets_to_setup() {
     assert!(studio.vm.deleting);
     assert_eq!(studio.vm.vm_confirm, None);
 
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let _ = update(
         &mut studio,
         Message::VmDeleted(Ok(crate::VmDeleteOutcome {
@@ -76,7 +76,7 @@ fn vm_delete_keep_files_completion_stays_on_the_dashboard() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     studio.stage = Stage::Dashboard;
-    studio.vm_config = Some(VmConfig::new(studio.vm_name.clone()));
+    studio.vm_config = Some(VmConfig::new(studio.vm.name.clone()));
     studio.vm.liveness_override = Some(false);
     studio.form.vm_created = true;
 
@@ -86,7 +86,7 @@ fn vm_delete_keep_files_completion_stays_on_the_dashboard() {
     let _ = update(&mut studio, Message::ConfirmDeleteVm);
     assert!(studio.vm.deleting);
 
-    let vm_name = studio.vm_name.clone();
+    let vm_name = studio.vm.name.clone();
     let _ = update(
         &mut studio,
         Message::VmDeleted(Ok(crate::VmDeleteOutcome {

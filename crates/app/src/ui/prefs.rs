@@ -23,6 +23,9 @@ pub struct UiPrefs {
     /// Periodic GitHub-release update checks (kill-switch). Defaults to
     /// `true` when the persisted file predates the setting.
     pub autoupdate: bool,
+    /// Launcher release channel used by update checks (`stable`, `alpha`
+    /// or `dev`), persisted as `update_channel`. Absent means `stable`.
+    pub update_channel: crate::update_check::UpdateChannel,
     /// Hide to the system tray instead of quitting when the window
     /// closes (minimizing to the taskbar where true hide is
     /// unavailable). Defaults to `true` when the persisted file
@@ -103,6 +106,7 @@ impl Default for UiPrefs {
             accent: Some(shadcn_iced::theme::Accent::Blue),
             radius: shadcn_iced::theme::Radius::Default,
             autoupdate: true,
+            update_channel: crate::update_check::UpdateChannel::Stable,
             tray_hide: true,
             autostart_app: false,
             autostart_vm: false,
@@ -126,6 +130,7 @@ struct UiPreferences {
     accent: Option<String>,
     radius: Option<String>,
     autoupdate: Option<bool>,
+    update_channel: Option<String>,
     tray_hide: Option<bool>,
     /// Pre-rename key, read only as the load-time fallback for
     /// `tray_hide`; never written any more.
@@ -213,6 +218,7 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         accent: None,
         radius: None,
         autoupdate: None,
+        update_channel: None,
         tray_hide: None,
         tray_minimize: None,
         autostart_app: None,
@@ -287,6 +293,11 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
         accent,
         radius,
         autoupdate: stored.autoupdate.unwrap_or(true),
+        update_channel: stored
+            .update_channel
+            .as_deref()
+            .and_then(crate::update_check::UpdateChannel::parse)
+            .unwrap_or_default(),
         // The pre-rename `tray_minimize` key migrates onto `tray_hide`;
         // the new key wins when both are present.
         tray_hide: stored.tray_hide.or(stored.tray_minimize).unwrap_or(true),
@@ -323,97 +334,148 @@ pub fn load_ui_prefs(root: &std::path::Path) -> UiPrefs {
     }
 }
 
+/// On-disk shape of `ui_settings.toml` as [`save_ui_prefs`] writes it.
+///
+/// The field order is the key order in the file, and every field whose
+/// default value stores no key is skipped: a file written before a
+/// setting existed keeps its exact shape.
+#[derive(serde::Serialize)]
+struct UiPreferencesOut<'a> {
+    /// Explicit theme choice; absent while following the system.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    theme: Option<&'static str>,
+    /// shadcn base color name.
+    base: &'static str,
+    /// Accent color name, or `none` for the base color.
+    accent: &'static str,
+    /// Corner radius preset, lowercased.
+    radius: String,
+    /// Periodic GitHub-release update checks.
+    autoupdate: bool,
+    /// Hide to the tray instead of quitting on close.
+    tray_hide: bool,
+    /// Launch hidden at login.
+    autostart_app: bool,
+    /// Start the VM once at launch.
+    autostart_vm: bool,
+    /// Comma-separated subscribed engine channels.
+    engine_update_channels: String,
+    /// Opt-in release channel; absent means `stable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_channel: Option<&'static str>,
+    /// Explicit interface language; absent follows the system.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<&'static str>,
+    /// Remembered VM name; absent means no previous binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_vm: Option<&'a str>,
+    /// Dashboard log pane height, clamped; whole pixels stay integers.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_log_height"
+    )]
+    log_height_px: Option<f32>,
+    /// Whether the fullscreen hotkey is armed.
+    fullscreen_hotkey_enabled: bool,
+    /// The fullscreen chord as typed.
+    fullscreen_hotkey: &'a str,
+    /// Finding ids of the last completed Doctor run; absent means none yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doctor_finding_ids: Option<&'a [String]>,
+    /// Starred on GitHub; `false` stores no key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    github_starred: bool,
+    /// Star popup dismissal stamp; `0` stores no key.
+    #[serde(skip_serializing_if = "is_zero")]
+    star_popup_dismissed_unix: u64,
+}
+
+/// `skip_serializing_if` for the star popup stamp: `0` (never shown)
+/// stores no key.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Serializes a log pane height exactly like the hand-written file did:
+/// whole pixel counts as TOML integers (`log_height_px = 340`),
+/// fractional ones as floats (`log_height_px = 340.5`). The TOML writer
+/// would append `.0` to whole numbers and change the file shape.
+fn serialize_log_height<S>(height: &Option<f32>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let Some(height) = height else {
+        return serializer.serialize_none();
+    };
+    let height = clamp_log_height(*height);
+    if height.fract() == 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a clamped height is a whole number in 120..=520, exactly representable as i64"
+        )]
+        let whole = height as i64;
+        serializer.serialize_i64(whole)
+    } else {
+        serializer.serialize_f32(height)
+    }
+}
+
 /// Persists the appearance preferences outside the launcher's core contracts.
 ///
 /// # Errors
 ///
-/// Returns the I/O failure text when `ui_settings.toml` cannot be replaced;
-/// the caller shows it in the status line and keeps the current theme.
+/// Returns the serialization or I/O failure text when `ui_settings.toml`
+/// cannot be replaced; the caller shows it in the status line and keeps the
+/// current theme.
 pub fn save_ui_prefs(root: &std::path::Path, prefs: &UiPrefs) -> Result<(), String> {
-    // While following the system, no theme key is stored: the next launch
-    // re-resolves it from the OS again.
-    let theme_line = if prefs.follow_system {
-        String::new()
-    } else {
-        let mode = match prefs.mode {
-            Mode::Light => "light",
-            Mode::Dark => "dark",
-        };
-        format!("theme = \"{mode}\"\n")
+    let document = UiPreferencesOut {
+        // While following the system, no theme key is stored: the next
+        // launch re-resolves it from the OS again.
+        theme: if prefs.follow_system {
+            None
+        } else {
+            Some(match prefs.mode {
+                Mode::Light => "light",
+                Mode::Dark => "dark",
+            })
+        },
+        base: prefs.base.name(),
+        accent: prefs.accent.map_or("none", |accent| accent.name()),
+        radius: prefs.radius.to_string().to_lowercase(),
+        autoupdate: prefs.autoupdate,
+        tray_hide: prefs.tray_hide,
+        autostart_app: prefs.autostart_app,
+        autostart_vm: prefs.autostart_vm,
+        engine_update_channels: format_engine_update_channels(&prefs.engine_update_channels),
+        // Stable stores no key, so a file written before the channel
+        // setting existed keeps its exact shape; only an opt-in channel
+        // is persisted.
+        update_channel: if prefs.update_channel == crate::update_check::UpdateChannel::Stable {
+            None
+        } else {
+            Some(prefs.update_channel.as_str())
+        },
+        // Same rule as the theme: following the system stores no choice.
+        language: prefs.language.map(crate::i18n::Locale::tag),
+        // No remembered VM stores no key, so a file written before the
+        // setting existed keeps its exact shape.
+        active_vm: prefs.active_vm.as_deref(),
+        log_height_px: prefs.log_height_px,
+        fullscreen_hotkey_enabled: prefs.fullscreen_hotkey_enabled,
+        fullscreen_hotkey: prefs.fullscreen_hotkey.as_str(),
+        // Same rule as the language line: no completed Doctor run yet
+        // stores no key, so the file (and the first-run semantics) stay
+        // exactly as they were before the setting existed.
+        doctor_finding_ids: prefs.doctor_finding_ids.as_deref(),
+        // The defaults (`false` / `0`) store no key, so a file written
+        // before the star setting existed keeps its exact shape until the
+        // user acts on the star affordance.
+        github_starred: prefs.github_starred,
+        star_popup_dismissed_unix: prefs.star_popup_dismissed_unix,
     };
-    let accent = prefs.accent.map_or("none", |accent| accent.name());
-    // Same rule as the theme: following the system stores no choice.
-    let language_line = match prefs.language {
-        Some(locale) => format!("language = \"{}\"\n", locale.tag()),
-        None => String::new(),
-    };
-    // No remembered VM stores no key, so a file written before the setting
-    // existed keeps its exact shape. The name is a single safe path
-    // component by construction; escape defensively anyway so a hand-built
-    // prefs value can never break the TOML.
-    let active_vm_line = match &prefs.active_vm {
-        Some(name) => format!(
-            "active_vm = \"{}\"\n",
-            name.replace('\\', "\\\\").replace('"', "\\\"")
-        ),
-        None => String::new(),
-    };
-    let log_height_line = match prefs.log_height_px {
-        Some(height) => format!("log_height_px = {}\n", clamp_log_height(height)),
-        None => String::new(),
-    };
-    // The chord is parser-validated before it reaches this struct (its
-    // alphabet is letters, digits and `+`); escape defensively anyway
-    // so a hand-built prefs value can never break the TOML.
-    let chord_escaped = prefs
-        .fullscreen_hotkey
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    // Same rule as the language/log lines: no completed Doctor run
-    // yet stores no key, so the file (and the first-run semantics)
-    // stay exactly as they were before the setting existed.
-    let doctor_ids_line = match &prefs.doctor_finding_ids {
-        Some(ids) => {
-            let quoted: Vec<String> = ids
-                .iter()
-                .map(|id| format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")))
-                .collect();
-            format!("doctor_finding_ids = [{}]\n", quoted.join(", "))
-        }
-        None => String::new(),
-    };
-    // Same rule as the Doctor line: the defaults (`false` / `0`) store
-    // no key, so a file written before the star setting existed keeps
-    // its exact shape until the user acts on the star affordance.
-    let github_star_line = if prefs.github_starred {
-        String::from("github_starred = true\n")
-    } else {
-        String::new()
-    };
-    let star_popup_line = if prefs.star_popup_dismissed_unix > 0 {
-        format!(
-            "star_popup_dismissed_unix = {}\n",
-            prefs.star_popup_dismissed_unix
-        )
-    } else {
-        String::new()
-    };
-    crate::fsutil::write_atomic(
-        &root.join("ui_settings.toml"),
-        format!(
-            "{theme_line}base = \"{}\"\naccent = \"{accent}\"\nradius = \"{}\"\nautoupdate = {}\ntray_hide = {}\nautostart_app = {}\nautostart_vm = {}\nengine_update_channels = \"{}\"\n{language_line}{active_vm_line}{log_height_line}fullscreen_hotkey_enabled = {}\nfullscreen_hotkey = \"{chord_escaped}\"\n{doctor_ids_line}{github_star_line}{star_popup_line}",
-            prefs.base.name(),
-            prefs.radius.to_string().to_lowercase(),
-            prefs.autoupdate,
-            prefs.tray_hide,
-            prefs.autostart_app,
-            prefs.autostart_vm,
-            format_engine_update_channels(&prefs.engine_update_channels),
-            prefs.fullscreen_hotkey_enabled
-        )
-        .as_bytes(),
-    )
-    .map_err(|error| error.to_string())
+    let text = toml::to_string(&document).map_err(|error| error.to_string())?;
+    crate::fsutil::write_atomic(&root.join("ui_settings.toml"), text.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 /// Builds the iced theme from the chosen appearance preferences.
@@ -474,6 +536,7 @@ mod tests {
             accent: None,
             radius: shadcn_iced::theme::Radius::Large,
             autoupdate: false,
+            update_channel: crate::update_check::UpdateChannel::Stable,
             tray_hide: false,
             autostart_app: true,
             autostart_vm: true,
@@ -678,6 +741,40 @@ mod tests {
         save_ui_prefs(directory.path(), &none).expect("save prefs");
         let raw = std::fs::read_to_string(&settings).expect("read prefs");
         assert!(raw.contains("engine_update_channels = \"\""), "{raw}");
+    }
+
+    #[test]
+    fn update_channel_defaults_stable_and_round_trips() {
+        use crate::update_check::UpdateChannel;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let settings = directory.path().join("ui_settings.toml");
+        // Absent (old file) and unknown values both mean the stable channel.
+        std::fs::write(&settings, "theme = \"dark\"\n").expect("write fixture");
+        assert_eq!(
+            load_ui_prefs(directory.path()).update_channel,
+            UpdateChannel::Stable
+        );
+        std::fs::write(&settings, "update_channel = \"nightly\"\n").expect("write fixture");
+        assert_eq!(
+            load_ui_prefs(directory.path()).update_channel,
+            UpdateChannel::Stable
+        );
+        // Stable is the default, so it stores no key at all.
+        save_ui_prefs(directory.path(), &UiPrefs::default()).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(!raw.lines().any(|line| line.starts_with("update_channel")));
+        // An opt-in channel round-trips.
+        let alpha = UiPrefs {
+            update_channel: UpdateChannel::Alpha,
+            ..UiPrefs::default()
+        };
+        save_ui_prefs(directory.path(), &alpha).expect("save prefs");
+        let raw = std::fs::read_to_string(&settings).expect("read prefs");
+        assert!(raw.contains("update_channel = \"alpha\""), "{raw}");
+        assert_eq!(
+            load_ui_prefs(directory.path()).update_channel,
+            UpdateChannel::Alpha
+        );
     }
 
     #[test]

@@ -841,22 +841,12 @@ pub fn release_url(engine: &EngineRelease) -> Option<String> {
 }
 
 /// Returns true when an engine build advertises support for a macOS version.
+///
+/// Accepts every selector form [`crate::macos_version::MacOsVersion`] parses;
+/// numeric releases are compared with the engine's range, while `latest`,
+/// marketing names and build ids pass through for `reims-util` to resolve.
 pub fn supports_macos(engine: &EngineRelease, version: &str) -> bool {
-    let range = engine.supported_macos_range.trim();
-    if let Some(minimum) = range.strip_suffix('+') {
-        let parse = |value: &str| -> Option<(u32, u32)> {
-            let mut parts = value.trim().split('.');
-            let major = parts.next()?.parse().ok()?;
-            let minor = parts.next().unwrap_or("0").parse().ok()?;
-            Some((major, minor))
-        };
-        match (parse(minimum), parse(version)) {
-            (Some(min), Some(got)) => got >= min,
-            _ => false,
-        }
-    } else {
-        range.eq_ignore_ascii_case(version.trim())
-    }
+    crate::macos_version::supports_macos_range(&engine.supported_macos_range, version)
 }
 
 #[cfg(test)]

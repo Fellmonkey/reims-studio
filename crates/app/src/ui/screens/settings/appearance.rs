@@ -12,6 +12,7 @@ use crate::ui::theme as t;
 use crate::ui::tokens;
 use crate::ui::widgets::language_picker::{PickerOpts, view as language_picker};
 use crate::ui::widgets::{dropdown_trigger, enum_tabs, extra_wide, icon_choice_row, overlay_list};
+use crate::update_check::UpdateChannel;
 use crate::{Message, Studio};
 use reims_core::prelude::Channel;
 
@@ -92,6 +93,20 @@ pub(super) fn appearance<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::SetAutoUpdate,
                 "appearance-autoupdate-note",
             ),
+            column![
+                t::muted(theme, studio.locale.tr("appearance-update-channel")),
+                enum_tabs(
+                    UPDATE_CHANNEL_TABS
+                        .iter()
+                        .map(|(_, key)| studio.locale.tr(key))
+                        .collect(),
+                    studio.update.channel,
+                    update_channel_at,
+                    Message::SetUpdateChannel,
+                ),
+                t::muted(theme, studio.locale.tr("appearance-update-channel-note")),
+            ]
+            .spacing(tokens::GAP_XS),
             t::divider(),
             t::body(theme, studio.locale.tr("engine-updates-title")),
             engine_channel_row(studio, theme, Channel::Master, "engine-channel-master"),
@@ -282,4 +297,19 @@ const RADIUS_LABELS: [&str; Radius::ALL.len()] = ["Default", "None", "Small", "M
 /// Maps a radius tab index back to its value.
 fn radius_at(index: usize) -> Radius {
     Radius::ALL.get(index).copied().unwrap_or_default()
+}
+
+/// Launcher update channels in tab order, with their message keys (one
+/// table so the labels and the index mapping cannot drift apart).
+const UPDATE_CHANNEL_TABS: [(UpdateChannel, &str); 3] = [
+    (UpdateChannel::Stable, "app-update-channel-stable"),
+    (UpdateChannel::Alpha, "app-update-channel-alpha"),
+    (UpdateChannel::Dev, "app-update-channel-dev"),
+];
+
+/// Maps an update-channel tab index back to its value.
+fn update_channel_at(index: usize) -> UpdateChannel {
+    UPDATE_CHANNEL_TABS
+        .get(index)
+        .map_or(UpdateChannel::Stable, |(channel, _)| *channel)
 }

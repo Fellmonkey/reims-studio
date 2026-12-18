@@ -100,7 +100,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 ("arch", crate::i18n::str_arg(std::env::consts::ARCH)),
                 ("root", crate::i18n::str_arg(&root)),
                 ("engine", crate::i18n::str_arg(&engine)),
-                ("vm", crate::i18n::str_arg(&studio.vm_name)),
+                ("vm", crate::i18n::str_arg(&studio.vm.name)),
                 ("ram", crate::i18n::str_arg(&studio.form.ram)),
                 ("vcpus", crate::i18n::str_arg(&studio.form.vcpus)),
                 (
@@ -149,7 +149,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     widgets::kv(
                         theme, studio.locale.rtl(), tr.tr("kv-engine"), engine),
                     widgets::kv(
-                        theme, studio.locale.rtl(), "VM", studio.vm_name.clone()),
+                        theme, studio.locale.rtl(), "VM", studio.vm.name.clone()),
                     widgets::kv(
                         theme, studio.locale.rtl(),
                         tr.tr("about-kv-vm-state"),

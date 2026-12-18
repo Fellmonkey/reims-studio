@@ -192,6 +192,44 @@ fn handle_line_targets_the_v2_vm_and_refuses_unsafe_names() {
     );
 }
 
+/// The per-command option group crosses the pipe inside `options`: the
+/// serving side rebuilds the executor's flags from it, so an invalid
+/// `--keymap`/`--channel` value or a conflict of two option groups is a
+/// usage error in the reply instead of being ignored.
+#[test]
+fn handle_line_carries_per_command_options_to_the_executor() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let flags = || {
+        (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        )
+    };
+    for (line, expected) in [
+        (
+            r#"{"v":3,"id":1,"cmd":["key"],"args":["esc"],"options":{"kind":"keymap","keymap":null,"invalid":true}}"#,
+            "--keymap requires a value",
+        ),
+        (
+            r#"{"v":3,"id":1,"cmd":["update","check"],"args":[],"options":{"kind":"update-check","channel":null,"invalid":true}}"#,
+            "--channel expects one of",
+        ),
+        (
+            r#"{"v":3,"id":1,"cmd":["vm","start"],"args":[],"options":{"kind":"conflict","first":"--keymap","second":"--channel"}}"#,
+            "cannot be combined",
+        ),
+    ] {
+        let (focus, inflight, event) = flags();
+        let reply = super::handle_line(root, &focus, &inflight, &event, line);
+        let response = Response::decode(&reply).expect("reply decodes");
+        assert!(!response.ok, "{line}");
+        let error = response.error.expect("usage error reply");
+        assert!(error.contains(expected), "{line}: {error}");
+    }
+}
+
 /// A `ping` answers ok but must never raise the focus flag: a
 /// `--background` second launch against this instance exits
 /// silently in the newcomer and leaves this window alone.

@@ -117,7 +117,7 @@ pub(crate) fn host_drop_token(vm_dir: &std::path::Path) -> String {
     }
     let token = generate_host_drop_token();
     let _ = std::fs::create_dir_all(vm_dir);
-    let _ = crate::fsutil::write_atomic(&path, token.as_bytes());
+    let _ = crate::fsutil::write_atomic_private(&path, token.as_bytes());
     // The file wins over the value just minted: a concurrent launcher
     // or CLI process may have published its own token between our read
     // and our write, and every caller must converge on what is on disk.
@@ -148,9 +148,9 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // keep only the freshest delivery so they cannot accumulate across
     // restarts.
     clipboard_sync::cleanup_clipboard_guest_at_start(&studio.portable_root.join("clipboard-guest"));
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
-        .unwrap_or_else(|_| studio.bridge_token.clone());
+        .unwrap_or_else(|_| studio.bridge.token.clone());
     let mut config = reims_guest_bridge::BridgeConfig::new(
         port,
         token.trim(),

@@ -124,12 +124,12 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let ui = &studio.logs_ui;
     let toggle = t::icon_action(
-        if studio.show_logs {
+        if studio.logs_ui.show_logs {
             "chevron-up"
         } else {
             "chevron-down"
         },
-        if studio.show_logs {
+        if studio.logs_ui.show_logs {
             tr.tr("dash-log-hide")
         } else {
             tr.tr("dash-log-show")
@@ -146,7 +146,7 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .width(Length::Fill)
             ._boxed(),
     ];
-    if !studio.show_logs && ui.unseen_errors > 0 {
+    if !studio.logs_ui.show_logs && ui.unseen_errors > 0 {
         let badge: Ui<'a> = t::hint(
             t::badge(
                 studio.locale.digits(&ui.unseen_errors.to_string()),
@@ -162,7 +162,7 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .align_y(iced::Alignment::Center)
         ._boxed();
     let mut items: Vec<Ui<'a>> = vec![header];
-    if studio.show_logs {
+    if studio.logs_ui.show_logs {
         let rtl = studio.locale.rtl();
         let tabs: Ui<'a> = widgets::enum_tabs(
             vec![
@@ -310,7 +310,7 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         );
         let mut actions: Vec<Ui<'a>> = vec![
             t::secondary(
-                tr.tr(if studio.paused {
+                tr.tr(if studio.logs_ui.paused {
                     "dash-log-resume"
                 } else {
                     "dash-log-pause"

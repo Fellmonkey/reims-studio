@@ -137,7 +137,7 @@ pub(super) fn tick_update_check(studio: &mut Studio, tasks: &mut Vec<Task<Messag
     ) {
         studio.update.last_check = Some(std::time::Instant::now());
         studio.update.check_pending = true;
-        tasks.push(update_check_task());
+        tasks.push(update_check_task(studio.update.channel));
     }
 }
 
@@ -150,10 +150,10 @@ pub(super) fn tick_autoinstall(studio: &mut Studio, tasks: &mut Vec<Task<Message
     // progress handler's one mapping (`AutoinstallUiState::apply_view`).
     if studio.ticks.is_multiple_of(8)
         && (studio.autoinstall.busy || studio.autoinstall.is_running())
-        && let Some(view) = crate::autoinstall::status(&studio.vm_name)
+        && let Some(view) = crate::autoinstall::status(&studio.vm.name)
     {
         tasks.push(Task::done(Message::AutoInstallProgress {
-            vm_name: studio.vm_name.clone(),
+            vm_name: studio.vm.name.clone(),
             view,
         }));
     }
@@ -167,7 +167,7 @@ pub(super) fn tick_autoinstall(studio: &mut Studio, tasks: &mut Vec<Task<Message
         && super::super::autoinstall::autostart_pending(studio)
         && super::super::autoinstall::spawn_autoinstall_worker(studio).is_ok()
     {
-        let name = studio.vm_name.clone();
+        let name = studio.vm.name.clone();
         studio.push_log(studio.locale.tr_args(
             "act-autoinstall-started-log",
             &crate::i18n::make_args([("name", crate::i18n::str_arg(&name))]),
@@ -231,7 +231,7 @@ pub(super) fn tick_host_metrics(studio: &mut Studio, tasks: &mut Vec<Task<Messag
     memo(|memo| memo.last_host_sample = Some(now));
     studio.metrics.busy = true;
     let root = studio.portable_root.clone();
-    let disk = root.join("vms").join(&studio.vm_name).join("disk.qcow2");
+    let disk = root.join("vms").join(&studio.vm.name).join("disk.qcow2");
     tasks.push(Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || reims_platform::sample(&root, Some(&disk)))
@@ -589,7 +589,7 @@ pub(super) fn tick_adopt_vm_and_retry_bridge(
             if spawn {
                 memo(|memo| memo.last_adopt_probe = Some(now));
                 let ctl_dir =
-                    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm_name);
+                    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
                 tasks.push(adopt_probe_task(ctl_dir));
             }
         }
@@ -623,10 +623,10 @@ pub(super) fn tick_logs(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
     }
     // The App buffer grows outside message handling (direct pushes), so
     // its filtered cache refreshes here while the panel is open.
-    if studio.show_logs && studio.logs_ui.tab == crate::log_view::LogTab::App {
+    if studio.logs_ui.show_logs && studio.logs_ui.tab == crate::log_view::LogTab::App {
         super::super::shell::recompute_log_filter(studio);
     }
-    if studio.show_logs
+    if studio.logs_ui.show_logs
         && studio.vm.launched
         && studio.logs_ui.follow
         && !studio.logs_ui.tail_in_flight

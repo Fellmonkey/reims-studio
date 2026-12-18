@@ -481,7 +481,10 @@ fn every_tool_reaches_the_executor_with_the_right_path_args_and_flags() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].path, ["key"]);
         assert_eq!(calls[0].args, ["esc"]);
-        assert_eq!(calls[0].flags.keymap, Some(KeymapConfig::macos()));
+        assert_eq!(
+            calls[0].flags.options.keymap(),
+            Some(&KeymapConfig::macos())
+        );
         assert_eq!(calls[0].flags.vm, None);
     }
 

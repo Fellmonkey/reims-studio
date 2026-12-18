@@ -6,17 +6,23 @@ use reims_core::prelude::{NetworkMode, VmConfig, effective_network_config};
 use super::ctl_vm_dir;
 
 /// The AF_UNIX socket paths of one VM's packetbridge endpoints: the
-/// main bridge chardev and the management relay's pair. One definition
-/// shared by registration (which stamps the paths into `extra_args`)
-/// and the start/resume lifecycle (which binds the listeners), so the
-/// two can never disagree about where QEMU should connect.
+/// main bridge chardev and the management relay's listener pair. One
+/// definition shared by registration (which stamps the paths into
+/// `extra_args`) and the start/resume lifecycle (which binds the
+/// listeners), so the two can never disagree about where QEMU should
+/// connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetworkSockets {
     /// Main bridge chardev socket (bridge mode only).
     pub bridge: PathBuf,
-    /// Management relay output socket (management NIC TX).
+    /// Management relay's output chardev endpoint
+    /// (`reimstools-out-chardev`): the relay binds this listener before
+    /// start, QEMU connects as a client, and no QEMU object consumes the
+    /// chardev, so it carries no frames in the current shape.
     pub mgmt_out: PathBuf,
-    /// Management relay input socket (frames injected to the guest).
+    /// Management relay's input chardev endpoint
+    /// (`reimstools-in-chardev`): the second listener, inert for the
+    /// same reason as [`Self::mgmt_out`].
     pub mgmt_in: PathBuf,
     /// The guest-bridge server port on the host loopback (the
     /// management netdev's guestfwd target).
@@ -60,12 +66,15 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
 /// The QEMU fragments this launcher *owns* for `config`'s network mode,
 /// as one `extra_args` string: bridge mode's main netdev (a `stream`
 /// netdev on the packetbridge chardev, or a kernel `tap` netdev on
-/// Linux), plus (bridge and off) the management pair
-/// — a `user` netdev on the 10.222.0.0/24 management subnet
-/// (`ipv6=off`, guestfwd to the guest-bridge server) whose incoming
-/// DHCP replies the relay strips routes from via the rx
-/// `filter-redirector`. NAT owns nothing (empty string): its `user`
-/// netdev and forwards are the tool's own registration.
+/// Linux), plus (bridge and off) the management pair — a plain `user`
+/// netdev on the 10.222.0.0/24 management subnet (`ipv6=off`,
+/// `guestfwd` to the guest-bridge server, the management link) and two
+/// relay chardevs. No `filter-redirector` attaches those chardevs to
+/// the netdev, so the relay carries no frames in the current shape; the
+/// chardevs stay because the relay binds their listeners before start
+/// and QEMU's socket chardevs connect as clients. NAT owns nothing
+/// (empty string): its `user` netdev and forwards are the tool's own
+/// registration.
 ///
 /// The ids are the ownership markers [`strip_owned_fragments`] and the
 /// stale check recognize (`reimsbridge0*`, `reimstools-*`); QEMU
@@ -191,7 +200,10 @@ pub(super) fn owned_network_fragments_with_tap(
     // adapter for the full rationale): guestfwd reaches the
     // guest-bridge server at 10.222.0.2:{bridge_port}; no
     // filter-redirector sits on this netdev (every wiring starved
-    // SLIRP DHCP on the engine fork).
+    // SLIRP DHCP on the engine fork). The two relay chardevs above
+    // are inert endpoints: the relay's listeners must be bound so
+    // QEMU's connecting chardevs do not abort the launch, but no
+    // QEMU object routes frames through them.
     tokens.push(String::from("-chardev"));
     // reconnect-ms: the guest-bridge server starts around the same
     // pipe start; QEMU must not die when its first connect attempt

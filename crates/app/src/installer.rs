@@ -25,6 +25,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// Budget for one bundled-tool invocation on the install path (the
+/// `qemu-img` DMG conversion here, firmware and disk work in
+/// `vm::create`): a healthy conversion or disk create takes seconds to
+/// minutes even on a slow disk, so ten minutes only fires on a wedged
+/// child. On expiry the bounded runner kills and reaps it and the caller
+/// reports the tool and the deadline instead of blocking a worker
+/// forever.
+pub(crate) const BUNDLED_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 // The `String` payload is the retained boundary for direct callers that
 // still speak the legacy text form; the `CatalogFetched` message handler
 // converts its typed `AppError` to this text before calling here.
@@ -228,7 +238,7 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
     let kind = studio.installer.kind;
     let custom = studio.installer.source.clone();
     let installers = studio.portable_root.join("installers");
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm_name);
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let locale = studio.locale.active;
     Task::perform(
         async move {
@@ -418,21 +428,16 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
     }
     let part = vm_dir.join("installer.img.part");
     if is_udif_dmg(&source)? {
-        let mut convert = Command::new(img);
-        convert
-            .args(["convert", "-p", "-f", "dmg", "-O", "raw"])
-            .arg(&source)
-            .arg(&part);
-        host_setup::no_console_window(&mut convert);
-        let result = convert.output().map_err(|error| {
-            tr.format_args(
-                "inst-convert-cannot",
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            )
-        })?;
+        let result =
+            convert_dmg_to_raw(img, &source, &part, BUNDLED_TOOL_TIMEOUT).map_err(|error| {
+                tr.format_args(
+                    "inst-convert-cannot",
+                    Some(&crate::i18n::make_args([(
+                        "error",
+                        crate::i18n::owned_arg(error.to_string()),
+                    )])),
+                )
+            })?;
         if !result.status.success() {
             return Err(tr.format_args(
                 "inst-convert-failed",
@@ -446,6 +451,24 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
         std::fs::copy(&source, &part).map_err(|error| error.to_string())?;
     }
     std::fs::rename(&part, &dst).map_err(|error| error.to_string())
+}
+
+/// Runs the bundled `qemu-img` DMG-to-raw conversion, bounded by
+/// `timeout`; `timeout` is a parameter so tests can prove the deadline
+/// path without waiting the production budget.
+fn convert_dmg_to_raw(
+    img: &Path,
+    source: &Path,
+    part: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output, reims_platform::BoundedToolError> {
+    let mut convert = Command::new(img);
+    convert
+        .args(["convert", "-p", "-f", "dmg", "-O", "raw"])
+        .arg(source)
+        .arg(part);
+    host_setup::no_console_window(&mut convert);
+    reims_platform::run_bounded_output_command(&mut convert, timeout)
 }
 
 /// A UDIF DMG carries `koly` in its 512-byte trailer; a UDRW image is raw.
@@ -468,6 +491,48 @@ pub(crate) fn is_udif_dmg(path: &Path) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    /// The bundled-tool budget is a policy number: minutes, not seconds,
+    /// so a slow but healthy conversion or disk create is never killed.
+    #[test]
+    fn bundled_tool_timeout_stays_generous() {
+        assert_eq!(super::BUNDLED_TOOL_TIMEOUT, Duration::from_secs(600));
+    }
+
+    /// A hung bundled tool is killed at the deadline and surfaces as a
+    /// named timeout, not a blocked worker or an empty output.
+    #[test]
+    fn convert_dmg_to_raw_reports_a_hung_qemu_img_as_a_timeout() {
+        let dir = std::env::temp_dir().join(format!("reims-installer-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "@echo off\r\nping -n 11 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 10\n",
+        );
+        let started = Instant::now();
+        let error = super::convert_dmg_to_raw(
+            &shim,
+            std::path::Path::new("installer.dmg"),
+            std::path::Path::new("installer.img.part"),
+            Duration::from_millis(200),
+        )
+        .expect_err("a hung qemu-img must hit the deadline");
+        assert!(
+            matches!(error, reims_platform::BoundedToolError::Timeout { .. }),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// URLs fall back from xdg-open through gio to a browser; folders stop
     /// at gio (a browser cannot open a directory).
     #[test]

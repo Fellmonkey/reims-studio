@@ -291,7 +291,7 @@ pub(super) fn compact_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
     // An explicit `--extended-l2`/`--no-extended-l2` flag decides;
     // without one the saved preference in vm.toml decides, exactly
     // like the GUI checkbox seeded from the same preference.
-    let preference = flags.extended_l2.unwrap_or_else(|| {
+    let preference = flags.options.extended_l2().unwrap_or_else(|| {
         crate::load_vm_config(root, target_vm(flags)).is_some_and(|config| config.disk_extended_l2)
     });
     compact_outcome_with_l2(root, flags, preference)

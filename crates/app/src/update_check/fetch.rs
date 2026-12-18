@@ -11,8 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::pure::{ema_speed_bps, parse_checksum, parse_latest_release};
-use super::{LATEST_RELEASE_URL, UpdateCandidate};
+use super::pure::{
+    MAX_RELEASE_BYTES, ema_speed_bps, parse_checksum, parse_latest_release, parse_releases,
+};
+use super::{LATEST_RELEASE_URL, RELEASES_URL, UpdateCandidate, UpdateChannel};
 use crate::error::{AppError, AppResult};
 
 /// Refuse absurdly large checksum files before parsing them.
@@ -36,10 +38,19 @@ fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
     let mut response = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|error| format!("download failed: {error}"))?;
+    // Bound the read instead of buffering an unbounded body and checking its
+    // length afterwards: one extra byte is enough to detect an oversized
+    // response without ever holding more than that in memory.
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
     let text = response
         .body_mut()
+        .with_config()
+        .limit(limit)
         .read_to_string()
         .map_err(|error| format!("read failed: {error}"))?;
     if text.len() > max_bytes {
@@ -48,30 +59,30 @@ fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
     Ok(text)
 }
 
-/// Fetches the latest release and returns its candidate for `os`/`arch`,
-/// if the release is newer than `current_version`. Runs on a blocking
-/// thread.
+/// Fetches the newest release the channel serves and returns its candidate
+/// for `os`/`arch`, if it is newer than `current_version`. Runs on a
+/// blocking thread: `stable` asks the `latest` endpoint, `alpha`/`dev`
+/// filter the recent releases list.
 ///
 /// # Errors
 ///
 /// Returns the network or metadata failure; callers keep the card hidden.
-pub(crate) fn fetch_latest_candidate(
+pub(crate) fn fetch_candidate(
+    channel: UpdateChannel,
     os: &str,
     arch: &str,
     current_version: &str,
 ) -> Result<Option<UpdateCandidate>, String> {
-    let agent = crate::http::agent(crate::constants::INDEX_TIMEOUT);
-    let mut response = agent
-        .get(LATEST_RELEASE_URL)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| format!("download failed: {error}"))?;
-    let raw = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| format!("read failed: {error}"))?;
-    parse_latest_release(&raw, os, arch, current_version)
+    if channel == UpdateChannel::Stable {
+        let raw = fetch_text(LATEST_RELEASE_URL, MAX_RELEASE_BYTES)?;
+        // `/releases/latest` already excludes prereleases, but a release
+        // published by hand without the `--prerelease` flag could still
+        // carry a prerelease tag: the stable channel never offers one.
+        return Ok(parse_latest_release(&raw, os, arch, current_version)?
+            .filter(|candidate| UpdateChannel::Stable.accepts(&candidate.version)));
+    }
+    let raw = fetch_text(RELEASES_URL, MAX_RELEASE_BYTES)?;
+    parse_releases(&raw, channel, os, arch, current_version)
 }
 
 /// Copies a response body into `file` via the shared

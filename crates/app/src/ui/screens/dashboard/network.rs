@@ -70,7 +70,7 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
         rows.push(crate::ui::screens::setup::configure::bridge_section(
             studio, theme,
         ));
-        if let Some((sent, received, dropped, is_tap)) = crate::vm::bridge_stats(&studio.vm_name) {
+        if let Some((sent, received, dropped, is_tap)) = crate::vm::bridge_stats(&studio.vm.name) {
             // Both sources have a real dropped-frame counter: the hub's
             // own count on the capture path, the TAP device's
             // `rx_dropped + tx_dropped` on Linux.

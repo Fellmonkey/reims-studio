@@ -163,6 +163,13 @@ pub(crate) fn format_unix_label(seconds: i64) -> String {
 /// hardware fields plus the joined media list. The one formula both
 /// sealing ([`seal_suspend`]) and the datamigration repair pass over
 /// sealed records share, so a repaired record reseals byte-identically.
+///
+/// This is a *diagnostic* fingerprint, not a MAC: the metadata file is not
+/// authenticated, so the hash proves nothing about tampering. Resume safety
+/// comes from [`validate_suspend`], which compares the stored semantic
+/// fields against the current host one by one; the hash only makes a
+/// resealed record reproducible and a changed shape easy to spot in a
+/// report.
 pub(crate) fn seal_config_hash(expected: &SuspendExpectation, media: &[String]) -> String {
     let fingerprint = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -314,6 +321,12 @@ pub(crate) fn resolution_label(text: &str) -> String {
 /// Validates a sealed snapshot against the current hardware fingerprint.
 ///
 /// Returns the state file to load and the media it was sealed with.
+///
+/// The stored `config_hash` is deliberately not consulted: it is a
+/// diagnostic fingerprint, not an authenticated MAC (the metadata is plain
+/// JSON). Safety comes from comparing each semantic field - RAM, vCPUs,
+/// resolution, graphics, disk controller, engine and QEMU revisions - and
+/// the media list against the current expectation.
 ///
 /// # Errors
 ///

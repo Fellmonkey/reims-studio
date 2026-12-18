@@ -15,12 +15,143 @@ pub(super) const MAX_RELEASE_BYTES: usize = 1024 * 1024;
 /// Weight of the newest chunk sample in the download-speed EMA.
 const SPEED_EMA_ALPHA: f64 = 0.2;
 
-/// Parses a dotted numeric version, accepting an optional leading `v`.
+/// A parsed release version: dotted numbers plus optional SemVer
+/// prerelease identifiers (`0.7.0-alpha.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Version {
+    numbers: Vec<u64>,
+    prerelease: Vec<String>,
+}
+
+impl Version {
+    /// SemVer precedence: numeric components first (missing parts are `0`),
+    /// then a release outranks its prereleases, then identifiers compare
+    /// numerically when both are numbers, numerically before text, and a
+    /// shorter equal prefix is lower (`alpha` < `alpha.1`).
+    fn precedence(&self, other: &Self) -> std::cmp::Ordering {
+        let len = self.numbers.len().max(other.numbers.len());
+        for index in 0..len {
+            let ordering = self
+                .numbers
+                .get(index)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&other.numbers.get(index).copied().unwrap_or(0));
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => {
+                for (left, right) in self.prerelease.iter().zip(&other.prerelease) {
+                    let ordering = identifier_cmp(left, right);
+                    if ordering != std::cmp::Ordering::Equal {
+                        return ordering;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.precedence(other)
+    }
+}
+
+/// Compares two prerelease identifiers with SemVer rules.
+fn identifier_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    match (left.parse::<u64>(), right.parse::<u64>()) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => left.cmp(right),
+    }
+}
+
+/// Launcher release channel: which GitHub releases the updater considers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum UpdateChannel {
+    /// Published releases, the default (`releases/latest`).
+    #[default]
+    Stable,
+    /// Prereleases tagged `-alpha…`.
+    Alpha,
+    /// Prereleases tagged `-dev…`.
+    Dev,
+}
+
+impl UpdateChannel {
+    /// Canonical spelling used in `ui_settings.toml` and CLI output.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Alpha => "alpha",
+            Self::Dev => "dev",
+        }
+    }
+
+    /// Display spelling for UI messages (`Stable`, `Alpha`, `Dev`).
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Alpha => "Alpha",
+            Self::Dev => "Dev",
+        }
+    }
+
+    /// Parses the setting/CLI spelling; `release` and `development` are
+    /// accepted aliases, anything else is `None`.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stable" | "release" => Some(Self::Stable),
+            "alpha" => Some(Self::Alpha),
+            "dev" | "development" => Some(Self::Dev),
+            _ => None,
+        }
+    }
+
+    /// Channel a release tag belongs to, or `None` for a suffix no channel
+    /// serves (for example `-rc.1`): such releases are never offered.
+    pub(crate) fn of_tag(tag: &str) -> Option<Self> {
+        let tag = tag.trim().trim_start_matches(['v', 'V']);
+        let Some((_, prerelease)) = tag.split_once('-') else {
+            return Some(Self::Stable);
+        };
+        if prerelease.starts_with("alpha") {
+            Some(Self::Alpha)
+        } else if prerelease.starts_with("dev") {
+            Some(Self::Dev)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a release tag is offered on this channel.
+    pub(crate) fn accepts(self, tag: &str) -> bool {
+        Self::of_tag(tag) == Some(self)
+    }
+}
+
+/// Parses a dotted numeric version, accepting an optional leading `v` and
+/// an optional SemVer prerelease/build suffix.
 ///
 /// Returns `None` for empty tags and for any part that is not a plain
 /// number, so release tags like `engines-master` are ignored instead of
 /// being compared component by component.
-pub(crate) fn parse_version(tag: &str) -> Option<Vec<u64>> {
+pub(crate) fn parse_version(tag: &str) -> Option<Version> {
     let tag = tag.trim();
     let tag = tag
         .strip_prefix('v')
@@ -29,33 +160,48 @@ pub(crate) fn parse_version(tag: &str) -> Option<Vec<u64>> {
     if tag.is_empty() {
         return None;
     }
-    tag.split('.')
+    let tag = tag.split('+').next().unwrap_or(tag);
+    let (base, prerelease) = match tag.split_once('-') {
+        Some((base, prerelease)) => (base, Some(prerelease)),
+        None => (tag, None),
+    };
+    let numbers = base
+        .split('.')
         .map(|part| {
             if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
             part.parse::<u64>().ok()
         })
-        .collect()
+        .collect::<Option<Vec<u64>>>()?;
+    let prerelease = match prerelease {
+        None => Vec::new(),
+        Some(text) => text
+            .split('.')
+            .map(|part| {
+                if part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    return None;
+                }
+                Some(part.to_owned())
+            })
+            .collect::<Option<Vec<String>>>()?,
+    };
+    Some(Version {
+        numbers,
+        prerelease,
+    })
 }
 
 /// Compares two dotted versions numerically, treating missing parts as `0`
-/// (`0.1` equals `0.1.0`). Returns `None` when either side is unparseable.
+/// (`0.1` equals `0.1.0`) and applying SemVer prerelease precedence
+/// (`0.7.0-alpha.1` < `0.7.0`). Returns `None` when either side is
+/// unparseable.
 pub(crate) fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
-    let left = parse_version(left)?;
-    let right = parse_version(right)?;
-    let len = left.len().max(right.len());
-    for index in 0..len {
-        let ordering = left
-            .get(index)
-            .copied()
-            .unwrap_or(0)
-            .cmp(&right.get(index).copied().unwrap_or(0));
-        if ordering != std::cmp::Ordering::Equal {
-            return Some(ordering);
-        }
-    }
-    Some(std::cmp::Ordering::Equal)
+    Some(parse_version(left)?.precedence(&parse_version(right)?))
 }
 
 /// Whether `candidate` is a strictly newer version than `current`.
@@ -166,6 +312,78 @@ pub(crate) fn parse_latest_release(
         return Ok(None);
     };
     Ok(candidate_from_release(&value, os, arch, current_version))
+}
+
+/// Picks the newest release the channel serves from a `releases` list JSON.
+///
+/// Drafts and tags outside the channel (a stable channel never offers a
+/// prerelease, `alpha` only `-alpha…`, `dev` only `-dev…`) are skipped, as
+/// are releases without an asset for this host or not newer than
+/// `current_version` (all handled by [`candidate_from_release`]).
+pub(crate) fn candidate_from_releases(
+    releases: &serde_json::Value,
+    channel: UpdateChannel,
+    os: HostOs,
+    arch: HostArch,
+    current_version: &str,
+) -> Option<UpdateCandidate> {
+    let releases = releases.as_array()?;
+    let mut best: Option<(Version, UpdateCandidate)> = None;
+    for release in releases {
+        if release.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(tag) = release.get("tag_name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !channel.accepts(tag) {
+            continue;
+        }
+        let Some(candidate) = candidate_from_release(release, os, arch, current_version) else {
+            continue;
+        };
+        let Some(version) = parse_version(tag) else {
+            continue;
+        };
+        let newer = best.as_ref().is_none_or(|(best, _)| version > *best);
+        if newer {
+            best = Some((version, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// Parses a GitHub `releases` list body into the newest channel candidate.
+///
+/// # Errors
+///
+/// Returns a size or JSON error; an empty list or an older release is
+/// `Ok(None)` and stays quiet.
+pub(crate) fn parse_releases(
+    raw: &str,
+    channel: UpdateChannel,
+    os: &str,
+    arch: &str,
+    current_version: &str,
+) -> Result<Option<UpdateCandidate>, String> {
+    if raw.len() > MAX_RELEASE_BYTES {
+        return Err(String::from("release metadata is too large"));
+    }
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|error| format!("release metadata is invalid: {error}"))?;
+    let Ok(os) = os.parse::<HostOs>() else {
+        return Ok(None);
+    };
+    let Ok(arch) = arch.parse::<HostArch>() else {
+        return Ok(None);
+    };
+    Ok(candidate_from_releases(
+        &value,
+        channel,
+        os,
+        arch,
+        current_version,
+    ))
 }
 
 /// Whether the `dismissed` version suppresses showing this candidate.

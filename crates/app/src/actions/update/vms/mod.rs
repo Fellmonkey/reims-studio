@@ -40,7 +40,7 @@ pub(crate) fn scan_vms_task(studio: &mut Studio) -> Task<Message> {
     }
     studio.vms.list = Load::loading();
     let root = studio.portable_root.clone();
-    let active_name = studio.vm_name.clone();
+    let active_name = studio.vm.name.clone();
     let hint = ActiveHint {
         launched: studio.vm.launched,
         suspended: studio.suspend.info.is_some(),
@@ -923,7 +923,7 @@ mod tests {
     /// loaded into the studio exactly as `VmsScanned` would store it.
     fn studio_with_two_vms(root: &Path) -> Studio {
         let mut studio = crate::test_support::boot_with_root(root);
-        for name in [studio.vm_name.clone(), String::from("other-vm")] {
+        for name in [studio.vm.name.clone(), String::from("other-vm")] {
             let vm_dir = root.join("vms").join(&name);
             std::fs::create_dir_all(&vm_dir).expect("vm dir");
             let config = VmConfig::new(&name);
@@ -938,7 +938,7 @@ mod tests {
             std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
             std::fs::write(ctl_dir.join("vm.toml"), "name = \"x\"\n").expect("ctl vm.toml");
         }
-        let entries = crate::vm_inventory::scan_with(root, &studio.vm_name, &[], None, &|_| false);
+        let entries = crate::vm_inventory::scan_with(root, &studio.vm.name, &[], None, &|_| false);
         studio.vms.list = Load::Ready(entries);
         studio
     }
@@ -947,7 +947,7 @@ mod tests {
     fn ask_delete_refuses_the_active_vm_and_arms_for_others() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = studio_with_two_vms(directory.path());
-        let active = studio.vm_name.clone();
+        let active = studio.vm.name.clone();
 
         let _ = crate::update(&mut studio, Message::VmListAskDelete(active.clone()));
         assert!(
@@ -995,7 +995,7 @@ mod tests {
         )
         .expect("manifest");
         std::fs::write(vm_dir.join("engine.id"), "test-engine").expect("engine.id");
-        let entries = crate::vm_inventory::scan_with(root, &studio.vm_name, &[], None, &|_| false);
+        let entries = crate::vm_inventory::scan_with(root, &studio.vm.name, &[], None, &|_| false);
         studio.vms.list = Load::Ready(entries);
     }
 
@@ -1069,7 +1069,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
         let mut studio = studio_with_two_vms(root);
-        let active = studio.vm_name.clone();
+        let active = studio.vm.name.clone();
         let neighbour_disk = root.join("vms").join(&active).join("disk.qcow2");
         let neighbour_bytes = std::fs::read(&neighbour_disk).expect("neighbour disk");
 
@@ -1118,7 +1118,7 @@ mod tests {
             "test-engine",
         )
         .expect("engine.id");
-        let entries = crate::vm_inventory::scan_with(root, &studio.vm_name, &[], None, &|_| false);
+        let entries = crate::vm_inventory::scan_with(root, &studio.vm.name, &[], None, &|_| false);
         studio.vms.list = Load::Ready(entries);
 
         let _ = crate::update(&mut studio, Message::VmListStart(String::from("other-vm")));
@@ -1158,7 +1158,7 @@ mod tests {
     fn toggle_vm_settings_expands_once_and_collapses() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = studio_with_two_vms(directory.path());
-        let active = studio.vm_name.clone();
+        let active = studio.vm.name.clone();
         let _ = crate::update(&mut studio, Message::ToggleVmSettings(active.clone()));
         assert!(studio.vms.settings_expanded.contains(&active));
         let _ = crate::update(&mut studio, Message::ToggleVmSettings(active.clone()));

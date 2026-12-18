@@ -299,7 +299,6 @@ pub(super) fn boot_from_with_probe(
         ticks: 0,
         booted_at: std::time::Instant::now(),
         channel: settings.channel,
-        bridge_token,
         stage: if setup_done || has_existing_vms {
             Stage::Dashboard
         } else {
@@ -312,7 +311,6 @@ pub(super) fn boot_from_with_probe(
         pending_action: None,
         last_action: None,
         installed_engine_id,
-        vm_name: boot_vm.clone(),
         status,
         toasts: Store::default(),
         logs,
@@ -321,11 +319,10 @@ pub(super) fn boot_from_with_probe(
                 .log_height_px
                 .map_or(crate::ui::LOG_HEIGHT_DEFAULT, crate::ui::clamp_log_height),
         ),
-        paused: false,
-        show_logs: false,
         vm_config,
         form,
         vm: VmRuntimeState {
+            name: boot_vm.clone(),
             launched: adopted_started_at.is_some(),
             launch_error: None,
             status: None,
@@ -398,6 +395,7 @@ pub(super) fn boot_from_with_probe(
             total: 0,
         },
         bridge: BridgeUiState {
+            token: bridge_token,
             stop: None,
             healthy: false,
             health_pending: false,
@@ -498,6 +496,7 @@ pub(super) fn boot_from_with_probe(
             last_check: None,
             check_pending: false,
             autoupdate: prefs.autoupdate,
+            channel: prefs.update_channel,
             downloaded: Arc::new(AtomicU64::new(0)),
             total: Arc::new(AtomicU64::new(0)),
             speed: Arc::new(AtomicU64::new(0)),
