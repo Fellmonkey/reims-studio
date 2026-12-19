@@ -15,6 +15,12 @@ on:
         description: Version to release without a leading v, for example 1.0.0
         required: true
         type: string
+      legs:
+        description: Build legs to run; arm64-beta builds only the ARM beta legs and skips publishing
+        required: false
+        type: choice
+        default: all
+        options: [all, arm64-beta]
   push:
     tags:
       - "v[0-9]*"
@@ -36,6 +42,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      matrix: ${{ steps.legs.outputs.matrix }}
     steps:
       # A tag push gives `v1.2.3`, a manual dispatch gives `1.2.3`. Everything
       # downstream uses the normalized pair from this job so both forms behave
@@ -54,6 +61,30 @@ jobs:
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           printf 'tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      # The matrix lives here, not in the build job, so a manual run can ask
+      # for the ARM beta legs alone (the e2e smoke is x86_64-only, and the
+      # owner may not want the x64 build repeated). A tag push always builds
+      # every leg.
+      - name: Select the build legs
+        id: legs
+        shell: bash
+        env:
+          LEGS: ${{ inputs.legs }}
+        run: |
+          set -euo pipefail
+          all='{"include":['
+          all+=',{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"windows-x64"}'
+          all+=',{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","suffix":"linux-x64"}'
+          all+=',{"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","suffix":"windows-arm64-beta","beta":true}'
+          all+=',{"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","suffix":"linux-arm64-beta","beta":true}'
+          all+=']}'
+          if [ "${LEGS:-all}" = "arm64-beta" ]; then
+            matrix="$(printf '%s' "$all" | jq -c '{include: [.include[] | select(.beta)]}')"
+          else
+            matrix="$all"
+          fi
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
 
   verify:
     name: Quality gates
@@ -129,24 +160,7 @@ jobs:
     continue-on-error: ${{ matrix.beta || false }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            suffix: windows-x64
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            suffix: linux-x64
-          # Beta legs: the -beta suffix keeps their assets distinct from the
-          # x64 names old launchers autoupdate from.
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            suffix: windows-arm64-beta
-            beta: true
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            suffix: linux-arm64-beta
-            beta: true
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -339,6 +353,10 @@ jobs:
   publish:
     name: Publish the release
     needs: [prepare, verify, build]
+    # An ARM-only run exists to refresh the beta legs; its checksum fragment
+    # set is partial, so publishing stays manual for that mode (the merged
+    # SHA256SUMS would otherwise drop the x64 entries).
+    if: ${{ inputs.legs != 'arm64-beta' }}
     # The only job with write access. Build legs stay read-only, so upstream
     # build steps and their toolcaches never hold a publishing token.
     environment: release
