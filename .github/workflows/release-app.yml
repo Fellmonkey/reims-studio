@@ -266,6 +266,11 @@ jobs:
       # just the build tree) is what gets verified.
       - name: Smoke test the built launcher (extracted archive)
         if: startsWith(matrix.suffix, 'linux-')
+        # The e2e fixture is an x86_64 VM, and the ARM launcher deliberately
+        # refuses to render that command (arm64 VMs go through reims-ctl), so
+        # the smoke can only fail on the beta legs. Keep the signal but let
+        # them upload their assets.
+        continue-on-error: ${{ matrix.beta || false }}
         shell: bash
         run: |
           set -euo pipefail
@@ -278,6 +283,8 @@ jobs:
 
       - name: Smoke test the built launcher
         if: startsWith(matrix.suffix, 'windows-')
+        # Same ARM limitation as the Linux smoke above.
+        continue-on-error: ${{ matrix.beta || false }}
         shell: bash
         # Runs the real binary against a generated portable folder: it must see a
         # finished engine build and must reject a corrupted archive (CI-24).
