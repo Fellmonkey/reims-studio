@@ -209,8 +209,20 @@ pub(crate) struct FileTail {
     pub(crate) retained_bytes: usize,
     /// The file shrank below `offset` and the accumulator was reset.
     pub(crate) truncated: bool,
+    /// Monotonic identity of the retained lines, bumped on every mutation
+    /// that can change them; the log filter cache keys on it.
+    pub(crate) revision: u64,
     /// An oversize line is being skipped until its newline.
     skipping_oversize: bool,
+}
+
+/// Source of unique [`FileTail::revision`] values: a fresh number per
+/// retained-lines mutation, so two different tails never compare equal by
+/// revision alone.
+static NEXT_TAIL_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_tail_revision() -> u64 {
+    NEXT_TAIL_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl FileTail {
@@ -227,6 +239,7 @@ impl FileTail {
         self.lines.clear();
         self.retained_bytes = 0;
         self.skipping_oversize = false;
+        self.revision = next_tail_revision();
     }
 
     /// Seeds the accumulator from an initial-tail read: `lines` are the
@@ -304,6 +317,7 @@ impl FileTail {
         }
         self.retained_bytes += cost;
         self.lines.push_back(line);
+        self.revision = next_tail_revision();
         while self.lines.len() > MAX_RETAINED_LINES || self.retained_bytes > MAX_RETAINED_BYTES {
             match self.lines.pop_front() {
                 Some(evicted) => self.retained_bytes -= evicted.len() + 1,
@@ -377,6 +391,120 @@ pub(crate) const fn is_large_copy(lines: usize, bytes: usize) -> bool {
     lines >= 500 || bytes >= 64 * 1024
 }
 
+/// Logical App lines the view may show: everything, or only up to the
+/// freeze point while paused.
+pub(crate) fn app_view_len(studio: &crate::Studio) -> usize {
+    studio
+        .logs_ui
+        .frozen_len
+        .map_or_else(|| studio.logs.len(), |frozen| frozen.min(studio.logs.len()))
+}
+
+/// Cheap identity of everything [`recompute_log_filter`] reads: the tab,
+/// the search/filter controls, the pause freeze point, the App buffer's
+/// retained content and the file tails' retained lines. An unchanged key
+/// means a refilter would rebuild exactly the same index list, so the
+/// per-tick refresh can skip it.
+#[derive(Debug, Clone)]
+pub(crate) struct LogFilterKey {
+    tab: LogTab,
+    query: String,
+    errors_only: bool,
+    frozen_len: Option<usize>,
+    app_view_len: usize,
+    app_len: usize,
+    app_bytes: usize,
+    /// Newest App entry (text, repeats): a push either merges into it or
+    /// appends a new one (evicting the head), so it plus length/bytes
+    /// identifies the buffer.
+    app_last: Option<(String, usize)>,
+    tail_revisions: [u64; 2],
+}
+
+impl LogFilterKey {
+    /// Whether `studio` still carries exactly the inputs this key was
+    /// captured from.
+    fn matches(&self, studio: &crate::Studio) -> bool {
+        let ui = &studio.logs_ui;
+        let last_matches = match (&self.app_last, studio.logs.entries().last()) {
+            (None, None) => true,
+            (Some((text, repeats)), Some((entry, entry_repeats))) => {
+                text == entry && *repeats == entry_repeats
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        self.tab == ui.tab
+            && self.query == ui.query
+            && self.errors_only == ui.errors_only
+            && self.frozen_len == ui.frozen_len
+            && self.app_view_len == app_view_len(studio)
+            && self.app_len == studio.logs.len()
+            && self.app_bytes == studio.logs.bytes()
+            && last_matches
+            && self.tail_revisions == [ui.tails[0].revision, ui.tails[1].revision]
+    }
+
+    fn capture(studio: &crate::Studio) -> Self {
+        let ui = &studio.logs_ui;
+        Self {
+            tab: ui.tab,
+            query: ui.query.clone(),
+            errors_only: ui.errors_only,
+            frozen_len: ui.frozen_len,
+            app_view_len: app_view_len(studio),
+            app_len: studio.logs.len(),
+            app_bytes: studio.logs.bytes(),
+            app_last: studio
+                .logs
+                .entries()
+                .last()
+                .map(|(text, repeats)| (text.to_owned(), repeats)),
+            tail_revisions: [ui.tails[0].revision, ui.tails[1].revision],
+        }
+    }
+}
+
+/// Rebuilds the filtered-index cache for the active tab when its inputs
+/// changed. Runs in update handlers only — never in view — over logical
+/// lines (App duplicates count once; their `(xN)` suffix is
+/// display-only).
+pub(crate) fn recompute_log_filter(studio: &mut crate::Studio) {
+    if studio
+        .logs_ui
+        .filter_key
+        .as_ref()
+        .is_some_and(|key| key.matches(studio))
+    {
+        return;
+    }
+    let tab = studio.logs_ui.tab;
+    let query = studio.logs_ui.query.clone();
+    let errors_only = studio.logs_ui.errors_only;
+    let indices = match tab.file_index() {
+        Some(index) => filter_indices(
+            studio.logs_ui.tails[index].lines.iter().map(String::as_str),
+            &query,
+            errors_only,
+        ),
+        None => {
+            let end = app_view_len(studio);
+            let texts: Vec<&str> = studio
+                .logs
+                .entries()
+                .take(end)
+                .map(|(text, _)| text)
+                .collect();
+            filter_indices(texts.into_iter(), &query, errors_only)
+        }
+    };
+    studio.logs_ui.filtered_cache = indices;
+    let key = LogFilterKey::capture(studio);
+    studio.logs_ui.filter_key = Some(key);
+    studio.logs_ui.filter_revision = studio.logs_ui.filter_revision.wrapping_add(1);
+    #[cfg(test)]
+    note_filter_recompute();
+}
+
 /// Lines the log pane renders for the active tab, from the handler-built
 /// filtered cache: paged when a search query is active, otherwise the
 /// last [`LOG_RENDER_CAP`] of the filtered set (see
@@ -448,6 +576,125 @@ pub(crate) fn visible_lines(studio: &crate::Studio) -> Vec<String> {
 #[must_use]
 pub(crate) fn needs_large_copy_guard(text: &str) -> bool {
     is_large_copy(count_lines(text), text.len())
+}
+
+/// One rendered log-pane body: the empty-tab placeholder decision plus the
+/// joined text widget content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LogPaneBody {
+    /// [`visible_lines`] returned no lines: the view shows the empty-tab
+    /// hint instead of the text widget.
+    pub(crate) empty: bool,
+    /// The lines joined with `\n`, exactly what the pane text widget
+    /// renders.
+    pub(crate) text: String,
+}
+
+/// Inputs of [`visible_lines`] that the filtered cache does not already
+/// fold in: the filter generation, paging, pane geometry, the tab and the
+/// locale-dependent launch header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogPaneKey {
+    filter_revision: u64,
+    match_page: usize,
+    // Follow does not change visible_lines today (`log_render_range` is
+    // follow-independent by design); it stays in the key so a future
+    // follow-dependent render can never read a stale body.
+    follow: bool,
+    height_bits: u32,
+    tab: LogTab,
+    locale: crate::i18n::Locale,
+    vm_launch_revision: u64,
+}
+
+impl LogPaneKey {
+    fn capture(studio: &crate::Studio) -> Self {
+        let ui = &studio.logs_ui;
+        Self {
+            filter_revision: ui.filter_revision,
+            match_page: ui.match_page,
+            follow: ui.follow,
+            height_bits: ui.height_px.to_bits(),
+            tab: ui.tab,
+            locale: studio.locale.active,
+            vm_launch_revision: ui.vm_launch_revision,
+        }
+    }
+}
+
+/// Frame-to-frame cache of the joined log-pane text, stored in
+/// [`crate::LogUiState`]: the view asks for the body every frame, the
+/// rebuild happens only when a [`LogPaneKey`] input changes.
+#[derive(Debug, Default)]
+pub(crate) struct LogPaneCache {
+    key: Option<LogPaneKey>,
+    body: LogPaneBody,
+}
+
+impl LogPaneCache {
+    /// Drops the cached text (a hidden window releases it).
+    pub(crate) fn clear(&mut self) {
+        self.key = None;
+        self.body = LogPaneBody::default();
+    }
+}
+
+/// The pane body the view renders, rebuilt only when an input
+/// [`visible_lines`] reads changed. The returned clone is one string copy;
+/// the rebuild it avoids is 600 line clones plus a join.
+#[must_use]
+pub(crate) fn pane_body(studio: &crate::Studio) -> LogPaneBody {
+    let key = LogPaneKey::capture(studio);
+    let mut cache = studio.logs_ui.pane_cache.borrow_mut();
+    if cache.key.as_ref() != Some(&key) {
+        let lines = visible_lines(studio);
+        cache.body = LogPaneBody {
+            empty: lines.is_empty(),
+            text: lines.join("\n"),
+        };
+        cache.key = Some(key);
+        #[cfg(test)]
+        note_pane_rebuild();
+    }
+    cache.body.clone()
+}
+
+// Test-only counters: how often the gated work actually ran. Thread-local
+// so concurrently running tests cannot see each other's calls.
+#[cfg(test)]
+thread_local! {
+    static FILTER_RECOMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PANE_REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_filter_recompute() {
+    FILTER_RECOMPUTES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn filter_recompute_count() -> u64 {
+    FILTER_RECOMPUTES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_filter_recompute_count() {
+    FILTER_RECOMPUTES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn note_pane_rebuild() {
+    PANE_REBUILDS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn pane_rebuild_count() -> u64 {
+    PANE_REBUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_pane_rebuild_count() {
+    PANE_REBUILDS.with(|count| count.set(0));
 }
 
 #[cfg(test)]
@@ -710,7 +957,7 @@ mod tests {
         let mut studio = crate::test_support::boot_with_root(directory.path());
         assert_eq!(studio.logs_ui.tab, LogTab::App);
         let launch: Vec<String> = (0..1000).map(|index| format!("launch-{index}")).collect();
-        studio.logs_ui.vm_launch_text = launch.join("\n");
+        studio.logs_ui.set_vm_launch_text(launch.join("\n"));
         let shown = visible_lines(&studio);
         // Header, blank, the newest LOG_RENDER_CAP lines, trailing blank;
         // the App buffer itself is empty in this fixture.
@@ -818,5 +1065,189 @@ mod tests {
         assert_eq!(LogTab::from_index(1), LogTab::Qemu);
         assert_eq!(LogTab::from_index(2), LogTab::Serial);
         assert_eq!(LogTab::from_index(9), LogTab::App);
+    }
+
+    /// The per-tick refresh is gated on a cheap input key: an unchanged
+    /// buffer costs one comparison, and every real input change refilters.
+    #[test]
+    fn filter_recompute_is_gated_on_the_unchanged_key() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        reset_filter_recompute_count();
+
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 1, "the first refresh builds");
+        recompute_log_filter(&mut studio);
+        assert_eq!(
+            filter_recompute_count(),
+            1,
+            "an unchanged key must not refilter"
+        );
+
+        studio.push_log("a brand new line");
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 2, "a new log line refilters");
+
+        studio.logs_ui.query = String::from("brand");
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 3, "a query change refilters");
+
+        studio.logs_ui.errors_only = true;
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 4, "the errors toggle refilters");
+
+        studio.logs_ui.frozen_len = Some(1);
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 5, "the pause freeze refilters");
+
+        studio.logs_ui.tab = LogTab::Qemu;
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 6, "a tab switch refilters");
+
+        studio.logs_ui.tails[0].apply_chunk(b"tail line\n", 10);
+        recompute_log_filter(&mut studio);
+        assert_eq!(filter_recompute_count(), 7, "new tail lines refilter");
+    }
+
+    /// The joined pane text is cached across identical frames: only a pane
+    /// input change rebuilds it.
+    #[test]
+    fn pane_body_is_cached_across_identical_frames() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        recompute_log_filter(&mut studio);
+        reset_pane_rebuild_count();
+
+        let first = pane_body(&studio);
+        assert_eq!(pane_rebuild_count(), 1);
+        let second = pane_body(&studio);
+        assert_eq!(
+            pane_rebuild_count(),
+            1,
+            "an identical frame reuses the cached body"
+        );
+        assert_eq!(first, second);
+
+        // The pager is a pane input even when the page clamps to the same
+        // slice: the key changes, so the body is rebuilt.
+        studio.logs_ui.match_page = 1;
+        let third = pane_body(&studio);
+        assert_eq!(pane_rebuild_count(), 2);
+        assert_eq!(third, first);
+
+        // A new line refilters and rebuilds with new text.
+        studio.push_log("fresh line");
+        recompute_log_filter(&mut studio);
+        let fourth = pane_body(&studio);
+        assert_eq!(pane_rebuild_count(), 3);
+        assert_ne!(fourth.text, first.text);
+    }
+
+    /// Golden: the cached pane is byte-identical to the uncached join for
+    /// a fixture with collapsed duplicates, an vm-launch section and an
+    /// empty-tab case.
+    #[test]
+    fn pane_body_matches_the_uncached_join_byte_for_byte() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio.logs.clear();
+        studio.push_log("stamp wait");
+        studio.push_log("stamp wait");
+        studio.push_log("error: boom");
+        studio
+            .logs_ui
+            .set_vm_launch_text(String::from("launch one\nlaunch two\n"));
+        recompute_log_filter(&mut studio);
+
+        let body = pane_body(&studio);
+        assert!(!body.empty);
+        assert_eq!(
+            body.text,
+            concat!(
+                "VM launch\n\n",
+                "launch one\n",
+                "launch two\n\n",
+                "stamp wait (x2)\n",
+                "error: boom"
+            )
+        );
+        assert_eq!(body.text, visible_lines(&studio).join("\n"));
+
+        // Only the launch text changes: the revision is a pane key input,
+        // so the cached body must rebuild with the new section instead of
+        // serving the old one.
+        studio
+            .logs_ui
+            .set_vm_launch_text(String::from("launch three\n"));
+        let changed = pane_body(&studio);
+        assert_ne!(changed.text, body.text);
+        assert_eq!(changed.text, visible_lines(&studio).join("\n"));
+        assert!(changed.text.contains("launch three"));
+        assert!(!changed.text.contains("launch one"));
+
+        // The empty-tab placeholder decision is part of the cached body.
+        studio.logs.clear();
+        studio.logs_ui.set_vm_launch_text(String::new());
+        recompute_log_filter(&mut studio);
+        let empty = pane_body(&studio);
+        assert!(empty.empty);
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.text, visible_lines(&studio).join("\n"));
+    }
+
+    /// Re-deriving the same launch text must not invalidate the pane: the
+    /// section is refreshed every tick, and a needless revision bump would
+    /// rebuild the whole pane each time.
+    #[test]
+    fn identical_launch_text_keeps_the_cached_pane() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio
+            .logs_ui
+            .set_vm_launch_text(String::from("launch one\n"));
+        recompute_log_filter(&mut studio);
+        reset_pane_rebuild_count();
+
+        let first = pane_body(&studio);
+        assert_eq!(pane_rebuild_count(), 1);
+        studio
+            .logs_ui
+            .set_vm_launch_text(String::from("launch one\n"));
+        let second = pane_body(&studio);
+        assert_eq!(
+            pane_rebuild_count(),
+            1,
+            "identical text keeps the revision and the cached body"
+        );
+        assert_eq!(first, second);
+
+        studio
+            .logs_ui
+            .set_vm_launch_text(String::from("launch two\n"));
+        let third = pane_body(&studio);
+        assert_eq!(pane_rebuild_count(), 2, "changed text bumps the revision");
+        assert_ne!(third.text, second.text);
+        assert_eq!(third.text, visible_lines(&studio).join("\n"));
+    }
+
+    /// Tail revisions are unique per mutation, so a filter key built from
+    /// them can never mistake a replaced tail for the old one.
+    #[test]
+    fn tail_revision_changes_on_every_retained_lines_mutation() {
+        let mut tail = FileTail::new();
+        let initial = tail.revision;
+        tail.apply_chunk(b"one\n", 4);
+        let appended = tail.revision;
+        assert_ne!(appended, initial);
+        tail.apply_chunk(b"two\n", 8);
+        assert_ne!(tail.revision, appended);
+        let before_reset = tail.revision;
+        tail.reset();
+        assert_ne!(tail.revision, before_reset);
+        // A fresh tail seeded from the same lines still has its own
+        // revision (a replacement is never mistaken for the old tail).
+        let mut other = FileTail::new();
+        other.seed(vec![String::from("one")], String::new(), 0);
+        assert_ne!(other.revision, tail.revision);
     }
 }

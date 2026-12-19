@@ -247,8 +247,8 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 t::Tone::Info,
             ));
         }
-        let lines = crate::log_view::visible_lines(studio);
-        let body: Ui<'a> = if lines.is_empty() {
+        let pane = crate::log_view::pane_body(studio);
+        let body: Ui<'a> = if pane.empty {
             let key = match ui.tab {
                 LogTab::App => "dash-log-empty-app",
                 LogTab::Qemu => "dash-log-empty-qemu",
@@ -256,7 +256,7 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             };
             t::muted(theme, tr.tr(key))
         } else {
-            text(lines.join("\n"))
+            text(pane.text)
                 .size(12.0)
                 .font(iced::Font::MONOSPACE)
                 .width(Length::Fill)

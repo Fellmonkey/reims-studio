@@ -577,6 +577,20 @@ pub(crate) struct LogUiState {
     /// Indices into the active tab's logical lines surviving the current
     /// query/errors-only filter; recomputed on every relevant update.
     pub(crate) filtered_cache: Vec<usize>,
+    /// Inputs [`filtered_cache`](Self::filtered_cache) was built from;
+    /// `None` forces the next refresh to refilter.
+    pub(crate) filter_key: Option<crate::log_view::LogFilterKey>,
+    /// Bumped whenever `filtered_cache` is actually rebuilt; the pane text
+    /// cache keys on it.
+    pub(crate) filter_revision: u64,
+    /// The `vm-launch.log` text shown under the App tab header.
+    pub(crate) vm_launch_text: String,
+    /// Bumped whenever [`vm_launch_text`](Self::vm_launch_text) is
+    /// replaced; part of the pane text cache key.
+    pub(crate) vm_launch_revision: u64,
+    /// Frame-to-frame cache of the joined pane text. Interior mutability
+    /// because the view only ever borrows the studio.
+    pub(crate) pane_cache: std::cell::RefCell<crate::log_view::LogPaneCache>,
     /// Match page for the prev/next pager (clamped at render).
     pub(crate) match_page: usize,
     /// File tails: index 0 = QEMU, 1 = serial (`LogTab::file_index`).
@@ -584,8 +598,6 @@ pub(crate) struct LogUiState {
     /// Whether each file tail had its initial read (so tab switches do
     /// not re-read a file that is already loaded).
     pub(crate) tails_loaded: [bool; 2],
-    /// The `vm-launch.log` text shown under the App tab header.
-    pub(crate) vm_launch_text: String,
     /// Text awaiting the large-copy confirmation modal, when shown.
     pub(crate) large_copy_pending: Option<String>,
     /// One diagnostics export in flight; a second export request while
@@ -624,13 +636,17 @@ impl LogUiState {
             unseen_errors: 0,
             frozen_len: None,
             filtered_cache: Vec::new(),
+            filter_key: None,
+            filter_revision: 0,
+            vm_launch_text: String::new(),
+            vm_launch_revision: 0,
+            pane_cache: std::cell::RefCell::new(crate::log_view::LogPaneCache::default()),
             match_page: 0,
             tails: [
                 crate::log_view::FileTail::new(),
                 crate::log_view::FileTail::new(),
             ],
             tails_loaded: [false, false],
-            vm_launch_text: String::new(),
             large_copy_pending: None,
             export_in_flight: false,
             diagnostics_dialog: None,
@@ -646,6 +662,28 @@ impl LogUiState {
     /// The file tail for `tab`, when it is a file tab.
     pub(crate) fn tail(&self, tab: crate::log_view::LogTab) -> Option<&crate::log_view::FileTail> {
         tab.file_index().map(|index| &self.tails[index])
+    }
+
+    /// Replaces the vm-launch section text and invalidates the pane cache
+    /// (its content is a pane input the filter key does not cover).
+    /// Identical text keeps the revision: the section is re-derived on
+    /// every refresh, and a bump would rebuild the whole pane for nothing.
+    pub(crate) fn set_vm_launch_text(&mut self, text: String) {
+        if self.vm_launch_text == text {
+            return;
+        }
+        self.vm_launch_text = text;
+        self.vm_launch_revision = self.vm_launch_revision.wrapping_add(1);
+    }
+
+    /// Forgets the filter and pane caches after their sources were
+    /// released (hidden window): the next refresh refilters from scratch
+    /// and the pane cannot serve text whose sources are gone.
+    pub(crate) fn invalidate_log_caches(&mut self) {
+        self.filter_key = None;
+        self.filter_revision = self.filter_revision.wrapping_add(1);
+        self.vm_launch_revision = self.vm_launch_revision.wrapping_add(1);
+        self.pane_cache.get_mut().clear();
     }
 }
 

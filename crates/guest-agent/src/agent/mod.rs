@@ -32,6 +32,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod change_gate;
 mod config;
 mod finder;
 mod journal;
@@ -227,6 +228,9 @@ pub struct Agent {
     seen_text: String,
     /// This tick's detection result (file paths present).
     clip_has_files: bool,
+    /// The pasteboard change gate: skips the typed probe/capture while
+    /// the clipboard is unchanged (see [`change_gate`]).
+    change_gate: change_gate::ChangeGate,
     policy: ClipPolicy,
     /// Last meta id the bridge answered 200 with (0 at start; the
     /// never-set id-0 slot never advances it — S8c).
@@ -298,6 +302,7 @@ impl Agent {
             last: seed.clone(),
             seen_text: seed,
             clip_has_files: false,
+            change_gate: change_gate::ChangeGate::default(),
             policy: ClipPolicy::default(),
             lp_since: 0,
             lp_status: String::new(),
@@ -595,27 +600,27 @@ impl Agent {
         });
     }
 
-    /// Guest detection and typed upload (the shell
-    /// `sync_guest_typed`): when neither typed kind may upload, the
-    /// probe is skipped entirely; a failed probe assumes files (the
-    /// safe legacy guard) and skips the image capture; a file
-    /// pasteboard wins over an image pasteboard. Runs before any
-    /// host apply can overwrite the pasteboard, so the user's copy
-    /// is captured and `clip_has_files` is this tick's flag.
+    /// Guest detection and typed upload (the shell `sync_guest_typed`),
+    /// change-gated; a failed probe assumes files (the safe legacy guard).
     async fn sync_guest_typed(&mut self) {
         self.clip_has_files = false;
-        if !self.policy.guest_upload_allowed("files") && !self.policy.guest_upload_allowed("image")
-        {
+        if let Some(has_files) = self.change_gate.open(
+            self.pasteboard.as_ref(),
+            self.config.state_dir(),
+            &self.policy,
+        ) {
+            self.clip_has_files = has_files;
             return;
         }
-        let probe = match self.pasteboard.probe() {
+        let probe = match self.pasteboard.probe_detection() {
             Ok(probe) => probe,
             Err(_) => {
+                self.change_gate.invalidate();
                 self.clip_has_files = true;
                 return;
             }
         };
-        self.clip_has_files = !probe.file_paths().is_empty();
+        self.clip_has_files = self.change_gate.record(!probe.file_paths().is_empty());
         if self.clip_has_files {
             let change_count = u64::try_from(probe.change_count).unwrap_or(0);
             let paths: Vec<String> = probe.file_paths().to_vec();
@@ -625,12 +630,7 @@ impl Agent {
         self.sync_guest_image().await;
     }
 
-    /// Uploads the pasteboard image when its bytes changed since
-    /// the last successful upload (the shell `sync_guest_image`).
-    /// Capture goes through the trait: on macOS `image_png` already
-    /// re-encodes a TIFF-only pasteboard to PNG (`NSBitmapImageRep`,
-    /// the in-process `sips` equivalent); the raw-TIFF fallback
-    /// mirrors the shell capture order (PNG, then TIFF).
+    /// Uploads the changed pasteboard image: PNG first, raw TIFF second.
     async fn sync_guest_image(&mut self) {
         // Policy gate first: a forbidden image kind must not even
         // pay the capture below.

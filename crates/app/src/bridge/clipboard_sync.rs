@@ -7,7 +7,7 @@ pub(crate) fn post_clipboard(
     port: u16,
     token: &str,
     text: &str,
-    tr: &crate::i18n::Translator,
+    locale: crate::i18n::Locale,
 ) -> Result<(), String> {
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
     let url = format!("http://127.0.0.1:{port}/clipboard");
@@ -25,7 +25,8 @@ pub(crate) fn post_clipboard(
         .send(text.to_owned())
         .map(|_| ())
         .map_err(|error| {
-            tr.format_args(
+            // Only a failed post needs the bundle.
+            crate::i18n::Translator::new(locale).format_args(
                 "clip-write-failed",
                 Some(&crate::i18n::make_args([(
                     "error",
@@ -534,7 +535,7 @@ pub(crate) fn post_typed_clipboard(
     token: &str,
     capture: &HostTypedCapture,
     method: reims_guest_bridge::ClipboardMethod,
-    tr: &crate::i18n::Translator,
+    locale: crate::i18n::Locale,
 ) -> Result<String, String> {
     let Some((value, fingerprint)) = typed_payload_json(capture, method) else {
         return Ok(String::new());
@@ -555,7 +556,8 @@ pub(crate) fn post_typed_clipboard(
         .send(value.to_string())
         .map(|_| fingerprint)
         .map_err(|error| {
-            tr.format_args(
+            // Only a failed post needs the bundle.
+            crate::i18n::Translator::new(locale).format_args(
                 "clip-write-failed",
                 Some(&crate::i18n::make_args([(
                     "error",

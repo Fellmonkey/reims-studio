@@ -12,6 +12,37 @@ use crate::Message;
 use iced::Task;
 use std::path::PathBuf;
 
+/// Renders a bridge error through a translator cached per locale.
+///
+/// An unreachable bridge fails every poll; building a fresh
+/// [`crate::i18n::Translator`] there would re-parse the whole FTL bundle
+/// on each poll just to render the same kind of error. The cache is
+/// thread-local because a translator is not `Sync`; the blocking pool
+/// reuses its threads across polls, so a failing bridge stops reparsing
+/// after the first error on each worker. Bundles are embedded at compile
+/// time and a locale's translator is immutable, so entries never go stale.
+fn cached_error_text(
+    locale: crate::i18n::Locale,
+    key: &str,
+    error: impl std::fmt::Display,
+) -> String {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use crate::i18n::Translator;
+
+    thread_local! {
+        static TRANSLATORS: RefCell<HashMap<crate::i18n::Locale, Translator>> =
+            RefCell::new(HashMap::new());
+    }
+    TRANSLATORS.with_borrow_mut(|translators| {
+        translators
+            .entry(locale)
+            .or_insert_with(|| Translator::new(locale))
+            .format_error(key, error)
+    })
+}
+
 /// One authenticated loopback GET against the guest bridge, returning
 /// the response body as text. Blocking; call on a worker. `read_key` /
 /// `body_key` are the caller's existing ftl failure keys, preserved
@@ -24,18 +55,22 @@ fn bridge_get_text(
     read_key: &str,
     body_key: &str,
 ) -> Result<String, String> {
-    let tr = crate::i18n::Translator::new(locale);
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
     let url = format!("http://127.0.0.1:{port}{path}");
     let mut response = agent
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .call()
-        .map_err(|error| tr.format_error(read_key, error))?;
+        .map_err(|error| {
+            // Only a failure needs the bundle: the poll's happy path
+            // must not reparse the FTL, and a repeated failure reuses
+            // the cached translator.
+            cached_error_text(locale, read_key, error)
+        })?;
     response
         .body_mut()
         .read_to_string()
-        .map_err(|error| tr.format_error(body_key, error))
+        .map_err(|error| cached_error_text(locale, body_key, error))
 }
 
 /// One typed host capture on a worker thread.
@@ -80,8 +115,7 @@ pub(crate) fn typed_clipboard_post_task(
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                let tr = crate::i18n::Translator::new(locale);
-                post_typed_clipboard(port, &token, &capture, method, &tr)
+                post_typed_clipboard(port, &token, &capture, method, locale)
                     .map(|fingerprint| (fingerprint, sequence))
             })
             .await
@@ -388,15 +422,9 @@ pub(crate) fn parse_guest_paste_pending(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let tr = crate::i18n::Translator::new(locale);
     trimmed.parse::<u64>().map(Some).map_err(|error| {
-        tr.format_args(
-            "clip-network-body-failed",
-            Some(&crate::i18n::make_args([(
-                "error",
-                crate::i18n::owned_arg(error.to_string()),
-            )])),
-        )
+        // Only the malformed body needs the bundle (cached per locale).
+        cached_error_text(locale, "clip-network-body-failed", error)
     })
 }
 
@@ -654,7 +682,7 @@ pub(crate) fn host_drop_events_task(
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestAgentState, GuestDnsState, guest_agent_state, guest_dns_state,
+        GuestAgentState, GuestDnsState, cached_error_text, guest_agent_state, guest_dns_state,
         parse_guest_paste_pending, parse_host_drop_events,
     };
     use crate::i18n::Locale;
@@ -868,5 +896,51 @@ mod tests {
                 "{body:?} must not yield a claimable sequence"
             );
         }
+    }
+
+    /// The happy path of a bridge poll must not build a translator: the
+    /// FTL bundle is parsed only when an error actually needs rendering.
+    #[test]
+    fn a_clean_paste_pending_poll_parses_no_ftl_bundle() {
+        // Warm this thread's per-locale cache first: the count below must
+        // reflect only the happy path, whatever ran on this thread before.
+        assert!(parse_guest_paste_pending("garbage", Locale::ENGLISH).is_err());
+        crate::i18n::reset_bundle_parse_count();
+        assert_eq!(parse_guest_paste_pending("7", Locale::ENGLISH), Ok(Some(7)));
+        assert_eq!(
+            crate::i18n::bundle_parse_count(),
+            0,
+            "no error means no translator construction"
+        );
+    }
+
+    /// A bridge that keeps failing renders an error every poll: the
+    /// translator is cached per locale, so the FTL bundle is parsed once,
+    /// not once per poll.
+    #[test]
+    fn a_repeated_error_reuses_the_cached_translator() {
+        let first = cached_error_text(Locale::ENGLISH, "clip-network-body-failed", "boom");
+        assert!(first.contains("boom"), "{first}");
+        crate::i18n::reset_bundle_parse_count();
+        let second = cached_error_text(Locale::ENGLISH, "clip-network-body-failed", "boom");
+        assert_eq!(first, second);
+        assert_eq!(
+            crate::i18n::bundle_parse_count(),
+            0,
+            "a repeated error must reuse the cached translator"
+        );
+        // Another locale has its own cached translator, parsed on first use.
+        crate::i18n::reset_bundle_parse_count();
+        let russian = cached_error_text(Locale::RUSSIAN, "clip-network-body-failed", "boom");
+        assert!(russian.contains("boom"), "{russian}");
+        let parsed = crate::i18n::bundle_parse_count();
+        assert!(parsed > 0, "the first use of a locale parses its bundles");
+        crate::i18n::reset_bundle_parse_count();
+        let _ = cached_error_text(Locale::RUSSIAN, "clip-network-body-failed", "boom");
+        assert_eq!(
+            crate::i18n::bundle_parse_count(),
+            0,
+            "the second use of the locale is cached"
+        );
     }
 }

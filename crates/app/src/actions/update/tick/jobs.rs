@@ -581,9 +581,11 @@ pub(super) fn tick_logs(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
         studio.logs_ui.tail_in_flight = false;
     }
     // The App buffer grows outside message handling (direct pushes), so
-    // its filtered cache refreshes here while the panel is open.
+    // its filtered cache refreshes here while the panel is open; the
+    // refresh itself is gated on a cheap input key, so an unchanged buffer
+    // costs one comparison instead of re-lowercasing every retained line.
     if studio.logs_ui.show_logs && studio.logs_ui.tab == crate::log_view::LogTab::App {
-        super::super::shell::recompute_log_filter(studio);
+        crate::log_view::recompute_log_filter(studio);
     }
     if studio.logs_ui.show_logs
         && studio.vm.launched

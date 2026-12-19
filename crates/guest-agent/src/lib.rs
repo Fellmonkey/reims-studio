@@ -324,6 +324,32 @@ pub trait Pasteboard {
     /// missing flavour is an empty field, never an error.
     fn probe(&self) -> Result<Probe, PasteboardError>;
 
+    /// The pasteboard change count, bumped by every write or copy
+    /// (`NSPasteboard.changeCount` on macOS, so a copy in any process
+    /// is seen). The cheapest change signal; the default pays one full
+    /// [`Pasteboard::probe`] for backends with no cheaper answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn change_count(&self) -> Result<i64, PasteboardError> {
+        Ok(self.probe()?.change_count)
+    }
+
+    /// One detection probe for the hot sync loop: like
+    /// [`Pasteboard::probe`], but the image lengths may be left at 0
+    /// because that caller captures image bytes itself through
+    /// [`Pasteboard::image_png`] / [`Pasteboard::image_tiff`]. The
+    /// default keeps the full probe for backends whose probe copies
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn probe_detection(&self) -> Result<Probe, PasteboardError> {
+        self.probe()
+    }
+
     /// The advertised pasteboard types/flavours, in backend order.
     ///
     /// # Errors
@@ -782,6 +808,10 @@ impl Pasteboard for FakePasteboard {
 
     fn probe(&self) -> Result<Probe, PasteboardError> {
         Ok(self.lock().probe())
+    }
+
+    fn change_count(&self) -> Result<i64, PasteboardError> {
+        Ok(self.lock().change_count)
     }
 
     fn types(&self) -> Result<Vec<String>, PasteboardError> {

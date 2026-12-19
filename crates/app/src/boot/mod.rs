@@ -27,7 +27,7 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-api"))]
 pub(crate) use state::boot_from;
 #[cfg(test)]
 use state::boot_from_with_probe;

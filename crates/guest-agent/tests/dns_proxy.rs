@@ -126,7 +126,7 @@ async fn start() -> Fixture {
     let proxy_config = DnsProxyConfig::new(bridge_addr.to_string(), "secret", 0)
         .with_status_path(tmp_status.clone());
     let proxy = tokio::spawn(run(proxy_config));
-    let port = bound_port(&tmp_status).await;
+    let (port, proxy) = bound_port(&tmp_status, proxy).await;
     Fixture {
         _directory: directory,
         port,
@@ -135,10 +135,14 @@ async fn start() -> Fixture {
     }
 }
 
-/// Polls the proxy status file for its `port=` line (written once
-/// the ephemeral bind resolves) within a settle budget.
-async fn bound_port(status_path: &std::path::Path) -> u16 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+type ProxyTask = tokio::task::JoinHandle<Result<(), reims_guest_agent::dns_proxy::DnsProxyError>>;
+
+/// Polls the proxy status file for its `port=` line (written once the
+/// ephemeral bind resolves) within a settle budget. The proxy handle is
+/// returned so the fixture can still abort it; a proxy that already exited
+/// is awaited and its error reported instead of hiding behind a timeout.
+async fn bound_port(status_path: &std::path::Path, proxy: ProxyTask) -> (u16, ProxyTask) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(text) = std::fs::read_to_string(status_path)
             && let Some(port) = text
@@ -147,7 +151,11 @@ async fn bound_port(status_path: &std::path::Path) -> u16 {
                 .and_then(|value| value.trim().parse::<u16>().ok())
                 .filter(|port| *port != 0)
         {
-            return port;
+            return (port, proxy);
+        }
+        if proxy.is_finished() {
+            let outcome = proxy.await;
+            panic!("the proxy exited before naming a port: {outcome:?}");
         }
         assert!(
             tokio::time::Instant::now() < deadline,

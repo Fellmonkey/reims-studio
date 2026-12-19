@@ -78,8 +78,9 @@ fn release_transient_buffers(studio: &mut Studio) {
         tail.reset();
     }
     studio.logs_ui.tails_loaded = [false; 2];
-    studio.logs_ui.vm_launch_text = String::new();
-    studio.logs_ui.filtered_cache = Vec::new();
+    studio.logs_ui.set_vm_launch_text(String::new());
+    studio.logs_ui.filtered_cache.clear();
+    studio.logs_ui.invalidate_log_caches();
     studio.logs_ui.large_copy_pending = None;
     studio.logs_ui.diagnostics_dialog = None;
     if !studio.vm.launched {

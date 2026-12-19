@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Exposes the opaque bench-only surface in `src/bench_api.rs` to the
+# criterion targets without making launcher state public. Never enabled in
+# shipped builds (`cargo bench --features bench-api`).
+bench-api = []
+
 [dependencies]
 iced = { git = "https://github.com/iced-rs/iced", rev = "82c1e9ef77dd14182945b6872ab9d92cc447e901", version = "0.15.0-dev", default-features = false, features = ["vello-cpu", "canvas", "tokio", "thread-pool", "linux-theme-detection", "x11", "wayland", "advanced", "svg", "image"] }
 # The iced HEAD port of shadcn-iced (fork branch `iced-0.15-dev`), pinned
@@ -65,6 +71,16 @@ harness = false
 
 [[bench]]
 name = "qimg_progress"
+harness = false
+required-features = ["bench-api"]
+
+[[bench]]
+name = "log_view"
+harness = false
+required-features = ["bench-api"]
+
+[[bench]]
+name = "i18n_translate"
 harness = false
 
 [target.'cfg(windows)'.build-dependencies]
