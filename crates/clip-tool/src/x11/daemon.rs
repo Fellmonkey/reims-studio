@@ -16,7 +16,12 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
+use std::collections::HashMap;
+
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::parent_id;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
@@ -36,16 +41,21 @@ use x11rb::wrapper::ConnectionExt as _;
 #[cfg(target_os = "linux")]
 use crate::args::ParsedArgs;
 #[cfg(target_os = "linux")]
-use crate::targets::{ResolvedTarget, resolve_requested_target, targets_for};
+use crate::targets::{ResolvedTarget, resolve_target_atom, serving_target_map, targets_for};
 
 #[cfg(target_os = "linux")]
-use super::conn::{XResult, acquire_timestamp, atom_name, connect_window, intern};
+use super::conn::{XResult, acquire_timestamp, atom_name, connect_window, intern_many};
 #[cfg(target_os = "linux")]
 use super::read_state::err_str;
 
 /// Bounded parent wait for the serving child's readiness file.
 #[cfg(target_os = "linux")]
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Property atom used to acquire a server timestamp (see
+/// [`acquire_timestamp`]); interned once with the other startup atoms.
+#[cfg(target_os = "linux")]
+const TIMESTAMP_PROPERTY: &str = "REIMS_CLIP_TOOL_TIMESTAMP";
 
 /// Hex-encodes 16 raw nonce bytes (32 lowercase hex characters).
 fn nonce_from_bytes(bytes: &[u8; 16]) -> String {
@@ -141,12 +151,6 @@ fn ready_path() -> std::path::PathBuf {
 /// creating the ready file containing this invocation's nonce.
 #[cfg(target_os = "linux")]
 pub(super) fn write_as_parent(parsed: &ParsedArgs) -> XResult<()> {
-    let mut payload = Vec::new();
-    std::io::stdin()
-        .lock()
-        .read_to_end(&mut payload)
-        .map_err(err_str)?;
-
     let ready = ready_path();
     let nonce = generate_nonce();
     // Unlink any stale ready file before spawning: the path is newly
@@ -176,14 +180,17 @@ pub(super) fn write_as_parent(parsed: &ParsedArgs) -> XResult<()> {
             let _ = std::fs::remove_file(&ready);
         })?;
 
-    // Feed the payload, then close the pipe so the child sees EOF.
+    // Stream stdin into the child's pipe, then close it so the child
+    // sees EOF. The child buffers the payload anyway (it has to serve
+    // it later), so copying instead of reading it here first avoids
+    // holding a second full copy in the parent.
     let feed = (|| -> XResult<()> {
-        let mut stdin = child
+        let mut child_stdin = child
             .stdin
             .take()
             .ok_or_else(|| "child stdin missing".to_string())?;
-        stdin.write_all(&payload).map_err(err_str)?;
-        drop(stdin);
+        std::io::copy(&mut std::io::stdin().lock(), &mut child_stdin).map_err(err_str)?;
+        drop(child_stdin);
         Ok(())
     })();
     if let Err(error) = feed {
@@ -237,7 +244,11 @@ pub(super) fn write_as_parent(parsed: &ParsedArgs) -> XResult<()> {
                 "timed out waiting for the serving child to acquire the selection".to_string(),
             );
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // Short poll: the checks above are a cheap stat/read plus a
+        // non-blocking waitpid, and the deadline bounds the loop, so
+        // 1 ms keeps readiness latency off the critical path without
+        // burning CPU.
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -247,23 +258,56 @@ pub(super) fn write_as_parent(parsed: &ParsedArgs) -> XResult<()> {
 /// parent's nonce (`create_new`), so the parent's exit-0 is trustworthy.
 #[cfg(target_os = "linux")]
 pub(super) fn serve(parsed: &ParsedArgs) -> XResult<()> {
+    // This child runs in its own process group, so a Ctrl-C reaches only
+    // the parent that is feeding the payload over stdin: the pipe then
+    // closes early and this child would serve a truncated clipboard as
+    // valid. Losing the parent reparents us, so capturing the id before
+    // the read and comparing it after detects exactly that.
+    let parent = parent_id();
     let mut payload = Vec::new();
     std::io::stdin()
         .lock()
         .read_to_end(&mut payload)
         .map_err(err_str)?;
-
-    let (conn, window) = connect_window(Some(EventMask::PROPERTY_CHANGE))?;
-    let selection_atom = intern(&conn, &parsed.selection)?;
-
-    // Pre-intern the advertised targets so the request path only
-    // compares atom ids for the common cases.
-    let mut target_atoms: Vec<u32> = Vec::new();
-    for name in targets_for(&parsed.mime) {
-        target_atoms.push(intern(&conn, &name)?);
+    if parent_id() != parent {
+        return Err(
+            "parent exited while feeding the payload; refusing to serve a truncated clipboard"
+                .to_string(),
+        );
     }
 
-    let acquired_at = acquire_timestamp(&conn, window);
+    let (conn, window) = connect_window(Some(EventMask::PROPERTY_CHANGE))?;
+
+    // Pre-intern everything the request path needs in one batch of
+    // round trips (requests first, replies in order): the selection
+    // name, every advertised target (the TARGETS reply reuses these
+    // ids) and the synthesized TIMESTAMP.
+    let target_names = targets_for(&parsed.mime);
+    let mut names: Vec<&str> = Vec::with_capacity(target_names.len() + 2);
+    names.push(parsed.selection.as_str());
+    names.extend(target_names.iter().map(String::as_str));
+    names.push("TIMESTAMP");
+    let mut atoms = intern_many(&conn, &names)?.into_iter();
+    let selection_atom = atoms
+        .next()
+        .ok_or_else(|| "X11 interned no selection atom".to_string())?;
+    let target_atoms: Vec<u32> = atoms.by_ref().take(target_names.len()).collect();
+    let timestamp_atom = atoms
+        .next()
+        .ok_or_else(|| "X11 interned no TIMESTAMP atom".to_string())?;
+    // The timestamp property only feeds the best-effort server timestamp
+    // below (0 = CurrentTime is a valid fallback), so a failed intern must
+    // not abort serving.
+    let timestamp_property = intern_many(&conn, &[TIMESTAMP_PROPERTY])
+        .ok()
+        .and_then(|interned| interned.into_iter().next())
+        .unwrap_or(0);
+    let targets = ServingTargets {
+        resolved: serving_target_map(&parsed.mime, &target_atoms, timestamp_atom),
+        atoms: target_atoms,
+    };
+
+    let acquired_at = acquire_timestamp(&conn, window, timestamp_property);
     conn.set_selection_owner(window, selection_atom, acquired_at)
         .map_err(err_str)?
         .check()
@@ -303,7 +347,7 @@ pub(super) fn serve(parsed: &ParsedArgs) -> XResult<()> {
                     &conn,
                     &parsed.mime,
                     &payload,
-                    &target_atoms,
+                    &targets,
                     acquired_at,
                     selection_atom,
                     &event,
@@ -314,16 +358,26 @@ pub(super) fn serve(parsed: &ParsedArgs) -> XResult<()> {
     }
 }
 
-/// One `SelectionRequest`: resolve the target name through the
-/// pure resolver, publish the property, notify. A failed property
-/// publish (e.g. oversized payload vs. the server request limit)
-/// degrades to a refusal notify instead of killing the owner.
+/// What the serving loop precomputed about its targets: the atom ids
+/// for the `TARGETS` reply and the atom -> resolution table that lets
+/// requests be answered without a `GetAtomName` round trip.
+#[cfg(target_os = "linux")]
+struct ServingTargets {
+    atoms: Vec<u32>,
+    resolved: HashMap<u32, ResolvedTarget>,
+}
+
+/// One `SelectionRequest`: resolve the target atom through the
+/// startup table (falling back to the pure name resolver only for
+/// atoms it does not know), publish the property, notify. A failed
+/// property publish (e.g. oversized payload vs. the server request
+/// limit) degrades to a refusal notify instead of killing the owner.
 #[cfg(target_os = "linux")]
 fn handle_request(
     conn: &RustConnection,
     payload_mime: &str,
     payload: &[u8],
-    target_atoms: &[u32],
+    targets: &ServingTargets,
     acquired_at: u32,
     selection_atom: u32,
     event: &x11rb::protocol::xproto::SelectionRequestEvent,
@@ -331,8 +385,13 @@ fn handle_request(
     let property = if event.selection != selection_atom || event.property == 0 {
         0
     } else {
-        let requested = atom_name(conn, event.target).unwrap_or_default();
-        match resolve_requested_target(&requested, payload_mime) {
+        let requested = resolve_target_atom(
+            &targets.resolved,
+            event.target,
+            |atom| atom_name(conn, atom).ok(),
+            payload_mime,
+        );
+        match requested {
             ResolvedTarget::Refuse => 0,
             ResolvedTarget::Targets => publish(event, || {
                 conn.change_property32(
@@ -340,7 +399,7 @@ fn handle_request(
                     event.requestor,
                     event.property,
                     AtomEnum::ATOM,
-                    target_atoms,
+                    &targets.atoms,
                 )
                 .map_err(err_str)
                 .and_then(|cookie| cookie.check().map_err(err_str))

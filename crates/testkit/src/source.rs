@@ -183,6 +183,12 @@ pub(crate) fn line_brace_deltas(text: &str) -> Vec<i64> {
             }
         }
     }
+    // One entry per line, exactly like `text.lines()`: the vector starts
+    // with one entry and gains one per newline, so drop the trailing entry
+    // that a final newline (or empty text) leaves behind.
+    if text.is_empty() || text.ends_with('\n') {
+        deltas.pop();
+    }
     deltas
 }
 
@@ -201,8 +207,26 @@ pub(crate) fn line_brace_deltas(text: &str) -> Vec<i64> {
 /// trailing `#[cfg(test)]` attribute has no item: a silent overskip could
 /// hide production code, so the failure is loud instead.
 pub fn strip_cfg_test_regions(text: &str) -> String {
+    strip_cfg_test_regions_with_deltas(text).0
+}
+
+/// [`strip_cfg_test_regions`], also returning the brace delta of every kept
+/// line (indexed like `kept.lines()`), so a caller that needs per-line depths
+/// does not have to lex the kept text a second time. The deltas are lexed from
+/// the original text and carried over for kept lines: they describe each line
+/// as it lexes in its original context, even where removing a skipped region
+/// would change how the kept text lexes on its own.
+///
+/// # Panics
+///
+/// Same as [`strip_cfg_test_regions`].
+pub(crate) fn strip_cfg_test_regions_with_deltas(text: &str) -> (String, Vec<i64>) {
     let deltas = line_brace_deltas(text);
     let mut kept = String::with_capacity(text.len());
+    let mut kept_deltas: Vec<i64> = Vec::with_capacity(deltas.len());
+    // One scratch buffer per file for the whitespace-compacted attribute
+    // spelling, instead of one allocation per line.
+    let mut scratch = String::new();
     let mut depth: i64 = 0;
     // Depth to return to for the region currently being skipped.
     let mut skip_until: Option<i64> = None;
@@ -227,7 +251,21 @@ pub fn strip_cfg_test_regions(text: &str) -> String {
         // `#[ cfg ( test ) ]` match too, and allow a trailing comment
         // after the attribute (`#[cfg(test)] // fixture probe`) — the
         // item then starts on the next line, as with a bare attribute.
-        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        // Only attribute-shaped lines can match, so every other line skips
+        // the compaction; when a line needs it, the shared scratch buffer is
+        // reused and a line without whitespace is borrowed as-is. (`#` rather
+        // than `#[` so the split spelling `# [cfg(test)]` still matches.)
+        let compact: &str = if pending_test_attr || trimmed.starts_with('#') {
+            if trimmed.chars().any(char::is_whitespace) {
+                scratch.clear();
+                scratch.extend(trimmed.chars().filter(|c| !c.is_whitespace()));
+                &scratch
+            } else {
+                trimmed
+            }
+        } else {
+            ""
+        };
         if pending_test_attr && compact.starts_with("#[") {
             // Stacked attributes belong to the same item: `#[cfg(test)]`
             // followed by `#[must_use]` (or another cfg) must keep
@@ -270,6 +308,7 @@ pub fn strip_cfg_test_regions(text: &str) -> String {
         depth += delta;
         kept.push_str(line);
         kept.push('\n');
+        kept_deltas.push(delta);
     }
     assert!(
         skip_until.is_none(),
@@ -280,12 +319,12 @@ pub fn strip_cfg_test_regions(text: &str) -> String {
         !pending_test_attr,
         "#[cfg(test)] attribute at end of file has no item to skip"
     );
-    kept
+    (kept, kept_deltas)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strip_cfg_test_regions;
+    use super::{line_brace_deltas, strip_cfg_test_regions, strip_cfg_test_regions_with_deltas};
 
     #[test]
     fn cfg_test_region_stripping_hides_test_probes_only() {
@@ -352,13 +391,18 @@ mod tests {
 }
 fn after() { windows_sys::after(); }
 "##;
-        let stripped = strip_cfg_test_regions(braced);
+        let (stripped, kept_deltas) = strip_cfg_test_regions_with_deltas(braced);
         assert!(stripped.contains("windows_sys::before"), "{stripped}");
         assert!(
             stripped.contains("windows_sys::after"),
             "production code after the test module must not be skipped: {stripped}"
         );
         assert!(!stripped.contains("powershell.exe"), "{stripped}");
+        assert_eq!(
+            kept_deltas,
+            line_brace_deltas(&stripped),
+            "the deltas carried over for kept lines must match lexing the kept text"
+        );
     }
 
     #[test]

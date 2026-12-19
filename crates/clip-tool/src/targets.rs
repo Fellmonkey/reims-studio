@@ -6,6 +6,9 @@
 //! dead code: on other platforms they are compiled only for the
 //! unit tests below.
 
+#[cfg(any(target_os = "linux", test))]
+use std::collections::HashMap;
+
 /// Whether `mime` is a text type whose payload can also be served as
 /// the classic text aliases (`UTF8_STRING`, `STRING`, `text/plain`,
 /// `text/plain;charset=utf-8`): every `text/*` type, plus the named
@@ -91,10 +94,45 @@ pub(crate) fn resolve_requested_target(requested: &str, payload_mime: &str) -> R
     }
 }
 
+/// Atom -> resolution table for the serving request path, built once
+/// at startup from the interned atom ids: every advertised target
+/// (in `TARGETS` reply order) plus the synthesized `TIMESTAMP`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn serving_target_map(
+    mime: &str,
+    advertised_atoms: &[u32],
+    timestamp_atom: u32,
+) -> HashMap<u32, ResolvedTarget> {
+    let mut table = HashMap::with_capacity(advertised_atoms.len() + 1);
+    for (name, &atom) in targets_for(mime).iter().zip(advertised_atoms) {
+        table.insert(atom, resolve_requested_target(name, mime));
+    }
+    table.insert(timestamp_atom, ResolvedTarget::Timestamp);
+    table
+}
+
+/// Resolves one requested target atom: a table hit answers directly,
+/// while an atom the table does not know (a differently-cased spelling
+/// interns as its own atom) falls back to the server's name and the
+/// pure case-insensitive resolver - exactly the pre-table behaviour.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_target_atom(
+    table: &HashMap<u32, ResolvedTarget>,
+    atom: u32,
+    name_of: impl FnOnce(u32) -> Option<String>,
+    payload_mime: &str,
+) -> ResolvedTarget {
+    match table.get(&atom) {
+        Some(&resolved) => resolved,
+        None => resolve_requested_target(&name_of(atom).unwrap_or_default(), payload_mime),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ResolvedTarget, TEXT_ALIASES, is_text_mime, resolve_requested_target, targets_for,
+        ResolvedTarget, TEXT_ALIASES, is_text_mime, resolve_requested_target, resolve_target_atom,
+        serving_target_map, targets_for,
     };
 
     #[test]
@@ -191,6 +229,91 @@ mod tests {
             resolve_requested_target("MULTIPLE", "text/plain"),
             ResolvedTarget::Refuse,
             "MULTIPLE is not advertised, so it is refused"
+        );
+    }
+
+    #[test]
+    fn atom_table_answers_known_targets_without_name_round_trips() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        // Minimal fake X server: atom ids are assigned in intern
+        // order and GetAtomName round trips are counted.
+        struct FakeServer {
+            names: HashMap<u32, String>,
+            next_atom: u32,
+            name_round_trips: Cell<usize>,
+        }
+        impl FakeServer {
+            fn new() -> Self {
+                Self {
+                    names: HashMap::new(),
+                    next_atom: 1,
+                    name_round_trips: Cell::new(0),
+                }
+            }
+            fn intern(&mut self, name: &str) -> u32 {
+                let atom = self.next_atom;
+                self.next_atom += 1;
+                self.names.insert(atom, name.to_string());
+                atom
+            }
+            fn atom_name(&self, atom: u32) -> Option<String> {
+                self.name_round_trips.set(self.name_round_trips.get() + 1);
+                self.names.get(&atom).cloned()
+            }
+        }
+
+        let mime = "text/uri-list";
+        let mut server = FakeServer::new();
+        let target_names = targets_for(mime);
+        let target_atoms: Vec<u32> = target_names
+            .iter()
+            .map(|name| server.intern(name))
+            .collect();
+        let timestamp_atom = server.intern("TIMESTAMP");
+        let table = serving_target_map(mime, &target_atoms, timestamp_atom);
+
+        // Requests: advertised targets, TIMESTAMP, repeats, and one
+        // odd spelling that interns as its own atom.
+        let odd = server.intern("utf8_string");
+        let mut requests = target_atoms.clone();
+        requests.push(timestamp_atom);
+        requests.extend(target_atoms.iter().copied());
+        requests.push(odd);
+
+        // Before: every request asks the server for the atom's name.
+        let before: Vec<ResolvedTarget> = requests
+            .iter()
+            .map(|&atom| {
+                let name = server.atom_name(atom).unwrap_or_default();
+                resolve_requested_target(&name, mime)
+            })
+            .collect();
+        let round_trips_before = server.name_round_trips.get();
+
+        // After: table lookup; only the unknown spelling needs a name.
+        server.name_round_trips.set(0);
+        let after: Vec<ResolvedTarget> = requests
+            .iter()
+            .map(|&atom| resolve_target_atom(&table, atom, |a| server.atom_name(a), mime))
+            .collect();
+        let round_trips_after = server.name_round_trips.get();
+
+        println!(
+            "target resolution, {} requests: before {round_trips_before} GetAtomName round trips; \
+             after {round_trips_after} (only atoms missing from the {}-entry table)",
+            requests.len(),
+            table.len(),
+        );
+        assert_eq!(
+            before, after,
+            "atom lookup must resolve exactly like name resolution"
+        );
+        assert_eq!(round_trips_before, requests.len());
+        assert_eq!(
+            round_trips_after, 1,
+            "only the odd spelling misses the table"
         );
     }
 

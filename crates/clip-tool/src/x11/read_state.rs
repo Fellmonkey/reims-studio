@@ -121,6 +121,18 @@ impl SelectionAccumulator {
                     .map(|word| u32::from_ne_bytes(*word)),
             );
         } else {
+            // One reservation for the whole remaining transfer instead
+            // of Vec's amortized doubling: `bytes_after` says how much
+            // is still coming, so the reply is reserved up front (never
+            // beyond the cap already enforced above) and later chunks
+            // append without reallocating and recopying.
+            let predicted = self
+                .accumulated
+                .saturating_add(usize::try_from(chunk.bytes_after).unwrap_or(usize::MAX))
+                .min(MAX_SELECTION_BYTES);
+            if predicted > self.data.len() {
+                self.data.reserve(predicted - self.data.len());
+            }
             self.data.extend_from_slice(chunk.value);
         }
         if chunk.bytes_after == 0 {
@@ -149,11 +161,16 @@ impl SelectionAccumulator {
 
 /// Renders a `TARGETS` listing: one name per line, atoms the server
 /// cannot name skipped (the read path's best-effort `atom_name`).
-pub(super) fn format_targets(atoms: &[u32], name_of: impl Fn(u32) -> Option<String>) -> String {
+///
+/// `names` is parallel to `atoms` (one entry per atom, `None` when the
+/// server could not name it). They are zipped, so the pairing is
+/// positional and explicit: a short `names` slice can only drop trailing
+/// atoms, never shift a name onto another atom.
+pub(super) fn format_targets(atoms: &[u32], names: &[Option<String>]) -> String {
     let mut text = String::new();
-    for &atom in atoms {
-        if let Some(name) = name_of(atom) {
-            text.push_str(&name);
+    for (_, name) in atoms.iter().zip(names) {
+        if let Some(name) = name {
+            text.push_str(name);
             text.push('\n');
         }
     }
@@ -294,14 +311,81 @@ mod tests {
     }
 
     #[test]
+    fn reserving_the_remaining_transfer_avoids_reallocation() {
+        const CHUNK: usize = 4 * 1024 * 1024;
+        const TOTAL: usize = 64 * 1024 * 1024;
+        let block = vec![0x5a_u8; CHUNK];
+
+        // Before: Vec::new + extend_from_slice per chunk (amortized
+        // doubling reallocates and recopies the gathered bytes).
+        let started = std::time::Instant::now();
+        let mut old_data = Vec::new();
+        let mut old_growths = 0usize;
+        let mut old_recopied = 0usize;
+        let mut fed = 0usize;
+        while fed < TOTAL {
+            let this = CHUNK.min(TOTAL - fed);
+            let capacity = old_data.capacity();
+            old_data.extend_from_slice(&block[..this]);
+            if old_data.capacity() != capacity {
+                old_growths += 1;
+                // A reallocating growth copies the old contents.
+                old_recopied += fed;
+            }
+            fed += this;
+        }
+        let old_elapsed = started.elapsed();
+
+        // After: SelectionAccumulator::push reserves the predicted
+        // remainder (`value + bytes_after`, capped) once.
+        let started = std::time::Instant::now();
+        let mut accumulator = SelectionAccumulator::new(false);
+        let mut new_growths = 0usize;
+        let mut new_recopied = 0usize;
+        let mut capacity = accumulator.data.capacity();
+        let mut fed = 0usize;
+        while fed < TOTAL {
+            let this = CHUNK.min(TOTAL - fed);
+            let bytes_after = u32::try_from(TOTAL - fed - this).expect("64 MiB fits u32");
+            assert_eq!(
+                accumulator.push(chunk(&block[..this], bytes_after)),
+                Ok(fed + this < TOTAL)
+            );
+            if accumulator.data.capacity() != capacity {
+                new_growths += 1;
+                new_recopied += fed;
+                capacity = accumulator.data.capacity();
+            }
+            fed += this;
+        }
+        let new_elapsed = started.elapsed();
+        let SelectionPayload::Bytes(data) = accumulator.finish() else {
+            panic!("payload accumulation must finish as bytes");
+        };
+        assert_eq!(data.len(), TOTAL);
+
+        println!(
+            "64 MiB in {CHUNK}-byte chunks: before {old_growths} reallocations recopying \
+             {old_recopied} bytes ({old_elapsed:?}); after {new_growths} reallocation recopying \
+             {new_recopied} bytes ({new_elapsed:?})"
+        );
+        assert_eq!(new_growths, 1, "one reservation covers the whole transfer");
+        assert_eq!(new_recopied, 0);
+    }
+
+    #[test]
     fn format_targets_skips_atoms_without_a_name() {
         let atoms = [1u32, 2, 3];
-        let text = format_targets(&atoms, |atom| match atom {
-            1 => Some("UTF8_STRING".to_string()),
-            2 => None,
-            _ => Some("TARGETS".to_string()),
-        });
+        let names = [
+            Some("UTF8_STRING".to_string()),
+            None,
+            Some("TARGETS".to_string()),
+        ];
+        let text = format_targets(&atoms, &names);
         assert_eq!(text, "UTF8_STRING\nTARGETS\n");
+        // Names pair positionally with atoms: a short slice drops
+        // trailing atoms instead of shifting a name onto another atom.
+        assert_eq!(format_targets(&atoms, &names[..1]), "UTF8_STRING\n");
     }
 
     #[test]

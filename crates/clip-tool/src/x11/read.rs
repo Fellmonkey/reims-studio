@@ -10,7 +10,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
-use super::conn::{XResult, atom_name, connect_window, intern};
+use super::conn::{XResult, atom_names, connect_window, intern_many};
 use super::read_state::{Chunk, SelectionAccumulator, SelectionPayload, err_str, format_targets};
 use crate::args::{Mode, ParsedArgs};
 
@@ -28,14 +28,31 @@ const GET_CHUNK_LENGTH: u32 = 1_000_000;
 /// accumulation cap (see [`super::read_state`]).
 pub(super) fn read_selection(parsed: &ParsedArgs) -> XResult<()> {
     let (conn, window) = connect_window(None)?;
-    let selection_atom = intern(&conn, &parsed.selection)?;
     let target_name = if parsed.mode == Mode::ListTargets {
         "TARGETS"
     } else {
         &parsed.mime
     };
-    let target_atom = intern(&conn, target_name)?;
-    let property_atom = intern(&conn, "REIMS_CLIP_TOOL")?;
+    // One batch of InternAtom round trips (requests first, replies in
+    // order): selection, requested target, reply property and INCR
+    // (only compared once the owner's reply arrives).
+    let atoms = intern_many(
+        &conn,
+        &[&parsed.selection, target_name, "REIMS_CLIP_TOOL", "INCR"],
+    )?;
+    let mut atoms = atoms.into_iter();
+    let selection_atom = atoms
+        .next()
+        .ok_or_else(|| "X11 interned no selection atom".to_string())?;
+    let target_atom = atoms
+        .next()
+        .ok_or_else(|| "X11 interned no target atom".to_string())?;
+    let property_atom = atoms
+        .next()
+        .ok_or_else(|| "X11 interned no property atom".to_string())?;
+    let incr_atom = atoms
+        .next()
+        .ok_or_else(|| "X11 interned no INCR atom".to_string())?;
 
     // Best-effort stale-property cleanup: whether deletion succeeds
     // does not affect the conversion; a leftover property is simply
@@ -72,7 +89,6 @@ pub(super) fn read_selection(parsed: &ParsedArgs) -> XResult<()> {
         }
     };
 
-    let incr_atom = intern(&conn, "INCR")?;
     let mut accumulator = SelectionAccumulator::new(parsed.mode == Mode::ListTargets);
     loop {
         let reply = conn
@@ -107,8 +123,14 @@ pub(super) fn read_selection(parsed: &ParsedArgs) -> XResult<()> {
     let mut stdout = std::io::stdout().lock();
     match accumulator.finish() {
         SelectionPayload::Targets(atoms) => {
-            let text = format_targets(&atoms, |atom| atom_name(&conn, atom).ok());
-            stdout.write_all(text.as_bytes()).map_err(err_str)?;
+            // Names are fetched in bounded windows and each window's
+            // listing is written before the next: the atom count is
+            // owner-controlled, so neither the in-flight requests nor the
+            // buffered names may grow with it.
+            atom_names(&conn, &atoms, |window, names| {
+                let text = format_targets(window, names);
+                stdout.write_all(text.as_bytes()).map_err(err_str)
+            })?;
         }
         SelectionPayload::Bytes(data) => {
             stdout.write_all(&data).map_err(err_str)?;
