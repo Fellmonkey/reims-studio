@@ -97,24 +97,31 @@ pub(super) fn bridge_health_task(port: u16) -> Task<Message> {
     )
 }
 
-/// Types the guest bootstrap command into the guest over QMP (Spotlight,
-/// Terminal, the curl line), shared by the dashboard button and the opt-in
-/// automatic attempt after a start. The typed result answers through
+/// Types the guest bootstrap command into the guest over QMP, shared by the
+/// dashboard button and the opt-in automatic attempt after a start. The
+/// worker first waits for the macOS desktop (never typing on the Setup
+/// Assistant, login window or an authorization sheet), then opens
+/// Spotlight, launches Terminal and types the curl line; see
+/// [`crate::type_bootstrap_into_guest`]. The result answers through
 /// [`Message::GuestSetupTyped`] either way.
 pub(super) fn type_guest_setup_task(studio: &Studio) -> Task<Message> {
     let Some((port, _token)) = bridge_credentials(studio) else {
         return Task::none();
     };
     let socket = crate::vm_qmp_socket(studio);
+    let dump =
+        crate::bridge::setup_dump_path(&studio.portable_root.join("vms").join(&studio.vm.name));
     let command = format!(
         "curl -fsS http://{}:{port}/bootstrap | sh",
         crate::constants::bridge_host(studio.form.network_mode)
     );
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || crate::type_bootstrap_into_guest(&socket, &command))
-                .await
-                .unwrap_or_else(|error| Err(format!("guest typing task failed: {error}")))
+            tokio::task::spawn_blocking(move || {
+                crate::type_bootstrap_into_guest(&socket, &command, &dump)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("guest typing task failed: {error}")))
         },
         Message::GuestSetupTyped,
     )

@@ -216,14 +216,25 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
     }
 }
 
+/// Earliest the automatic setup starts after a VM start: QMP must be
+/// answering before the worker can read the guest screen. The worker itself
+/// then waits for the desktop, so this is not a "desktop is up" delay.
+const AUTO_SETUP_FIRST_POLL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Opt-in automatic guest setup, once per boot.
 pub(super) fn tick_auto_guest_setup(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
-    // Opt-in automatic guest setup: once per boot, a short grace after the
-    // start so the desktop is up, and only while the agent has not answered
-    // on its own. Typing drives the guest's keyboard, so this never runs
-    // unasked (`auto_guest_setup` in the VM config) and never twice a boot.
+    // Opt-in automatic guest setup: once per boot, and only while the agent
+    // has not answered on its own. Typing drives the guest's keyboard, so
+    // this never runs unasked (`auto_guest_setup` in the VM config) and
+    // never twice a boot. The worker reads the guest screen and waits for
+    // the desktop itself: on a fresh install the Setup Assistant, login
+    // window or an authorization sheet can own the keyboard for minutes,
+    // and typing there lands in a password field. While the unattended
+    // install worker drives the same guest over QMP, the automatic setup
+    // stays out of its way entirely (both type; one owner at a time).
     if studio.vm.launched
         && studio.bridge.healthy
+        && !studio.autoinstall.busy
         && !studio.bridge.agent_active
         && !studio.bridge.auto_setup_tried
         && studio
@@ -233,7 +244,7 @@ pub(super) fn tick_auto_guest_setup(studio: &mut Studio, tasks: &mut Vec<Task<Me
         && studio
             .vm
             .started_at
-            .is_some_and(|started| started.elapsed() >= std::time::Duration::from_secs(20))
+            .is_some_and(|started| started.elapsed() >= AUTO_SETUP_FIRST_POLL_GRACE)
     {
         studio.bridge.auto_setup_tried = true;
         tasks.push(type_guest_setup_task(studio));

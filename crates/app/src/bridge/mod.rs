@@ -31,7 +31,9 @@ pub(crate) use tasks::{
     host_drop_events_task, host_typed_capture_task, parse_guest_activity,
     typed_clipboard_post_task,
 };
-pub(crate) use typing::{click_at, press_keys, type_bootstrap_into_guest, type_text};
+pub(crate) use typing::{
+    click_at, press_keys, setup_dump_path, type_bootstrap_into_guest, type_text,
+};
 
 /// A staged host drop with the given files and no per-file
 /// failures (the pre-failure payload shape older handler tests
