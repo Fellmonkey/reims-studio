@@ -20,6 +20,7 @@ mod create;
 mod datamigrate;
 mod doctor;
 mod export;
+mod guest;
 mod input;
 pub(crate) mod options;
 mod provision;
@@ -422,6 +423,7 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
             | "diagnostics"
             | "host"
             | "data"
+            | "guest"
     ) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
@@ -481,6 +483,7 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["vm", "import", ..] => create::vm_import_outcome(root, args, flags),
         ["vm", "set", ..] => vm::vm_set_outcome(root, args, flags),
         ["vm", "provision", ..] => provision::vm_provision_outcome(root, args, flags),
+        ["guest", ..] => guest::guest_outcome(root, &path[1..], args, flags),
         ["vm", "suspend"] => vm::vm_suspend_outcome(root, target_vm(flags)),
         ["vm", "resume"] => vm::vm_resume_outcome(root, target_vm(flags)),
         ["vm", "discard-suspend"] => vm::vm_discard_suspend_outcome(root, target_vm(flags)),
@@ -716,6 +719,9 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
                           (start/resume need the running GUI; status/stop read the checkpoint)
   vm provision [<name>]   stage the offline first-boot provision image (--full-name/--account/
                           --password|--password-stdin --agree-sla; --status reads, --clear wipes)
+  guest status            installed/expected agent version, clipboard sync enabled, bridge reachable
+  guest reinstall         reinstall the guest agent (running GUI: the dashboard's Reinstall action)
+  guest enable|disable    turn the guest agent's clipboard sync on or off (the GUI master switch)
   installer eject|attach  detach or re-attach the macOS installer image
   snapshot list           disk snapshots and usage
   snapshot create NAME    take a snapshot (NAME optional, auto-generated)
@@ -761,6 +767,7 @@ fn help_outcome() -> CmdOutcome {
                 "vm delete", "vm clone", "vm create", "vm import", "vm set",
                 "vm suspend", "vm resume",
                 "vm discard-suspend", "vm fullscreen", "vm autoinstall", "vm provision",
+                "guest status", "guest reinstall", "guest enable", "guest disable",
                 "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",

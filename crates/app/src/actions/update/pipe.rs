@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::cli_cmd::CmdOutcome;
 use crate::pipe_bridge::{PipeRequest, ReplySender};
 use crate::pipe_proto::{Request, Response};
+use crate::ui::theme::Tone;
 use crate::{Message, Studio};
 
 /// A VM lifecycle operation arriving over the pipe, by command words.
@@ -125,6 +126,14 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
         let _ = reply.send(response_for(&request, &outcome));
         return Task::none();
     }
+    // `guest reinstall` and `guest enable|disable` are GUI actions, not
+    // standalone CLI work: run the exact Message the dashboard controls
+    // send (see [`guest_pipe_message`]) instead of a second implementation.
+    if request.cmd.first().map(String::as_str) == Some("guest")
+        && let Some(task) = guest_pipe_message(studio, &request, &reply)
+    {
+        return task;
+    }
     if vm_pipe_op(&request.cmd, request.force).is_some() {
         studio.pipe.op_inflight = studio.pipe.op_inflight.saturating_add(1);
     }
@@ -133,6 +142,104 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
         request,
         reply,
     ))
+}
+
+/// Drives a `guest` pipe request through its GUI message and answers it.
+///
+/// Returns the message handler's task when the request was served here,
+/// `None` when the shared executor owns it (`guest status`, and
+/// `guest enable|disable` for another VM, which is a pure config write).
+/// Applying the message before replying keeps the pipe contract: a client
+/// that sees its answer also sees the GUI's half done.
+fn guest_pipe_message(
+    studio: &mut Studio,
+    request: &Request,
+    reply: &ReplySender,
+) -> Option<Task<Message>> {
+    let verb = request.cmd.get(1).map(String::as_str)?;
+    let target = request.vm.as_deref().unwrap_or(&studio.vm.name);
+    let message = match verb {
+        // The reinstall acts on this instance's bridge, so a `--vm` naming
+        // another VM is refused instead of applied to the wrong one.
+        "reinstall" if target != studio.vm.name => {
+            let message = format!(
+                "guest reinstall acts on the running VM ({}), not {target}; start {target} first",
+                studio.vm.name
+            );
+            let outcome = CmdOutcome::fail_with(
+                json!({ "vm": target, "reinstalled": false, "error": message }),
+                message,
+            );
+            let _ = reply.send(response_for(request, &outcome));
+            return Some(Task::none());
+        }
+        "reinstall" => Message::ReinstallGuestAgent,
+        // The switch edits the active VM's form (and retunes its running
+        // bridge); another VM's policy is saved by the executor instead.
+        "enable" if target == studio.vm.name && studio.vm_config.is_some() => {
+            Message::SetClipboardEnabled(true)
+        }
+        "disable" if target == studio.vm.name && studio.vm_config.is_some() => {
+            Message::SetClipboardEnabled(false)
+        }
+        _ => return None,
+    };
+    let before = studio.form.clipboard.enabled;
+    let task = super::update(studio, message);
+    let outcome = if verb == "reinstall" {
+        reinstall_pipe_outcome(studio)
+    } else {
+        clipboard_switch_pipe_outcome(studio, before)
+    };
+    let _ = reply.send(response_for(request, &outcome));
+    Some(task)
+}
+
+/// English rendering of a stored notice: CLI output stays English by
+/// decision (docs/I18N.md), whatever the GUI's locale is.
+fn english_notice(studio: &Studio) -> String {
+    studio
+        .status
+        .resolve(&crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH))
+}
+
+/// The reply for a served reinstall: the message's own status decides
+/// success (`ReinstallGuestAgent` always sets it).
+fn reinstall_pipe_outcome(studio: &Studio) -> CmdOutcome {
+    let text = english_notice(studio);
+    if studio.status.tone == Tone::Error {
+        CmdOutcome::fail_with(
+            json!({ "vm": studio.vm.name, "reinstalled": false, "error": text }),
+            text,
+        )
+    } else {
+        CmdOutcome::ok(json!({ "vm": studio.vm.name, "reinstalled": true }), text)
+    }
+}
+
+/// The reply for the served clipboard master switch, read back from the
+/// cached config the GUI save updated (the form value on a failed save).
+fn clipboard_switch_pipe_outcome(studio: &Studio, before: bool) -> CmdOutcome {
+    let now = studio
+        .vm_config
+        .as_ref()
+        .map(|config| reims_core::prelude::effective_clipboard_policy(config).enabled)
+        .unwrap_or(studio.form.clipboard.enabled);
+    if studio.status.tone == Tone::Error {
+        let text = english_notice(studio);
+        return CmdOutcome::fail_with(
+            json!({ "vm": studio.vm.name, "enabled": now, "error": text }),
+            text,
+        );
+    }
+    CmdOutcome::ok(
+        json!({ "vm": studio.vm.name, "enabled": now, "changed": now != before }),
+        format!(
+            "Clipboard sync {} for VM {}.",
+            if now { "enabled" } else { "disabled" },
+            studio.vm.name
+        ),
+    )
 }
 
 /// The blocking half of a pipe command, on a worker: runs the shared CLI
@@ -627,6 +734,130 @@ mod tests {
             },
         );
         assert_eq!(studio.pipe.op_inflight, 0, "both lifecycle ops finished");
+    }
+
+    /// `guest reinstall` is served by the reducer itself: it runs the
+    /// dashboard's `Message::ReinstallGuestAgent`, whose own status is the
+    /// reply (an invalid bridge port refuses with the GUI's exact wording).
+    #[test]
+    fn a_pipe_guest_reinstall_runs_the_dashboard_message() {
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.form.bridge_port = String::from("not-a-port");
+
+        let (_, response) = drive_inline(
+            &mut studio,
+            Request::new(&["guest", "reinstall"], Vec::new(), true, false),
+        );
+
+        assert!(!response.ok, "{response:?}");
+        assert!(
+            response
+                .error
+                .expect("error")
+                .contains("Bridge port is invalid"),
+            "the reply carries the dashboard handler's own error"
+        );
+        assert_eq!(studio.status.tone, crate::ui::theme::Tone::Error);
+        assert!(studio.status.text.contains("Bridge port is invalid"));
+    }
+
+    /// The success half of the same path: with a valid port the message
+    /// refreshes the staged agent files (the share copy the guest pulls).
+    /// A dev build without the embedded binaries refuses instead, which the
+    /// existing prepare tests cover.
+    #[test]
+    fn a_pipe_guest_reinstall_prepares_the_share_when_binaries_are_bundled() {
+        if crate::vm::GUEST_AGENT_BIN.is_empty() {
+            return;
+        }
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.form.bridge_port = String::from("8080");
+
+        let (units, response) = drive_inline(
+            &mut studio,
+            Request::new(&["guest", "reinstall"], Vec::new(), true, false),
+        );
+
+        assert!(response.ok, "{response:?}");
+        assert!(units > 0, "the clipboard write task is scheduled");
+        assert!(
+            studio
+                .portable_root
+                .join("share")
+                .join("reims-clip-agent.plist")
+                .is_file(),
+            "the message refreshed the staged agent files"
+        );
+    }
+
+    /// `guest disable|enable` is the clipboard card's master switch: the
+    /// pipe drives the GUI message, so the form flips and the policy lands
+    /// in vm.toml exactly like a click on the toggle.
+    #[test]
+    fn a_pipe_guest_disable_flips_the_gui_switch_and_saves_the_policy() {
+        use reims_core::prelude::effective_clipboard_policy;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let path = vm_fixture(&studio);
+        studio.vm_config = crate::load_vm_config(directory.path(), &studio.vm.name);
+        assert!(studio.form.clipboard.enabled);
+
+        let (_, response) = drive_inline(
+            &mut studio,
+            Request::new(&["guest", "disable"], Vec::new(), true, false),
+        );
+
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.data.expect("data")["enabled"], false);
+        assert!(!studio.form.clipboard.enabled, "the GUI switch is off");
+        assert!(
+            !effective_clipboard_policy(&saved(&path)).enabled,
+            "the policy is saved"
+        );
+
+        // The same request in the other direction switches it back.
+        let (_, response) = drive_inline(
+            &mut studio,
+            Request::new(&["guest", "enable"], Vec::new(), true, false),
+        );
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.data.expect("data")["enabled"], true);
+        assert!(studio.form.clipboard.enabled);
+        assert!(effective_clipboard_policy(&saved(&path)).enabled);
+    }
+
+    /// `guest status` stays on the shared executor: the reply is the CLI's
+    /// status JSON, here against a closed bridge port.
+    #[tokio::test]
+    async fn a_pipe_guest_status_answers_with_the_status_json() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        vm_fixture(&studio);
+        std::fs::write(
+            directory.path().join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 1\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+
+        let response = drive(
+            &mut studio,
+            Request::new(&["guest", "status"], Vec::new(), true, false),
+        )
+        .await;
+
+        assert!(response.ok, "{response:?}");
+        let data = response.data.expect("data");
+        assert_eq!(data["vm"], reims_engine_mgr::DEFAULT_VM);
+        assert_eq!(data["enabled"], true);
+        assert_eq!(
+            data["expected_version"],
+            crate::vm::GUEST_AGENT_EXPECTED_VERSION
+        );
+        assert!(data["installed_version"].is_null());
+        assert_eq!(data["agent"], "unknown");
+        assert_eq!(data["bridge"]["port"], 1);
+        assert_eq!(data["bridge"]["reachable"], false);
     }
 
     #[test]
