@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           all='{"include":['
-          all+=',{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"windows-x64"}'
+          all+='{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"windows-x64"}'
           all+=',{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","suffix":"linux-x64"}'
           all+=',{"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","suffix":"windows-arm64-beta","beta":true}'
           all+=',{"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","suffix":"linux-arm64-beta","beta":true}'
