@@ -63,6 +63,10 @@ harness = false
 name = "log_buffer"
 harness = false
 
+[[bench]]
+name = "qimg_progress"
+harness = false
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.12"
 

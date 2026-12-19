@@ -167,6 +167,42 @@ fn run_finder_folder_snippet() -> Option<PathBuf> {
     })
 }
 
+/// The bytes of one captured `NSData` without copying them into a `Vec`:
+/// the streaming snapshot hands them to the visitor and drops them before
+/// the next flavour is captured.
+#[expect(
+    unsafe_code,
+    reason = "NSData exposes its bytes only through an unsafe accessor; the local data is never mutated while the slice is borrowed (see SAFETY)"
+)]
+fn data_bytes(data: &NSData) -> &[u8] {
+    // SAFETY: `data` is a freshly captured, immutable NSData owned by the
+    // caller for the duration of the borrow; nothing mutates it while the
+    // returned slice is alive (the visitor only writes it to disk).
+    unsafe { data.as_bytes_unchecked() }
+}
+
+/// Publishes the built pasteboard items in one `writeObjects:` (the
+/// shared tail of both restore forms): an empty list only clears.
+fn publish_items(items: Vec<Retained<NSPasteboardItem>>) -> Result<(), PasteboardError> {
+    let pasteboard = general();
+    pasteboard.clearContents();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    let array = NSArray::from_retained_slice(&objects);
+    if pasteboard.writeObjects(&array) {
+        Ok(())
+    } else {
+        Err(PasteboardError::WriteRefused(String::from(
+            "restore writeObjects returned false",
+        )))
+    }
+}
+
 /// The stateless macOS backend; each operation re-acquires the
 /// general pasteboard.
 pub struct MacPasteboard;
@@ -355,23 +391,54 @@ impl Pasteboard for MacPasteboard {
             }
             items.push(item);
         }
+        publish_items(items)
+    }
+
+    fn visit_flavors(
+        &self,
+        visit: &mut dyn FnMut(usize, &str, &[u8]) -> bool,
+    ) -> Result<usize, PasteboardError> {
         let pasteboard = general();
-        pasteboard.clearContents();
-        if items.is_empty() {
-            return Ok(());
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return Ok(0);
+        };
+        let items = items.to_vec();
+        'items: for (item_index, item) in items.iter().enumerate() {
+            for ty in item.types().to_vec() {
+                let type_name = ty.to_string();
+                // Promised flavours are bound to a live owner process
+                // and cannot be captured from a one-shot reader.
+                if is_promised_flavor(&type_name) {
+                    continue;
+                }
+                if let Some(data) = item.dataForType(&ty) {
+                    if !visit(item_index, &type_name, data_bytes(&data)) {
+                        break 'items;
+                    }
+                }
+            }
         }
-        let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
-            .into_iter()
-            .map(ProtocolObject::from_retained)
-            .collect();
-        let array = NSArray::from_retained_slice(&objects);
-        if pasteboard.writeObjects(&array) {
-            Ok(())
-        } else {
-            Err(PasteboardError::WriteRefused(String::from(
-                "restore writeObjects returned false",
-            )))
-        }
+        Ok(items.len())
+    }
+
+    fn restore_flavors_from(
+        &self,
+        next: &mut dyn FnMut() -> Option<SnapshotFlavor>,
+    ) -> Result<(), PasteboardError> {
+        // One item built at a time as the caller reads its bins: only
+        // the items AppKit keeps for the final writeObjects stay alive,
+        // never a second full copy of the snapshot.
+        let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
+        crate::for_each_flavor_group(next, |group| {
+            let item = NSPasteboardItem::new();
+            for flavor in group {
+                let data = NSData::with_bytes(&flavor.data);
+                let ty = NSString::from_str(&flavor.type_name);
+                item.setData_forType(&data, &ty);
+            }
+            items.push(item);
+        });
+        publish_items(items)
     }
 
     fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {

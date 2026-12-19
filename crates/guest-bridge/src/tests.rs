@@ -8,6 +8,7 @@ mod clipboard;
 mod dav;
 mod fixture;
 mod http_units;
+mod limits;
 mod longpoll;
 
 pub(crate) use fixture::{

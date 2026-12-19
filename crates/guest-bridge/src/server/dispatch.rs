@@ -6,7 +6,7 @@ use super::clipboard_http;
 use super::dns;
 use super::manifest;
 use crate::dav::{dispatch_dav, is_dav_path};
-use crate::http::{authorized, base64_encode, header_value, respond};
+use crate::http::{authorized, base64_encode, header_value, respond, respond_file};
 use crate::{
     BridgeError, DropEvent, MAX_ACTIVE_WINDOW_BYTES, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_QUEUE,
     MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES, MAX_NETWORK_REPORT_CHARS, PORTAL_UPLOAD_ID_HEADER,
@@ -230,15 +230,10 @@ pub(super) async fn dispatch(
             if !file.starts_with(&state.share_dir) {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
-            match tokio::fs::read(&file).await {
-                Ok(content) => {
-                    respond(stream, "200 OK", "application/octet-stream", &content).await
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    respond(stream, "404 Not Found", "text/plain", b"not found").await
-                }
-                Err(error) => Err(error.into()),
-            }
+            // Stream the file over the connection (it is the same
+            // responder the DAV GET arm uses): a portal download must
+            // never read the whole file into memory just to copy it out.
+            respond_file(stream, &file, false).await
         }
         ("POST", path) if path.starts_with("/files/") => {
             let Some(name) = portal_name(&path["/files/".len()..]) else {

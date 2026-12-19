@@ -257,6 +257,8 @@ pub(crate) async fn respond_file(
         }
         Err(error) => return Err(error.into()),
     };
+    #[cfg(test)]
+    stream_probe::record(path);
     let length = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -273,4 +275,27 @@ pub(crate) async fn respond_file(
     })
     .await
     .map_err(|_| BridgeError::Timeout)?
+}
+
+/// Test-only record of the files [`respond_file`] streamed, so a route
+/// test can assert a download took the streaming path: reading a file to
+/// the end and then responding leaves no trace to observe from outside.
+#[cfg(test)]
+pub(crate) mod stream_probe {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static STREAMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(path: &Path) {
+        if let Ok(mut streamed) = STREAMED.lock() {
+            streamed.push(path.to_path_buf());
+        }
+    }
+
+    pub(crate) fn contains(path: &Path) -> bool {
+        STREAMED
+            .lock()
+            .is_ok_and(|streamed| streamed.iter().any(|entry| entry == path))
+    }
 }
