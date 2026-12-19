@@ -195,11 +195,20 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     studio.push_log(studio.locale.tr("act-clipboard-pushed-log"));
                 }
                 // Stamp nothing: the next tick re-captures and reposts.
-                Err(error) => studio.push_log(
-                    studio
-                        .locale
-                        .tr_error("act-clipboard-push-failed-log", error),
-                ),
+                // The Windows capture probe is forgotten too: it remembered
+                // this clipboard sequence when the round started, and a
+                // failed post never delivered that content - retrying it
+                // beats waiting for the next clipboard change (a transient
+                // failure, e.g. a Windows ephemeral-port collision under the
+                // agent's longpoll storm, would otherwise lose the paste).
+                Err(error) => {
+                    studio.bridge.clipboard_probe_sequence = 0;
+                    studio.push_log(
+                        studio
+                            .locale
+                            .tr_error("act-clipboard-push-failed-log", error),
+                    );
+                }
             }
             // The capture contour ends here; the guest contour runs on
             // its own longpoll and is not chained from a host post.
@@ -337,11 +346,17 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
         Message::ClipboardPosted(result) => {
             match result {
                 Ok(()) => studio.push_log(studio.locale.tr("act-clipboard-pushed-log")),
-                Err(error) => studio.push_log(
-                    studio
-                        .locale
-                        .tr_error("act-clipboard-push-failed-log", error),
-                ),
+                // Same retry rule as `TypedClipboardPosted` above: a post
+                // that failed delivered nothing, so the probed sequence is
+                // forgotten and the next tick captures it again.
+                Err(error) => {
+                    studio.bridge.clipboard_probe_sequence = 0;
+                    studio.push_log(
+                        studio
+                            .locale
+                            .tr_error("act-clipboard-push-failed-log", error),
+                    );
+                }
             }
             studio.bridge.clipboard_capture_pending = false;
             Task::none()

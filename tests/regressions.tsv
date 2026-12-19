@@ -153,3 +153,4 @@ local/152	An ARM engine manifest was accepted on an x86_64 host	aarch64_manifest
 local/153	The ARM host fetched the shared engines-<channel> index or cached it under the x64 file name	aarch64_index_url_and_cache_use_the_arm_tag
 local/154	The ARM master fallback pointed at the x86_64 master index	arm_master_fallback_never_points_at_the_x64_master
 local/155	A missing ARM master index was a catalog error instead of an empty catalog	arm_master_404_yields_an_empty_catalog
+local/156	A failed clipboard post left the Windows capture probe advanced, so the same clipboard content was never retried	a_failed_clipboard_post_forgets_the_probed_sequence

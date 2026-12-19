@@ -399,3 +399,49 @@ fn tick_restarts_an_exited_bridge_for_a_launched_vm() {
     );
     stop_bridge(&mut studio);
 }
+
+/// A failed clipboard post delivered nothing, so the Windows capture
+/// probe must forget the sequence it remembered at round start: the next
+/// tick then retries the same clipboard content instead of waiting for
+/// the next change (a transient bridge failure would otherwise lose the
+/// paste). A successful post keeps the probe.
+#[test]
+fn a_failed_clipboard_post_forgets_the_probed_sequence() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    // The text post contour.
+    studio.bridge.clipboard_probe_sequence = 41;
+    let _ = update(
+        &mut studio,
+        Message::ClipboardPosted(Err(String::from("bridge unreachable"))),
+    );
+    assert_eq!(
+        studio.bridge.clipboard_probe_sequence, 0,
+        "a failed text post must be retried"
+    );
+    studio.bridge.clipboard_probe_sequence = 42;
+    let _ = update(&mut studio, Message::ClipboardPosted(Ok(())));
+    assert_eq!(
+        studio.bridge.clipboard_probe_sequence, 42,
+        "a successful post keeps the probe"
+    );
+    // The typed (files/image) post contour.
+    studio.bridge.clipboard_probe_sequence = 43;
+    let _ = update(
+        &mut studio,
+        Message::TypedClipboardPosted(Err(String::from("bridge unreachable"))),
+    );
+    assert_eq!(
+        studio.bridge.clipboard_probe_sequence, 0,
+        "a failed typed post must be retried"
+    );
+    studio.bridge.clipboard_probe_sequence = 44;
+    let _ = update(
+        &mut studio,
+        Message::TypedClipboardPosted(Ok((String::from("a.txt:5"), 44))),
+    );
+    assert_eq!(
+        studio.bridge.clipboard_probe_sequence, 44,
+        "a successful typed post keeps the probe"
+    );
+}
