@@ -2,7 +2,7 @@
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio, set_vm_forwards, set_vm_shared_folders, set_vm_usb_devices};
 use reims_core::prelude::{ForwardBind, ForwardProtocol, GuestForward};
 
@@ -52,16 +52,12 @@ fn current_usb_devices(studio: &mut Studio) -> Vec<reims_core::contracts::UsbDev
 fn apply_forwards(studio: &mut Studio, forwards: Vec<GuestForward>) {
     match set_vm_forwards(studio, forwards) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr("act-forward-saved"));
+            studio.status = Notice::key(Tone::Success, "act-forward-saved");
             studio.push_log(studio.locale.tr("act-forwards-saved-log"));
             announce_applies_next_start(studio);
         }
         Err(error) => {
-            studio.status = Notice::error(
-                studio
-                    .locale
-                    .tr_error("act-forward-not-saved", error.to_string()),
-            );
+            studio.status = Notice::key_error("act-forward-not-saved", &error);
             studio.push_log(
                 studio
                     .locale
@@ -99,7 +95,7 @@ pub(super) fn on_devices(studio: &mut Studio, message: Message) -> Task<Message>
                 .iter()
                 .any(|forward| forward.hostfwd() == preset.hostfwd())
             {
-                studio.status = Notice::info(studio.locale.tr("act-forward-exists"));
+                studio.status = Notice::key(Tone::Info, "act-forward-exists");
             } else {
                 forwards.push(preset);
                 apply_forwards(studio, forwards);
@@ -154,7 +150,7 @@ pub(super) fn on_devices(studio: &mut Studio, message: Message) -> Task<Message>
                     apply_forwards(studio, forwards);
                 }
                 _ => {
-                    studio.status = Notice::error(studio.locale.tr("act-forward-ports-invalid"));
+                    studio.status = Notice::key(Tone::Error, "act-forward-ports-invalid");
                 }
             }
             Task::none()

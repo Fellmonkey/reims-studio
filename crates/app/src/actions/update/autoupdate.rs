@@ -6,7 +6,7 @@ use iced::Task;
 
 use super::current_ui_prefs;
 use crate::error::AppError;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeArg, Tone};
 use crate::update_check::{self, UpdateChannel, UpdateState};
 use crate::{Message, Studio};
 
@@ -153,7 +153,7 @@ pub(super) fn on_update_download_finished(
             ));
             studio.update.state = UpdateState::Ready { candidate, path };
             studio.update.card_open = true;
-            studio.status = Notice::success(studio.locale.tr("act-update-downloaded-status"));
+            studio.status = Notice::key(Tone::Success, "act-update-downloaded-status");
         }
         Err(AppError::Cancelled) => {
             studio.push_log(studio.locale.tr("act-update-cancelled-log"));
@@ -170,11 +170,7 @@ pub(super) fn on_update_download_finished(
                     .locale
                     .tr_error("act-update-download-failed-log", message.clone()),
             );
-            studio.status = Notice::error(
-                studio
-                    .locale
-                    .tr_error("act-update-download-failed-status", message.clone()),
-            );
+            studio.status = Notice::key_error("act-update-download-failed-status", &message);
             studio.update.state = UpdateState::Failed { message, candidate };
             studio.update.card_open = true;
         }
@@ -209,11 +205,7 @@ pub(super) fn on_install_update(studio: &mut Studio) -> Task<Message> {
                     .locale
                     .tr_error("act-update-install-failed-log", error.clone()),
             );
-            studio.status = Notice::error(
-                studio
-                    .locale
-                    .tr_error("act-update-install-failed-status", error.clone()),
-            );
+            studio.status = Notice::key_error("act-update-install-failed-status", &error);
             studio.update.state = UpdateState::Failed {
                 message: error,
                 candidate,
@@ -258,15 +250,17 @@ pub(super) fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Mess
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr(if enabled {
-                "act-autoupdate-on"
-            } else {
-                "act-autoupdate-off"
-            }));
+            studio.status = Notice::key(
+                Tone::Success,
+                if enabled {
+                    "act-autoupdate-on"
+                } else {
+                    "act-autoupdate-off"
+                },
+            );
         }
         Err(error) => {
-            studio.status =
-                Notice::error(studio.locale.tr_error("act-autoupdate-not-saved", error));
+            studio.status = Notice::key_error("act-autoupdate-not-saved", error);
         }
     }
     Task::none()
@@ -312,14 +306,14 @@ pub(super) fn on_set_update_channel(studio: &mut Studio, channel: UpdateChannel)
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr_args(
+            studio.status = Notice::key_args(
+                Tone::Success,
                 "act-update-channel",
-                &crate::i18n::make_args([("channel", crate::i18n::str_arg(channel.label()))]),
-            ));
+                [("channel", NoticeArg::text(channel.label()))],
+            );
         }
         Err(error) => {
-            studio.status =
-                Notice::error(studio.locale.tr_error("act-autoupdate-not-saved", error));
+            studio.status = Notice::key_error("act-autoupdate-not-saved", error);
         }
     }
     Task::none()

@@ -990,6 +990,189 @@ fn source_files_stay_reviewable() {
     );
 }
 
+/// Legacy notice/toast construction spellings: the `Notice` text
+/// constructors, direct `NoticeText` text construction, and the string-typed
+/// toast store entry points (their `description`/`label` parameters store
+/// finished text). A typed site uses `Notice::key`/`key_args` or
+/// `NoticeText::key`/`key_args` and is not counted.
+const LEGACY_NOTICE_NEEDLES: &[&str] = &[
+    "Notice::info(",
+    "Notice::success(",
+    "Notice::warning(",
+    "Notice::error(",
+    "Notice::with_tone(",
+    "NoticeText::legacy",
+    "NoticeText::Text(",
+    "Toast::new(id,",
+    "toast.description(",
+    ".toasts.push(",
+    ".toasts.push_with_action(",
+    ".toasts.busy(",
+    ".toasts.retitle(",
+    ".toasts.describe(",
+];
+
+/// Number of legacy construction sites in one source text (callers strip
+/// inline tests first).
+fn legacy_notice_sites(text: &str) -> usize {
+    LEGACY_NOTICE_NEEDLES
+        .iter()
+        .map(|needle| text.matches(needle).count())
+        .sum()
+}
+
+/// Per-file count-ratchet violations of `files` against `baseline`:
+///
+/// * a file off the table with any legacy site is new debt;
+/// * a listed file above its count grew;
+/// * a listed file below its count must have its entry lowered in the same
+///   change (the table is exact, so it only ever shrinks);
+/// * a listed file that no longer exists is stale.
+fn legacy_notice_violations(files: &[(String, String)], baseline: &[(&str, usize)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut needed: Vec<&str> = Vec::new();
+    for (rel, text) in files {
+        let count = legacy_notice_sites(text);
+        match baseline.iter().find(|(entry, _)| entry == rel) {
+            Some((entry, cap)) => {
+                needed.push(entry);
+                if count > *cap {
+                    violations.push(format!(
+                        "{entry}: {count} legacy sites (baseline {cap}): migrate the new \
+                         site to Notice::key/key_args, never raise the entry"
+                    ));
+                } else if count < *cap {
+                    violations.push(format!(
+                        "{entry}: {count} legacy sites (baseline {cap}): lower the entry \
+                         to the new count"
+                    ));
+                }
+            }
+            None if count > 0 => violations.push(format!(
+                "{rel}: {count} legacy sites (new file): use Notice::key/key_args or \
+                 NoticeText::key/key_args"
+            )),
+            None => {}
+        }
+    }
+    for (entry, _) in baseline {
+        if !needed.contains(entry) {
+            violations.push(format!("{entry}: stale entry (no such file)"));
+        }
+    }
+    violations
+}
+
+#[test]
+fn legacy_notice_sites_stay_on_a_count_ratchet() {
+    let root = workspace_root();
+    // Every entry is exact: the file may not grow, and shrinking it requires
+    // lowering the entry in the same change. Migrate a file to keyed
+    // notices/toasts and delete or lower its entry; an entry is never raised.
+    //
+    // `vm.rs`, `doctor.rs` and `diagnose/mod.rs` store English detail
+    // (`AppError` text, ctl output) in legacy notices: they are debt on this
+    // table, not clean (see `error.rs` and `docs/I18N.md`).
+    const BASELINE: &[(&str, usize)] = &[
+        ("crates/app/src/actions/update.rs", 2),
+        ("crates/app/src/actions/update/autoinstall.rs", 13),
+        ("crates/app/src/actions/update/bridge/clipboard.rs", 4),
+        ("crates/app/src/actions/update/bridge/frontmost.rs", 10),
+        ("crates/app/src/actions/update/bridge/guest.rs", 7),
+        ("crates/app/src/actions/update/bridge/host_drop.rs", 8),
+        ("crates/app/src/actions/update/bridge/mod.rs", 1),
+        ("crates/app/src/actions/update/catalog.rs", 11),
+        ("crates/app/src/actions/update/datamigrate.rs", 7),
+        ("crates/app/src/actions/update/doctor.rs", 12),
+        ("crates/app/src/actions/update/engine_update.rs", 4),
+        ("crates/app/src/actions/update/form/mod.rs", 1),
+        ("crates/app/src/actions/update/form/network.rs", 2),
+        ("crates/app/src/actions/update/form/settings.rs", 3),
+        ("crates/app/src/actions/update/install.rs", 15),
+        ("crates/app/src/actions/update/shell/setup.rs", 3),
+        ("crates/app/src/actions/update/snapshots.rs", 23),
+        ("crates/app/src/actions/update/tick/jobs.rs", 3),
+        ("crates/app/src/actions/update/vm.rs", 36),
+        ("crates/app/src/actions/update/vms/mod.rs", 25),
+        ("crates/app/src/boot/mod.rs", 4),
+        ("crates/app/src/diagnose/mod.rs", 9),
+        ("crates/app/src/installer.rs", 2),
+        ("crates/app/src/state/mod.rs", 1),
+        ("crates/app/src/ui/notice.rs", 1),
+        ("crates/app/src/ui/toast.rs", 6),
+        ("crates/app/src/vm/lifecycle.rs", 3),
+    ];
+    let mut files = Vec::new();
+    for path in src_files(&root) {
+        let rel = relative(&root, &path);
+        // Test-only modules are fixtures, not producers; inline
+        // `#[cfg(test)]` regions are stripped from the rest.
+        if rel.contains("/flow_tests/")
+            || rel.ends_with("tests.rs")
+            || rel.ends_with("test_support.rs")
+        {
+            continue;
+        }
+        files.push((rel, strip_cfg_test_regions(&read(&path))));
+    }
+    let violations = legacy_notice_violations(&files, BASELINE);
+    assert!(
+        violations.is_empty(),
+        "legacy notice/toast construction moved off its shrink-only baseline:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn legacy_notice_count_ratchet_reports_growth_and_new_files() {
+    let baseline: &[(&str, usize)] = &[("a.rs", 2)];
+    let files = |entries: &[(&str, &str)]| -> Vec<(String, String)> {
+        entries
+            .iter()
+            .map(|(rel, text)| ((*rel).to_owned(), (*text).to_owned()))
+            .collect()
+    };
+    // Exactly at the baseline is clean.
+    assert!(
+        legacy_notice_violations(
+            &files(&[("a.rs", "Notice::info(x);\nNotice::error(y);")]),
+            baseline
+        )
+        .is_empty()
+    );
+    // One more legacy site in an allowlisted file fails.
+    let grew = legacy_notice_violations(
+        &files(&[(
+            "a.rs",
+            "Notice::info(x);\nNotice::error(y);\nNotice::warning(z);",
+        )]),
+        baseline,
+    );
+    assert_eq!(grew.len(), 1, "{grew:?}");
+    assert!(
+        grew[0].contains("a.rs") && grew[0].contains("3"),
+        "{grew:?}"
+    );
+    // A legacy site in a new file fails even though no baseline entry grew.
+    let new_file = legacy_notice_violations(
+        &files(&[
+            ("a.rs", "Notice::info(x);\nNotice::error(y);"),
+            ("b.rs", "studio.toasts.push(title, None, kind);"),
+        ]),
+        baseline,
+    );
+    assert_eq!(new_file.len(), 1, "{new_file:?}");
+    assert!(new_file[0].contains("b.rs"), "{new_file:?}");
+    // A migrated site must lower the entry in the same change.
+    let shrank = legacy_notice_violations(&files(&[("a.rs", "Notice::info(x);")]), baseline);
+    assert_eq!(shrank.len(), 1, "{shrank:?}");
+    assert!(shrank[0].contains("lower the entry"), "{shrank:?}");
+    // An entry for a deleted file is stale.
+    let stale = legacy_notice_violations(&files(&[]), baseline);
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(stale[0].contains("stale"), "{stale:?}");
+}
+
 /// `(production lines, total lines)` for one source text: production is
 /// what remains after [`strip_cfg_test_regions`] removes every inline
 /// `#[cfg(test)]` region, and the inline-test share is the difference.

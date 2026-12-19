@@ -153,7 +153,8 @@ pub(crate) fn frame<'a>(studio: &'a Studio, theme: &Theme, content: Ui<'a>) -> U
             theme,
             rtl,
             &studio.status,
-            studio.last_action.as_ref()
+            studio.last_action.as_ref(),
+            &studio.locale.translator,
         ))
         .width(Length::Fill)
         .padding(iced::Padding {

@@ -275,48 +275,141 @@ fn locale_bundles_stay_in_sync_with_english() {
     );
 }
 
-/// Literal keys passed to the translator in one source text.
-///
-/// Comment lines are skipped; a key built from a variable or a macro is not a
-/// literal and stays out.
-fn literal_keys(text: &str) -> Vec<(usize, String)> {
-    let mut keys = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim_start().starts_with("//") {
+/// Calls whose first string literal is a Fluent message key: the translator
+/// methods plus the typed notice/toast constructors (a keyed notice bypasses
+/// `.tr`, so it needs the same typo check).
+const KEY_CALLS: &[&str] = &[
+    ".tr(",
+    ".tr_args(",
+    ".tr_error(",
+    "Notice::key_error(",
+    "NoticeText::key(",
+    "NoticeText::key_args(",
+];
+
+/// Calls whose key is the second argument, after a tone expression
+/// (`Notice::key(Tone::Info, "key")`).
+const TONE_KEY_CALLS: &[&str] = &["Notice::key(", "Notice::key_args("];
+
+/// `text` with line comments blanked out (same byte length, newlines kept),
+/// so needles inside comments are not read as calls while positions still
+/// index the original text.
+fn mask_line_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut index = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                masked[index] = b' ';
+                index += 1;
+            }
             continue;
         }
-        let mut from = 0;
-        while let Some(found) = line[from..].find(".tr") {
-            let at = from + found;
-            from = at + 3;
-            let after = &line[from..];
-            let after = after
-                .strip_prefix("_args")
-                .or_else(|| after.strip_prefix("_error"))
-                .unwrap_or(after);
-            let after = after.trim_start();
-            let Some(after) = after.strip_prefix('(') else {
-                continue;
-            };
-            let after = after.trim_start();
-            let Some(after) = after.strip_prefix('"') else {
-                continue;
-            };
-            let mut raw = String::new();
-            let mut chars = after.char_indices();
-            while let Some((_, character)) = chars.next() {
-                match character {
-                    '\\' => {
-                        raw.push('\\');
-                        if let Some((_, escaped)) = chars.next() {
-                            raw.push(escaped);
-                        }
-                    }
-                    '"' => break,
-                    other => raw.push(other),
+        index += 1;
+    }
+    // Every replaced byte is ASCII space, so the result is still valid UTF-8.
+    String::from_utf8(masked)
+        .unwrap_or_else(|error| panic!("masking whole bytes with spaces stays UTF-8: {error}"))
+}
+
+/// Position of the first non-whitespace byte at or after `from` (newlines
+/// count as whitespace: the key of a call may sit on the next line).
+fn skip_whitespace(text: &str, from: usize) -> usize {
+    let rest = &text[from..];
+    from + (rest.len() - rest.trim_start().len())
+}
+
+/// 1-based line of byte `at`.
+fn line_at(text: &str, at: usize) -> usize {
+    text[..at].bytes().filter(|byte| *byte == b'\n').count() + 1
+}
+
+/// Byte just past the first top-level comma after `from`, for calls whose key
+/// follows a tone argument; `None` when the call has no such comma.
+fn after_first_argument(code: &str, from: usize) -> Option<usize> {
+    let mut depth = 0_i32;
+    for (offset, byte) in code[from..].bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => return Some(from + offset + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reads the quoted literal at `after` (leading whitespace allowed) and
+/// appends `(line, key)` when there is one.
+fn push_literal(after: &str, line: usize, keys: &mut Vec<(usize, String)>) {
+    let after = after.trim_start();
+    let Some(after) = after.strip_prefix('"') else {
+        return;
+    };
+    let mut raw = String::new();
+    let mut chars = after.char_indices();
+    while let Some((_, character)) = chars.next() {
+        match character {
+            '\\' => {
+                raw.push('\\');
+                if let Some((_, escaped)) = chars.next() {
+                    raw.push(escaped);
                 }
             }
-            keys.push((index + 1, raw.replace("\\\"", "\"")));
+            '"' => break,
+            other => raw.push(other),
+        }
+    }
+    keys.push((line, raw.replace("\\\"", "\"")));
+}
+
+/// Literal keys passed to the translator or a keyed notice constructor in
+/// one source text.
+///
+/// Comment lines are skipped and arguments may span lines (the usual
+/// `Notice::key_args(\n Tone::…,\n "key", …)` shape); a key built from a
+/// variable or a macro is not a literal and stays out.
+fn literal_keys(text: &str) -> Vec<(usize, String)> {
+    let mut keys = Vec::new();
+    let code = mask_line_comments(text);
+    for needle in KEY_CALLS {
+        let mut from = 0;
+        while let Some(found) = code[from..].find(needle) {
+            let at = from + found + needle.len();
+            from = at;
+            let start = skip_whitespace(text, at);
+            push_literal(&text[start..], line_at(text, start), &mut keys);
+        }
+    }
+    for needle in TONE_KEY_CALLS {
+        let mut from = 0;
+        while let Some(found) = code[from..].find(needle) {
+            let at = from + found + needle.len();
+            from = at;
+            let Some(after_tone) = after_first_argument(&code, at) else {
+                continue;
+            };
+            let start = skip_whitespace(text, after_tone);
+            push_literal(&text[start..], line_at(text, start), &mut keys);
         }
     }
     keys
@@ -399,13 +492,51 @@ mod tests {
     }
 
     #[test]
-    fn literal_keys_reads_tr_calls_and_skips_dynamic_ones() {
-        let sample = ".tr(\"a-key\") .tr_args(\"b-key\", &args) .tr_error(\"c-key\", e) .tr(key)";
-        let keys: Vec<String> = literal_keys(sample)
-            .into_iter()
-            .map(|(_, key)| key)
-            .collect();
-        assert_eq!(keys, ["a-key", "b-key", "c-key"]);
-        assert!(literal_keys("// .tr(\"commented\")").is_empty());
+    fn literal_keys_reads_multiline_calls_and_skips_dynamic_ones() {
+        // Exactly the shapes the app writes: the key is usually on its own
+        // line, after the call's opening parenthesis and (for notices) the
+        // tone argument.
+        let sample = "\
+studio.locale.tr(\"a-key\");
+studio.locale.tr_args(
+    \"b-key\",
+    &args,
+);
+studio.locale.tr_error(\"c-key\", e);
+studio.status = Notice::key(
+    Tone::Info,
+    \"d-key\",
+);
+studio.status = Notice::key_args(
+    Tone::Error,
+    \"e-key\",
+    [(\"error\", NoticeArg::text(error.to_string()))],
+);
+studio.status = Notice::key_error(\"f-key\", error);
+studio.toasts.push(NoticeText::key(
+    \"g-key\",
+), None, Kind::Default);
+studio.toasts.push(NoticeText::key_args(
+    \"h-key\",
+    [(\"x\", NoticeArg::number(1))],
+), None, Kind::Default);
+studio.locale.tr(key);
+// studio.locale.tr(\"commented\")
+";
+        let mut keys = literal_keys(sample);
+        keys.sort_by(|left, right| left.1.cmp(&right.1));
+        assert_eq!(
+            keys,
+            vec![
+                (1, String::from("a-key")),
+                (3, String::from("b-key")),
+                (6, String::from("c-key")),
+                (9, String::from("d-key")),
+                (13, String::from("e-key")),
+                (16, String::from("f-key")),
+                (18, String::from("g-key")),
+                (21, String::from("h-key")),
+            ]
+        );
     }
 }

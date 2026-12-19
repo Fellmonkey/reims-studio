@@ -3,7 +3,7 @@
 use iced::Task;
 
 use super::super::current_ui_prefs;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio};
 
 /// A close request intercepted from the window (see `window_settings`):
@@ -95,9 +95,9 @@ fn release_transient_buffers(studio: &mut Studio) {
 pub(super) fn save_locale_prefs(studio: &mut Studio) {
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
-        Ok(()) => studio.status = Notice::success(studio.locale.tr("language-saved")),
+        Ok(()) => studio.status = Notice::key(Tone::Success, "language-saved"),
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_error("language-not-saved", error));
+            studio.status = Notice::key_error("language-not-saved", error);
         }
     }
 }
@@ -108,14 +108,17 @@ pub(super) fn on_set_hide_to_tray(studio: &mut Studio, enabled: bool) -> Task<Me
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr(if enabled {
-                "act-tray-hide-on"
-            } else {
-                "act-tray-hide-off"
-            }));
+            studio.status = Notice::key(
+                Tone::Success,
+                if enabled {
+                    "act-tray-hide-on"
+                } else {
+                    "act-tray-hide-off"
+                },
+            );
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
+            studio.status = Notice::key_error("act-tray-not-saved", error);
         }
     }
     Task::none()
@@ -129,14 +132,17 @@ pub(super) fn on_set_autostart_vm(studio: &mut Studio, enabled: bool) -> Task<Me
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr(if enabled {
-                "act-tray-autostart-vm-on"
-            } else {
-                "act-tray-autostart-vm-off"
-            }));
+            studio.status = Notice::key(
+                Tone::Success,
+                if enabled {
+                    "act-tray-autostart-vm-on"
+                } else {
+                    "act-tray-autostart-vm-off"
+                },
+            );
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
+            studio.status = Notice::key_error("act-tray-not-saved", error);
         }
     }
     Task::none()
@@ -151,18 +157,14 @@ pub(super) fn on_set_autostart_app(studio: &mut Studio, enabled: bool) -> Task<M
     let prefs = current_ui_prefs(studio);
     if let Err(error) = crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         studio.tray.autostart_app = !enabled;
-        studio.status = Notice::error(studio.locale.tr_error("act-tray-not-saved", error));
+        studio.status = Notice::key_error("act-tray-not-saved", error);
         return Task::none();
     }
     match std::env::current_exe() {
         Ok(exe) => crate::tray::autostart_apply_task(enabled, exe, studio.portable_root.clone()),
         Err(error) => {
             studio.tray.autostart_app = !enabled;
-            studio.status = Notice::error(
-                studio
-                    .locale
-                    .tr_error("act-tray-autostart-failed", error.to_string()),
-            );
+            studio.status = Notice::key_error("act-tray-autostart-failed", error);
             Task::none()
         }
     }
@@ -180,19 +182,21 @@ pub(super) fn on_autostart_finished(
     match result {
         Ok(()) => {
             studio.tray.autostart_app = enabled;
-            studio.status = Notice::success(studio.locale.tr(if enabled {
-                "act-tray-autostart-on"
-            } else {
-                "act-tray-autostart-off"
-            }));
+            studio.status = Notice::key(
+                Tone::Success,
+                if enabled {
+                    "act-tray-autostart-on"
+                } else {
+                    "act-tray-autostart-off"
+                },
+            );
         }
         Err(error) => {
             studio.tray.autostart_app = !enabled;
             let prefs = current_ui_prefs(studio);
             let _ = crate::ui::save_ui_prefs(&studio.portable_root, &prefs);
-            let text = studio.locale.tr_error("act-tray-autostart-failed", error);
-            studio.status = Notice::error(text.clone());
-            studio.push_log(text);
+            studio.status = Notice::key_error("act-tray-autostart-failed", &error);
+            studio.push_log(studio.locale.tr_error("act-tray-autostart-failed", error));
         }
     }
     Task::none()

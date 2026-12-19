@@ -6,6 +6,7 @@ pub mod element;
 pub mod format;
 pub mod github_star;
 pub mod help;
+pub mod notice;
 mod prefs;
 pub mod screens;
 pub mod shell;
@@ -70,6 +71,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         theme,
         studio.locale.rtl(),
         &dismiss_toast,
+        &studio.locale.translator,
     )
 }
 
@@ -167,4 +169,25 @@ fn fix_help<'a>(
         buttons,
         Message::CloseFixHelp,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::i18n::Locale;
+    use crate::ui::notice::{NoticeText, Tone};
+
+    /// Builds the real window view after a locale switch: the footer
+    /// (`feedback_line`) and the toaster resolve the stored status and the
+    /// stored toast through the new translator. The rendered text itself is
+    /// pinned by the `feedback_text` and `resolved_title` tests.
+    #[test]
+    fn the_window_view_builds_after_a_language_switch() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        studio.status = crate::ui::notice::Notice::key(Tone::Success, "act-keymap-saved");
+        studio
+            .toasts
+            .busy(NoticeText::key("act-checking-title"), None);
+        studio.locale.pin(Locale::RUSSIAN);
+        let _ = super::view(&studio);
+    }
 }

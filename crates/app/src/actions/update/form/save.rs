@@ -1,7 +1,7 @@
 //! Shared savers behind the form handlers: one status/log tail for every
 //! `vm.toml` write, plus the helpers several groups share.
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{
     Studio, set_vm_clipboard_policy, set_vm_display_settings, set_vm_dns_config, set_vm_keymap,
     set_vm_network,
@@ -68,16 +68,12 @@ pub(super) fn apply_keymap(studio: &mut Studio, keymap: KeymapConfig, announce: 
     }
     match set_vm_keymap(studio, keymap) {
         Ok(()) if announce => {
-            studio.status = Notice::success(studio.locale.tr("act-keymap-saved"));
+            studio.status = Notice::key(Tone::Success, "act-keymap-saved");
             studio.push_log(studio.locale.tr("act-keymap-saved-log"));
         }
         Ok(()) => {}
         Err(error) => {
-            studio.status = Notice::error(
-                studio
-                    .locale
-                    .tr_error("act-keymap-not-saved", error.to_string()),
-            );
+            studio.status = Notice::key_error("act-keymap-not-saved", error);
             studio.push_log(studio.locale.tr("act-keymap-save-failed-log"));
         }
     }
@@ -123,9 +119,8 @@ pub(super) fn apply_vm_network(studio: &mut Studio) {
     let guid = studio.form.network_uplink_guid.clone();
     let name = studio.form.network_uplink_name.clone();
     if studio.form.network_config().needs_uplink() {
-        let text = studio.locale.tr("net-uplink-required");
-        studio.status = Notice::warning(text.clone());
-        studio.push_log(text);
+        studio.status = Notice::key(Tone::Warning, "net-uplink-required");
+        studio.push_log(studio.locale.tr("net-uplink-required"));
         return;
     }
     let root = studio.portable_root.clone();
@@ -208,18 +203,14 @@ pub(super) fn apply_display_settings(studio: &mut Studio, timing: SaveTiming) {
     }
     match set_vm_display_settings(studio) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr("act-display-saved"));
+            studio.status = Notice::key(Tone::Success, "act-display-saved");
             studio.push_log(studio.locale.tr("act-display-saved-log"));
             if timing == SaveTiming::NextStart {
                 announce_applies_next_start(studio);
             }
         }
         Err(error) => {
-            studio.status = Notice::error(
-                studio
-                    .locale
-                    .tr_error("act-display-not-saved", error.to_string()),
-            );
+            studio.status = Notice::key_error("act-display-not-saved", error);
             studio.push_log(studio.locale.tr("act-display-save-failed-log"));
         }
     }
@@ -233,16 +224,13 @@ pub(super) fn save_hotkey_prefs(studio: &mut Studio, announce: bool) {
     let prefs = super::super::current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
         Ok(()) if announce => {
-            studio.status = Notice::success(studio.locale.tr("act-settings-saved-status"));
+            studio.status = Notice::key(Tone::Success, "act-settings-saved-status");
             studio.push_log(studio.locale.tr("act-settings-saved-log"));
         }
         Ok(()) => {}
         Err(error) => {
-            let text = studio
-                .locale
-                .tr_error("appearance-not-saved", error.to_string());
-            studio.status = Notice::error(text.clone());
-            studio.push_log(text);
+            studio.status = Notice::key_error("appearance-not-saved", &error);
+            studio.push_log(studio.locale.tr_error("appearance-not-saved", error));
         }
     }
 }
@@ -285,16 +273,15 @@ pub(super) fn announce_vm_save(
 ) {
     match result {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr(saved_key));
+            studio.status = Notice::key(Tone::Success, saved_key);
             studio.push_log(studio.locale.tr(saved_log_key));
             if timing == SaveTiming::NextStart {
                 announce_applies_next_start(studio);
             }
         }
         Err(error) => {
-            let text = studio.locale.tr_error(not_saved_key, error.to_string());
-            studio.status = Notice::error(text.clone());
-            studio.push_log(text);
+            studio.status = Notice::key_error(not_saved_key, &error);
+            studio.push_log(studio.locale.tr_error(not_saved_key, error));
         }
     }
 }

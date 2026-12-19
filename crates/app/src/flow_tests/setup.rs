@@ -294,10 +294,16 @@ fn completed_actions_record_their_duration() {
         .iter()
         .find(|item| item.id == toast)
         .expect("result toast");
-    assert_eq!(result.title, "Host checks done");
     assert_eq!(
-        result.description.as_deref(),
-        Some(format!("Completed in {} ms", action.elapsed_ms).as_str())
+        result.resolved_title(&studio.locale.translator),
+        "Host checks done"
+    );
+    assert_eq!(
+        result
+            .description
+            .as_ref()
+            .map(|text| text.resolve(&studio.locale.translator)),
+        Some(format!("Completed in {} ms", action.elapsed_ms))
     );
 }
 
@@ -509,7 +515,13 @@ fn busy_toast_shows_live_progress() {
         .iter()
         .find(|toast| toast.id == id)
         .expect("toast");
-    assert_eq!(toast.description.as_deref(), Some("50% · 50 MiB / 100 MiB"));
+    assert_eq!(
+        toast
+            .description
+            .as_ref()
+            .map(|text| text.resolve(&studio.locale.translator)),
+        Some(String::from("50% · 50 MiB / 100 MiB"))
+    );
 }
 
 #[test]
@@ -529,8 +541,11 @@ fn busy_toast_keeps_its_description_while_spinning() {
         .expect("toast");
     assert_eq!(toast.title, "Creating VM");
     assert_eq!(
-        toast.description.as_deref(),
-        Some("Writing macos-tahoe and its OpenCore image")
+        toast
+            .description
+            .as_ref()
+            .map(|text| text.resolve(&studio.locale.translator)),
+        Some(String::from("Writing macos-tahoe and its OpenCore image"))
     );
 }
 

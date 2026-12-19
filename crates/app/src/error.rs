@@ -5,6 +5,33 @@
 //! display text. [`fmt::Display`] output is unchanged from the string era:
 //! i18n boundaries still call [`AppError::to_string`] for the exact text
 //! users already saw.
+//!
+//! # English at the boundary
+//!
+//! `AppError` is never translated in place: its [`fmt::Display`] is the
+//! English serialization used by the CLI/MCP output and by logs. The GUI's
+//! localized path renders a sentence around it (`Notice::key_error` passes
+//! the English detail as a Fluent argument), it does not localize the error
+//! itself.
+//!
+//! That is the intended path, not the current state of every GUI call site:
+//! several handlers still store the English `Display` text directly in a
+//! legacy notice (`Notice::error`), for example the control-plane
+//! error text kept by `actions/update/vm.rs` and the Doctor/diagnose paths.
+//! Those files sit on the architecture suite's shrink-only legacy-notice
+//! baseline (`crates/app/tests/architecture.rs`), so the English detail can
+//! reach the screen untranslated until they migrate to `Notice::key_error`.
+//!
+//! [`AppError::Ctl`] is produced by the control-plane client in
+//! `actions/ctl` from `reims-ctl`'s own English output: wire detail, never
+//! UI copy (though a legacy notice may still display it verbatim).
+//! [`AppError::Cancelled`] keeps its legacy English sentence because GUI
+//! boundaries compared against it before the enum existed.
+//!
+//! [`AppError::Invalid`] and [`AppError::Task`] carry whatever the producer
+//! wrote: GUI call sites pass already-localized sentences, while CLI and
+//! worker call sites pass English. Consumers must treat them as opaque
+//! detail.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -45,6 +72,10 @@ pub(crate) enum AppError {
     /// A contract rejected its input, shared so clones keep the exact error.
     Contract(Arc<ContractError>),
     /// `reims-ctl` could not be started or reported a failure.
+    ///
+    /// Built by the control-plane client from the CLI's English output
+    /// (see the module docs); a legacy notice may still display that text
+    /// verbatim.
     Ctl(String),
     /// User-editable input did not validate.
     Invalid(String),

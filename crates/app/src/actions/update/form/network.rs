@@ -2,7 +2,7 @@
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeArg, NoticeText, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{Message, Studio, current_dns_config};
 use reims_core::prelude::Validate as _;
@@ -63,22 +63,18 @@ pub(super) fn on_network(studio: &mut Studio, message: Message) -> Task<Message>
                 Ok(candidates) => {
                     let count = candidates.len();
                     studio.form.raw_disk_candidates = candidates;
-                    let text = studio.locale.tr_args(
+                    let found = NoticeText::key_args(
                         "act-raw-disks-found",
-                        &crate::i18n::make_args([(
+                        [(
                             "count",
-                            crate::i18n::num_arg(u64::try_from(count).unwrap_or(u64::MAX)),
-                        )]),
+                            NoticeArg::number(u64::try_from(count).unwrap_or(u64::MAX)),
+                        )],
                     );
-                    studio.status = Notice::success(text.clone());
-                    studio.push_log(text);
+                    studio.push_log(found.resolve(&studio.locale.translator));
+                    studio.status = Notice::localized(Tone::Success, found);
                 }
                 Err(error) => {
-                    studio.status = Notice::error(
-                        studio
-                            .locale
-                            .tr_error("act-raw-disks-probe-failed", error.clone()),
-                    );
+                    studio.status = Notice::key_error("act-raw-disks-probe-failed", &error);
                     studio.push_log(
                         studio
                             .locale
@@ -158,11 +154,15 @@ pub(super) fn on_network(studio: &mut Studio, message: Message) -> Task<Message>
                     studio.push_log(line);
                 }
                 Err(error) => {
-                    let text = studio
-                        .locale
-                        .tr_error("dash-dns-test-failed", error.clone());
-                    studio.toasts.push(text.clone(), None, ToastKind::Error);
-                    studio.push_log(text);
+                    studio.toasts.push(
+                        NoticeText::key_args(
+                            "dash-dns-test-failed",
+                            [("error", NoticeArg::text(error.to_string()))],
+                        ),
+                        None,
+                        ToastKind::Error,
+                    );
+                    studio.push_log(studio.locale.tr_error("dash-dns-test-failed", error));
                 }
             }
             Task::none()

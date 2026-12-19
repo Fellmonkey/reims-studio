@@ -9,7 +9,7 @@
 use iced::Task;
 
 #[cfg(target_os = "linux")]
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{InstallerKind, Message, Studio, apply_edit};
 
@@ -116,7 +116,7 @@ fn group(message: &Message) -> Option<FormGroup> {
 pub(super) fn announce_applies_next_start(studio: &mut Studio) {
     if studio.vm.launched {
         studio.toasts.push(
-            studio.locale.tr("act-applies-next-start"),
+            crate::ui::notice::NoticeText::key("act-applies-next-start"),
             None,
             ToastKind::Default,
         );
@@ -173,9 +173,8 @@ fn pick_installer_image(studio: &mut Studio) {
             // existing `cfg-custom-note` text already describes it).
             #[cfg(target_os = "linux")]
             {
-                let text = studio.locale.tr("cfg-custom-note");
-                studio.status = Notice::warning(text.clone());
-                studio.push_log(text);
+                studio.status = Notice::key(Tone::Warning, "cfg-custom-note");
+                studio.push_log(studio.locale.tr("cfg-custom-note"));
             }
         }
     }

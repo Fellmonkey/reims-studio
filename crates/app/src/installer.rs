@@ -12,7 +12,7 @@ use crate::host_setup;
 use crate::output;
 use crate::selected;
 use crate::state::Job;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeArg, Tone};
 use iced::Task;
 use reims_core::prelude::EngineRelease;
 use reims_engine_mgr::Tool;
@@ -45,7 +45,11 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
                 catalog::preferred_engine_index(&engines, &studio.portable_root, studio.channel);
             studio.catalog_state = CatalogState::Remote;
             let count = u64::try_from(engines.len()).unwrap_or(u64::MAX);
-            studio.status = Notice::success(studio.locale.tr_count("act-catalog-loaded", count));
+            studio.status = Notice::key_args(
+                Tone::Success,
+                "act-catalog-loaded",
+                [("count", NoticeArg::number(count))],
+            );
             studio
                 .logs
                 .push(studio.locale.tr_count("act-catalog-log", count));
@@ -62,16 +66,10 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
                         studio.channel,
                     );
                     studio.catalog_state = CatalogState::Cached;
-                    studio.status = Notice::warning(
-                        studio.locale.tr_error("act-offline-cached", error.clone()),
-                    );
+                    studio.status = Notice::key_error("act-offline-cached", &error);
                 }
                 Err(_) => {
-                    studio.status = Notice::error(
-                        studio
-                            .locale
-                            .tr_error("act-catalog-unavailable", error.clone()),
-                    );
+                    studio.status = Notice::key_error("act-catalog-unavailable", &error);
                 }
             }
             studio.push_log(studio.locale.tr_error("act-catalog-refresh-failed", error));
@@ -81,7 +79,7 @@ pub(crate) fn apply_catalog(studio: &mut Studio, result: Result<Vec<EngineReleas
 
 pub(crate) fn start_install(studio: &mut Studio) -> Task<Message> {
     let Some(engine) = selected(studio).cloned() else {
-        studio.status = Notice::error(studio.locale.tr("act-select-engine-install"));
+        studio.status = Notice::key(Tone::Error, "act-select-engine-install");
         return Task::none();
     };
     start_install_engine(studio, engine)
@@ -99,10 +97,11 @@ pub(crate) fn start_install_engine(studio: &mut Studio, engine: EngineRelease) -
     studio.engine_install.installing = true;
     studio.engine_install.failed = false;
     studio.pending_action = Some(Job::start(ActionKind::Install));
-    studio.status = Notice::info(studio.locale.tr_args(
+    studio.status = Notice::key_args(
+        Tone::Info,
         "act-downloading-engine",
-        &crate::i18n::make_args([("id", crate::i18n::str_arg(&engine.engine_id))]),
-    ));
+        [("id", NoticeArg::text(&engine.engine_id))],
+    );
     studio.toasts.busy(
         studio.locale.tr("act-installing-engine"),
         Some(studio.locale.tr_args(
@@ -216,11 +215,13 @@ pub(crate) fn installer_version(version: &str) -> String {
 /// Starts the automatic installer download on a background task so the GUI
 /// stays responsive while Apple's recovery image is fetched and converted.
 pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
-    studio.status = Notice::info(studio.locale.tr_args(
+    studio.status = Notice::key_args(
+        Tone::Info,
         "act-downloading-installer",
-        &crate::i18n::make_args([("version", crate::i18n::str_arg(&studio.form.macos_version))]),
-    ));
-    studio.installer.state = InstallerState::Downloading(studio.status.text.clone());
+        [("version", NoticeArg::text(&studio.form.macos_version))],
+    );
+    studio.installer.state =
+        InstallerState::Downloading(studio.status.resolve(&studio.locale.translator));
     studio.toasts.busy(
         studio.locale.tr("act-preparing-installer"),
         Some(studio.locale.tr("act-starting-download")),

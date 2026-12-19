@@ -35,7 +35,7 @@ fn tray_messages_reach_the_tray_group() {
     let _ = on_shell(&mut studio, Message::TrayScreenshotFinished(Ok(())));
     assert!(!studio.preview.busy);
     assert_eq!(
-        studio.status.text,
+        studio.status.resolve(&studio.locale.translator),
         studio.locale.tr("act-tray-screenshot-copied")
     );
 }

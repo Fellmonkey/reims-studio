@@ -198,9 +198,11 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
             }
             Some(FrontmostPasteAction::Timeout) => {
                 studio.bridge.frontmost_paste = None;
-                let text = studio.locale.tr("act-frontmost-paste-timeout");
-                studio.status = crate::ui::theme::Notice::error(text.clone());
-                studio.push_log(text);
+                studio.status = crate::ui::theme::Notice::key(
+                    crate::ui::theme::Tone::Error,
+                    "act-frontmost-paste-timeout",
+                );
+                studio.push_log(studio.locale.tr("act-frontmost-paste-timeout"));
                 // The send slot is free again: stage the next queued drop.
                 tasks.push(kick_host_drop(studio));
             }

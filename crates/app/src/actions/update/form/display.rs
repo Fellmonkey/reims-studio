@@ -2,7 +2,7 @@
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio, current_clipboard_policy};
 use reims_core::contracts::DISPLAYS_RANGE;
 
@@ -93,9 +93,8 @@ pub(super) fn on_display(studio: &mut Studio, message: Message) -> Task<Message>
                     }
                     Err(_) => {
                         studio.fullscreen_hotkey.invalid = true;
-                        let text = studio.locale.tr("cfg-fullscreen-hotkey-invalid");
-                        studio.status = Notice::error(text.clone());
-                        studio.push_log(text);
+                        studio.status = Notice::key(Tone::Error, "cfg-fullscreen-hotkey-invalid");
+                        studio.push_log(studio.locale.tr("cfg-fullscreen-hotkey-invalid"));
                     }
                 }
             } else {

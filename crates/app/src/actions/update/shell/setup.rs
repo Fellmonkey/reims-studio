@@ -3,6 +3,7 @@
 use iced::Task;
 
 use crate::state::Job;
+use crate::ui::notice::NoticeText;
 use crate::ui::theme::Notice;
 use crate::ui::toast::Kind as ToastKind;
 use crate::{
@@ -65,9 +66,9 @@ pub(super) fn on_setup_next(studio: &mut Studio) -> Task<Message> {
                 Ok(job) => job,
                 Err(error) => {
                     let error = error.to_string();
-                    studio.status = Notice::error(error.clone());
+                    studio.status = Notice::key_error("act-vm-not-created", &error);
                     studio.toasts.push(
-                        studio.locale.tr("act-vm-not-created"),
+                        NoticeText::key("act-vm-not-created"),
                         Some(error),
                         ToastKind::Error,
                     );
@@ -76,7 +77,7 @@ pub(super) fn on_setup_next(studio: &mut Studio) -> Task<Message> {
             };
             studio.pending_action = Some(Job::start(ActionKind::Vm));
             studio.toasts.busy(
-                studio.locale.tr("act-creating-vm"),
+                NoticeText::key("act-creating-vm"),
                 Some(studio.locale.tr_args(
                     "act-writing-vm",
                     &crate::i18n::make_args([("name", crate::i18n::str_arg(&job.name))]),

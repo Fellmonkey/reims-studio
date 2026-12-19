@@ -1850,7 +1850,7 @@ fn set_language_switches_translator_and_persists_the_choice() {
     );
     // The confirmation itself is already in the new language.
     assert_eq!(studio.locale.tr("language-saved"), "Язык обновлён.");
-    assert_eq!(studio.status.text, "Язык обновлён.");
+    assert!(studio.status.resolve(&studio.locale.translator) == "Язык обновлён.");
     assert_eq!(studio.status.tone, Tone::Success);
 
     // Following the system again drops the stored choice and must

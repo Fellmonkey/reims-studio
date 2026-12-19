@@ -15,7 +15,7 @@ use super::autoupdate::{
 use super::list_snapshots_task;
 use super::tick::{on_guest_window_discovered, on_tick};
 use super::{apply_ui_prefs, persist_github_star_prefs};
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeArg, Tone};
 use crate::{
     Message, Stage, Studio, load_vm_config, open_url, run_doctor, setup_succeeded, start_bridge,
     stop_bridge,
@@ -171,13 +171,13 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::FinishSetup => {
             if !setup_succeeded(studio) {
-                studio.status = Notice::error(studio.locale.tr("act-setup-incomplete"));
+                studio.status = Notice::key(Tone::Error, "act-setup-incomplete");
                 return Task::none();
             }
             write_setup_done_flag(studio);
             studio.stage = Stage::Dashboard;
             studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
-            studio.status = Notice::success(studio.locale.tr("act-setup-complete"));
+            studio.status = Notice::key(Tone::Success, "act-setup-complete");
             studio.push_log(studio.locale.tr("act-setup-complete-log"));
             Task::none()
         }
@@ -190,7 +190,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             write_setup_done_flag(studio);
             studio.stage = Stage::Dashboard;
             studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
-            studio.status = Notice::success(studio.locale.tr("act-setup-skipped"));
+            studio.status = Notice::key(Tone::Success, "act-setup-skipped");
             studio.push_log(studio.locale.tr("act-setup-skipped"));
             let doctor = run_doctor(studio);
             let bridge = if studio.vm.launched {
@@ -204,14 +204,14 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::OpenDoc(url) => {
             match open_url(&url) {
                 Ok(()) => {
-                    studio.status = Notice::success(studio.locale.tr_args(
+                    studio.status = Notice::key_args(
+                        Tone::Success,
                         "act-opened-doc",
-                        &crate::i18n::make_args([("url", crate::i18n::str_arg(&url))]),
-                    ));
+                        [("url", NoticeArg::text(url))],
+                    );
                 }
                 Err(error) => {
-                    studio.status =
-                        Notice::error(studio.locale.tr_error("act-browser-failed", error));
+                    studio.status = Notice::key_error("act-browser-failed", error);
                 }
             }
             Task::none()
@@ -293,14 +293,14 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.form.modal = None;
             match studio.logs_ui.large_copy_pending.take() {
                 Some(text) => {
-                    studio.status = Notice::success(studio.locale.tr("act-copied"));
+                    studio.status = Notice::key(Tone::Success, "act-copied");
                     clipboard::write(text).map(|_| Message::ClipboardWritten)
                 }
                 None => Task::none(),
             }
         }
         Message::CopyText(value) => {
-            studio.status = Notice::success(studio.locale.tr("act-copied"));
+            studio.status = Notice::key(Tone::Success, "act-copied");
             clipboard::write(value).map(|_| Message::ClipboardWritten)
         }
         Message::ExportDiagnostics => {
@@ -394,17 +394,14 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                     let path = data.outcome.path.display().to_string();
                     studio.logs_ui.diagnostics_dialog = Some(data);
                     studio.form.modal = Some(crate::Modal::DiagnosticsExport);
-                    studio.status = Notice::success(studio.locale.tr_args(
+                    studio.status = Notice::key_args(
+                        Tone::Success,
                         "act-export-diagnostics-done",
-                        &crate::i18n::make_args([("path", crate::i18n::owned_arg(path))]),
-                    ));
+                        [("path", NoticeArg::text(path))],
+                    );
                 }
                 Err(error) => {
-                    studio.status = Notice::error(
-                        studio
-                            .locale
-                            .tr_error("act-export-diagnostics-failed", error),
-                    );
+                    studio.status = Notice::key_error("act-export-diagnostics-failed", error);
                 }
             }
             Task::none()
@@ -417,19 +414,21 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::OpenPath(path) => {
             match crate::open_path(&path) {
                 Ok(()) => {
-                    studio.status = Notice::success(studio.locale.tr_args(
+                    studio.status = Notice::key_args(
+                        Tone::Success,
                         "act-opened-path",
-                        &crate::i18n::make_args([("path", crate::i18n::str_arg(&path))]),
-                    ));
+                        [("path", NoticeArg::text(&path))],
+                    );
                 }
                 Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr_args(
+                    studio.status = Notice::key_args(
+                        Tone::Error,
                         "act-could-not-open",
-                        &crate::i18n::make_args([
-                            ("path", crate::i18n::str_arg(&path)),
-                            ("error", crate::i18n::owned_arg(error)),
-                        ]),
-                    ));
+                        [
+                            ("path", NoticeArg::text(&path)),
+                            ("error", NoticeArg::text(error)),
+                        ],
+                    );
                 }
             }
             Task::none()
@@ -483,7 +482,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::CancelUpdateDownload => {
             if studio.update.state.is_downloading() {
                 studio.update.cancel.store(true, Ordering::Relaxed);
-                studio.status = Notice::warning(studio.locale.tr("act-cancelling-update"));
+                studio.status = Notice::key(Tone::Warning, "act-cancelling-update");
             }
             Task::none()
         }

@@ -99,7 +99,7 @@ pub(super) fn copy_log_text(studio: &mut Studio, all: bool) -> Task<Message> {
         studio.form.modal = Some(crate::Modal::LargeLogCopy);
         return Task::none();
     }
-    studio.status = Notice::success(studio.locale.tr("act-copied"));
+    studio.status = Notice::key(crate::ui::theme::Tone::Success, "act-copied");
     clipboard::write(text).map(|_| Message::ClipboardWritten)
 }
 
@@ -263,10 +263,6 @@ pub(super) fn on_log_resize_move(studio: &mut Studio, y: f32) {
 pub(super) fn persist_log_height(studio: &mut Studio) {
     let prefs = current_ui_prefs(studio);
     if let Err(error) = crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {
-        studio.status = Notice::error(
-            studio
-                .locale
-                .tr_error("appearance-not-saved", error.to_string()),
-        );
+        studio.status = Notice::key_error("appearance-not-saved", error);
     }
 }

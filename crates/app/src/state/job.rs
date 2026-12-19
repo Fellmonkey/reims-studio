@@ -127,17 +127,23 @@ pub(crate) enum ActionKind {
 }
 
 impl ActionKind {
-    /// Label used in the completion badge, in the active locale.
-    pub(crate) fn label(self, tr: &Translator) -> String {
-        let key = match self {
+    /// Fluent key of this action's label, shared by the footer badge and the
+    /// result toast (which stores the key, not the formatted sentence, so a
+    /// language switch re-renders it).
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
             Self::Doctor => "action-kind-doctor",
             Self::Catalog => "action-kind-catalog",
             Self::Install => "action-kind-install",
             Self::Vm => "action-kind-vm",
             Self::Launch => "action-kind-launch",
             Self::Restart => "action-kind-restart",
-        };
-        tr.format(key)
+        }
+    }
+
+    /// Label used in the completion badge, in the active locale.
+    pub(crate) fn label(self, tr: &Translator) -> String {
+        tr.format(self.label_key())
     }
 }
 
@@ -199,6 +205,7 @@ impl<T> Load<T> {
     }
 
     /// Returns the failure reason, if the load failed.
+    #[cfg(test)]
     pub(crate) fn failed(&self) -> Option<&str> {
         match self {
             Self::Failed(reason) => Some(reason),

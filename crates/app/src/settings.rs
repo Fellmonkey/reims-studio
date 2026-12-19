@@ -426,7 +426,10 @@ mod tests {
             .expect("stale-port warning toast");
         assert_eq!(toast.kind, crate::ui::toast::Kind::Warning);
         let (label, message) = toast.action.as_ref().expect("reinstall action");
-        assert_eq!(label, "Reinstall");
+        assert_eq!(
+            label.resolve(&crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)),
+            "Reinstall"
+        );
         assert!(matches!(message, Message::ReinstallGuestAgent));
         // The save itself still lands with the new port.
         let raw = std::fs::read_to_string(directory.path().join("settings.toml"))

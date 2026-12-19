@@ -168,7 +168,7 @@ pub(crate) fn finish_doctor(studio: &mut Studio, result: Result<Diagnosis, Strin
                     doctor_summary_title(studio, summary),
                     Some(doctor_summary_description(studio, summary, elapsed)),
                     kind,
-                    studio.locale.tr("toast-action-review"),
+                    crate::ui::theme::NoticeText::key("toast-action-review"),
                     Message::Stage(doctor_results_stage(studio)),
                 );
             }

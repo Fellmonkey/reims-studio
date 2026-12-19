@@ -11,7 +11,7 @@ use crate::state::AutoinstallUiState;
 use crate::state::LocaleState;
 use crate::state::VmFormState;
 use crate::suspend;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineRelease;
 use reims_core::prelude::LogBuffer;
@@ -66,7 +66,9 @@ pub(super) fn logs(
         logs.push(locale_state.tr("act-boot-settings-present-log"));
     }
     if let Some(notice) = settings_notice {
-        logs.push(notice.text.clone());
+        // Logs are records, not live chrome: resolve now in the locale the
+        // boot is running in.
+        logs.push(notice.resolve(&locale_state.translator));
     }
     logs
 }
@@ -95,7 +97,7 @@ pub(super) fn catalog(
             (
                 list,
                 state,
-                Notice::info(locale_state.tr("act-boot-catalog-loaded")),
+                Notice::key(Tone::Info, "act-boot-catalog-loaded"),
             )
         }
         Err(error) => {
@@ -103,7 +105,7 @@ pub(super) fn catalog(
             (
                 Vec::new(),
                 CatalogState::Empty,
-                Notice::info(locale_state.tr("act-boot-no-catalog")),
+                Notice::key(Tone::Info, "act-boot-no-catalog"),
             )
         }
     };

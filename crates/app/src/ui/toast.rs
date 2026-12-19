@@ -6,7 +6,9 @@
 //! from the app theme, so the toast text stays readable while it animates.
 
 use crate::Message;
-use crate::state::Load;
+use crate::i18n::Translator;
+use crate::state::ActionResult;
+use crate::ui::notice::NoticeText;
 use crate::ui::tokens;
 use iced::advanced::layout::Layout;
 use iced::advanced::widget::{Tree, Widget, tree};
@@ -158,34 +160,41 @@ impl Kind {
 pub struct Toast {
     /// Stable id used to dismiss or retitle this toast.
     pub id: u64,
-    /// Short headline.
-    pub title: String,
+    /// Short headline: a live key or finished legacy text, resolved by the
+    /// toaster at frame time.
+    pub title: NoticeText,
     /// Optional second line with details or live progress.
-    pub description: Option<String>,
+    pub description: Option<NoticeText>,
     /// Icon and expiry policy.
     pub kind: Kind,
     /// Optional action button: a label and the message its press
-    /// publishes (mirrors the stock shadcn toast's `action`). The press
+    /// publishes (mirrors the stock shadcn toast's `action`). The label is
+    /// stored typed and resolved at frame time, like the title. The press
     /// publishes through the toaster's `Action::Publish`; the toast
     /// itself then expires on its own timer like any other.
     /// `pub(crate)`: `Message` itself is crate-private.
-    pub(crate) action: Option<(String, Message)>,
+    pub(crate) action: Option<(NoticeText, Message)>,
+    /// Optional label of the action whose result `title` reports
+    /// (`{ $label } done`): resolved together with the title so the whole
+    /// sentence follows a language switch.
+    pub(crate) result_label: Option<NoticeText>,
 }
 
 impl Toast {
     /// Creates a plain toast with the given id and title.
-    pub fn new(id: u64, title: impl Into<String>) -> Self {
+    pub fn new(id: u64, title: impl Into<NoticeText>) -> Self {
         Self {
             id,
             title: title.into(),
             description: None,
             kind: Kind::Default,
             action: None,
+            result_label: None,
         }
     }
 
     /// Sets the optional description line.
-    pub fn description(mut self, description: impl Into<String>) -> Self {
+    pub fn description(mut self, description: impl Into<NoticeText>) -> Self {
         self.description = Some(description.into());
         self
     }
@@ -194,6 +203,19 @@ impl Toast {
     pub fn kind(mut self, kind: Kind) -> Self {
         self.kind = kind;
         self
+    }
+
+    /// The title as the toaster renders it: the sentence plus, when this
+    /// toast reports a finished action, its label, both resolved in `tr`'s
+    /// locale now.
+    pub(crate) fn resolved_title(&self, tr: &Translator) -> String {
+        match &self.result_label {
+            Some(label) => {
+                let label = label.resolve(tr);
+                self.title.resolve_with(tr, &[("label", &label)])
+            }
+            None => self.title.resolve(tr),
+        }
     }
 }
 
@@ -220,35 +242,60 @@ pub(crate) struct Store {
 
 impl Store {
     /// Pushes a toast and returns its id.
+    ///
+    /// `description` is still finished text (legacy); use
+    /// [`Store::push_notice`] for a description that follows the language.
     pub(crate) fn push(
         &mut self,
-        title: impl Into<String>,
+        title: impl Into<NoticeText>,
         description: Option<String>,
+        kind: Kind,
+    ) -> u64 {
+        self.push_inner(
+            title.into(),
+            description.map(NoticeText::legacy),
+            kind,
+            None,
+        )
+    }
+
+    /// Pushes a toast with an action button and returns its id. The
+    /// button publishes `message` when pressed (see the `action`
+    /// field on [`Toast`]); `label` is stored typed and resolved at
+    /// frame time.
+    pub(crate) fn push_with_action(
+        &mut self,
+        title: impl Into<NoticeText>,
+        description: Option<String>,
+        kind: Kind,
+        label: NoticeText,
+        message: Message,
+    ) -> u64 {
+        self.push_inner(
+            title.into(),
+            description.map(NoticeText::legacy),
+            kind,
+            Some((label, message)),
+        )
+    }
+
+    /// Pushes a toast whose title and description are both typed notice
+    /// text, resolved by the toaster at frame time.
+    pub(crate) fn push_notice(
+        &mut self,
+        title: NoticeText,
+        description: Option<NoticeText>,
         kind: Kind,
     ) -> u64 {
         self.push_inner(title, description, kind, None)
     }
 
-    /// Pushes a toast with an action button and returns its id. The
-    /// button publishes `message` when pressed (see the `action`
-    /// field on [`Toast`]).
-    pub(crate) fn push_with_action(
-        &mut self,
-        title: impl Into<String>,
-        description: Option<String>,
-        kind: Kind,
-        label: impl Into<String>,
-        message: Message,
-    ) -> u64 {
-        self.push_inner(title, description, kind, Some((label.into(), message)))
-    }
-
     fn push_inner(
         &mut self,
-        title: impl Into<String>,
-        description: Option<String>,
+        title: NoticeText,
+        description: Option<NoticeText>,
         kind: Kind,
-        action: Option<(String, Message)>,
+        action: Option<(NoticeText, Message)>,
     ) -> u64 {
         self.seq += 1;
         let id = self.seq;
@@ -274,7 +321,11 @@ impl Store {
     }
 
     /// Replaces the current busy toast with a new loading one and tracks it.
-    pub(crate) fn busy(&mut self, title: impl Into<String>, description: Option<String>) -> u64 {
+    pub(crate) fn busy(
+        &mut self,
+        title: impl Into<NoticeText>,
+        description: Option<String>,
+    ) -> u64 {
         self.clear_busy();
         let id = self.push(title, description, Kind::Loading);
         self.busy = Some(id);
@@ -285,13 +336,13 @@ impl Store {
     pub(crate) fn retitle(
         &mut self,
         id: u64,
-        title: impl Into<String>,
+        title: impl Into<NoticeText>,
         description: Option<String>,
     ) -> bool {
         match self.items.iter_mut().find(|toast| toast.id == id) {
             Some(toast) => {
                 toast.title = title.into();
-                toast.description = description;
+                toast.description = description.map(NoticeText::legacy);
                 true
             }
             None => false,
@@ -302,7 +353,7 @@ impl Store {
     pub(crate) fn describe(&mut self, id: u64, description: impl Into<String>) -> bool {
         match self.items.iter_mut().find(|toast| toast.id == id) {
             Some(toast) => {
-                toast.description = Some(description.into());
+                toast.description = Some(NoticeText::legacy(description));
                 true
             }
             None => false,
@@ -324,32 +375,27 @@ impl Store {
         }
     }
 
-    /// Replaces the busy toast with a result toast for `outcome`.
+    /// Replaces the busy toast with a result toast for `result`.
     ///
-    /// `Ready` becomes a success toast carrying its description; `Failed`
-    /// becomes an error toast carrying the reason. A load that is still
-    /// running has no result, so it is treated as a failure without text.
+    /// `label` is the typed label of the finished action: it is stored next
+    /// to the title, and both are resolved at frame time, so the whole
+    /// sentence follows a language switch while the toast is on screen.
     pub(crate) fn finish(
         &mut self,
-        outcome: Load<String>,
-        label: &str,
-        tr: &crate::i18n::Translator,
+        result: ActionResult,
+        detail: NoticeText,
+        label: NoticeText,
     ) -> u64 {
         self.clear_busy();
-        let title = |key: &str| {
-            tr.format_args(
-                key,
-                Some(&crate::i18n::make_args([(
-                    "label",
-                    crate::i18n::str_arg(label),
-                )])),
-            )
+        let (key, kind) = match result {
+            ActionResult::Succeeded => ("toast-done", Kind::Success),
+            ActionResult::Failed => ("toast-failed", Kind::Error),
         };
-        if let Some(detail) = outcome.ready().cloned() {
-            return self.push(title("toast-done"), Some(detail), Kind::Success);
+        let id = self.push_notice(NoticeText::key(key), Some(detail), kind);
+        if let Some(toast) = self.items.iter_mut().find(|toast| toast.id == id) {
+            toast.result_label = Some(label);
         }
-        let detail = outcome.failed().map(str::to_owned);
-        self.push(title("toast-failed"), detail, Kind::Error)
+        id
     }
 
     /// The id of the tracked busy toast, if one is showing.
@@ -420,6 +466,7 @@ fn view<'a>(
     muted_color: iced::Color,
     rtl: bool,
     dismiss_label: &str,
+    tr: &Translator,
 ) -> Element<'a, Action<Message>> {
     let kind = toast.kind;
     let icon: Element<'a, Action<Message>> = if kind == Kind::Loading {
@@ -436,9 +483,10 @@ fn view<'a>(
         Horizontal::Left
     };
     let mut body_children: Vec<Element<'_, Action<Message>>> = Vec::new();
-    if !toast.title.is_empty() {
+    let title = toast.resolved_title(tr);
+    if !title.is_empty() {
         body_children.push(
-            text(toast.title.clone())
+            text(title)
                 .size(style::text::SM)
                 .line_height(style::text::leading(style::text::SM))
                 .font(font::medium())
@@ -449,7 +497,7 @@ fn view<'a>(
     }
     if let Some(description) = &toast.description {
         body_children.push(
-            text(description.clone())
+            text(description.resolve(tr))
                 .size(style::text::SM)
                 .line_height(style::text::leading(style::text::SM))
                 .align_x(start)
@@ -480,7 +528,7 @@ fn view<'a>(
     // the stored app message through the stack (`Action::Publish`).
     let action: Option<Element<'_, Action<Message>>> =
         toast.action.as_ref().map(|(label, message)| {
-            button::button(label.clone())
+            button::button(label.resolve(tr))
                 .variant(button::Variant::Outline)
                 .size(button::Size::Sm)
                 .on_press(Action::Publish(message.clone()))
@@ -567,6 +615,7 @@ pub fn toaster<'a>(
     theme: &Theme,
     rtl: bool,
     dismiss_label: &str,
+    tr: &Translator,
 ) -> Element<'a, Message> {
     let t = tokens(theme);
     let title_color = t.palette.popover_foreground;
@@ -578,7 +627,7 @@ pub fn toaster<'a>(
         .map(|toast| {
             stack::Toast::new(
                 toast.id,
-                view(toast, title_color, muted_color, rtl, dismiss_label),
+                view(toast, title_color, muted_color, rtl, dismiss_label, tr),
             )
             .duration(duration(toast.kind))
         })
@@ -619,7 +668,9 @@ pub fn toaster<'a>(
 #[cfg(test)]
 mod tests {
     use crate::Kind;
-    use crate::state::Load;
+    use crate::i18n::{Locale, Translator};
+    use crate::state::ActionResult;
+    use crate::ui::notice::NoticeText;
     use crate::ui::toast::Store;
     use crate::ui::toast::duration;
     use crate::ui::toast::ease;
@@ -701,7 +752,7 @@ mod tests {
             "Guest agent still uses port 8080",
             None,
             Kind::Warning,
-            "Reinstall",
+            NoticeText::key("toast-action-reinstall"),
             crate::Message::ReinstallGuestAgent,
         );
         let toast = store
@@ -711,7 +762,15 @@ mod tests {
             .expect("action toast");
         assert_eq!(toast.kind, Kind::Warning);
         let (label, message) = toast.action.as_ref().expect("action");
-        assert_eq!(label, "Reinstall");
+        assert_eq!(
+            label.resolve(&Translator::new(Locale::ENGLISH)),
+            "Reinstall"
+        );
+        // The label is live: a switch relabels the button too.
+        assert_eq!(
+            label.resolve(&Translator::new(Locale::RUSSIAN)),
+            "Переустановить"
+        );
         assert!(matches!(message, crate::Message::ReinstallGuestAgent));
         // The plain push before it is untouched.
         assert_eq!(store.items()[0].id, plain);
@@ -776,37 +835,102 @@ mod tests {
 
     #[test]
     fn finish_turns_the_busy_toast_into_a_result() {
-        let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let tr = Translator::new(Locale::ENGLISH);
         let mut store = Store::default();
         store.busy("Installing engine", Some(String::from("Downloading")));
         let id = store.finish(
-            Load::Ready(String::from("Completed in 5 ms")),
-            "Engine install",
-            &tr,
+            ActionResult::Succeeded,
+            NoticeText::legacy("Completed in 5 ms"),
+            NoticeText::key("action-kind-install"),
         );
         let toast = store
             .items()
             .iter()
             .find(|toast| toast.id == id)
             .expect("result toast");
-        assert_eq!(toast.title, "Engine install done");
+        assert_eq!(toast.resolved_title(&tr), "Engine install done");
         assert_eq!(toast.kind, Kind::Success);
-        assert_eq!(toast.description.as_deref(), Some("Completed in 5 ms"));
+        assert_eq!(
+            toast.description.as_ref().map(|text| text.resolve(&tr)),
+            Some(String::from("Completed in 5 ms"))
+        );
         assert_eq!(store.busy_id(), None);
 
         store.busy("Installing engine", None);
         let id = store.finish(
-            Load::Failed(String::from("no network")),
-            "Engine install",
-            &tr,
+            ActionResult::Failed,
+            NoticeText::legacy("no network"),
+            NoticeText::key("action-kind-install"),
         );
         let toast = store
             .items()
             .iter()
             .find(|toast| toast.id == id)
             .expect("result toast");
-        assert_eq!(toast.title, "Engine install failed");
+        assert_eq!(toast.resolved_title(&tr), "Engine install failed");
         assert_eq!(toast.kind, Kind::Error);
-        assert_eq!(toast.description.as_deref(), Some("no network"));
+        assert_eq!(
+            toast.description.as_ref().map(|text| text.resolve(&tr)),
+            Some(String::from("no network"))
+        );
+    }
+
+    #[test]
+    fn a_finished_toast_follows_a_language_switch() {
+        let mut store = Store::default();
+        store.busy("Installing engine", None);
+        let id = store.finish(
+            ActionResult::Succeeded,
+            NoticeText::key_args(
+                "act-completed-in",
+                [("ms", crate::ui::notice::NoticeArg::number(5))],
+            ),
+            NoticeText::key("action-kind-install"),
+        );
+        let toast = store
+            .items()
+            .iter()
+            .find(|toast| toast.id == id)
+            .expect("result toast");
+        // The view resolves the toast through `resolved_title`, so both the
+        // sentence and its label switch language together.
+        let english = toast.resolved_title(&Translator::new(Locale::ENGLISH));
+        let russian = toast.resolved_title(&Translator::new(Locale::RUSSIAN));
+        assert_eq!(english, "Engine install done");
+        assert_eq!(russian, "Установка движка — готово");
+        assert_eq!(
+            toast
+                .description
+                .as_ref()
+                .map(|text| text.resolve(&Translator::new(Locale::RUSSIAN))),
+            Some(String::from("Выполнено за 5 мс"))
+        );
+    }
+
+    #[test]
+    fn the_toaster_view_builds_after_a_language_switch() {
+        let mut store = Store::default();
+        store.busy("Installing engine", None);
+        let _ = store.finish(
+            ActionResult::Succeeded,
+            NoticeText::key_args(
+                "act-completed-in",
+                [("ms", crate::ui::notice::NoticeArg::number(5))],
+            ),
+            NoticeText::key("action-kind-install"),
+        );
+        let theme = crate::ui::theme_for(&crate::ui::UiPrefs::default());
+        let tr = Translator::new(Locale::RUSSIAN);
+        // The real toaster layer: title, description and action label all
+        // resolve through the post-switch translator while building.
+        let _ = super::toaster(
+            iced::widget::Space::new(),
+            &store,
+            |_| crate::Message::Tick,
+            &theme,
+            false,
+            "dismiss",
+            &tr,
+        );
     }
 }

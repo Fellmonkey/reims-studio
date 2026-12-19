@@ -3,7 +3,7 @@
 use iced::Task;
 
 use super::super::persist_github_star_prefs;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeArg, Tone};
 use crate::{Message, Studio, open_url};
 
 /// Stars the project: records the starred state and persists it (the
@@ -17,13 +17,14 @@ pub(super) fn on_star_on_github(studio: &mut Studio) -> Task<Message> {
     let url = crate::ui::github_star::GITHUB_REPOSITORY_URL;
     match open_url(url) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr_args(
+            studio.status = Notice::key_args(
+                Tone::Success,
                 "act-opened-doc",
-                &crate::i18n::make_args([("url", crate::i18n::str_arg(url))]),
-            ));
+                [("url", NoticeArg::text(url))],
+            );
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_error("act-browser-failed", error));
+            studio.status = Notice::key_error("act-browser-failed", error);
         }
     }
     Task::none()
@@ -39,10 +40,10 @@ pub(super) fn on_tray_screenshot(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {
-        studio.status = Notice::error(studio.locale.tr_error(
+        studio.status = Notice::key_error(
             "act-tray-screenshot-failed",
             format!("invalid QMP port {}", studio.form.qmp_port),
-        ));
+        );
         return Task::none();
     };
     studio.preview.busy = true;
@@ -81,14 +82,12 @@ pub(super) fn on_tray_screenshot_finished(
     studio.preview.busy = false;
     match result {
         Ok(()) => {
-            let text = studio.locale.tr("act-tray-screenshot-copied");
-            studio.status = Notice::success(text.clone());
-            studio.push_log(text);
+            studio.status = Notice::key(Tone::Success, "act-tray-screenshot-copied");
+            studio.push_log(studio.locale.tr("act-tray-screenshot-copied"));
         }
         Err(error) => {
-            let text = studio.locale.tr_error("act-tray-screenshot-failed", error);
-            studio.status = Notice::error(text.clone());
-            studio.push_log(text);
+            studio.status = Notice::key_error("act-tray-screenshot-failed", &error);
+            studio.push_log(studio.locale.tr_error("act-tray-screenshot-failed", error));
         }
     }
     Task::none()

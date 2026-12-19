@@ -2,7 +2,7 @@
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{
     Message, Studio, set_vm_audio, set_vm_auto_guest_setup, set_vm_disk_bus, set_vm_disk_cache,
     set_vm_graphics, set_vm_mac, set_vm_resolution, set_vm_sizing, set_vm_verbose,
@@ -106,7 +106,7 @@ pub(super) fn on_vm_toggles(studio: &mut Studio, message: Message) -> Task<Messa
                 && studio.vm.vm_confirm != Some(crate::VmConfirm::DiskCacheUnsafe)
             {
                 studio.vm.vm_confirm = Some(crate::VmConfirm::DiskCacheUnsafe);
-                studio.status = Notice::warning(studio.locale.tr("act-vm-disk-cache-unsafe-warn"));
+                studio.status = Notice::key(Tone::Warning, "act-vm-disk-cache-unsafe-warn");
                 return Task::none();
             }
             studio.vm.vm_confirm = None;

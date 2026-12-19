@@ -18,6 +18,7 @@
 //! [`crate::ui::tokens`].
 
 use crate::Message;
+use crate::i18n::Translator;
 use iced::advanced::Widget as _;
 use iced::widget::canvas::{self, Canvas};
 use iced::widget::{Stack, button, container, text};
@@ -37,18 +38,7 @@ use crate::ActionFeedback;
 use crate::ui::element::Ui;
 use crate::ui::tokens;
 
-/// Semantic tone of a status message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    /// Neutral information.
-    Info,
-    /// Successful action.
-    Success,
-    /// Advisory finding.
-    Warning,
-    /// Blocking failure.
-    Error,
-}
+pub use crate::ui::notice::{Notice, NoticeArg, NoticeText, Tone};
 
 /// Maps a preflight severity to its badge tone.
 pub(crate) fn tone_for(level: Level) -> Tone {
@@ -56,56 +46,6 @@ pub(crate) fn tone_for(level: Level) -> Tone {
         Level::Ok => Tone::Success,
         Level::Warning => Tone::Warning,
         Level::Blocker => Tone::Error,
-    }
-}
-
-/// A status message with an explicit tone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notice {
-    /// Severity of the message.
-    pub tone: Tone,
-    /// Message text.
-    pub text: String,
-}
-
-impl Notice {
-    /// Creates an informational notice.
-    pub fn info(text: impl Into<String>) -> Self {
-        Self {
-            tone: Tone::Info,
-            text: text.into(),
-        }
-    }
-    /// Creates a success notice.
-    pub fn success(text: impl Into<String>) -> Self {
-        Self {
-            tone: Tone::Success,
-            text: text.into(),
-        }
-    }
-    /// Creates a warning notice.
-    pub fn warning(text: impl Into<String>) -> Self {
-        Self {
-            tone: Tone::Warning,
-            text: text.into(),
-        }
-    }
-    /// Creates an error notice.
-    pub fn error(text: impl Into<String>) -> Self {
-        Self {
-            tone: Tone::Error,
-            text: text.into(),
-        }
-    }
-    /// Creates a notice carrying the given tone.
-    pub fn with_tone(tone: Tone, text: impl Into<String>) -> Self {
-        let text = text.into();
-        match tone {
-            Tone::Info => Self::info(text),
-            Tone::Success => Self::success(text),
-            Tone::Warning => Self::warning(text),
-            Tone::Error => Self::error(text),
-        }
     }
 }
 
@@ -541,17 +481,26 @@ fn shortened(value: &str, limit: usize) -> String {
     text
 }
 
+/// The status text the footer renders: the stored notice resolved in the
+/// active locale now, shortened to the footer's budget.
+fn feedback_text(status: &Notice, tr: &Translator) -> String {
+    shortened(&status.resolve(tr), 72)
+}
+
 /// Returns the footer: one status line and at most one compact badge.
 ///
 /// The status text carries the notice tone (error reads destructive, success
 /// reads primary) instead of always muted grey, so a failure and a success
-/// are distinguishable at a glance. In RTL the badge precedes the text
-/// (reading order) and the text aligns to the right.
+/// are distinguishable at a glance. A keyed notice is resolved through `tr`
+/// here, at frame time, so a language switch re-renders the stored status.
+/// In RTL the badge precedes the text (reading order) and the text aligns
+/// to the right.
 pub fn feedback_line<'a>(
     theme: &Theme,
     rtl: bool,
     status: &Notice,
     action: Option<&ActionFeedback>,
+    tr: &Translator,
 ) -> Ui<'a> {
     let palette = tokens(theme).palette;
     let tone_color = match status.tone {
@@ -568,7 +517,7 @@ pub fn feedback_line<'a>(
         };
         badge(format!("{} · {} ms", action.label, action.elapsed_ms), tone)
     });
-    let text_el: Ui<'a> = text(shortened(&status.text, 72))
+    let text_el: Ui<'a> = text(feedback_text(status, tr))
         .size(13.0)
         .color(tone_color)
         .align_x(align_for(rtl))
@@ -983,7 +932,9 @@ pub fn steps<'a>(current: usize, total: usize) -> Ui<'a> {
 #[cfg(test)]
 mod tests {
     use crate::ui::theme::Notice;
+    use crate::ui::theme::NoticeText;
     use crate::ui::theme::Tone;
+    use crate::ui::theme::feedback_text;
     use crate::ui::theme::luminance;
     use crate::ui::theme::ratio;
     use crate::ui::theme::recessed;
@@ -1003,12 +954,26 @@ mod tests {
         for tone in [Tone::Info, Tone::Success, Tone::Warning, Tone::Error] {
             let notice = Notice::with_tone(tone, "text");
             assert_eq!(notice.tone, tone);
-            assert_eq!(notice.text, "text");
+            assert_eq!(notice.text, NoticeText::Text(String::from("text")));
         }
         assert_eq!(Notice::with_tone(Tone::Info, "a"), Notice::info("a"));
         assert_eq!(Notice::with_tone(Tone::Success, "a"), Notice::success("a"));
         assert_eq!(Notice::with_tone(Tone::Warning, "a"), Notice::warning("a"));
         assert_eq!(Notice::with_tone(Tone::Error, "a"), Notice::error("a"));
+    }
+
+    /// The footer's own text helper, after a real locale switch: the stored
+    /// notice is not recreated, only the locale changes.
+    #[test]
+    fn the_footer_text_follows_a_language_switch() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        studio.status = Notice::key(Tone::Success, "act-keymap-saved");
+        let english = feedback_text(&studio.status, &studio.locale.translator);
+        studio.locale.pin(crate::i18n::Locale::RUSSIAN);
+        let russian = feedback_text(&studio.status, &studio.locale.translator);
+        assert!(english.starts_with("Keymap saved"), "{english}");
+        assert!(russian.starts_with("Карта клавиш"), "{russian}");
+        assert_ne!(english, russian, "the stored status must follow the locale");
     }
 
     #[test]

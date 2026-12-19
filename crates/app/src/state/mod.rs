@@ -27,8 +27,7 @@ pub(crate) use vm_state::{
 };
 
 use crate::HelpEntry;
-use crate::ui::theme::Notice;
-use crate::ui::theme::Tone;
+use crate::ui::theme::{Notice, NoticeArg, NoticeText, Tone};
 use crate::ui::toast::Store;
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineRelease;
@@ -150,23 +149,26 @@ pub(crate) fn finish_action(studio: &mut Studio, kind: ActionKind, outcome: Acti
     let label = kind.label(&studio.locale.translator);
     studio.last_action = Some(ActionFeedback {
         kind,
-        label: label.clone(),
+        label,
         elapsed_ms,
         ok: outcome == ActionResult::Succeeded,
     });
-    let load = match outcome {
-        ActionResult::Succeeded => Load::Ready(studio.locale.tr_args(
+    let detail = match outcome {
+        ActionResult::Succeeded => NoticeText::key_args(
             "act-completed-in",
-            &crate::i18n::make_args([(
+            [(
                 "ms",
-                crate::i18n::num_arg(u64::try_from(elapsed_ms).unwrap_or(u64::MAX)),
-            )]),
-        )),
-        ActionResult::Failed => Load::Failed(studio.status.text.clone()),
+                NoticeArg::number(u64::try_from(elapsed_ms).unwrap_or(u64::MAX)),
+            )],
+        ),
+        ActionResult::Failed => studio.status.text.clone(),
     };
+    // The badge keeps the label formatted now (a historical record), while
+    // the toast stores the key and resolves it with the sentence at frame
+    // time, so a language switch re-renders the whole toast.
     studio
         .toasts
-        .finish(load, &label, &studio.locale.translator)
+        .finish(outcome, detail, NoticeText::key(kind.label_key()))
 }
 
 impl Studio {
@@ -216,6 +218,21 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_key_notice_rerenders_after_a_language_switch() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        // Stored once, exactly as a handler would leave it.
+        studio.status = Notice::key(Tone::Success, "act-keymap-saved");
+        let english = studio.status.resolve(&studio.locale.translator);
+        assert!(english.starts_with("Keymap saved"), "{english}");
+
+        // Same stored notice, new locale: the view resolves it again.
+        studio.locale.pin(crate::i18n::Locale::RUSSIAN);
+        let russian = studio.status.resolve(&studio.locale.translator);
+        assert!(russian.starts_with("Карта клавиш"), "{russian}");
+        assert_ne!(english, russian, "the stored notice must follow the locale");
+    }
 
     #[test]
     fn idle_is_neither_busy_nor_settled() {

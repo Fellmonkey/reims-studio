@@ -2,7 +2,7 @@
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeArg, NoticeText, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{Message, Studio, save_settings};
 
@@ -18,10 +18,10 @@ pub(super) fn on_settings(studio: &mut Studio, message: Message) -> Task<Message
     let agent_port = crate::effective_guest_agent_port(&studio.portable_root);
     match save_settings(studio) {
         Ok(()) => {
-            studio.status = Notice::success(studio.locale.tr("act-settings-saved-status"));
+            studio.status = Notice::key(Tone::Success, "act-settings-saved-status");
             studio.push_log(studio.locale.tr("act-settings-saved-log"));
             studio.toasts.push(
-                studio.locale.tr("act-settings-saved-title"),
+                NoticeText::key("act-settings-saved-title"),
                 None,
                 ToastKind::Success,
             );
@@ -29,27 +29,28 @@ pub(super) fn on_settings(studio: &mut Studio, message: Message) -> Task<Message
             if let Some(old) =
                 new_port.and_then(|new| crate::bridge_port_agent_warning(agent_port, new))
             {
-                let text = studio.locale.tr_args(
+                let stale = NoticeText::key_args(
                     "act-bridge-port-agent-stale",
-                    &crate::i18n::make_args([("old", crate::i18n::num_arg(u64::from(old)))]),
+                    [("old", NoticeArg::number(u64::from(old)))],
                 );
-                studio.push_log(text.clone());
+                studio.push_log(stale.resolve(&studio.locale.translator));
                 studio.toasts.push_with_action(
-                    text,
+                    stale,
                     None,
                     ToastKind::Warning,
-                    studio.locale.tr("toast-action-reinstall"),
+                    NoticeText::key("toast-action-reinstall"),
                     Message::ReinstallGuestAgent,
                 );
             }
         }
         Err(error) => {
-            studio.status = Notice::error(studio.locale.tr_args(
+            studio.status = Notice::key_args(
+                Tone::Error,
                 "act-settings-not-saved-status",
-                &crate::i18n::make_args([("error", crate::i18n::owned_arg(error.to_string()))]),
-            ));
+                [("error", NoticeArg::text(error.to_string()))],
+            );
             studio.toasts.push(
-                studio.locale.tr("act-settings-not-saved-title"),
+                NoticeText::key("act-settings-not-saved-title"),
                 Some(error.to_string()),
                 ToastKind::Error,
             );
