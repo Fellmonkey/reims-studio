@@ -20,6 +20,14 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.3] - 2026-12-19
+
+### Highlights
+
+- ARM64 beta support, launcher update channels and a numbered macOS version picker.
+- The launcher follows the host architecture and its own release channel, and offers exactly the macOS families the bundled installer knows (`26.4+` recommended, macOS 27 refused as Apple-Silicon-only).
+- Hardening from the full audit: owner-only credentials, same-user sockets, bounded tool runs, typed per-command options.
+
 ### Added
 
 - ARM engine channel (beta): `.github/workflows/build-engines-arm.yml`
@@ -43,6 +51,30 @@ All notable changes to Reims Studio are recorded here. The format follows
   the x64 assets; the x64 asset names are unchanged. The autoupdater maps
   (OS, architecture) to those names and offers nothing when a release lacks
   the beta asset. Untested on real hardware, no support claim.
+- Launcher update channels: `stable`, `alpha` and `dev` (Settings, `--channel`,
+  persisted as `update_channel`) decide which launcher releases are offered,
+  ordered by SemVer with a prerelease below its release; the engine's channel
+  subscription stays a separate list.
+- Typed per-command options over pipe protocol v3: `--keymap`, `--channel`,
+  `--extended-l2`/`--no-extended-l2` and the `data migrate` switches travel as
+  `CommandOptions`. An invalid value or two commands' groups are a usage error
+  on both sides of the pipe, and a v2 request's flat `keymap` still decodes.
+- A shared macOS version model (`latest`, a marketing name, `26`, `26.4`,
+  `26.4.1`, a build id) for the CLI, the wizard and the engine range check.
+  The wizard's field is an editable picker listing every family the bundled
+  installer knows with its number, seeded with `tahoe`; `26.4+` is recommended
+  for all Apple apps rather than enforced, and validation follows the
+  installer kind (online 10.13-26, offline 11-26 plus build ids, custom any
+  parsed selector). Nothing is fabricated past the newest family.
+- `platform-parity.toml` and its suite: every crate's OS/arch matrix with
+  ratcheted divergence, pure-function and duplicate-body budgets.
+- `xtask`, a publish=false crate whose `release-notes` and `build-report`
+  subcommands replace the Python helpers with byte-identical output.
+- Architecture ratchets for the crate dependency table, attribute hygiene,
+  HELP↔dispatch, MCP schema↔parser and MCP documentation drift.
+- `fsutil::write_atomic_private` for owner-only credential files, a signature
+  catalog with scopes and exclusions and a compiled matcher, and a bounded
+  bundled-tool runner that reports a typed timeout.
 
 ### Changed
 
@@ -61,6 +93,34 @@ All notable changes to Reims Studio are recorded here. The format follows
   the host and pointing at `reims-ctl` for arm64 macOS VMs (arm64 VM
   creation remains Linux-only); the platform adapter renders only the
   x86_64 command.
+- The Vulkan probe lives in `reims_platform::vulkan`, so the app crate no
+  longer links `ash` directly.
+- Linux and Android AF_UNIX peers must belong to the same user
+  (`SO_PEERCRED`); Windows keeps its directory-ACL model.
+- Studio state is grouped into domain sub-states while messages stay one
+  flat enum.
+- `reims-ctl` flags prefer the engine manifest's capability list, backed by
+  a probe cache keyed by engine id and tool SHA-256.
+- `latest` is no longer suggested in the macOS version list (it is still
+  accepted): it resolves to the newest family, which the list names directly.
+- Workflow actions are SHA-pinned, localization keys are checked for literal
+  usage, and the private ADRs validate through `scripts/adr.py`.
+- Nightly adds Miri over the pure core tests, mutation testing and an
+  llvm-cov report.
+
+### Fixed
+
+- An update check result from a channel the user left, or one arriving after
+  autoupdate was switched off, no longer reopens the card; a ready download
+  is discarded on a channel switch instead of blocking the new channel's
+  check.
+- A manifest listing an unrelated `reims-ctl-*` capability no longer turns
+  off QEMU's stream netdev.
+- The signature catalog rejects empty patterns, empty exclusions and bare
+  uppercase literals that could never match, and Body-scope exclusions are
+  covered.
+- Apple build ids keep their case through the installer mapping (`25G83`,
+  never `25g83`), and dotted prerelease ranges (`26.4-beta.1`) are recognised.
 
 ## [0.6.2] - 2026-12-17
 
