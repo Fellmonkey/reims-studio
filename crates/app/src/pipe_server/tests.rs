@@ -166,6 +166,75 @@ fn a_request_round_trips_through_the_update_loop() {
     );
 }
 
+/// A served command's reply carries the same human rendering the local
+/// executor prints, so a text-mode `--cli` client has something to show;
+/// the structured `data` is unchanged.
+#[test]
+fn a_served_reply_carries_the_human_rendering() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path().to_path_buf();
+    let mut running = TestLoop::start(&root);
+
+    let request = Request::new(&["vm", "status"], Vec::new(), false, false);
+    let local = crate::cli_cmd::execute(
+        &root,
+        &request.cmd,
+        &request.args,
+        &crate::cli_cmd::flags_from_request(&request),
+    );
+    assert!(!local.human.is_empty(), "status renders human text");
+    let client = {
+        let root = root.clone();
+        let request = request.clone();
+        std::thread::spawn(move || request_with_retry(&root, &request))
+    };
+    assert!(running.answer_next() > 0);
+    let response = client.join().expect("client thread");
+    assert!(response.ok, "error: {:?}", response.error);
+    assert_eq!(response.human.as_deref(), Some(local.human.as_str()));
+    assert_eq!(response.data.expect("data"), local.data);
+}
+
+/// The `--cli` client keeps that rendering in its outcome (text mode
+/// prints it, `--json` ignores it in the renderer), while the
+/// MCP-facing `dispatch` stays data-only so tool text is unchanged.
+#[test]
+fn the_cli_client_surfaces_the_served_human_rendering() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path().to_path_buf();
+    let mut running = TestLoop::start(&root);
+    let path = vec![String::from("vm"), String::from("status")];
+
+    let cli_client = {
+        let root = root.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            crate::cli_cmd::dispatch_for_cli(&root, &path, &[], &crate::cli_cmd::Flags::default())
+        })
+    };
+    assert!(running.answer_next() > 0);
+    let outcome = cli_client.join().expect("client thread");
+    assert_eq!(outcome.code, 0);
+    assert!(
+        !outcome.human.is_empty(),
+        "the --cli client keeps the served rendering: {outcome:?}"
+    );
+
+    let programmatic = {
+        let root = root.clone();
+        std::thread::spawn(move || {
+            crate::cli_cmd::dispatch(&root, &path, &[], &crate::cli_cmd::Flags::default())
+        })
+    };
+    assert!(running.answer_next() > 0);
+    let outcome = programmatic.join().expect("client thread");
+    assert_eq!(outcome.code, 0);
+    assert_eq!(
+        outcome.human, "",
+        "programmatic callers (MCP) keep the data-only outcome"
+    );
+}
+
 /// A request at protocol v2 naming another VM reaches the executor with that
 /// target, and the reply carries the requested VM's status (not the
 /// default's) - the reducer, not the connection thread, owns the choice.

@@ -114,11 +114,10 @@ impl CmdOutcome {
 /// in-process. Returns the process exit code.
 pub(crate) fn run_cli(arguments: &[String]) -> i32 {
     let (root, path, args, flags) = parse_cli(arguments);
-    let outcome = dispatch(&root, &path, &args, &flags);
-    // An answered pipe success carries no human rendering (the pipe reply
-    // has none); printing nothing in that case is the historical `--cli`
-    // behaviour, so an empty human maps back to `None` here. The JSON
-    // branch ignores the human either way.
+    let outcome = dispatch_for_cli(&root, &path, &args, &flags);
+    // A served command carries the instance's human rendering; a command
+    // with nothing to print (or an old instance that sent none) stays
+    // empty and maps back to `None`. `--json` ignores the human either way.
     let human = (!outcome.human.is_empty()).then_some(outcome.human.as_str());
     print_outcome(&flags, outcome.data.clone(), human);
     outcome.code
@@ -188,6 +187,31 @@ pub(crate) fn flags_from_request(request: &crate::pipe_proto::Request) -> Flags 
 }
 
 pub(crate) fn dispatch(root: &Path, path: &[String], args: &[String], flags: &Flags) -> CmdOutcome {
+    // MCP and other programmatic callers read `CmdOutcome::human` as the
+    // tool text, so a served reply must not change it: only the `--cli`
+    // client opts into the instance's rendering (`dispatch_for_cli`).
+    dispatch_with(root, path, args, flags, false)
+}
+
+/// [`dispatch`] for the `--cli` client: a served success keeps the
+/// instance's human rendering, which [`print_outcome`] prints in text
+/// mode (and ignores under `--json`).
+pub(crate) fn dispatch_for_cli(
+    root: &Path,
+    path: &[String],
+    args: &[String],
+    flags: &Flags,
+) -> CmdOutcome {
+    dispatch_with(root, path, args, flags, true)
+}
+
+fn dispatch_with(
+    root: &Path,
+    path: &[String],
+    args: &[String],
+    flags: &Flags,
+    surface_pipe_human: bool,
+) -> CmdOutcome {
     // An unparseable option value or two conflicting option groups is a
     // usage error before anything runs or is sent to the running instance.
     if let Some(message) = flags.options.usage_error() {
@@ -204,11 +228,16 @@ pub(crate) fn dispatch(root: &Path, path: &[String], args: &[String], flags: &Fl
         match crate::pipe_proto::try_request(root, &request) {
             crate::pipe_proto::PipeAttempt::Answered(response) => {
                 if response.ok {
-                    // No human rendering crosses the pipe; the empty
-                    // human is mapped back to "print nothing" by the
-                    // `--cli` printer and to a JSON rendering by other
-                    // callers (MCP).
-                    return CmdOutcome::ok(response.data.unwrap_or(Value::Null), String::new());
+                    // The reply's data is the command's payload either
+                    // way; its human rendering is the same text the local
+                    // executor would print. An older instance sends none,
+                    // which keeps the historical "print nothing" fallback.
+                    let human = if surface_pipe_human {
+                        response.human.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    return CmdOutcome::ok(response.data.unwrap_or(Value::Null), human);
                 }
                 let message = response
                     .error
@@ -253,13 +282,19 @@ fn unanswered_instance_message(reason: &str) -> String {
     )
 }
 
-fn print_outcome(flags: &Flags, data: Value, human: Option<&str>) {
+/// The text one outcome prints: pretty JSON under `--json` (the human
+/// rendering is ignored there, keeping JSON output byte-identical), else
+/// the human rendering when there is one, else nothing.
+fn render_outcome(flags: &Flags, data: &Value, human: Option<&str>) -> Option<String> {
     if flags.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&data).unwrap_or_else(|_| String::from("null"))
-        );
-    } else if let Some(text) = human {
+        Some(serde_json::to_string_pretty(data).unwrap_or_else(|_| String::from("null")))
+    } else {
+        human.map(str::to_owned)
+    }
+}
+
+fn print_outcome(flags: &Flags, data: Value, human: Option<&str>) {
+    if let Some(text) = render_outcome(flags, &data, human) {
         println!("{text}");
     }
 }
@@ -597,6 +632,39 @@ mod option_parse_tests {
             parse_cli(&words(&["key", "ctrl+c", "--keymap=bogus", "--keymap=mac"]));
         assert!(flags.options.keymap().is_some());
         assert_eq!(flags.options.usage_error(), None);
+    }
+}
+
+#[cfg(test)]
+mod outcome_render_tests {
+    use super::{Flags, render_outcome};
+    use serde_json::json;
+
+    /// Text mode prints the human rendering when there is one and nothing
+    /// otherwise; `--json` prints the payload and ignores the rendering,
+    /// byte-identically to an outcome that carries none.
+    #[test]
+    fn json_output_ignores_the_human_rendering() {
+        let data = json!({ "name": "default", "launched": false });
+        let human = Some("default: stopped");
+        assert_eq!(
+            render_outcome(&Flags::default(), &data, human).as_deref(),
+            Some("default: stopped")
+        );
+        assert_eq!(render_outcome(&Flags::default(), &data, None), None);
+
+        let json_flags = Flags {
+            json: true,
+            ..Flags::default()
+        };
+        let with_human = render_outcome(&json_flags, &data, human);
+        let without_human = render_outcome(&json_flags, &data, None);
+        assert_eq!(
+            with_human, without_human,
+            "--json output must not depend on the human rendering"
+        );
+        let expected_json = serde_json::to_string_pretty(&data).expect("data serializes");
+        assert_eq!(with_human.as_deref(), Some(expected_json.as_str()));
     }
 }
 

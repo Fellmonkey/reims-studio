@@ -173,6 +173,14 @@ pub(crate) struct Response {
     /// Human-readable failure on `ok == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Terminal rendering of `data`, for clients that print text.
+    ///
+    /// Additive in protocol v3: older peers ignore the unknown field and
+    /// older replies decode with `None` (the client then falls back to its
+    /// previous behaviour, printing nothing for a served success). Machine
+    /// consumers (`--json`, MCP) read `data` and ignore this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<String>,
 }
 
 impl Request {
@@ -832,6 +840,7 @@ mod tests {
             ok: true,
             data: Some(serde_json::json!({ "launched": false })),
             error: None,
+            human: Some(String::from("stopped")),
         };
         let decoded = Response::decode(&response.encode().expect("response encodes"))
             .expect("decode response");
@@ -853,10 +862,43 @@ mod tests {
             ok: false,
             data: None,
             error: Some(String::from("boom")),
+            human: None,
         };
         let decoded = Response::decode(&response.encode_or_error_frame()).expect("reply decodes");
         assert_eq!(decoded.id, 9);
         assert_eq!(decoded.error.as_deref(), Some("boom"));
+    }
+
+    /// The `human` rendering is additive on the reply: a v2/v3 response
+    /// written before the field existed decodes with `None` (the client
+    /// falls back to its old behaviour), an absent field is skipped when
+    /// re-encoding (old peers keep seeing the old shape), and a reply that
+    /// carries the rendering round-trips it.
+    #[test]
+    fn response_human_is_optional_and_backwards_compatible() {
+        let old = Response::decode(r#"{"v":2,"id":7,"ok":true,"data":{"launched":false}}"#)
+            .expect("v2 response decodes");
+        assert_eq!(old.human, None);
+        assert_eq!(
+            old.data.as_ref().expect("data")["launched"],
+            serde_json::json!(false)
+        );
+        assert!(
+            !old.encode().expect("re-encodes").contains("\"human\":"),
+            "an absent human is skipped on the wire"
+        );
+
+        let current = Response {
+            v: PROTOCOL_VERSION,
+            id: 8,
+            ok: true,
+            data: Some(serde_json::json!({ "launched": false })),
+            error: None,
+            human: Some(String::from("stopped")),
+        };
+        let encoded = current.encode().expect("response encodes");
+        assert!(encoded.contains(r#""human":"stopped""#), "{encoded}");
+        assert_eq!(Response::decode(&encoded).expect("decodes"), current);
     }
 
     /// A request written by an older client (no `force`/`keep_files`
@@ -1083,6 +1125,7 @@ mod tests {
             ok: true,
             data: None,
             error: None,
+            human: None,
         };
         let answered = PipeAttempt::classify(true, Ok(response));
         assert!(matches!(answered, PipeAttempt::Answered(reply) if reply.ok));

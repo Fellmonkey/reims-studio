@@ -87,6 +87,7 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
             error: Some(String::from(
                 "--vm requires a VM folder name (a safe single path component)",
             )),
+            human: None,
         });
         return Task::none();
     }
@@ -236,10 +237,16 @@ fn ok_response(request: &Request, data: serde_json::Value) -> Response {
         ok: true,
         data: Some(data),
         error: None,
+        human: None,
     }
 }
 
 /// The connection-facing response for one executor outcome.
+///
+/// `data` is the command's structured payload, unchanged; `human` is the
+/// same terminal rendering the local executor would print, so a text-mode
+/// `--cli` client of the running instance sees what an in-process run
+/// shows. Machine consumers keep reading `data` (and `error`).
 fn response_for(request: &Request, outcome: &CmdOutcome) -> Response {
     Response {
         v: request.v,
@@ -247,6 +254,7 @@ fn response_for(request: &Request, outcome: &CmdOutcome) -> Response {
         ok: outcome.code == 0,
         data: Some(outcome.data.clone()),
         error: (outcome.code != 0).then(|| outcome.human.clone()),
+        human: (!outcome.human.is_empty()).then(|| outcome.human.clone()),
     }
 }
 

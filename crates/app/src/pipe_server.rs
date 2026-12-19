@@ -6,7 +6,8 @@
 //! starting a competing one; with no instance listening, commands run
 //! directly in-process. Requests are one JSON object per line:
 //! `{"v":2,"id":N,"cmd":"vm.status","args":[...],"vm":"other-vm"}` and
-//! replies mirror it with `ok` plus `data` or `error`. Requests written
+//! replies mirror it with `ok` plus `data` or `error`, and an optional
+//! `human` terminal rendering that older clients ignore. Requests written
 //! at protocol v1 (no `vm` field) still decode and target the default VM.
 //!
 //! Each connection is handled on its own thread: a long-running request
@@ -135,6 +136,7 @@ fn error_frame(v: u32, id: u64, error: String) -> String {
         ok: false,
         data: None,
         error: Some(error),
+        human: None,
     }
     .encode_or_error_frame()
 }
