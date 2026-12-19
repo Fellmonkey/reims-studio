@@ -2,9 +2,12 @@
 mod clipboard_sync;
 mod dns;
 mod drop_files;
+mod headless;
 mod ime;
 mod tasks;
 mod typing;
+
+pub(crate) use headless::{HeadlessBridge, start_headless};
 
 pub(crate) use ime::{
     ImeNotice, disable_ime_hook, ime_bridge_effective, start_ime_hook, stop_ime_hook,
@@ -139,10 +142,26 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     if studio.bridge.stop.is_some() {
         return Task::none();
     }
-    let Ok(port) = studio.form.bridge_port.trim().parse::<u16>() else {
-        studio.push_log(studio.locale.tr("act-bridge-port-invalid-log"));
-        return Task::none();
+    // A VM adopted from a previous launcher session keeps the guest-bridge
+    // port its QEMU's guestfwd reconnects to: while the runtime record's pid
+    // is the live one, its port wins over the current settings. The form is
+    // synced so the health probe and the rendered guest-agent plist agree
+    // with the bound port; the port actually used is written back below.
+    let port = match crate::vm::recorded_runtime_bridge_port(&studio.portable_root, &studio.vm.name)
+    {
+        Some(recorded) => {
+            studio.form.bridge_port = recorded.to_string();
+            recorded
+        }
+        None => match studio.form.bridge_port.trim().parse::<u16>() {
+            Ok(port) => port,
+            Err(_) => {
+                studio.push_log(studio.locale.tr("act-bridge-port-invalid-log"));
+                return Task::none();
+            }
+        },
     };
+    crate::vm::record_runtime_bridge_port(&studio.portable_root, &studio.vm.name, port);
     // Staging dirs from a previous bridge session (`clipboard-guest/<id>/`
     // payloads that were staged but never pruned by a follow-up payload):
     // keep only the freshest delivery so they cannot accumulate across

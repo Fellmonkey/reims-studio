@@ -490,13 +490,20 @@ fn adopt_probe_due(last_probe: Option<Instant>, now: Instant) -> bool {
     last_probe.is_none_or(|last| now.saturating_duration_since(last) >= ADOPT_PROBE_INTERVAL)
 }
 
-/// Applies one finished adopt probe: clears the in-flight mark and, while
-/// the probe gate still holds, adopts the externally started VM. A stale
-/// answer (the VM was launched or the page changed since the probe was
-/// spawned) is dropped, so it can never adopt a VM the user has stopped.
-pub(crate) fn on_adopt_probed(studio: &mut Studio, started: Option<Instant>) -> Task<Message> {
+/// Applies one finished adopt probe: clears the in-flight mark, logs a
+/// refusal note (an unreadable runtime record), and, while the probe gate
+/// still holds, adopts the externally started VM. A stale answer (the VM
+/// was launched or the page changed since the probe was spawned) is
+/// dropped, so it can never adopt a VM the user has stopped.
+pub(crate) fn on_adopt_probed(
+    studio: &mut Studio,
+    outcome: crate::vm::AdoptionOutcome,
+) -> Task<Message> {
     memo(|memo| memo.adopt_probe_in_flight = false);
-    let Some(started) = started else {
+    if let Some(notice) = outcome.notice {
+        studio.push_log(notice);
+    }
+    let Some(started) = outcome.started_at else {
         return Task::none();
     };
     if studio.stage != Stage::Dashboard || studio.vm.launched {
@@ -526,13 +533,21 @@ pub(super) fn tick_adopt_vm_and_retry_bridge(
                 memo.last_adopt_probe = Some(now);
                 memo.adopt_probe_in_flight = true;
             });
-            let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
+            let root = studio.portable_root.clone();
+            let name = studio.vm.name.clone();
+            // One engine source for boot, tick and pipe: the VM's recorded
+            // engine while its bundle exists, else the installed one. A
+            // record that names a different engine is refused, not adopted.
+            let engine =
+                crate::vm::adoption_engine_id(&root, &name, studio.installed_engine_id.as_deref());
             tasks.push(Task::perform(
                 async move {
                     // A panicking worker loses only this probe; the next one retries.
-                    tokio::task::spawn_blocking(move || crate::adopted_vm_started_at(&ctl_dir))
-                        .await
-                        .unwrap_or(None)
+                    tokio::task::spawn_blocking(move || {
+                        crate::vm::adopted_vm_started_at(&root, &name, engine.as_deref())
+                    })
+                    .await
+                    .unwrap_or_default()
                 },
                 Message::AdoptProbed,
             ));
@@ -709,19 +724,31 @@ mod tests {
         studio.stage = Stage::Dashboard;
         studio.vm.launched = false;
         let started = Instant::now() - Duration::from_secs(30);
-        let _task = on_adopt_probed(&mut studio, Some(started));
+        let _task = on_adopt_probed(
+            &mut studio,
+            crate::vm::AdoptionOutcome {
+                started_at: Some(started),
+                notice: None,
+            },
+        );
         assert!(studio.vm.launched, "the answer adopts the running VM");
         assert_eq!(studio.vm.started_at, Some(started));
 
         // The gate no longer holds: a late answer is dropped.
         studio.vm.launched = false;
         studio.stage = Stage::Settings;
-        let _task = on_adopt_probed(&mut studio, Some(Instant::now()));
+        let _task = on_adopt_probed(
+            &mut studio,
+            crate::vm::AdoptionOutcome {
+                started_at: Some(Instant::now()),
+                notice: None,
+            },
+        );
         assert!(!studio.vm.launched, "a stale answer must not adopt");
 
         // No running VM: nothing to adopt either.
         studio.stage = Stage::Dashboard;
-        let _task = on_adopt_probed(&mut studio, None);
+        let _task = on_adopt_probed(&mut studio, crate::vm::AdoptionOutcome::default());
         assert!(!studio.vm.launched);
     }
 

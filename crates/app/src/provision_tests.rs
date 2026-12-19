@@ -151,14 +151,27 @@ fn extra_args_are_read_from_both_array_and_string_records() {
 fn adoption_requires_a_live_qemu_pid() {
     let root = std::env::temp_dir().join(format!("reims-adopt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("dir");
-    assert_eq!(adopted_vm_started_at(&root), None, "no pidfile");
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&root, "vm1");
+    std::fs::create_dir_all(&ctl_dir).expect("dir");
+    assert_eq!(
+        adopted_vm_started_at(&root, "vm1", None).started_at,
+        None,
+        "no pidfile"
+    );
 
-    std::fs::write(root.join("qemu.pid"), "4294967295").expect("pidfile");
-    assert_eq!(adopted_vm_started_at(&root), None, "dead pid");
+    std::fs::write(ctl_dir.join("qemu.pid"), "4294967295").expect("pidfile");
+    assert_eq!(
+        adopted_vm_started_at(&root, "vm1", None).started_at,
+        None,
+        "dead pid"
+    );
 
-    std::fs::write(root.join("qemu.pid"), "not-a-pid").expect("pidfile");
-    assert_eq!(adopted_vm_started_at(&root), None, "garbage pidfile");
+    std::fs::write(ctl_dir.join("qemu.pid"), "not-a-pid").expect("pidfile");
+    assert_eq!(
+        adopted_vm_started_at(&root, "vm1", None).started_at,
+        None,
+        "garbage pidfile"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

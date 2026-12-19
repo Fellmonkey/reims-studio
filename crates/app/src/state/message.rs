@@ -32,9 +32,10 @@ use std::path::PathBuf;
 pub(crate) enum Message {
     /// Periodic timer tick.
     Tick,
-    /// Off-thread pidfile adopt probe finished with this start time
-    /// (`None` when no VM is running).
-    AdoptProbed(Option<std::time::Instant>),
+    /// Off-thread pidfile adopt probe finished with this outcome (no
+    /// adopted start when no VM is running, plus a refusal note for an
+    /// unreadable runtime record).
+    AdoptProbed(crate::vm::AdoptionOutcome),
     /// Redraw driver for the toast spinner (no app state changes).
     AnimationTick,
     /// Dismiss a toast by id.

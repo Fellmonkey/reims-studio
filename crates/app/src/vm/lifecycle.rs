@@ -159,6 +159,10 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
         close_network_session(&job.name);
         return Err(error.to_string());
     }
+    // Launcher-owned runtime record (pid, engine, start time) for cold
+    // adoption by a later launcher session; best effort, never fails a
+    // start that already succeeded.
+    super::record_runtime_started(&job.root, &job.name, &job.engine_id);
     Ok(config)
 }
 
@@ -407,19 +411,97 @@ pub(crate) fn start_disk_import_task(studio: &mut Studio) -> Task<Message> {
     )
 }
 
+/// What one adoption probe produced: the adopted start time, and the
+/// operator-facing note when an existing runtime record refused adoption
+/// (unreadable, corrupt, or written by a newer launcher).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct AdoptionOutcome {
+    /// Backdated start instant of the adopted QEMU, when it was adopted.
+    pub(crate) started_at: Option<std::time::Instant>,
+    /// Why an existing record refused adoption, for the log.
+    pub(crate) notice: Option<String>,
+}
+
+/// The engine adoption compares a runtime record against: the VM's own
+/// recorded engine while its bundle is present, else the launcher's
+/// installed engine. Boot, tick and pipe all read this one helper so the
+/// three doors can never disagree about whose QEMU a record describes.
+pub(crate) fn adoption_engine_id(
+    root: &Path,
+    vm_name: &str,
+    installed_engine_id: Option<&str>,
+) -> Option<String> {
+    crate::catalog::recorded_engine_id(root, vm_name)
+        .or_else(|| installed_engine_id.map(str::to_owned))
+}
+
 /// When a still-running QEMU from a previous launcher session started, for
-/// adoption at boot: the pidfile names the process and the OS reports its
-/// creation time, restoring real uptime instead of claiming "just started".
-pub(crate) fn adopted_vm_started_at(ctl_dir: &Path) -> Option<std::time::Instant> {
-    adopted_vm_started_at_with(ctl_dir, reims_platform::qemu_process_is_alive)
+/// adoption: the runtime record proves which process and engine launched
+/// it, and the OS creation time restores real uptime instead of claiming
+/// "just now".
+pub(crate) fn adopted_vm_started_at(
+    root: &Path,
+    name: &str,
+    current_engine: Option<&str>,
+) -> AdoptionOutcome {
+    adopted_vm_started_at_with(
+        root,
+        name,
+        current_engine,
+        &reims_platform::qemu_process_is_alive,
+    )
 }
 
 /// [`adopted_vm_started_at`] with the liveness probe injected, so the
 /// pidfile reading is testable without a real QEMU process (the platform
 /// probe also matches the process name, which no test process can be).
+///
+/// The launcher-owned runtime record is consulted first: it proves which
+/// process (pid and start time) and engine launched the live QEMU. A
+/// record from a dead or reused pid is cleaned up; another engine's or an
+/// unreadable one refuses adoption; only a VM with no record at all falls
+/// back to the legacy pidfile signal.
 pub(crate) fn adopted_vm_started_at_with(
+    root: &Path,
+    name: &str,
+    current_engine: Option<&str>,
+    qemu_alive: &dyn Fn(u32) -> bool,
+) -> AdoptionOutcome {
+    match super::probe_runtime_record(
+        root,
+        name,
+        current_engine,
+        qemu_alive,
+        &super::process_created_unix,
+    ) {
+        super::Adoption::Adopted { started_at, .. } => AdoptionOutcome {
+            started_at: Some(started_at),
+            notice: None,
+        },
+        super::Adoption::Unreadable { reason } => AdoptionOutcome {
+            started_at: None,
+            notice: Some(format!(
+                "VM {name}: refusing adoption, the runtime record is unusable: {reason}"
+            )),
+        },
+        super::Adoption::StalePid | super::Adoption::EngineMismatch => AdoptionOutcome {
+            started_at: None,
+            notice: None,
+        },
+        super::Adoption::NoRecord => AdoptionOutcome {
+            started_at: legacy_adopted_vm_started_at(
+                &crate::actions::ctl::ctl_vm_dir(root, name),
+                qemu_alive,
+            ),
+            notice: None,
+        },
+    }
+}
+
+/// The pre-runtime-record adoption signal: a live pid in `qemu.pid`.
+fn legacy_adopted_vm_started_at(
     ctl_dir: &Path,
-    qemu_alive: impl Fn(u32) -> bool,
+    qemu_alive: &dyn Fn(u32) -> bool,
 ) -> Option<std::time::Instant> {
     let pid: u32 = std::fs::read_to_string(ctl_dir.join("qemu.pid"))
         .ok()?
@@ -571,6 +653,9 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     // guest at the next boot, so removal failures are worth a log line but
     // must not fail a resume that already succeeded.
     let _ = suspend::remove_suspend_state(&dir);
+    // The resumed guest is a running QEMU again: refresh the cold-adoption
+    // record so a launcher restart can still re-attach to it.
+    super::record_runtime_started(&job.root, &job.name, &job.engine_id);
     Ok(())
 }
 

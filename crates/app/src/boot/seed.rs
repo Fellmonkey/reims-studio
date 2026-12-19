@@ -160,22 +160,32 @@ pub(super) fn data_repair(root: &Path, locale_state: &LocaleState, logs: &mut Lo
 }
 
 /// Adopts a QEMU that outlived the launcher (closed mid-run, crash): the
-/// pidfile plus the OS process creation time restore the running state
-/// and the real uptime instead of claiming the VM is stopped. A sealed
-/// suspend pair survives launcher restarts; an unreadable record still
-/// counts as present so it can be discarded explicitly instead of being
-/// silently ignored by a fresh start.
+/// runtime record (pid, start time, engine) or the legacy pidfile plus the
+/// OS process creation time restore the running state and the real uptime
+/// instead of claiming the VM is stopped. A sealed suspend pair survives
+/// launcher restarts; an unreadable record still counts as present so it
+/// can be discarded explicitly instead of being silently ignored by a
+/// fresh start. The third value is the adoption refusal note (an
+/// unreadable or newer runtime record), for the boot log.
 pub(super) fn adoption(
-    ctl_dir: &Path,
+    root: &Path,
     boot_vm: &str,
+    installed_engine_id: Option<&str>,
     qemu_alive: &dyn Fn(u32) -> bool,
-) -> (Option<std::time::Instant>, Option<suspend::SuspendInfo>) {
-    let adopted_started_at = adopted_vm_started_at_with(ctl_dir, qemu_alive);
+) -> (
+    Option<std::time::Instant>,
+    Option<suspend::SuspendInfo>,
+    Option<String>,
+) {
+    let engine = crate::vm::adoption_engine_id(root, boot_vm, installed_engine_id);
+    let outcome = adopted_vm_started_at_with(root, boot_vm, engine.as_deref(), qemu_alive);
+    let adopted_started_at = outcome.started_at;
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, boot_vm);
     let suspended = if adopted_started_at.is_some() {
         None
     } else {
-        suspend::read_suspend_info(ctl_dir).or_else(|| {
-            suspend::has_suspend_state(ctl_dir).then(|| suspend::SuspendInfo {
+        suspend::read_suspend_info(&ctl_dir).or_else(|| {
+            suspend::has_suspend_state(&ctl_dir).then(|| suspend::SuspendInfo {
                 schema_version: 0,
                 vm_name: boot_vm.to_owned(),
                 ram_mib: 0,
@@ -192,7 +202,7 @@ pub(super) fn adoption(
             })
         })
     };
-    (adopted_started_at, suspended)
+    (adopted_started_at, suspended, outcome.notice)
 }
 
 /// The dashboard DNS editor's endpoint draft: the saved config's endpoint,

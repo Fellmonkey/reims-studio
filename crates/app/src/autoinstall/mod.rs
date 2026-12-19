@@ -111,6 +111,17 @@ impl WorkerHandle {
         *guard = Some(join);
     }
 
+    /// Whether the worker thread has exited (normally or by panic). A
+    /// handle whose thread was never spawned reports `false`: the wait's
+    /// startup budget still bounds it.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+    }
+
     /// Joins the worker thread when one was spawned and not yet joined.
     #[expect(
         dead_code,

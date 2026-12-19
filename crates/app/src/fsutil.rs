@@ -5,8 +5,68 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
+
+/// Poll cadence while waiting for a contended [`FileLock`].
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// An exclusive advisory lock on one file, held until dropped.
+///
+/// The lock is the OS's (`flock`/`LockFileEx` through std), so it excludes
+/// other threads, other processes and other open file descriptions, and the
+/// OS releases it when the holder exits however it exits. The lock file
+/// itself is never deleted: removing a locked path lets a third process lock
+/// a fresh inode while the old holder still owns the old one.
+pub(crate) struct FileLock {
+    file: std::fs::File,
+}
+
+impl FileLock {
+    /// Tries once, without waiting: `Ok(None)` when another holder has the
+    /// lock, the IO error when the lock file itself cannot be opened.
+    pub(crate) fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            // The lock file's bytes are irrelevant; never truncate a file
+            // another holder may have open.
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// Waits up to `wait` for the lock, polling; `Ok(None)` on timeout.
+    pub(crate) fn acquire(path: &Path, wait: Duration) -> std::io::Result<Option<Self>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(lock) = Self::try_acquire(path)? {
+                return Ok(Some(lock));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(LOCK_POLL);
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Closing the file releases the lock anyway; unlocking first keeps
+        // the release explicit and the held field read.
+        let _ = self.file.unlock();
+    }
+}
 
 /// Serializes `value` as TOML and replaces `path` atomically.
 ///
@@ -136,10 +196,38 @@ fn portable_root_from(
 #[cfg(test)]
 mod tests {
     use crate::fsutil::{
-        canonical_or_self, is_portable_root, portable_root_from, sibling_path, stage_bytes,
-        write_atomic, xdg_runtime_dir,
+        FileLock, canonical_or_self, is_portable_root, portable_root_from, sibling_path,
+        stage_bytes, write_atomic, xdg_runtime_dir,
     };
     use std::path::Path;
+
+    #[test]
+    fn a_file_lock_excludes_a_second_holder_until_dropped() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("nested").join("runtime.lock");
+        let first = FileLock::try_acquire(&path)
+            .expect("open the lock file")
+            .expect("first holder");
+        assert!(
+            FileLock::try_acquire(&path)
+                .expect("open the lock file")
+                .is_none(),
+            "a second holder is refused while the first is live"
+        );
+        assert!(
+            FileLock::acquire(&path, std::time::Duration::from_millis(50))
+                .expect("open the lock file")
+                .is_none(),
+            "the bounded wait gives up instead of blocking forever"
+        );
+        drop(first);
+        assert!(
+            FileLock::try_acquire(&path)
+                .expect("open the lock file")
+                .is_some(),
+            "dropping the holder releases the lock"
+        );
+    }
 
     #[test]
     fn replaces_contents_and_leaves_no_temporary_file() {

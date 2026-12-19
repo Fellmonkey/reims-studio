@@ -183,12 +183,28 @@ impl FinishAction for ProdFinish {
     }
 }
 
-/// Spawns the install worker for one VM on its own thread, registers its
-/// handle (replacing any previous one for the VM), and returns it.
-///
-/// The thread owns the runner end to end; cancel/pause/status travel
-/// through the [`WorkerHandle`]. A failed spawn publishes a `failed`
-/// status instead of vanishing.
+/// File in `vms/<name>/` serializing the automatic-install driver across
+/// processes: the GUI's pipe path and a headless `--cli` run both hold it
+/// for the worker's lifetime, so only one process drives a VM.
+pub(crate) const WORKER_LOCK_FILE: &str = "autoinstall.lock";
+
+/// Acquires the VM's cross-process worker guard, or says who holds it.
+fn acquire_worker_guard(vm_dir: &Path) -> Result<crate::fsutil::FileLock, String> {
+    match crate::fsutil::FileLock::try_acquire(&vm_dir.join(WORKER_LOCK_FILE)) {
+        Ok(Some(guard)) => Ok(guard),
+        Ok(None) => Err(format!(
+            "another Reims Studio process is already driving the automatic installation for {}",
+            vm_dir.file_name().map_or_else(
+                || String::from("this VM"),
+                |name| name.to_string_lossy().into_owned()
+            )
+        )),
+        Err(error) => Err(format!(
+            "cannot lock the automatic installation for this VM: {error}"
+        )),
+    }
+}
+
 /// Stages the Recovery install script into the bridge share dir,
 /// where the public `/reims-install` route serves it to the guest
 /// (the runner types one short curl line instead of the whole
@@ -204,9 +220,32 @@ fn write_install_script(root: &Path) {
     let _ = reims_core::fsutil::write_atomic(&share.join("reims-install.sh"), script.as_bytes());
 }
 
+/// Spawns the install worker for one VM on its own thread, registers its
+/// handle (replacing any previous one for the VM), and returns it.
+///
+/// The thread owns the runner end to end; cancel/pause/status travel
+/// through the [`WorkerHandle`]. A failed spawn publishes a `failed`
+/// status instead of vanishing. The VM's cross-process guard is held by
+/// the thread for the whole run: a second worker (another window's pipe,
+/// or a `--cli` run) is refused with a failed status instead of driving
+/// the same guest twice.
 pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
     let handle = Arc::new(WorkerHandle::new());
     register(&params.vm_name, Arc::clone(&handle));
+    let guard = match acquire_worker_guard(&params.vm_dir) {
+        Ok(guard) => guard,
+        Err(error) => {
+            handle.publish(super::StatusView {
+                stage: super::runner::Stage::Failed,
+                status: super::runner::RunStatus::Failed,
+                message: error,
+                pause_reason: None,
+                finish_done: false,
+                updated_at: super::runner::iso_from_unix(SystemClock.now_unix()),
+            });
+            return handle;
+        }
+    };
     let control = handle.control_flags();
     let sink = handle.status_sink();
     write_install_script(&params.root);
@@ -244,6 +283,8 @@ pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
     match std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
+            // The cross-process guard lives exactly as long as this driver.
+            let _guard = guard;
             let _ = runner.run();
         }) {
         Ok(join) => handle.set_join(join),
@@ -270,7 +311,23 @@ pub(crate) fn qmp_socket_for(root: &Path, vm_name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::to_device_units;
+    use super::{acquire_worker_guard, to_device_units};
+
+    /// One VM has one driver: the guard is exclusive until its holder
+    /// drops it (or its process exits, which the OS handles).
+    #[test]
+    fn a_second_worker_guard_is_refused_until_the_first_releases() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let first = acquire_worker_guard(directory.path()).expect("first guard");
+        let refused = match acquire_worker_guard(directory.path()) {
+            Ok(_) => panic!("a second guard must be refused"),
+            Err(error) => error,
+        };
+        assert!(refused.contains("already driving"), "{refused}");
+        drop(first);
+        let after = acquire_worker_guard(directory.path()).expect("released");
+        drop(after);
+    }
 
     #[test]
     fn device_units_clamp_and_round() {

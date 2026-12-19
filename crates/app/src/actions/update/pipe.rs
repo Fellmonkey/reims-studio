@@ -197,10 +197,21 @@ fn on_pipe_command_finished(
                     task = super::vm::apply_vm_deleted(studio, request.keep_files);
                 }
                 Some(VmPipeOp::Start | VmPipeOp::Restart | VmPipeOp::Resume) => {
-                    let ctl_dir =
-                        crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
-                    let started = crate::adopted_vm_started_at(&ctl_dir)
-                        .unwrap_or_else(std::time::Instant::now);
+                    // Same engine source as the boot and tick adoption doors.
+                    let engine = crate::vm::adoption_engine_id(
+                        &studio.portable_root,
+                        &studio.vm.name,
+                        studio.installed_engine_id.as_deref(),
+                    );
+                    let outcome = crate::adopted_vm_started_at(
+                        &studio.portable_root,
+                        &studio.vm.name,
+                        engine.as_deref(),
+                    );
+                    if let Some(notice) = outcome.notice {
+                        studio.push_log(notice);
+                    }
+                    let started = outcome.started_at.unwrap_or_else(std::time::Instant::now);
                     task = super::vm::adopt_running_vm(studio, started);
                 }
                 Some(VmPipeOp::Create | VmPipeOp::Import | VmPipeOp::Set) => {

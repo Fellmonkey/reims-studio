@@ -11,6 +11,7 @@ mod form;
 mod guest;
 mod lifecycle;
 mod network;
+mod runtime_state;
 mod settings;
 
 // Re-exports preserving every pre-split `crate::vm::*` path
@@ -20,6 +21,14 @@ pub(crate) use form::*;
 pub(crate) use guest::*;
 pub(crate) use lifecycle::*;
 pub(crate) use network::*;
+// The runtime record's names are prefixed at the re-export so they never
+// read as generic crate-wide helpers (`clear`, `load`, `probe`).
+pub(crate) use runtime_state::{
+    Adoption, clear as clear_runtime_record, probe as probe_runtime_record, process_created_unix,
+    record_bridge_port as record_runtime_bridge_port, record_started as record_runtime_started,
+    recorded_bridge_port as recorded_runtime_bridge_port,
+    recorded_bridge_port_with as recorded_runtime_bridge_port_with,
+};
 pub(crate) use settings::*;
 
 // Items the tests module reaches as `super::...`: they were private

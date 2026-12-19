@@ -30,7 +30,7 @@ fn diagnostics_export_fixture() -> crate::DiagnosticsDialogData {
 fn every_message() -> Vec<Message> {
     vec![
         Message::Tick,
-        Message::AdoptProbed(None),
+        Message::AdoptProbed(crate::vm::AdoptionOutcome::default()),
         Message::AnimationTick,
         Message::DismissToast(1),
         Message::Stage(Stage::Dashboard),

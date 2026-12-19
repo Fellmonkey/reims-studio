@@ -308,6 +308,8 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     stop_bridge(studio);
                     studio.vm.mark_stopped();
                     studio.reset_vm_run_state();
+                    // No QEMU runs any more: the cold-adoption record is stale.
+                    crate::vm::clear_runtime_record(&studio.portable_root, &studio.vm.name);
                     let text = studio.locale.tr_args(
                         "act-suspended-status",
                         &crate::i18n::make_args([(
@@ -594,6 +596,9 @@ fn on_vm_restarted(
                 studio.vm.mark_stopped();
                 studio.reset_vm_run_state();
                 studio.vm.launch_error = Some(error.message.clone());
+                // The old instance was stopped (or never ran): its record
+                // must not be adopted by a later launcher.
+                crate::vm::clear_runtime_record(&studio.portable_root, &studio.vm.name);
             }
             studio.status = Notice::error(
                 studio
@@ -752,6 +757,9 @@ pub(super) fn apply_vm_deleted(studio: &mut Studio, keep_files: bool) -> Task<Me
     stop_bridge(studio);
     studio.vm.mark_stopped();
     studio.reset_vm_run_state();
+    // The registration (and usually the folder) is gone; a kept-files
+    // folder must not cold-adopt a VM that no longer exists.
+    crate::vm::clear_runtime_record(&studio.portable_root, &studio.vm.name);
     studio.vm.launch_error = None;
     studio.suspend.info = None;
     studio.snapshots.list = Load::Idle;
@@ -856,6 +864,8 @@ fn on_vm_command_done(
                 // is not a preview failure and must not be shown as one, so
                 // the reset clears `preview.error` (kept in `reset_vm_run_state`).
                 studio.reset_vm_run_state();
+                // QEMU is gone: a later launcher must not adopt this record.
+                crate::vm::clear_runtime_record(&studio.portable_root, &studio.vm.name);
             }
             studio.notify(
                 Tone::Success,

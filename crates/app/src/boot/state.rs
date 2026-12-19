@@ -287,9 +287,16 @@ pub(super) fn boot_from_with_probe(
     let suspend_supported = installed_engine_id
         .as_deref()
         .is_some_and(|engine_id| engine_supports_suspend(&portable_root, engine_id));
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(&portable_root, &boot_vm);
     seed::data_repair(&portable_root, &locale_state, &mut logs);
-    let (adopted_started_at, suspended) = seed::adoption(&ctl_dir, &boot_vm, qemu_alive);
+    let (adopted_started_at, suspended, adoption_notice) = seed::adoption(
+        &portable_root,
+        &boot_vm,
+        installed_engine_id.as_deref(),
+        qemu_alive,
+    );
+    if let Some(notice) = adoption_notice {
+        logs.push(notice);
+    }
     let seed_dns_endpoint = seed::dns_endpoint(vm_config.as_ref());
     let (form, autoinstall_state) =
         seed::form_state(&portable_root, &boot_vm, &settings, vm_config.as_ref());
