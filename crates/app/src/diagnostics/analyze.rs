@@ -268,6 +268,54 @@ mod tests {
     }
 
     #[test]
+    fn body_match_detail_names_the_line_where_the_match_starts() {
+        let catalog = compiled(
+            r#"{"schema_version":1,"signatures":[{"id":"PAIRED",
+                "pattern":"alpha[\\s\\S]*omega","advice":"Paired anchors.",
+                "severity":"warning"}]}"#,
+        );
+        let logs = one_log("preamble\nALPHA opened\nmiddle\nOMEGA closed");
+        // No single line carries both anchors, so the detail falls back to
+        // the body match: the line where the match starts (line 2), never
+        // the first line of the log.
+        assert_eq!(
+            analyze_logs_in(catalog, &logs),
+            vec![String::from("PAIRED: Paired anchors.")]
+        );
+        let detailed = analyze_logs_detailed_in(catalog, &logs, &[]);
+        assert_eq!(detailed.len(), 1);
+        assert_eq!(detailed[0].code, "PAIRED");
+        assert_eq!(detailed[0].detail, "ALPHA opened");
+    }
+
+    #[test]
+    fn two_codes_can_fire_on_one_line() {
+        let catalog = compiled(
+            r#"{"schema_version":1,"signatures":[
+                {"id":"FIRST","pattern":"shared marker","advice":"First advice.","severity":"warning"},
+                {"id":"SECOND","pattern":"shared marker","advice":"Second advice.","severity":"critical","scope":"line"}]}"#,
+        );
+        let logs = one_log("prefix SHARED MARKER suffix");
+        // One line can satisfy two catalog entries (body scope and line
+        // scope alike); both codes are reported, in catalog order.
+        assert_eq!(
+            analyze_logs_in(catalog, &logs),
+            vec![
+                String::from("FIRST: First advice."),
+                String::from("SECOND: Second advice."),
+            ]
+        );
+        let detailed = analyze_logs_detailed_in(catalog, &logs, &[]);
+        assert_eq!(
+            detailed
+                .iter()
+                .map(|finding| finding.code)
+                .collect::<Vec<_>>(),
+            ["FIRST", "SECOND"]
+        );
+    }
+
+    #[test]
     fn precision_is_excluded_by_the_catalog_entry() {
         let floor = catalog()
             .entries()

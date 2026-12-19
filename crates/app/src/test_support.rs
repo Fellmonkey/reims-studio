@@ -15,6 +15,30 @@ use reims_core::prelude::{HostOs, Settings};
 use crate::Studio;
 use crate::boot_from;
 
+/// Asserts `path` is owner-only (`0600` on Unix): for files carrying bearer
+/// tokens or other credentials. No-op off Unix, where there is no portable
+/// mode and the containing folder's ACL is the protection.
+#[cfg_attr(
+    not(unix),
+    expect(
+        dead_code,
+        reason = "off Unix there is no file mode to check; every call site is cfg(unix)"
+    )
+)]
+pub(crate) fn assert_owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .expect("credential metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{} must be owner-only", path.display());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Boots a `Studio` on an existing root directory.
 pub(crate) fn boot_with_root(root: &Path) -> Studio {
     let settings = Settings::for_host(HostOs::current());

@@ -1571,6 +1571,7 @@ act-autoupdate-on = Verificações automáticas de atualização ativadas.
 act-autoupdate-off = Verificações automáticas de atualização desativadas.
 act-autoupdate-not-saved = A configuração de verificação de atualizações não foi salva: { $error }
 act-update-channel = Canal de atualização do programa: { $channel }.
+act-update-ready-discarded-log = atualização v{ $version } pronta descartada após trocar de canal
 act-engine-update-available-log = atualização do motor disponível: { $new } (atual: { $current })
 act-engine-update-skipped-incompatible-log = atualização do motor { $id } ignorada: incompatível com esta versão do programa
 act-engine-incompatible = O motor é incompatível com este programa: { $error }

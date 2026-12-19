@@ -1571,6 +1571,7 @@ act-autoupdate-on = Automatische Prüfungen auf Aktualisierungen sind aktiviert.
 act-autoupdate-off = Automatische Prüfungen auf Aktualisierungen sind deaktiviert.
 act-autoupdate-not-saved = Die Einstellung für die automatischen Aktualisierungsprüfungen wurde nicht gespeichert: { $error }
 act-update-channel = Aktualisierungskanal des Launchers: { $channel }.
+act-update-ready-discarded-log = bereite Aktualisierung v{ $version } nach dem Kanalwechsel verworfen
 act-engine-update-available-log = Engine-Aktualisierung verfügbar: { $new } (aktuell: { $current })
 act-engine-update-skipped-incompatible-log = Engine-Aktualisierung { $id } übersprungen: inkompatibel mit dieser Launcher-Version
 act-engine-incompatible = Engine ist mit diesem Launcher inkompatibel: { $error }

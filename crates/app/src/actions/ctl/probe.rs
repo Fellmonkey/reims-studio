@@ -5,12 +5,15 @@
 //!
 //! Manifest contract: the manifest still carries a flat `capabilities` list.
 //! Once a manifest lists any capability in the `reims-ctl-` namespace, the
-//! manifest is authoritative for the whole set below: a listed capability
-//! advertises the flag and an unlisted one declares it unsupported, so a
-//! capability can override an advertising `--help` probe in both directions.
-//! Capabilities outside that namespace (`host-drop`, `vm-suspend`, ...) carry
-//! no per-flag `reims-ctl` claim, so manifests carrying only those stay on
-//! the `--help` probe fallback unchanged.
+//! manifest is authoritative for the `reims-ctl` flag set: a listed
+//! capability advertises the flag and an unlisted one declares it
+//! unsupported, so a capability can override an advertising `--help` probe
+//! in both directions. The one exception is the `stream` netdev, a QEMU fact
+//! rather than a `reims-ctl` flag: listing `reims-ctl-netdev-stream`
+//! asserts it, but omitting it never denies it — the `qemu -netdev help`
+//! probe decides. Capabilities outside that namespace (`host-drop`,
+//! `vm-suspend`, ...) carry no per-flag `reims-ctl` claim, so manifests
+//! carrying only those stay on the `--help` probe fallback unchanged.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,8 +46,11 @@ const CAP_NETDEV_STREAM: &str = "reims-ctl-netdev-stream";
 
 /// Per-flag `reims-ctl` compatibility declared by an engine manifest's
 /// `capabilities` list. A manifest in the `reims-ctl-` namespace marks every
-/// unlisted bit as explicitly unsupported; a manifest without any capability
-/// from that namespace is silent here and keeps the `--help` probe fallback.
+/// unlisted `reims-ctl` flag as explicitly unsupported; a manifest without
+/// any capability from that namespace is silent here and keeps the `--help`
+/// probe fallback. [`Self::stream`] is the exception: it describes a QEMU
+/// feature, so the manifest can assert it but an omission falls through to
+/// the QEMU probe (see [`stream_supported_from`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct CtlCapabilities {
     /// `create --graphics` is advertised.
@@ -185,6 +191,20 @@ pub(super) fn flag_support(help_text: &str) -> CreateFlagSupport {
 /// against a realistic help fixture.
 pub(super) fn stream_netdev_supported(help_text: &str) -> bool {
     help_text.contains("stream")
+}
+
+/// The stream-netdev decision with its two inputs supplied: a pure seam so
+/// the manifest/probe interaction is testable without a real QEMU binary.
+/// The manifest can only *assert* stream support (by listing the
+/// capability); it never denies it, because `-netdev stream` is a QEMU
+/// fact, not a `reims-ctl` flag. A manifest that speaks the `reims-ctl`
+/// namespace but omits this capability therefore falls through to the
+/// QEMU probe like a silent one.
+fn stream_supported_from(caps: Option<CtlCapabilities>, qemu_help: &str) -> bool {
+    if caps.is_some_and(|caps| caps.stream) {
+        return true;
+    }
+    stream_netdev_supported(qemu_help)
 }
 
 /// Which `reims-ctl` help probe a cached entry belongs to.
@@ -414,10 +434,7 @@ impl CtlClient {
     /// bridge/off network modes attach through: manifest capability first,
     /// else the `qemu -netdev help` probe.
     pub(crate) fn stream_supported(&self) -> bool {
-        if let Some(caps) = self.ctl_capabilities() {
-            return caps.stream;
-        }
-        stream_netdev_supported(&self.qemu_netdev_help_text())
+        stream_supported_from(self.ctl_capabilities(), &self.qemu_netdev_help_text())
     }
 }
 
@@ -427,8 +444,8 @@ mod tests {
         CAP_CREATE_DISK_CACHE, CAP_CREATE_DISPLAYS, CAP_CREATE_FORWARD, CAP_CREATE_GRAPHICS,
         CAP_CREATE_SHAPE, CAP_NETDEV_STREAM, CAP_SET_DISK_CACHE, CAP_SET_DISK_CONTROLLER,
         CAP_USB_ADD, CachedHelp, CtlCapabilities, HelpProbe, cached_probe, flag_support,
-        load_cached_help, manifest_ctl_capabilities, probe_cache_path, store_cached_help,
-        stream_netdev_supported,
+        load_cached_help, manifest_create_help, manifest_ctl_capabilities, probe_cache_path,
+        store_cached_help, stream_netdev_supported, stream_supported_from,
     };
     use reims_engine_mgr::{Tool, sha256_file, tool};
     use std::cell::Cell;
@@ -620,6 +637,9 @@ mod tests {
         assert!(!client.set_help_text().contains("--disk-cache"));
         assert!(!client.usb_help_text().contains("--add"));
         assert!(!client.shape_supported());
+        // Stream is not a reims-ctl flag: the manifest neither asserts nor
+        // denies it, so this falls through to the QEMU probe, which reads
+        // unsupported here only because no QEMU binary is installed.
         assert!(!client.stream_supported());
     }
 
@@ -655,6 +675,35 @@ mod tests {
         let client = crate::actions::CtlClient::at(root.path(), ENGINE);
         assert!(!client.stream_supported());
         assert!(stream_netdev_supported("socket\nstream\n"));
+    }
+
+    #[test]
+    fn an_unrelated_ctl_capability_does_not_disable_the_stream_netdev_probe() {
+        // `stream` is a QEMU fact, not a reims-ctl flag: a manifest that
+        // speaks the reims-ctl namespace but never lists
+        // `reims-ctl-netdev-stream` must leave the decision to the
+        // `qemu -netdev help` probe.
+        let unrelated = CtlCapabilities {
+            graphics: true,
+            ..CtlCapabilities::default()
+        };
+        assert!(
+            stream_supported_from(Some(unrelated), "netdev types:\nsocket\nstream\n"),
+            "an unrelated ctl capability must not hide QEMU's stream netdev"
+        );
+        // Listing the capability asserts stream without any help text.
+        let listed = CtlCapabilities {
+            stream: true,
+            ..CtlCapabilities::default()
+        };
+        assert!(stream_supported_from(Some(listed), ""));
+        // Without a manifest, or with help text lacking stream, it stays off.
+        assert!(stream_supported_from(None, "stream"));
+        assert!(!stream_supported_from(None, "socket"));
+        assert!(!stream_supported_from(Some(unrelated), "socket"));
+        // The capability-false override still covers the actual reims-ctl
+        // flags: the same manifest omits --forward from the create help.
+        assert!(!flag_support(&manifest_create_help(&unrelated)).forwards_supported);
     }
 
     #[test]

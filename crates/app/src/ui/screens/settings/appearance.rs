@@ -313,3 +313,36 @@ fn update_channel_at(index: usize) -> UpdateChannel {
         .get(index)
         .map_or(UpdateChannel::Stable, |(channel, _)| *channel)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{UPDATE_CHANNEL_TABS, update_channel_at};
+    use crate::i18n::{Locale, Translator};
+    use crate::update_check::UpdateChannel;
+
+    #[test]
+    fn update_channel_tabs_cover_every_channel_and_their_labels_exist() {
+        let channels: Vec<UpdateChannel> = UPDATE_CHANNEL_TABS
+            .iter()
+            .map(|(channel, _)| *channel)
+            .collect();
+        assert_eq!(
+            channels,
+            vec![
+                UpdateChannel::Stable,
+                UpdateChannel::Alpha,
+                UpdateChannel::Dev
+            ]
+        );
+        let translator = Translator::new(Locale::ENGLISH);
+        for (index, (channel, key)) in UPDATE_CHANNEL_TABS.iter().enumerate() {
+            assert_eq!(update_channel_at(index), *channel);
+            assert!(translator.has(key), "missing label {key}");
+        }
+        // An out-of-range index (a stale widget state) settles on the default.
+        assert_eq!(
+            update_channel_at(UPDATE_CHANNEL_TABS.len()),
+            UpdateChannel::Stable
+        );
+    }
+}

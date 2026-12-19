@@ -3,11 +3,13 @@
 //! `setup` and `engine`; the catalog fixtures shared by `setup`
 //! and `engine` stay here.
 
+mod boot_prefs;
 mod bridge_clipboard;
 mod delete;
 mod engine;
 mod setup;
 mod setup_names;
+mod setup_vm;
 mod snapshots;
 
 use crate::Studio;

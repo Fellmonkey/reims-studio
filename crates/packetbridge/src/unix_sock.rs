@@ -67,6 +67,12 @@ impl<T: StreamWrite + ?Sized> StreamWrite for &T {
 /// Root is not special-cased: a root peer is refused by a user-owned
 /// bridge, and a user peer is refused by a root-owned one.
 ///
+/// Only Linux/Android can read peer credentials (`SO_PEERCRED`). Windows
+/// has no runtime peer check at all: the AF_UNIX endpoint sits in the
+/// per-VM ctl directory, whose ACL restricts access to the owning user, so
+/// a process that can connect is already that user (the closed-directory
+/// model). Other Unix targets keep the socket file's own permissions.
+///
 /// Pure and compiled on every host (so the decision is covered on Windows
 /// too); only the Linux/Android listener and the tests call it, hence the
 /// dead-code expectation elsewhere.
@@ -903,22 +909,36 @@ mod tests {
     }
 
     /// The same-user policy as a pure decision: only an equal uid passes.
-    /// Runs on every host, including Windows where the real check cannot.
+    /// Runs on every host, including Windows where the real check cannot
+    /// (Windows keeps the ctl directory ACL instead).
     #[test]
     fn peer_is_allowed_only_matches_the_same_uid() {
-        assert!(super::peer_is_allowed(1000, 1000));
-        assert!(super::peer_is_allowed(0, 0));
-        assert!(!super::peer_is_allowed(0, 1000));
-        assert!(!super::peer_is_allowed(1000, 0));
-        assert!(!super::peer_is_allowed(1001, 1000));
+        for (peer, ours, expected) in [
+            (1000_u32, 1000_u32, true),
+            (0, 0, true),
+            (0, 1000, false),
+            (1000, 0, false),
+            (1001, 1000, false),
+            (1000, 1001, false),
+            (u32::MAX, u32::MAX, true),
+            (u32::MAX, 0, false),
+        ] {
+            assert_eq!(
+                super::peer_is_allowed(peer, ours),
+                expected,
+                "peer {peer} against ours {ours}"
+            );
+        }
     }
 
     /// The normal case: a client from this same process (hence the same
-    /// uid) is admitted by the accept-side credential check. A cross-uid
-    /// rejection needs a second user and cannot run here; the decision
-    /// itself is covered by `peer_is_allowed_only_matches_the_same_uid`.
-    /// On Windows the check does not exist (the endpoint is restricted by
-    /// the ctl directory's ACL), so this is gated to Unix.
+    /// uid) is admitted by the accept-side credential check. A live
+    /// cross-uid rejection is not feasible without privileges: it needs the
+    /// connector to run under a second uid (`seteuid` requires root), so the
+    /// decision table in `peer_is_allowed_only_matches_the_same_uid` covers
+    /// the mismatch cases instead. On Windows the runtime check does not
+    /// exist (the endpoint is restricted by the ctl directory's ACL), so
+    /// this test is gated to Unix.
     #[cfg(unix)]
     #[test]
     fn same_uid_peer_is_accepted() {

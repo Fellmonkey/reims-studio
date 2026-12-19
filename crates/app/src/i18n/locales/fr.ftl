@@ -1571,6 +1571,7 @@ act-autoupdate-on = Recherches automatiques de mises à jour activées.
 act-autoupdate-off = Recherches automatiques de mises à jour désactivées.
 act-autoupdate-not-saved = Le réglage de recherche de mises à jour n'a pas été enregistré : { $error }
 act-update-channel = Canal de mise à jour du lanceur : { $channel }.
+act-update-ready-discarded-log = la mise à jour v{ $version } prête a été abandonnée après le changement de canal
 act-engine-update-available-log = mise à jour du moteur disponible : { $new } (actuel : { $current })
 act-engine-update-skipped-incompatible-log = mise à jour du moteur { $id } ignorée : incompatible avec cette version du lanceur
 act-engine-incompatible = Le moteur est incompatible avec ce lanceur : { $error }

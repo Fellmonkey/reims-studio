@@ -1567,6 +1567,7 @@ act-autoupdate-on = Comprobaciones automáticas de actualizaciones activadas.
 act-autoupdate-off = Comprobaciones automáticas de actualizaciones desactivadas.
 act-autoupdate-not-saved = El ajuste de comprobación de actualizaciones no se guardó: { $error }
 act-update-channel = Canal de actualización del lanzador: { $channel }.
+act-update-ready-discarded-log = se descartó la actualización v{ $version } lista tras cambiar de canal
 act-engine-update-available-log = actualización del motor disponible: { $new } (en uso: { $current })
 act-engine-update-skipped-incompatible-log = actualización del motor { $id } omitida: incompatible con esta versión del lanzador
 act-engine-incompatible = El motor es incompatible con este lanzador: { $error }

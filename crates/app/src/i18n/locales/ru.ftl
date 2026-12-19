@@ -1606,6 +1606,7 @@ act-autoupdate-on = Автоматическая проверка обновле
 act-autoupdate-off = Автоматическая проверка обновлений выключена.
 act-autoupdate-not-saved = Настройка проверки обновлений не сохранена: { $error }
 act-update-channel = Канал обновлений лаунчера: { $channel }.
+act-update-ready-discarded-log = готовая версия v{ $version } отброшена после смены канала
 act-engine-update-available-log = доступно обновление движка: { $new } (используется { $current })
 act-engine-update-skipped-incompatible-log = обновление движка { $id } пропущено: несовместимо с этой версией лаунчера
 act-engine-incompatible = Движок несовместим с этим лаунчером: { $error }

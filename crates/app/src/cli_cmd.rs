@@ -291,57 +291,58 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
     let mut path: Vec<String> = Vec::new();
     let mut iter = arguments.iter().peekable();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--json" => flags.json = true,
-            "--yes" | "-y" => flags.yes = true,
-            "--force" => flags.force = true,
-            "--keep-files" => flags.keep_files = true,
-            "--check" => {
-                if let Some(migrate) = options.data_migrate("--check") {
-                    migrate.check = true;
+        // `--flag=value` strips exactly its own prefix. `trim_start_matches`
+        // would strip repeated prefixes too (`--channel=--channel=alpha`
+        // became `alpha`), silently unwrapping a value the user never wrote.
+        if let Some(value) = arg.strip_prefix("--keymap=") {
+            options.keymap(Some(value));
+        } else if let Some(value) = arg.strip_prefix("--channel=") {
+            options.channel(Some(value));
+        } else if let Some(value) = arg.strip_prefix("--vm=") {
+            apply_vm(&mut flags, value);
+        } else if let Some(value) = arg.strip_prefix("--portable=") {
+            root = Some(PathBuf::from(value));
+        } else {
+            match arg.as_str() {
+                "--json" => flags.json = true,
+                "--yes" | "-y" => flags.yes = true,
+                "--force" => flags.force = true,
+                "--keep-files" => flags.keep_files = true,
+                "--check" => {
+                    if let Some(migrate) = options.data_migrate("--check") {
+                        migrate.check = true;
+                    }
                 }
-            }
-            "--skip-cache" => {
-                if let Some(migrate) = options.data_migrate("--skip-cache") {
-                    migrate.skip_cache = true;
+                "--skip-cache" => {
+                    if let Some(migrate) = options.data_migrate("--skip-cache") {
+                        migrate.skip_cache = true;
+                    }
                 }
-            }
-            "--delete-old" => {
-                if let Some(migrate) = options.data_migrate("--delete-old") {
-                    migrate.delete_old = true;
+                "--delete-old" => {
+                    if let Some(migrate) = options.data_migrate("--delete-old") {
+                        migrate.delete_old = true;
+                    }
                 }
-            }
-            "--repair-only" => {
-                if let Some(migrate) = options.data_migrate("--repair-only") {
-                    migrate.repair_only = true;
+                "--repair-only" => {
+                    if let Some(migrate) = options.data_migrate("--repair-only") {
+                        migrate.repair_only = true;
+                    }
                 }
-            }
-            "--extended-l2" => options.extended_l2(true),
-            "--no-extended-l2" => options.extended_l2(false),
-            "--keymap" => options.keymap(iter.next().map(String::as_str)),
-            "--channel" => options.channel(iter.next().map(String::as_str)),
-            "--vm" => match iter.next() {
-                Some(value) => apply_vm(&mut flags, value),
-                None => flags.vm_invalid = true,
-            },
-            "--portable" => {
-                if let Some(value) = iter.next() {
-                    root = Some(PathBuf::from(value));
+                "--extended-l2" => options.extended_l2(true),
+                "--no-extended-l2" => options.extended_l2(false),
+                "--keymap" => options.keymap(iter.next().map(String::as_str)),
+                "--channel" => options.channel(iter.next().map(String::as_str)),
+                "--vm" => match iter.next() {
+                    Some(value) => apply_vm(&mut flags, value),
+                    None => flags.vm_invalid = true,
+                },
+                "--portable" => {
+                    if let Some(value) = iter.next() {
+                        root = Some(PathBuf::from(value));
+                    }
                 }
+                other => path.push(other.to_owned()),
             }
-            other if other.starts_with("--keymap=") => {
-                options.keymap(Some(other.trim_start_matches("--keymap=")));
-            }
-            other if other.starts_with("--channel=") => {
-                options.channel(Some(other.trim_start_matches("--channel=")));
-            }
-            other if other.starts_with("--vm=") => {
-                apply_vm(&mut flags, other.trim_start_matches("--vm="));
-            }
-            other if other.starts_with("--portable=") => {
-                root = Some(PathBuf::from(other.trim_start_matches("--portable=")));
-            }
-            other => path.push(other.to_owned()),
         }
     }
     flags.options = options.finish();
@@ -542,6 +543,60 @@ mod pipe_flag_tests {
             let request = request_for(&[String::from("update")], &[], &flags);
             assert_eq!(flags_from_request(&request), flags, "{request:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod option_parse_tests {
+    use super::parse_cli;
+    use crate::update_check::UpdateChannel;
+
+    fn words(arguments: &[&str]) -> Vec<String> {
+        arguments.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// `--flag=value` strips exactly one prefix: a value that itself starts
+    /// with the flag spelling stays intact (and then fails validation),
+    /// instead of being silently unwrapped to the inner value.
+    #[test]
+    fn repeated_flag_prefixes_are_not_stripped_twice() {
+        let (_, _, _, flags) = parse_cli(&words(&["update", "check", "--channel=--channel=alpha"]));
+        assert_eq!(
+            flags.options.update_channel(),
+            None,
+            "the inner --channel= must stay part of the (invalid) value"
+        );
+        assert!(flags.options.usage_error().is_some());
+
+        let (_, _, _, flags) = parse_cli(&words(&["key", "ctrl+c", "--keymap=--keymap=mac"]));
+        assert_eq!(flags.options.keymap(), None);
+        assert!(flags.options.usage_error().is_some());
+
+        // The single-prefix form keeps working.
+        let (_, _, _, flags) = parse_cli(&words(&["update", "check", "--channel=alpha"]));
+        assert_eq!(flags.options.update_channel(), Some(UpdateChannel::Alpha));
+        assert_eq!(flags.options.usage_error(), None);
+    }
+
+    /// The documented last-one-wins rule holds for the invalid marker too:
+    /// a valid value after a bad one clears the usage error.
+    #[test]
+    fn a_later_valid_option_clears_an_earlier_invalid_one() {
+        let (_, _, _, flags) = parse_cli(&words(&[
+            "update",
+            "check",
+            "--channel",
+            "bogus",
+            "--channel",
+            "alpha",
+        ]));
+        assert_eq!(flags.options.update_channel(), Some(UpdateChannel::Alpha));
+        assert_eq!(flags.options.usage_error(), None);
+
+        let (_, _, _, flags) =
+            parse_cli(&words(&["key", "ctrl+c", "--keymap=bogus", "--keymap=mac"]));
+        assert!(flags.options.keymap().is_some());
+        assert_eq!(flags.options.usage_error(), None);
     }
 }
 

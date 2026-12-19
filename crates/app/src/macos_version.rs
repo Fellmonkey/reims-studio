@@ -281,41 +281,56 @@ fn is_prerelease_range(range: &str) -> bool {
 /// Checks a selector against an engine's `supported_macos_range`.
 ///
 /// Numeric selectors are compared with the range (inclusive minimum for
-/// `X.Y+`, exact spelling otherwise). `latest`, marketing names and build
-/// ids are accepted unchanged because their concrete release is resolved
-/// later by `reims-util`.
+/// `X.Y+`, exact spelling otherwise). A marketing name is checked against
+/// the release family it belongs to, so `catalina` is refused by a `26.4+`
+/// engine instead of failing later in `reims-util`. `latest` and build ids
+/// stay accepted unchanged because their concrete release is only resolved
+/// at install time.
 pub fn supports_macos_range(range: &str, version: &str) -> bool {
     let range = range.trim();
     if range.is_empty() {
         return false;
     }
+    let parsed = MacOsVersion::parse(version).ok();
     if let Some(minimum) = range.strip_suffix('+') {
         let Some(minimum) = parse_numeric_key(minimum.trim()) else {
             return false;
         };
-        return match MacOsVersion::parse(version) {
-            Ok(parsed) if parsed.is_opaque() => true,
-            Ok(parsed) => parsed.numeric_key().is_some_and(|got| got >= minimum),
-            Err(_) => false,
+        return match parsed {
+            Some(MacOsVersion::Name(name)) => {
+                release_for_name(&name).is_some_and(|known| name_at_least(known, minimum))
+            }
+            Some(parsed) if parsed.is_opaque() => true,
+            Some(parsed) => parsed.numeric_key().is_some_and(|got| got >= minimum),
+            None => false,
         };
     }
     if is_prerelease_range(range) {
-        if let Ok(parsed) = MacOsVersion::parse(version) {
-            return parsed.is_opaque();
-        }
-        return range.eq_ignore_ascii_case(version.trim());
+        let base = range
+            .split_once('-')
+            .and_then(|(base, _)| parse_numeric_key(base));
+        return match parsed {
+            Some(MacOsVersion::Name(name)) => base.is_some_and(|wanted| {
+                release_for_name(&name).is_some_and(|known| name_fits_wanted(known, wanted))
+            }),
+            Some(parsed) => parsed.is_opaque(),
+            None => range.eq_ignore_ascii_case(version.trim()),
+        };
     }
     let Ok(wanted) = MacOsVersion::parse(range) else {
         return false;
     };
-    if let Ok(parsed) = MacOsVersion::parse(version) {
-        if parsed.is_opaque() {
-            return true;
+    match parsed {
+        Some(MacOsVersion::Name(name)) => wanted.numeric_key().is_some_and(|wanted| {
+            release_for_name(&name).is_some_and(|known| name_fits_wanted(known, wanted))
+        }),
+        Some(parsed) if parsed.is_opaque() => true,
+        Some(parsed) => {
+            wanted.numeric_key().is_some()
+                && parsed.to_string().eq_ignore_ascii_case(&wanted.to_string())
         }
-        return wanted.numeric_key().is_some()
-            && parsed.to_string().eq_ignore_ascii_case(&wanted.to_string());
+        None => false,
     }
-    false
 }
 
 /// Suggestions for the wizard's macOS version field, as `(value, label)`.
@@ -439,6 +454,53 @@ fn name_for_release(major: u32, minor: u32) -> Option<&'static str> {
     }
 }
 
+/// The release family a marketing name belongs to: the inverse of
+/// [`name_for_release`], kept beside it so the two cannot drift (a test
+/// checks both directions).
+fn release_for_name(name: &str) -> Option<NumericRelease> {
+    let (major, minor) = match name {
+        "tahoe" => (26, 0),
+        "sequoia" => (15, 0),
+        "sonoma" => (14, 0),
+        "ventura" => (13, 0),
+        "monterey" => (12, 0),
+        "big-sur" => (11, 0),
+        "catalina" => (10, 15),
+        "mojave" => (10, 14),
+        "high-sierra" => (10, 13),
+        _ => return None,
+    };
+    Some(NumericRelease {
+        major,
+        minor,
+        patch: 0,
+    })
+}
+
+/// Whether a named family can contain the release an exact range asks for.
+///
+/// From macOS 11 the major alone names the family (`26.4` is Tahoe too); the
+/// 10.x line needs the minor (`10.15` is Catalina, `10.14` Mojave), except
+/// when the range spells only `10`.
+fn name_fits_wanted(known: NumericRelease, wanted: NumericRelease) -> bool {
+    if known.major >= 11 {
+        known.major == wanted.major
+    } else {
+        known.major == wanted.major && (wanted.minor == 0 || known.minor == wanted.minor)
+    }
+}
+
+/// Whether a named family is at or above a `+` range's minimum. The same
+/// major counts as supported: the family may include a newer minor than the
+/// advertised minimum (`tahoe` against `26.4+`).
+fn name_at_least(known: NumericRelease, minimum: NumericRelease) -> bool {
+    if known.major >= 11 && minimum.major >= 11 {
+        known.major >= minimum.major
+    } else {
+        (known.major, known.minor) >= (minimum.major, minimum.minor)
+    }
+}
+
 /// The VM name the wizard derives from a macOS selector: `macos-<name>`
 /// when the release has a marketing name (`macos-tahoe` for 26.x) and
 /// plain `macos` when it has none (`latest`, a build, an unnamed major).
@@ -449,8 +511,8 @@ pub fn default_vm_name(version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MacOsVersion, MacOsVersionError, default_vm_name, marketing_name, offered_versions,
-        supports_macos_range,
+        MARKETING_NAMES, MacOsVersion, MacOsVersionError, default_vm_name, marketing_name,
+        name_for_release, offered_versions, release_for_name, supports_macos_range,
     };
 
     #[test]
@@ -596,12 +658,48 @@ mod tests {
     #[test]
     fn opaque_selectors_pass_through_range_checks() {
         for range in ["26.4+", "26.4", "26.4-Beta"] {
-            for version in ["latest", "tahoe", "Big-Sur", "25G83"] {
+            for version in ["latest", "tahoe", "Tahoe", "25G83"] {
                 assert!(
                     supports_macos_range(range, version),
                     "range {range:?} version {version:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_marketing_name_is_checked_against_its_release_family() {
+        let cases = [
+            ("26.4+", "tahoe", true),
+            ("26.4+", "catalina", false),
+            ("26.4+", "sequoia", false),
+            ("15+", "tahoe", true),
+            ("15+", "sequoia", true),
+            ("26.4", "tahoe", true),
+            ("26.4", "sequoia", false),
+            ("26", "tahoe", true),
+            ("10.15", "catalina", true),
+            ("10.14", "catalina", false),
+            ("10", "catalina", true),
+            ("26.4-Beta", "tahoe", true),
+            ("26.4-Beta", "big-sur", false),
+            ("10.15+", "mojave", false),
+            ("10.13+", "catalina", true),
+        ];
+        for (range, version, expected) in cases {
+            assert_eq!(
+                supports_macos_range(range, version),
+                expected,
+                "range {range:?} version {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_name_tables_agree_in_both_directions() {
+        for name in MARKETING_NAMES {
+            let known = release_for_name(name).unwrap_or_else(|| panic!("{name:?}"));
+            assert_eq!(name_for_release(known.major, known.minor), Some(*name));
         }
     }
 

@@ -354,6 +354,8 @@ fn clone_happy_path_writes_a_fresh_identity_and_keeps_the_source() {
         "source-token",
         "bridge token copied from the source"
     );
+    #[cfg(unix)]
+    crate::test_support::assert_owner_only(&clone_dir.join("bridge.token"));
     assert_eq!(
         std::fs::read_to_string(clone_dir.join("engine.id")).expect("engine.id"),
         "test-engine"

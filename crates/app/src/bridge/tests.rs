@@ -57,6 +57,8 @@ fn host_drop_token_creates_a_missing_file_once_and_reuses_it() {
         first,
         "the minted token is the one on disk"
     );
+    #[cfg(unix)]
+    crate::test_support::assert_owner_only(&path);
     // The next load (a restarted GUI, or the other handshake half)
     // reuses the file instead of minting again.
     assert_eq!(host_drop_token(&vm_dir), first);

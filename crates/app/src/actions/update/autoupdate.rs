@@ -36,15 +36,18 @@ pub(super) fn update_check_task(channel: UpdateChannel) -> Task<Message> {
 /// Applies a finished release check: offers a genuinely newer candidate
 /// (collapsed, unless this exact version was dismissed), and stays quiet
 /// for every other outcome so a background failure never nags. A result
-/// from a channel the user already switched away from is dropped: the
-/// offer would otherwise surface under the wrong channel.
+/// from a channel the user already switched away from is dropped (the
+/// offer would otherwise surface under the wrong channel), as is one that
+/// arrives after autoupdate was switched off meanwhile. The pending flag is
+/// cleared first either way, so an ignored result never leaves a check
+/// looking in flight.
 pub(super) fn on_update_check_finished(
     studio: &mut Studio,
     channel: UpdateChannel,
     result: Result<Option<update_check::UpdateCandidate>, String>,
 ) -> Task<Message> {
     studio.update.check_pending = false;
-    if studio.update.channel != channel {
+    if !studio.update.autoupdate || studio.update.channel != channel {
         return Task::none();
     }
     match result {
@@ -273,22 +276,38 @@ pub(super) fn on_set_autoupdate(studio: &mut Studio, enabled: bool) -> Task<Mess
 /// check: an offer from the previous channel is hidden (the next check
 /// decides what the new channel offers), and a pending download is kept
 /// because its candidate is already verified.
+///
+/// A `Ready` download is discarded like an offer: it was fetched from the
+/// previous channel, and keeping it would block the new channel's check
+/// (`should_check` only runs from `Idle`) while the card showed the old
+/// build under the new label. The cached file stays on disk; only the
+/// offer is dropped, with a log line saying so.
 pub(super) fn on_set_update_channel(studio: &mut Studio, channel: UpdateChannel) -> Task<Message> {
     if studio.update.channel == channel {
         return Task::none();
     }
     studio.update.channel = channel;
     studio.update.last_check = None;
-    if !studio.update.state.is_downloading()
-        && matches!(
+    if !studio.update.state.is_downloading() {
+        let discarded_ready = match &studio.update.state {
+            UpdateState::Ready { candidate, .. } => Some(candidate.version.clone()),
+            _ => None,
+        };
+        if matches!(
             studio.update.state,
-            UpdateState::Available { .. } | UpdateState::Failed { .. }
-        )
-    {
-        // The offer belonged to the previous channel; it is hidden, not
-        // dismissed - a check on the old channel may offer it again later.
-        studio.update.state = UpdateState::Idle;
-        studio.update.card_open = false;
+            UpdateState::Available { .. } | UpdateState::Failed { .. } | UpdateState::Ready { .. }
+        ) {
+            // The offer belonged to the previous channel; it is hidden, not
+            // dismissed - a check on the old channel may offer it again later.
+            studio.update.state = UpdateState::Idle;
+            studio.update.card_open = false;
+        }
+        if let Some(version) = discarded_ready {
+            studio.push_log(studio.locale.tr_args(
+                "act-update-ready-discarded-log",
+                &crate::i18n::make_args([("version", crate::i18n::str_arg(&version))]),
+            ));
+        }
     }
     let prefs = current_ui_prefs(studio);
     match crate::ui::save_ui_prefs(&studio.portable_root, &prefs) {

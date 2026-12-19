@@ -1559,6 +1559,7 @@ act-autoupdate-on = Automatic update checks on.
 act-autoupdate-off = Automatic update checks off.
 act-autoupdate-not-saved = Update-check setting not saved: { $error }
 act-update-channel = Launcher update channel: { $channel }.
+act-update-ready-discarded-log = ready update v{ $version } was discarded after the channel switch
 act-engine-update-available-log = engine update available: { $new } (using { $current })
 act-engine-update-skipped-incompatible-log = engine update { $id } skipped: incompatible with this launcher version
 act-engine-incompatible = Engine is incompatible with this launcher: { $error }

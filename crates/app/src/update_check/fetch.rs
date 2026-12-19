@@ -4,7 +4,6 @@
 
 #[cfg(test)]
 use std::fs::File;
-#[cfg(test)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,22 +40,41 @@ fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|error| format!("download failed: {error}"))?;
-    // Bound the read instead of buffering an unbounded body and checking its
-    // length afterwards: one extra byte is enough to detect an oversized
-    // response without ever holding more than that in memory.
+    read_text_bounded(response.body_mut().as_reader(), max_bytes)
+}
+
+/// Reads at most `max_bytes` of text from `reader`, refusing (instead of
+/// truncating) an oversized body. The read stops one byte past the limit, so
+/// an oversized response is detected without ever buffering it whole; a read
+/// error is reported as such rather than being mistaken for an empty body.
+fn read_text_bounded(reader: impl Read, max_bytes: usize) -> Result<String, String> {
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let text = response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_string()
+    let mut text = String::new();
+    reader
+        .take(limit)
+        .read_to_string(&mut text)
         .map_err(|error| format!("read failed: {error}"))?;
     if text.len() > max_bytes {
         return Err(String::from("response is too large"));
     }
     Ok(text)
+}
+
+/// Candidate the stable channel may offer from a `/releases/latest` body.
+///
+/// `/releases/latest` already excludes prereleases, but a release published
+/// by hand without the `--prerelease` flag could still carry a prerelease
+/// tag: stable never offers one.
+fn stable_candidate(
+    raw: &str,
+    os: &str,
+    arch: &str,
+    current_version: &str,
+) -> Result<Option<UpdateCandidate>, String> {
+    Ok(parse_latest_release(raw, os, arch, current_version)?
+        .filter(|candidate| UpdateChannel::Stable.accepts(&candidate.version)))
 }
 
 /// Fetches the newest release the channel serves and returns its candidate
@@ -75,11 +93,7 @@ pub(crate) fn fetch_candidate(
 ) -> Result<Option<UpdateCandidate>, String> {
     if channel == UpdateChannel::Stable {
         let raw = fetch_text(LATEST_RELEASE_URL, MAX_RELEASE_BYTES)?;
-        // `/releases/latest` already excludes prereleases, but a release
-        // published by hand without the `--prerelease` flag could still
-        // carry a prerelease tag: the stable channel never offers one.
-        return Ok(parse_latest_release(&raw, os, arch, current_version)?
-            .filter(|candidate| UpdateChannel::Stable.accepts(&candidate.version)));
+        return stable_candidate(&raw, os, arch, current_version);
     }
     let raw = fetch_text(RELEASES_URL, MAX_RELEASE_BYTES)?;
     parse_releases(&raw, channel, os, arch, current_version)
@@ -195,4 +209,102 @@ pub(crate) fn download_update(
         },
     )?;
     Ok(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read};
+
+    use super::{read_text_bounded, stable_candidate};
+    use crate::update_check::pure::parse_latest_release;
+
+    fn release(tag: &str) -> String {
+        serde_json::json!({
+            "tag_name": tag,
+            "assets": [
+                {
+                    "name": "reims-studio-windows-x64.exe",
+                    "browser_download_url": "https://example.invalid/app.exe",
+                    "size": 1
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://example.invalid/SHA256SUMS",
+                    "size": 2
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    /// `/releases/latest` normally hides prereleases, but a hand-published
+    /// release can still carry a prerelease tag; stable must filter it even
+    /// though the plain parser would accept it.
+    #[test]
+    fn the_stable_channel_never_offers_a_prerelease_tag() {
+        let prerelease = release("v0.7.0-alpha.1");
+        assert!(
+            parse_latest_release(&prerelease, "windows", "x86_64", "0.6.0")
+                .expect("valid body")
+                .is_some(),
+            "the parser alone accepts a prerelease tag"
+        );
+        assert_eq!(
+            stable_candidate(&prerelease, "windows", "x86_64", "0.6.0"),
+            Ok(None),
+            "stable filters it out"
+        );
+
+        let stable = release("v0.7.0");
+        assert_eq!(
+            stable_candidate(&stable, "windows", "x86_64", "0.6.0")
+                .expect("valid body")
+                .map(|candidate| candidate.version),
+            Some(String::from("0.7.0"))
+        );
+    }
+
+    /// A body one byte over the limit is refused, and the read stops at the
+    /// limit: the reader's later error is never reached.
+    #[test]
+    fn an_oversized_body_is_refused_after_one_byte_over_the_limit() {
+        assert_eq!(
+            read_text_bounded(Cursor::new(b"1234"), 4).expect("exact limit fits"),
+            "1234"
+        );
+        let error = read_text_bounded(Cursor::new(b"12345"), 4).expect_err("one over is refused");
+        assert!(error.contains("too large"), "{error}");
+
+        struct ExplodingAfter {
+            remaining: usize,
+        }
+        impl Read for ExplodingAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::other("read past the limit"));
+                }
+                let take = self.remaining.min(buf.len());
+                buf[..take].fill(b'x');
+                self.remaining -= take;
+                Ok(take)
+            }
+        }
+        let error = read_text_bounded(ExplodingAfter { remaining: 5 }, 4)
+            .expect_err("oversized before the reader's error");
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    /// A failed read surfaces as a read error, not as an empty (valid) body.
+    #[test]
+    fn a_failed_read_is_reported_not_mistaken_for_an_empty_body() {
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("connection dropped"))
+            }
+        }
+        let error = read_text_bounded(Failing, 16).expect_err("read failure");
+        assert!(error.contains("read failed"), "{error}");
+        assert!(error.contains("connection dropped"), "{error}");
+    }
 }

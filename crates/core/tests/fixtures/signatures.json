@@ -3,13 +3,13 @@
   "signatures": [
     {
       "id": "device_lost",
-      "pattern": "VK_DEVICE_LOST",
+      "pattern": "vk_device_lost",
       "advice": "Run the GPU isolation check and update the host driver.",
       "severity": "critical"
     },
     {
       "id": "exit_bs_start",
-      "pattern": "EXITBS:START",
+      "pattern": "exitbs:start",
       "advice": "Enable verbose boot and check CPUID and OpenCore settings.",
       "severity": "warning"
     },

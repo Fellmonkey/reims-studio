@@ -47,7 +47,11 @@ const CONNECT_GRACE: Duration = Duration::from_secs(5);
 const CONNECT_SPIN: Duration = Duration::from_millis(300);
 
 /// One command request from a `--cli` invocation to the running GUI.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+///
+/// `Deserialize` is implemented by hand below over [`RequestWire`]: the
+/// protocol-v2 flat `keymap`/`keymap_invalid` fields are decoded into the
+/// canonical [`Request::options`] group instead of being silently ignored.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct Request {
     /// Envelope version; must equal [`PROTOCOL_VERSION`].
     pub v: u32,
@@ -86,6 +90,72 @@ pub(crate) struct Request {
         skip_serializing_if = "crate::cli_cmd::CommandOptions::is_none"
     )]
     pub options: crate::cli_cmd::CommandOptions,
+}
+
+/// Wire shape of [`Request`]: the envelope fields plus the protocol-v2 flat
+/// `keymap`/`keymap_invalid` spelling, which the canonical [`Request`] no
+/// longer carries. Only the hand-written `Deserialize` impl uses it; the
+/// legacy fields are never serialized back.
+#[derive(serde::Deserialize)]
+struct RequestWire {
+    v: u32,
+    id: u64,
+    cmd: Vec<String>,
+    args: Vec<String>,
+    #[serde(default)]
+    json: bool,
+    #[serde(default)]
+    yes: bool,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    keep_files: bool,
+    #[serde(default)]
+    vm: Option<String>,
+    #[serde(default)]
+    options: crate::cli_cmd::CommandOptions,
+    /// Protocol-v2 spelling of `--keymap`: a flat optional preset.
+    #[serde(default)]
+    keymap: Option<reims_core::prelude::KeymapConfig>,
+    /// Protocol-v2 marker: the `--keymap` value named no preset.
+    #[serde(default)]
+    keymap_invalid: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire: RequestWire = serde::Deserialize::deserialize(deserializer)?;
+        // Protocol v2 carried `--keymap` as two flat fields instead of the v3
+        // option group. Fold them into the one representation the executor
+        // reads, but only when the request has no v3 group: a v3 client's
+        // explicit options always win over a stray legacy field.
+        let options = match wire.options {
+            crate::cli_cmd::CommandOptions::None
+                if wire.keymap.is_some() || wire.keymap_invalid =>
+            {
+                crate::cli_cmd::CommandOptions::Keymap {
+                    keymap: wire.keymap,
+                    invalid: wire.keymap_invalid,
+                }
+            }
+            options => options,
+        };
+        Ok(Self {
+            v: wire.v,
+            id: wire.id,
+            cmd: wire.cmd,
+            args: wire.args,
+            json: wire.json,
+            yes: wire.yes,
+            force: wire.force,
+            keep_files: wire.keep_files,
+            vm: wire.vm,
+            options,
+        })
+    }
 }
 
 /// The reply to a [`Request`].
@@ -898,6 +968,65 @@ mod tests {
         assert!(
             !bare.contains("\"options\":"),
             "no per-command option is skipped on the wire: {bare}"
+        );
+    }
+
+    /// Protocol v2 carried `--keymap` as two flat request fields
+    /// (`keymap`, `keymap_invalid`); v3 moved them into the `options`
+    /// group. A v2 client talking to this GUI must still get its flag: the
+    /// decode folds the legacy fields into [`CommandOptions::Keymap`], so
+    /// the rebuilt flags and the usage error match the v3 encoding exactly.
+    /// The legacy fields are deserialization-only and never re-serialized.
+    #[test]
+    fn legacy_v2_keymap_fields_fold_into_the_option_group() {
+        use crate::cli_cmd::flags_from_request;
+
+        let cases = [
+            (
+                r#"{"v":2,"id":3,"cmd":["key"],"args":["ctrl+c"],"json":true,"keymap":{"ctrl":"meta","alt":"alt","super":"meta","shift":"shift"}}"#,
+                r#"{"v":3,"id":3,"cmd":["key"],"args":["ctrl+c"],"json":true,"options":{"kind":"keymap","keymap":{"ctrl":"meta","alt":"alt","super":"meta","shift":"shift"},"invalid":false}}"#,
+            ),
+            (
+                r#"{"v":2,"id":4,"cmd":["key"],"args":["ctrl+c"],"keymap_invalid":true}"#,
+                r#"{"v":3,"id":4,"cmd":["key"],"args":["ctrl+c"],"options":{"kind":"keymap","keymap":null,"invalid":true}}"#,
+            ),
+            (
+                r#"{"v":2,"id":5,"cmd":["key"],"args":["ctrl+c"],"keymap":{"ctrl":"meta","alt":"alt","super":"meta","shift":"shift"},"keymap_invalid":true}"#,
+                r#"{"v":3,"id":5,"cmd":["key"],"args":["ctrl+c"],"options":{"kind":"keymap","keymap":{"ctrl":"meta","alt":"alt","super":"meta","shift":"shift"},"invalid":true}}"#,
+            ),
+        ];
+        for (legacy, current) in cases {
+            let legacy = Request::decode(legacy).expect("v2 request decodes");
+            let current = Request::decode(current).expect("v3 request decodes");
+            assert_eq!(legacy.options, current.options);
+            let legacy_flags = flags_from_request(&legacy);
+            let current_flags = flags_from_request(&current);
+            assert_eq!(legacy_flags, current_flags);
+            assert_eq!(
+                legacy_flags.options.usage_error(),
+                current_flags.options.usage_error()
+            );
+            // Deserialization-only: the flat v2 spelling never comes back.
+            let reencoded: serde_json::Value =
+                serde_json::from_str(&legacy.encode().expect("re-encodes")).expect("json");
+            assert!(reencoded.get("keymap").is_none(), "{reencoded}");
+            assert!(reencoded.get("keymap_invalid").is_none(), "{reencoded}");
+        }
+    }
+
+    /// The legacy flat fields only fill an absent `options` group: a v3
+    /// client's explicit group wins over a stray legacy field.
+    #[test]
+    fn v3_options_win_over_legacy_keymap_fields() {
+        let decoded = Request::decode(
+            r#"{"v":3,"id":6,"cmd":["key"],"args":[],"keymap_invalid":true,"options":{"kind":"compact","extended_l2":false}}"#,
+        )
+        .expect("mixed request decodes");
+        assert_eq!(
+            decoded.options,
+            crate::cli_cmd::CommandOptions::Compact {
+                extended_l2: Some(false)
+            }
         );
     }
 

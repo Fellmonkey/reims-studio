@@ -438,6 +438,8 @@ fn domain(message: &Message) -> Domain {
 }
 
 #[cfg(test)]
+mod autoupdate_tests;
+#[cfg(test)]
 mod form_vm_tests;
 #[cfg(test)]
 mod message_routing_tests;

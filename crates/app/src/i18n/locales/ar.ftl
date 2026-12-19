@@ -1678,6 +1678,7 @@ act-autoupdate-on = فحوصات التحديث التلقائية مفعّلة.
 act-autoupdate-off = فحوصات التحديث التلقائية معطّلة.
 act-autoupdate-not-saved = لم يُحفظ إعداد فحص التحديثات: { $error }
 act-update-channel = قناة تحديث المشغّل: { $channel }
+act-update-ready-discarded-log = تم تجاهل التحديث الجاهز v{ $version } بعد تبديل القناة
 act-engine-update-available-log = تحديث المحرك متاح: { $new } (الحالي: { $current })
 act-engine-update-skipped-incompatible-log = تحديث المحرك { $id } تم تخطيه: غير متوافق مع إصدار المشغّل هذا
 act-engine-incompatible = المحرك غير متوافق مع هذا المشغّل: { $error }

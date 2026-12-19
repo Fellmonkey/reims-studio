@@ -46,7 +46,6 @@ use reims_core::prelude::Channel;
 use reims_core::prelude::HostOs;
 use reims_core::prelude::Settings as StudioSettings;
 use reims_core::prelude::Validate;
-use reims_core::prelude::VmConfig;
 use reims_core::prelude::load_toml;
 use reims_platform::Finding;
 use reims_platform::Level;
@@ -565,56 +564,6 @@ fn setup_requires_a_selected_engine() {
     );
     let _ = update(&mut studio, Message::SetupNext);
     assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
-}
-
-#[test]
-fn vm_step_writes_vm_and_token() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let mut studio = boot_with_root(directory.path());
-    let id = if cfg!(windows) {
-        "win64-master-test"
-    } else {
-        "linux64-master-test"
-    };
-    write_manifest(directory.path(), id);
-    studio.installed_engine_id = Some(String::from(id));
-    studio.stage = Stage::Setup(SetupStep::Configure);
-    let _ = update(&mut studio, Message::SetupNext);
-    // The real app finishes this on a worker task; drive it synchronously
-    // here so the test does not need a iced runtime.
-    let job = vm_create_job(&studio).expect("vm job");
-    let config = match create_vm(&job) {
-        Ok(config) => config,
-        Err(error) => {
-            // A build without the embedded guest binaries (the empty
-            // placeholders staged in dev builds) refuses VM creation at
-            // the guest-agent staging step with the explicit error.
-            assert!(crate::vm::GUEST_AGENT_BIN.is_empty(), "{error}");
-            assert!(
-                error.to_string().contains("not bundled in this build"),
-                "{error}"
-            );
-            return;
-        }
-    };
-    // The real app runs this follow-up write off the UI thread after creation.
-    crate::apply_host_settings_sync(directory.path(), &config.name).expect("host settings");
-    let _ = update(&mut studio, Message::VmCreated(Ok((config, None))));
-    let vm_dir = directory.path().join("vms/macos-tahoe");
-    assert!(vm_dir.join("vm.toml").exists());
-    assert_eq!(
-        std::fs::read_to_string(vm_dir.join("bridge.token")).expect("token"),
-        studio.bridge.token
-    );
-    assert_eq!(studio.stage, Stage::Setup(SetupStep::Configure));
-    assert!(studio.form.vm_created);
-    assert!(studio.form.post_install_applied);
-    let _ = update(&mut studio, Message::SetupNext);
-    assert_eq!(studio.stage, Stage::Setup(SetupStep::Install));
-    assert!(studio.form.modal.is_none());
-    let config: VmConfig =
-        reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
-    assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
 }
 
 /// Full first-run walk with a real unpacked engine bundle: Welcome -> Doctor

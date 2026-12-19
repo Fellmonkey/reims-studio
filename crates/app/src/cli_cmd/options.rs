@@ -230,7 +230,8 @@ impl OptionsBuilder {
 
     /// `--keymap [VALUE]`: a value that names neither preset (or a missing
     /// value) marks the group invalid instead of failing the parse here, so
-    /// the caller can answer with a usage error.
+    /// the caller can answer with a usage error. The last value wins inside
+    /// the group: a later valid value also clears an earlier invalid mark.
     pub(super) fn keymap(&mut self, value: Option<&str>) {
         let Some(options) = self.slot(OptionGroup::Keymap, "--keymap") else {
             return;
@@ -239,12 +240,16 @@ impl OptionsBuilder {
             return;
         };
         match value.and_then(|value| KeymapConfig::from_preset_name(value).ok()) {
-            Some(preset) => *keymap = Some(preset),
+            Some(preset) => {
+                *keymap = Some(preset);
+                *invalid = false;
+            }
             None => *invalid = true,
         }
     }
 
-    /// `--channel [VALUE]`, with the same invalid-value rule as [`Self::keymap`].
+    /// `--channel [VALUE]`, with the same last-wins invalid-value rule as
+    /// [`Self::keymap`].
     pub(super) fn channel(&mut self, value: Option<&str>) {
         let Some(options) = self.slot(OptionGroup::UpdateCheck, "--channel") else {
             return;
@@ -253,7 +258,10 @@ impl OptionsBuilder {
             return;
         };
         match value.and_then(UpdateChannel::parse) {
-            Some(parsed) => *channel = Some(parsed),
+            Some(parsed) => {
+                *channel = Some(parsed);
+                *invalid = false;
+            }
             None => *invalid = true,
         }
     }
@@ -378,6 +386,52 @@ mod tests {
                 .finish()
                 .usage_error()
                 .is_some_and(|m| m.contains("--channel"))
+        );
+    }
+
+    /// Inside one group the last value wins consistently: a later valid
+    /// value clears an earlier invalid marker, and a later invalid value
+    /// marks the group invalid (keeping the last good value).
+    #[test]
+    fn the_last_value_wins_over_an_earlier_invalid_one() {
+        use reims_core::prelude::KeymapConfig;
+
+        // invalid -> valid: no usage error, the valid value applies.
+        let mut builder = OptionsBuilder::default();
+        builder.keymap(Some("bogus"));
+        builder.keymap(Some("mac"));
+        let options = builder.finish();
+        assert_eq!(options.keymap(), Some(&KeymapConfig::macos()));
+        assert_eq!(options.usage_error(), None);
+
+        let mut builder = OptionsBuilder::default();
+        builder.channel(Some("bogus"));
+        builder.channel(Some("alpha"));
+        let options = builder.finish();
+        assert_eq!(options.update_channel(), Some(UpdateChannel::Alpha));
+        assert_eq!(options.usage_error(), None);
+
+        // valid -> invalid: the group is a usage error again.
+        let mut builder = OptionsBuilder::default();
+        builder.keymap(Some("mac"));
+        builder.keymap(Some("bogus"));
+        let options = builder.finish();
+        assert_eq!(options.keymap(), Some(&KeymapConfig::macos()));
+        assert!(
+            options
+                .usage_error()
+                .is_some_and(|message| message.contains("--keymap"))
+        );
+
+        let mut builder = OptionsBuilder::default();
+        builder.channel(Some("alpha"));
+        builder.channel(None);
+        let options = builder.finish();
+        assert_eq!(options.update_channel(), Some(UpdateChannel::Alpha));
+        assert!(
+            options
+                .usage_error()
+                .is_some_and(|message| message.contains("--channel"))
         );
     }
 

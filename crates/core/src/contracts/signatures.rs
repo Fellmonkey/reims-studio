@@ -90,10 +90,45 @@ fn compile_pattern(id: &str, pattern: &str) -> Result<Regex, ContractError> {
     })
 }
 
+/// Rejects regular-expression text that compiles but can never behave as
+/// intended: an empty pattern (it matches every line) and a bare uppercase
+/// ASCII literal (log text is lowercased before matching, so it can never
+/// match). Escaped characters are regex syntax, not literals, so `\S`/`\D`/
+/// `\W` class shorthands stay allowed, as does any uppercase spelling once
+/// an inline `(?i)` makes matching case-insensitive.
+fn validate_pattern_text(field: &'static str, pattern: &str) -> Result<(), ContractError> {
+    ContractError::require(!pattern.is_empty(), field, "must not be empty")?;
+    let case_insensitive = pattern.contains("(?i");
+    let mut escaped = false;
+    for character in pattern.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            'A'..='Z' if !case_insensitive => {
+                return Err(ContractError::Invalid {
+                    field,
+                    reason: String::from(
+                        "must be lowercase (matched against lowercased log text) or use (?i)",
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Validate for CrashSignature {
     fn validate(&self) -> Result<(), ContractError> {
         ContractError::require_name("id", &self.id, "unsafe identifier")?;
         ContractError::require(!self.advice.is_empty(), "advice", "must not be empty")?;
+        validate_pattern_text("pattern", &self.pattern)?;
+        for exclude in &self.excludes {
+            validate_pattern_text("excludes", exclude)?;
+        }
         self.compile().map(|_| ())
     }
 }
@@ -204,8 +239,46 @@ mod tests {
 
     use super::Scope;
     use crate::contracts::{
-        CrashSignature, SIGNATURES_SCHEMA_VERSION, Severity, SignatureCatalog, Validate, parse_json,
+        ContractError, CrashSignature, SIGNATURES_SCHEMA_VERSION, Severity, SignatureCatalog,
+        Validate, parse_json,
     };
+
+    fn assert_invalid(result: Result<(), ContractError>, field: &str, needle: &str) {
+        match result {
+            Err(ContractError::Invalid { field: got, reason }) => {
+                assert_eq!(got, field);
+                assert!(reason.contains(needle), "{reason:?} lacks {needle:?}");
+            }
+            other => panic!("expected Invalid for {field}, got {other:?}"),
+        }
+    }
+
+    fn validate_one(entry: CrashSignature) -> Result<(), ContractError> {
+        SignatureCatalog {
+            schema_version: SIGNATURES_SCHEMA_VERSION,
+            signatures: vec![entry],
+        }
+        .validate()
+    }
+
+    /// Whether `text` carries `entry` under the entry's own scope, the same
+    /// convention the diagnostics scanner applies: the whole body for
+    /// [`Scope::Body`], one line at a time for [`Scope::Line`]. Text is
+    /// lowercased first, as the scanners do.
+    fn matches_in_scope(entry: CrashSignature, text: &str) -> bool {
+        let catalog = SignatureCatalog {
+            schema_version: SIGNATURES_SCHEMA_VERSION,
+            signatures: vec![entry],
+        }
+        .compile()
+        .expect("compile catalog");
+        let compiled = catalog.entries().next().expect("one entry");
+        let lower = text.to_lowercase();
+        match compiled.scope() {
+            Scope::Body => compiled.matches(&lower),
+            Scope::Line => lower.lines().any(|line| compiled.matches(line)),
+        }
+    }
 
     fn signature(id: &str, pattern: &str) -> CrashSignature {
         CrashSignature {
@@ -222,7 +295,7 @@ mod tests {
     fn catalog_round_trips_through_json() {
         let catalog = SignatureCatalog {
             schema_version: SIGNATURES_SCHEMA_VERSION,
-            signatures: vec![signature("device_lost", "VK_DEVICE_LOST")],
+            signatures: vec![signature("device_lost", "vk_device_lost")],
         };
         let raw = serde_json::to_string(&catalog).expect("serialize catalog");
         let parsed: SignatureCatalog =
@@ -255,6 +328,52 @@ mod tests {
         assert_eq!(entry.signature().advice, "Check the GPU driver.");
         assert!(entry.matches("driver below the floor"));
         assert!(!entry.matches("precision: below the floor"));
+    }
+
+    #[test]
+    fn catalog_rejects_patterns_that_can_never_match() {
+        // An empty pattern matches every line: the signature would fire on
+        // any log at all.
+        assert_invalid(validate_one(signature("empty", "")), "pattern", "empty");
+        // An empty exclusion matches everything too, so it would suppress
+        // its signature forever.
+        let mut suppressed = signature("suppressed", "ok");
+        suppressed.excludes = vec![String::new()];
+        assert_invalid(validate_one(suppressed), "excludes", "empty");
+        // Log text is lowercased before matching: an uppercase literal can
+        // never match, so it is rejected instead of silently never firing.
+        assert_invalid(
+            validate_one(signature("upper", "VK_DEVICE_LOST")),
+            "pattern",
+            "lowercase",
+        );
+        // Escaped class shorthands are regex syntax, not uppercase literals.
+        validate_one(signature("classes", r"error[\s\S]*failed")).expect("escapes are allowed");
+        // An inline case-insensitive flag makes uppercase meaningful again.
+        validate_one(signature("folded", "(?i)VK_DEVICE_LOST")).expect("(?i) is allowed");
+    }
+
+    #[test]
+    fn body_scope_exclusions_suppress_across_lines() {
+        let mut entry = signature("paired", r"whpx[\s\S]*failed");
+        entry.excludes = vec![String::from("benign")];
+        // Body scope: the exclusion sees the whole body, so a guard on one
+        // line suppresses a match whose anchors sit on two different lines.
+        assert!(matches_in_scope(entry.clone(), "whpx report\nfailed later"));
+        assert!(!matches_in_scope(entry, "benign whpx report\nfailed later"));
+    }
+
+    #[test]
+    fn caret_anchor_is_per_line_under_line_scope_but_body_start_under_body() {
+        let mut entry = signature("anchored", "^error");
+        // Body scope: `^` is the start of the whole log body.
+        entry.scope = Scope::Body;
+        assert!(matches_in_scope(entry.clone(), "ERROR at the top"));
+        assert!(!matches_in_scope(entry.clone(), "prefix\nERROR below"));
+        // Line scope: every line is matched on its own, so `^` anchors each.
+        entry.scope = Scope::Line;
+        assert!(matches_in_scope(entry.clone(), "prefix\nERROR below"));
+        assert!(!matches_in_scope(entry, "prefix ERROR inline"));
     }
 
     #[test]
