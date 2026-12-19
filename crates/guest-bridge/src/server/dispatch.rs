@@ -2,9 +2,9 @@ use tokio::net::TcpStream;
 
 use reims_core::contracts::{has_windows_prefix, is_safe_name};
 
-use super::clipboard_http;
 use super::dns;
 use super::manifest;
+use super::{clipboard_bytes, clipboard_http};
 use crate::dav::{dispatch_dav, is_dav_path};
 use crate::http::{authorized, base64_encode, header_value, respond, respond_file};
 use crate::{
@@ -33,7 +33,7 @@ pub(super) async fn dispatch(
     state: &State,
     method: &str,
     target: &str,
-    body: &[u8],
+    body: Vec<u8>,
     header: &str,
 ) -> Result<(), BridgeError> {
     if target == "/health" && method == "GET" {
@@ -58,7 +58,7 @@ pub(super) async fn dispatch(
     // learns it), so this route is authorized against the drop token
     // before the guest bridge-token gate below.
     if target == "/host-drop" && method == "POST" {
-        return handle_host_drop(stream, state, body, header).await;
+        return handle_host_drop(stream, state, &body, header).await;
     }
     if !authorized(header, &state.token) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
@@ -67,7 +67,7 @@ pub(super) async fn dispatch(
         return manifest::handle_manifest(stream, state, target).await;
     }
     if is_dav_path(target) {
-        return dispatch_dav(stream, state, method, target, header, body).await;
+        return dispatch_dav(stream, state, method, target, header, &body).await;
     }
 
     // Only the clipboard routes read a query string (the longpoll
@@ -78,10 +78,10 @@ pub(super) async fn dispatch(
         None => (target, None),
     };
     match (method, path) {
-        ("POST", "/dns-query") => dns::handle_dns_query(stream, state, body).await,
+        ("POST", "/dns-query") => dns::handle_dns_query(stream, state, &body).await,
         ("GET", "/clipboard") => clipboard_http::handle_clipboard_get(stream, state).await,
         ("POST", "/clipboard") => {
-            clipboard_http::handle_clipboard_post(stream, state, body, header).await
+            clipboard_http::handle_clipboard_post(stream, state, &body, header).await
         }
         ("GET", "/clipboard.json") => {
             clipboard_http::handle_clipboard_json_get(stream, state, query).await
@@ -95,10 +95,10 @@ pub(super) async fn dispatch(
         ("GET", "/clipboard/stats") => clipboard_http::handle_clipboard_stats(stream, state).await,
         ("GET", "/clipboard/ack") => clipboard_http::handle_clipboard_ack_get(stream, state).await,
         ("POST", "/clipboard/ack") => {
-            clipboard_http::handle_clipboard_ack_post(stream, state, body).await
+            clipboard_http::handle_clipboard_ack_post(stream, state, &body).await
         }
         ("POST", "/input/type") => {
-            let text = String::from_utf8_lossy(body).into_owned();
+            let text = String::from_utf8_lossy(&body).into_owned();
             if text.is_empty() {
                 return respond(stream, "400 Bad Request", "text/plain", b"empty text").await;
             }
@@ -151,24 +151,24 @@ pub(super) async fn dispatch(
             )
             .await
         }
-        ("POST", "/input/paste") => clipboard_http::handle_paste(stream, state, body).await,
+        ("POST", "/input/paste") => clipboard_http::handle_paste(stream, state, &body).await,
         ("GET", "/input/paste-pending") => {
             clipboard_http::handle_paste_pending(stream, state).await
         }
         ("POST", "/input/paste-claim") => {
-            clipboard_http::handle_paste_claim(stream, state, body).await
+            clipboard_http::handle_paste_claim(stream, state, &body).await
         }
         ("POST", "/input/paste-done") => {
-            clipboard_http::handle_paste_done(stream, state, body).await
+            clipboard_http::handle_paste_done(stream, state, &body).await
         }
         ("POST", "/active-window") => {
             if body.len() > MAX_ACTIVE_WINDOW_BYTES {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
-            let Ok(text) = std::str::from_utf8(body) else {
+            let Ok(text) = std::str::from_utf8(&body) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"not utf8").await;
             };
-            if serde_json::from_slice::<serde_json::Value>(body).is_err() {
+            if serde_json::from_slice::<serde_json::Value>(&body).is_err() {
                 return respond(stream, "400 Bad Request", "text/plain", b"not json").await;
             }
             let text = text.trim();
@@ -193,13 +193,13 @@ pub(super) async fn dispatch(
             clipboard_http::handle_clipboard_image_get(stream, state).await
         }
         ("POST", "/clipboard/image") => {
-            clipboard_http::handle_clipboard_image_post(stream, state, body, header).await
+            clipboard_http::handle_clipboard_image_post(stream, state, &body, header).await
         }
         ("POST", "/clipboard/from-files") => {
-            clipboard_http::handle_clipboard_from_files(stream, state, body, header).await
+            clipboard_http::handle_clipboard_from_files(stream, state, &body, header).await
         }
         ("GET", path) if path.starts_with("/clipboard/bytes/") => {
-            clipboard_http::handle_clipboard_bytes(stream, state, path).await
+            clipboard_bytes::handle_clipboard_bytes(stream, state, path).await
         }
         ("GET", "/network") => {
             let text = state.network_report.lock().await.clone();
@@ -212,7 +212,7 @@ pub(super) async fn dispatch(
             .await
         }
         ("POST", "/network") => {
-            let text: String = String::from_utf8_lossy(body)
+            let text: String = String::from_utf8_lossy(&body)
                 .chars()
                 .take(MAX_NETWORK_REPORT_CHARS)
                 .collect();
@@ -260,7 +260,7 @@ pub(super) async fn dispatch(
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
             tokio::fs::create_dir_all(&target_dir).await?;
-            tokio::fs::write(&file, body).await?;
+            tokio::fs::write(&file, &body).await?;
             respond(stream, "204 No Content", "text/plain", b"").await
         }
         _ => respond(stream, "404 Not Found", "text/plain", b"not found").await,

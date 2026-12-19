@@ -1,0 +1,159 @@
+//! QEMU stream framing: 4-byte big-endian length prefix plus Ethernet
+//! payload, in both the allocating and the buffer-reusing spelling.
+//!
+//! The guest chardev and the management relay both speak this format.
+//! [`read_stream_frame_into`] keeps the length prefix in front of the
+//! payload inside one reused buffer, so a forwarded frame is written back
+//! with a single `write_all` and no second allocation.
+
+use std::io;
+use std::sync::Arc;
+
+use crate::unix_sock::{StreamRead, StreamWrite};
+use crate::{MAX_FRAME_SIZE, MIN_FRAME_SIZE};
+
+fn read_exact_into<R: StreamRead>(reader: &R, buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read_some(&mut buf[filled..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stream ended mid-frame",
+            ));
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+/// Writes one QEMU-stream frame (4-byte big-endian length + payload).
+pub fn write_stream_frame<W: StreamWrite>(writer: &W, frame: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(frame)
+}
+
+/// One QEMU-stream frame as a shared, ready-to-send buffer: the 4-byte
+/// big-endian length prefix followed by the payload. The guest queue
+/// carries these, so one inbound frame fans out to every guest as cheap
+/// `Arc` clones and each guest write is a single `write_all`.
+pub(crate) fn stream_packet(frame: &[u8]) -> Arc<[u8]> {
+    let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+    let mut buf = Vec::with_capacity(4 + frame.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(frame);
+    buf.into()
+}
+
+/// Reads the 4-byte length prefix; `Ok(None)` is clean EOF at a boundary.
+fn read_frame_header<R: StreamRead>(reader: &R) -> io::Result<Option<[u8; 4]>> {
+    let mut header = [0u8; 4];
+    let mut filled = 0;
+    while filled < header.len() {
+        let n = reader.read_some(&mut header[filled..])?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stream ended inside frame header",
+            ));
+        }
+        filled += n;
+    }
+    Ok(Some(header))
+}
+
+fn checked_frame_len(header: [u8; 4]) -> io::Result<usize> {
+    let len = u32::from_be_bytes(header) as usize;
+    if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid stream frame length {len}"),
+        ));
+    }
+    Ok(len)
+}
+
+/// Reads one QEMU-stream frame. `Ok(None)` means clean EOF at a frame
+/// boundary; lengths outside `14..=65536` are rejected.
+pub fn read_stream_frame<R: StreamRead>(reader: &R) -> io::Result<Option<Vec<u8>>> {
+    let Some(header) = read_frame_header(reader)? else {
+        return Ok(None);
+    };
+    let len = checked_frame_len(header)?;
+    let mut frame = vec![0u8; len];
+    read_exact_into(reader, &mut frame)?;
+    Ok(Some(frame))
+}
+
+/// Reads one QEMU-stream frame into `buf`, which is reused across calls:
+/// `buf` ends up holding the 4-byte length prefix followed by the payload
+/// (the exact bytes to write to the peer chardev), so forwarding needs no
+/// second allocation or copy. `Ok(false)` means clean EOF at a boundary.
+pub(crate) fn read_stream_frame_into<R: StreamRead>(
+    reader: &R,
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    buf.clear();
+    let Some(header) = read_frame_header(reader)? else {
+        return Ok(false);
+    };
+    let len = checked_frame_len(header)?;
+    buf.resize(4 + len, 0);
+    buf[0..4].copy_from_slice(&header);
+    read_exact_into(reader, &mut buf[4..])?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_stream_frame, read_stream_frame_into, write_stream_frame};
+    use crate::tests::Pipe;
+    use std::sync::Mutex;
+
+    fn pipe_with(bytes: Vec<u8>) -> Pipe {
+        Pipe(Mutex::new(std::io::Cursor::new(bytes)))
+    }
+
+    fn rewind(pipe: &Pipe) {
+        let mut guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_position(0);
+    }
+
+    #[test]
+    fn stream_framing_round_trip_and_header() {
+        let pipe = pipe_with(Vec::new());
+        let payload: Vec<u8> = (0..42u8).collect();
+        write_stream_frame(&pipe, &payload).unwrap_or_else(|e| panic!("{e}"));
+        {
+            let guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = guard.get_ref();
+            assert_eq!(&bytes[0..4], &42u32.to_be_bytes(), "length must be BE u32");
+            assert_eq!(&bytes[4..], payload.as_slice());
+        }
+        rewind(&pipe);
+        let back = read_stream_frame(&pipe).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(back.as_deref(), Some(payload.as_slice()));
+
+        // The reusing reader yields the exact write-back bytes: prefix + payload.
+        rewind(&pipe);
+        let mut buf = Vec::new();
+        assert!(read_stream_frame_into(&pipe, &mut buf).unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(buf[0..4], 42u32.to_be_bytes());
+        assert_eq!(&buf[4..], payload.as_slice());
+
+        // Clean EOF at a frame boundary reads as None.
+        let empty = pipe_with(Vec::new());
+        assert_eq!(
+            read_stream_frame(&empty).unwrap_or_else(|e| panic!("{e}")),
+            None
+        );
+
+        // Bogus length (below minimum frame) is rejected.
+        let bad = pipe_with(vec![0, 0, 0, 3, 9, 9, 9]);
+        assert!(read_stream_frame(&bad).is_err());
+    }
+}

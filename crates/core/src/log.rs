@@ -11,6 +11,7 @@
 //! assert_eq!(buffer.page(0, 8), "stamp wait (x2)");
 //! ```
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -70,17 +71,23 @@ impl LogBuffer {
     }
 
     /// Appends a line, merging it into the previous entry when identical.
-    pub fn push(&mut self, line: impl Into<String>) {
-        let mut line = line.into();
-        if line.len() > self.max_bytes {
-            let mut end = self.max_bytes;
+    ///
+    /// The comparison happens on the borrow before any allocation, so a
+    /// repeated line costs a string compare instead of a fresh `String`;
+    /// an owned line that is kept moves into the buffer instead of being
+    /// copied again.
+    pub fn push<'a>(&mut self, line: impl Into<Cow<'a, str>>) {
+        let line = line.into();
+        let truncated = line.len() > self.max_bytes;
+        let mut end = line.len();
+        if truncated {
+            end = self.max_bytes;
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
-            line.truncate(end);
         }
         if let Some(last) = self.entries.back_mut()
-            && last.text == line
+            && last.text == line[..end]
         {
             last.repeats += 1;
             return;
@@ -88,11 +95,13 @@ impl LogBuffer {
         if self.entries.len() == self.capacity {
             self.pop_front();
         }
-        self.bytes += line.len();
-        self.entries.push_back(LogEntry {
-            text: line,
-            repeats: 1,
-        });
+        self.bytes += end;
+        let text = if truncated {
+            line[..end].to_owned()
+        } else {
+            line.into_owned()
+        };
+        self.entries.push_back(LogEntry { text, repeats: 1 });
         self.trim();
     }
 
@@ -138,28 +147,34 @@ impl LogBuffer {
     /// without `scrollable` or clipping. Duplicates are rendered as
     /// `<line> (xN)`.
     pub fn page(&self, start: usize, count: usize) -> String {
-        self.entries
-            .iter()
-            .skip(start)
-            .take(count)
-            .map(|entry| render_entry(&entry.text, entry.repeats))
-            .collect::<Vec<_>>()
-            .join("\n")
+        use std::fmt::Write as _;
+
+        let entries = || self.entries.iter().skip(start).take(count);
+        // One allocation for the whole page: text, separators and suffixes
+        // are written in place (the suffix reservation is an upper estimate,
+        // an undersized page just grows the string).
+        let mut page = String::with_capacity(
+            entries()
+                .map(|entry| entry.text.len() + 1 + if entry.repeats == 1 { 0 } else { 8 })
+                .sum(),
+        );
+        for (index, entry) in entries().enumerate() {
+            if index > 0 {
+                page.push('\n');
+            }
+            page.push_str(&entry.text);
+            if entry.repeats != 1 {
+                // Writing into a String is infallible.
+                let _ = write!(page, " (x{})", entry.repeats);
+            }
+        }
+        page
     }
 
     /// Removes all buffered lines.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
-    }
-}
-
-/// Renders one logical entry: repeats collapse into a ` (xN)` suffix.
-fn render_entry(text: &str, repeats: usize) -> String {
-    if repeats == 1 {
-        text.to_owned()
-    } else {
-        format!("{text} (x{repeats})")
     }
 }
 

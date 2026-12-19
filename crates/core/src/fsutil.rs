@@ -8,17 +8,42 @@
 use std::io::{Error, ErrorKind, Write};
 use std::path::Path;
 
+/// Largest target whose bytes are compared before skipping a rewrite.
+///
+/// Below it the read is cheaper than a temp write + sync + rename; above it
+/// (an HFS image re-provisioned on every start, for example) the full extra
+/// read would dominate.
+const SKIP_COMPARE_BYTES: u64 = 64 * 1024;
+
 /// Replaces `path` with `contents` atomically: the bytes go to a
 /// `.{name}.tmp` sibling, are synced, then renamed over `path`, so a
 /// crash or power loss mid-write leaves the old file intact. On
 /// rename failure the temporary is removed on a best-effort basis and
 /// the rename error is returned.
 ///
+/// This is the non-critical-state writer: when `path` already holds
+/// exactly `contents` nothing is written (no rewrite, no sync), and the
+/// data sync (`sync_data`) is used because the rename only needs the
+/// file's bytes on disk, not its metadata. Credential files go through
+/// [`write_atomic_private`], which keeps the full `sync_all`.
+///
 /// # Errors
 ///
 /// Invalid path (no file name), or the create/write/sync/rename
 /// failure itself.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    // Reading the target first turns an idempotent rewrite (runtime state,
+    // markers, cache files) into one read instead of a temp write + fsync +
+    // rename. The length is compared before any read: reading a multi-MB
+    // image back just to prove it unchanged costs more than rewriting it,
+    // so only small targets are compared byte for byte. An unreadable,
+    // oversized or length-mismatched target falls through to the write.
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == contents.len() as u64)
+        && contents.len() as u64 <= SKIP_COMPARE_BYTES
+        && std::fs::read(path).is_ok_and(|existing| existing == contents)
+    {
+        return Ok(());
+    }
     let name = path
         .file_name()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no file name"))?;
@@ -26,7 +51,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     {
         let mut file = std::fs::File::create(&temporary)?;
         file.write_all(contents)?;
-        file.sync_all()?;
+        file.sync_data()?;
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         // Best effort: the temporary file is abandoned and must not mask the
@@ -43,6 +68,10 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// briefly world-readable. Off Unix there is no portable mode: the file
 /// inherits the ACL of the folder, which is why credentials belong under
 /// the user's portable root.
+///
+/// Unlike [`write_atomic`] this always replaces the file (an unchanged
+/// rewrite must still restore the owner-only mode) and keeps the full
+/// `sync_all`: credentials are written rarely and must survive a crash.
 ///
 /// # Errors
 ///
@@ -139,6 +168,47 @@ mod tests {
             write_atomic(&dir, b"x").is_err(),
             "a directory is not a file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_skips_an_unchanged_rewrite() {
+        let dir =
+            std::env::temp_dir().join(format!("reims-core-fsutil-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("state.json");
+        write_atomic(&path, b"same").expect("first write");
+        // A directory squatting on the temporary name makes any real write
+        // fail, so success proves the unchanged content was not rewritten.
+        std::fs::create_dir(dir.join(".state.json.tmp")).expect("block the temporary");
+        write_atomic(&path, b"same").expect("unchanged content needs no write");
+        assert!(
+            write_atomic(&path, b"changed").is_err(),
+            "changed content must still write"
+        );
+        assert_eq!(std::fs::read(&path).expect("read back"), b"same");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_rewrites_an_oversized_target_instead_of_reading_it_back() {
+        let dir =
+            std::env::temp_dir().join(format!("reims-core-fsutil-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("disk.img");
+        let contents = vec![7_u8; usize::try_from(super::SKIP_COMPARE_BYTES).expect("fits") + 1];
+        write_atomic(&path, &contents).expect("first write");
+        // A directory squatting on the temporary name makes any real write
+        // fail, so an error proves the oversized unchanged target was not
+        // skipped by reading the whole file back.
+        std::fs::create_dir(dir.join(".disk.img.tmp")).expect("block the temporary");
+        assert!(
+            write_atomic(&path, &contents).is_err(),
+            "an oversized target is rewritten, not compared byte for byte"
+        );
+        assert_eq!(std::fs::read(&path).expect("read back"), contents);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

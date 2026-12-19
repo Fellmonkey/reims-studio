@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Exposes the opaque bench-only surface in `src/bench_api.rs` to
+# `tests/perf_ab.rs` without making bridge internals public. Never enabled
+# in shipped builds.
+bench-api = []
+
 [dependencies]
 reims-core = { version = "0.6.3", path = "../core" }
 thiserror.workspace = true

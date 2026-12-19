@@ -18,7 +18,9 @@
 //! # }
 //! ```
 
+mod clipboard_meta;
 mod dav;
+mod dav_propfind;
 mod http;
 mod server;
 
@@ -31,6 +33,7 @@ mod host_drop_tests;
 #[cfg(test)]
 mod tests;
 
+pub use clipboard_meta::{ClipboardFileMeta, ClipboardMeta};
 pub use dav::percent_encode_segment;
 pub use http::base64_encode;
 pub use reims_core::contracts::SLIRP_GATEWAY;
@@ -610,6 +613,10 @@ impl ClipboardStats {
 
 /// The current typed clipboard payload. File entries are
 /// `(safe basename, bytes)` pairs, already validated against the caps.
+/// The byte and text fields sit behind `Arc` so a reader can clone the
+/// payload out of the clipboard lock in O(1) and serialize it outside
+/// the critical section: the payload bytes are shared, never copied
+/// under the lock.
 #[derive(Debug, Clone)]
 pub(crate) enum ClipboardPayload {
     /// Plain text, mirrored to the legacy `/clipboard` endpoint.
@@ -617,7 +624,7 @@ pub(crate) enum ClipboardPayload {
         /// Monotonic payload id (0 only for the never-changed initial value).
         id: u64,
         /// The text itself.
-        text: String,
+        text: Arc<str>,
         /// How the payload arrived, when the poster named one.
         method: Option<ClipboardMethod>,
     },
@@ -628,7 +635,7 @@ pub(crate) enum ClipboardPayload {
         /// `(safe basename, decoded bytes)` pairs, at most the posting
         /// policy's files cap in total (the default is
         /// [`MAX_CLIPBOARD_FILES_BYTES`]).
-        entries: Vec<(String, Vec<u8>)>,
+        entries: Vec<(String, Arc<[u8]>)>,
         /// How the payload arrived, when the poster named one.
         method: Option<ClipboardMethod>,
     },
@@ -639,7 +646,7 @@ pub(crate) enum ClipboardPayload {
         /// PNG bytes (signature already checked), at most the posting
         /// policy's image cap (the default is
         /// [`MAX_CLIPBOARD_IMAGE_BYTES`]).
-        png: Vec<u8>,
+        png: Arc<[u8]>,
         /// How the payload arrived, when the poster named one.
         method: Option<ClipboardMethod>,
     },
@@ -689,7 +696,7 @@ impl ClipboardPayload {
             Self::Text { id, text, method } => ClipboardMeta {
                 kind: self.kind(),
                 id: *id,
-                text: Some(text.clone()),
+                text: Some(text.to_string()),
                 files: Vec::new(),
                 size: None,
                 mime: None,
@@ -725,47 +732,6 @@ impl ClipboardPayload {
             },
         }
     }
-}
-
-/// Wire shape of `GET /clipboard.json`: the typed counterpart of the
-/// bridge's internal clipboard payload, shared by the bridge serializer
-/// and the launcher's parser so the two cannot drift apart.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ClipboardMeta {
-    /// Payload kind; serialized with its wire spelling (`"text"`,
-    /// `"files"` or `"image"` — see [`ClipboardKind`]).
-    pub kind: ClipboardKind,
-    /// Monotonic payload id.
-    pub id: u64,
-    /// Present for [`ClipboardKind::Text`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    /// Present for [`ClipboardKind::Files`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<ClipboardFileMeta>,
-    /// Present for [`ClipboardKind::Image`]: PNG byte length.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<u64>,
-    /// Present for [`ClipboardKind::Image`]: always `"image/png"` today.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mime: Option<String>,
-    /// How the payload arrived (`"drag"` / `"copy"` / `"typing"`):
-    /// additive display metadata for the guest overlay journal.
-    /// Absent (the field omitted entirely) for payloads posted by
-    /// peers that predate it, so older bodies still parse here and
-    /// older readers ignore the field there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub method: Option<ClipboardMethod>,
-}
-
-/// One file entry of a `files` clipboard payload, as advertised by
-/// [`ClipboardMeta`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ClipboardFileMeta {
-    /// Safe basename.
-    pub name: String,
-    /// Byte length.
-    pub size: u64,
 }
 
 /// One engine host-drop report (`POST /host-drop`): files the user
@@ -827,7 +793,7 @@ impl Default for ClipboardState {
         Self {
             payload: ClipboardPayload::Text {
                 id: 0,
-                text: String::new(),
+                text: Arc::from(""),
                 method: None,
             },
             next_id: 1,
@@ -878,7 +844,7 @@ impl ClipboardState {
             let id = self.assign_id();
             self.payload = ClipboardPayload::Text {
                 id,
-                text: String::new(),
+                text: Arc::from(""),
                 method: None,
             };
             let _ = self.changed.send(id);
@@ -894,11 +860,15 @@ impl ClipboardState {
     /// the meta the guest overlay renders.
     pub(crate) fn set_text_with_method(
         &mut self,
-        text: String,
+        text: impl Into<Arc<str>>,
         method: Option<ClipboardMethod>,
     ) -> u64 {
         let id = self.assign_id();
-        self.payload = ClipboardPayload::Text { id, text, method };
+        self.payload = ClipboardPayload::Text {
+            id,
+            text: text.into(),
+            method,
+        };
         let _ = self.changed.send(id);
         id
     }
@@ -912,7 +882,7 @@ impl ClipboardState {
     /// Sets a files payload keeping the poster's transfer method.
     pub(crate) fn set_files_with_method(
         &mut self,
-        entries: Vec<(String, Vec<u8>)>,
+        entries: Vec<(String, Arc<[u8]>)>,
         method: Option<ClipboardMethod>,
     ) -> u64 {
         let id = self.assign_id();
@@ -925,18 +895,22 @@ impl ClipboardState {
         id
     }
 
-    pub(crate) fn set_image(&mut self, png: Vec<u8>) -> u64 {
+    pub(crate) fn set_image(&mut self, png: impl Into<Arc<[u8]>>) -> u64 {
         self.set_image_with_method(png, None)
     }
 
     /// [`Self::set_image`] keeping the poster's transfer method.
     pub(crate) fn set_image_with_method(
         &mut self,
-        png: Vec<u8>,
+        png: impl Into<Arc<[u8]>>,
         method: Option<ClipboardMethod>,
     ) -> u64 {
         let id = self.assign_id();
-        self.payload = ClipboardPayload::Image { id, png, method };
+        self.payload = ClipboardPayload::Image {
+            id,
+            png: png.into(),
+            method,
+        };
         let _ = self.changed.send(id);
         id
     }

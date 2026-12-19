@@ -198,20 +198,48 @@ impl crate::frame::Translator {
     /// addressed to the guest MAC; the destination (and ARP target) MAC is
     /// rewritten to the guest so the guest stack accepts the frame.
     pub fn host_inbound(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        if !valid_frame_type(frame) {
-            return None;
-        }
-        if frame[0] & 1 == 0 && frame[0..6] != self.guest_mac() {
+        if !host_inbound_accepts(self, frame) {
             return None;
         }
         let mut f = frame.to_vec();
-        if frame[0] & 1 == 0 {
-            f[0..6].copy_from_slice(&self.guest_mac());
-            if valid_arp(&f) && f[32..38] == self.host_mac() {
-                f[32..38].copy_from_slice(&self.guest_mac());
-            }
-        }
+        rewrite_host_inbound(self, &mut f);
         Some(f)
+    }
+
+    /// Host-inbound as a ready-to-send stream packet (`4-byte length` +
+    /// payload): the frame is copied once into the buffer the guest write
+    /// loop consumes, instead of `Vec` then a second framing copy.
+    pub(crate) fn host_inbound_framed(&self, frame: &[u8]) -> Option<Arc<[u8]>> {
+        if !host_inbound_accepts(self, frame) {
+            return None;
+        }
+        let mut packet = Vec::with_capacity(4 + frame.len());
+        packet.extend_from_slice(&[0u8; 4]);
+        packet.extend_from_slice(frame);
+        rewrite_host_inbound(self, &mut packet[4..]);
+        let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+        packet[0..4].copy_from_slice(&len.to_be_bytes());
+        Some(packet.into())
+    }
+}
+
+/// Shared acceptance gate of [`crate::frame::Translator::host_inbound`]:
+/// a valid ARP/IPv4/IPv6 frame that is multicast or addressed to the guest.
+fn host_inbound_accepts(translator: &crate::frame::Translator, frame: &[u8]) -> bool {
+    if !valid_frame_type(frame) {
+        return false;
+    }
+    frame[0] & 1 != 0 || frame[0..6] == translator.guest_mac()
+}
+
+/// Rewrites a host-bound unicast frame's destination (and ARP target) MAC
+/// to the guest MAC in place.
+fn rewrite_host_inbound(translator: &crate::frame::Translator, f: &mut [u8]) {
+    if f[0] & 1 == 0 {
+        f[0..6].copy_from_slice(&translator.guest_mac());
+        if valid_arp(f) && f[32..38] == translator.host_mac() {
+            f[32..38].copy_from_slice(&translator.guest_mac());
+        }
     }
 }
 
@@ -450,22 +478,32 @@ fn fix_host_transport(ip: &mut [u8], p: &HostIpPacket) -> bool {
     let cksum_at = p.header + checksum_at;
     ip[cksum_at] = 0;
     ip[cksum_at + 1] = 0;
-    let mut pseudo: Vec<u8> = Vec::with_capacity(32 + data_len);
+    // Fold the pseudo-header and the payload as slices: the old code
+    // copied both into one Vec just to sum them.
+    let mut sum = crate::frame::Sum16::new();
     if p.version == 4 && p.protocol != 1 {
-        pseudo.extend_from_slice(&ip[12..20]);
-        pseudo.push(0);
-        pseudo.push(p.protocol);
-        pseudo.push(u8::try_from((data_len >> 8) & 0xff).unwrap_or(0xff));
-        pseudo.push(u8::try_from(data_len & 0xff).unwrap_or(0xff));
+        sum.update(&ip[12..20]);
+        sum.update(&[
+            0,
+            p.protocol,
+            u8::try_from((data_len >> 8) & 0xff).unwrap_or(0xff),
+            u8::try_from(data_len & 0xff).unwrap_or(0xff),
+        ]);
     } else if p.version == 6 {
-        pseudo.extend_from_slice(&ip[8..40]);
-        pseudo.extend_from_slice(&[0, 0]);
-        pseudo.push(u8::try_from((data_len >> 8) & 0xff).unwrap_or(0xff));
-        pseudo.push(u8::try_from(data_len & 0xff).unwrap_or(0xff));
-        pseudo.extend_from_slice(&[0, 0, 0, p.protocol]);
+        sum.update(&ip[8..40]);
+        sum.update(&[
+            0,
+            0,
+            u8::try_from((data_len >> 8) & 0xff).unwrap_or(0xff),
+            u8::try_from(data_len & 0xff).unwrap_or(0xff),
+            0,
+            0,
+            0,
+            p.protocol,
+        ]);
     }
-    pseudo.extend_from_slice(&ip[p.header..p.end]);
-    let mut sum = crate::frame::frame_sum(&pseudo);
+    sum.update(&ip[p.header..p.end]);
+    let mut sum = sum.finish();
     if p.protocol == 17 && sum == 0 {
         sum = 0xffff;
     }

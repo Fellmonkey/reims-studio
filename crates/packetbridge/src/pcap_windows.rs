@@ -2,11 +2,13 @@
 //!
 //! Port of Go `pcap_windows.go`: the DLL is loaded dynamically from
 //! `%SystemRoot%\System32\Npcap` (never from the process path), every entry
-//! point is resolved once and cached, and two handles are opened per
-//! adapter — a promiscuous capture handle with `SendToRxClear` for physical
-//! transmission, and a `SendToRx` injection handle whose filter matches
-//! nothing so host-bound frames are never re-captured. Receiving is
-//! event-driven via `pcap_getevent` + `WaitForMultipleObjects`.
+//! point is resolved once and cached, and three handles are opened per
+//! adapter - a promiscuous receive handle, a `SendToRxClear` handle for
+//! physical transmission, and a `SendToRx` injection handle whose filter
+//! matches nothing so host-bound frames are never re-captured. Each handle
+//! has its own mutex, so a receive copy never serializes wire TX or host
+//! injection. Receiving is event-driven via `pcap_getevent` +
+//! `WaitForMultipleObjects`.
 //!
 //! Direct `extern` declarations are used instead of the `windows-sys`
 //! bindings: the workspace architecture gate confines `windows-sys` to the
@@ -17,6 +19,7 @@
 use std::ffi::c_char;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Error;
@@ -244,12 +247,15 @@ fn load_procs() -> Result<Arc<PcapProcs>, Error> {
     Ok(procs)
 }
 
-struct CaptureState {
+/// Receive handle: the only `pcap_t` that calls `pcap_next_ex`.
+struct RxHandle {
     handle: PcapHandle,
-    host_handle: PcapHandle,
     event: usize,
-    close_event: usize,
-    closed: bool,
+}
+
+/// Send-only handle (physical TX or host injection).
+struct SendHandle {
+    handle: PcapHandle,
 }
 
 /// Opens one capture handle with the given send mode and BPF filter.
@@ -362,79 +368,130 @@ fn open_capture_handle(
     Ok((handle, event))
 }
 
-/// Opens the handle pair: physical TX/RX plus host injection.
+/// The three handles one capture needs: RX (also the read event), a
+/// send-only handle for the physical wire, and a send-only handle for
+/// host injection.
+struct CaptureHandles {
+    rx: PcapHandle,
+    event: usize,
+    tx: PcapHandle,
+    host: PcapHandle,
+}
+
+/// Closes an owned handle slot exactly once and nulls it.
 #[expect(
     unsafe_code,
-    reason = "wpcap FFI: the first handle is closed if opening the second fails"
+    reason = "wpcap FFI: the slot owns the handle and is nulled after the single close"
 )]
-fn open_capture_pair(
+fn close_slot(procs: &PcapProcs, slot: &mut PcapHandle) {
+    if !slot.is_null() {
+        // SAFETY: the slot owns the handle and it is closed at most once.
+        unsafe {
+            (procs.close)(*slot);
+        }
+        *slot = std::ptr::null_mut();
+    }
+}
+
+/// Opens the handle set: RX, physical TX and host injection on separate
+/// `pcap_t`s, so receive copies and sends never share one lock (Npcap
+/// allows several handles per adapter, as the RX/host pair already did).
+#[expect(
+    unsafe_code,
+    reason = "wpcap FFI: every handle opened here is closed on all error paths"
+)]
+fn open_capture_bundle(
     procs: &PcapProcs,
     guid: &str,
     promiscuous: bool,
-) -> Result<(PcapHandle, usize, PcapHandle), Error> {
-    let (handle, event) = open_capture_handle(
+) -> Result<CaptureHandles, Error> {
+    let (rx, event) = open_capture_handle(
         procs,
         guid,
         promiscuous,
         SEND_TO_RX_CLEAR,
         "arp or ip or ip6",
     )?;
-    match open_capture_handle(procs, guid, false, SEND_TO_RX, "len = 0") {
-        Ok((host_handle, _host_event)) => Ok((handle, event, host_handle)),
+    let tx = match open_capture_handle(procs, guid, false, SEND_TO_RX_CLEAR, "len = 0") {
+        Ok((handle, _)) => handle,
         Err(err) => {
-            // SAFETY: handle came from open_capture_handle and is closed once.
+            // SAFETY: rx came from open_capture_handle and is closed once.
             unsafe {
-                (procs.close)(handle);
+                (procs.close)(rx);
+            }
+            return Err(err);
+        }
+    };
+    match open_capture_handle(procs, guid, false, SEND_TO_RX, "len = 0") {
+        Ok((host, _)) => Ok(CaptureHandles {
+            rx,
+            event,
+            tx,
+            host,
+        }),
+        Err(err) => {
+            // SAFETY: rx and tx are live and closed exactly once here.
+            unsafe {
+                (procs.close)(rx);
+                (procs.close)(tx);
             }
             Err(err)
         }
     }
 }
 
-// SAFETY: every raw pcap handle lives in `state: Mutex<CaptureState>` and is
-// only passed to wpcap while that lock is held; `procs` is a shared
-// immutable table of code addresses; `guid`/`promiscuous` are plain data.
-// `close_event` is only closed in `Drop` (`&mut self`), so a `wait_impl`
-// snapshot of it stays valid. Moving the capture to another thread hands
-// over exclusive ownership of the handles with no aliased mutation.
+// SAFETY: every raw pcap handle lives in one of the `Mutex` slots below and
+// is only passed to wpcap while that slot's lock is held; `procs` is a
+// shared immutable table of code addresses; `guid`/`promiscuous` are plain
+// data. `close_event` is only closed in `Drop` (`&mut self`), so a
+// `wait_impl` snapshot of it stays valid. Moving the capture to another
+// thread hands over exclusive ownership of the handles with no aliased
+// mutation.
 #[expect(
     unsafe_code,
-    reason = "wpcap FFI: handles are accessed only under the state mutex; dropping closes them under the same lock"
+    reason = "wpcap FFI: handles are accessed only under their slot mutex; dropping closes them under the same lock"
 )]
 unsafe impl Send for PcapCapture {}
-// SAFETY: same discipline as the `Send` impl: `&self` methods either take the
-// state lock before touching a handle, or only wait on snapshot event handles
-// that stay open until `Drop`; concurrent callers cannot race.
+// SAFETY: same discipline as the `Send` impl: `&self` methods take the slot
+// lock before touching a handle, or only wait on snapshot event handles that
+// stay open until `Drop`; concurrent callers cannot race.
 #[expect(
     unsafe_code,
-    reason = "wpcap FFI: handles are accessed only under the state mutex; dropping closes them under the same lock"
+    reason = "wpcap FFI: handles are accessed only under their slot mutex; dropping closes them under the same lock"
 )]
 unsafe impl Sync for PcapCapture {}
 
-/// Windows capture device backed by two `wpcap.dll` handles.
+/// Windows capture device backed by three `wpcap.dll` handles with
+/// independent locks: a blocked RX copy never stalls wire TX or host
+/// injection.
 pub struct PcapCapture {
     procs: Arc<PcapProcs>,
-    state: Mutex<CaptureState>,
+    rx: Mutex<RxHandle>,
+    tx: Mutex<SendHandle>,
+    host: Mutex<SendHandle>,
+    close_event: usize,
+    closed: AtomicBool,
     guid: String,
     promiscuous: bool,
 }
 
-/// Opens a capture pair for one adapter.
+/// Opens a capture set for one adapter.
 #[expect(
     unsafe_code,
     reason = "wpcap/kernel32 FFI: handles are closed exactly once on the error path and owned by the returned capture afterwards"
 )]
 pub fn open_capture(guid: &str, promiscuous: bool) -> Result<Arc<dyn CaptureDevice>, Error> {
     let procs = load_procs()?;
-    let (handle, event, host_handle) = open_capture_pair(&procs, guid, promiscuous)?;
+    let handles = open_capture_bundle(&procs, guid, promiscuous)?;
     let close_event = {
         // SAFETY: manual-reset event, initially nonsignaled; null attributes/name.
         let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if ev == 0 {
-            // SAFETY: both handles are live and closed exactly once here.
+            // SAFETY: all handles are live and closed exactly once here.
             unsafe {
-                (procs.close)(handle);
-                (procs.close)(host_handle);
+                (procs.close)(handles.rx);
+                (procs.close)(handles.tx);
+                (procs.close)(handles.host);
             }
             return Err(Error::PcapOpen);
         }
@@ -442,13 +499,16 @@ pub fn open_capture(guid: &str, promiscuous: bool) -> Result<Arc<dyn CaptureDevi
     };
     Ok(Arc::new(PcapCapture {
         procs,
-        state: Mutex::new(CaptureState {
-            handle,
-            host_handle,
-            event,
-            close_event,
-            closed: false,
+        rx: Mutex::new(RxHandle {
+            handle: handles.rx,
+            event: handles.event,
         }),
+        tx: Mutex::new(SendHandle { handle: handles.tx }),
+        host: Mutex::new(SendHandle {
+            handle: handles.host,
+        }),
+        close_event,
+        closed: AtomicBool::new(false),
         guid: guid.to_string(),
         promiscuous,
     }))
@@ -457,28 +517,24 @@ pub fn open_capture(guid: &str, promiscuous: bool) -> Result<Arc<dyn CaptureDevi
 impl PcapCapture {
     #[expect(
         unsafe_code,
-        reason = "wpcap/kernel32 FFI: handles are snapshot under the mutex; the snapshot stays live across the wait because close_impl only signals close_event and Drop (which closes it) cannot run while a caller holds &self"
+        reason = "wpcap/kernel32 FFI: the pcap event is snapshot under the RX mutex and close_event is immutable until Drop, which cannot run while &self is borrowed"
     )]
     fn wait_impl(&self) -> Result<(), Error> {
-        let (event, close_event, closed) = {
-            let state = self.state.lock().map_err(|_| Error::CaptureClosed)?;
-            (
-                state.event,
-                state.close_event,
-                state.closed || state.handle.is_null() || state.event == 0,
-            )
-        };
-        if closed {
+        if self.closed.load(Ordering::SeqCst) {
             return Err(Error::CaptureClosed);
         }
-        let handles = [event, close_event];
-        // SAFETY: `handles` outlives the call and both handles stay open for
-        // its whole duration: `close_impl` only *signals* `close_event`
-        // (closing it from under a snapshot taken here would race the wait
-        // and could hit a reused handle value), and the `Drop` that closes
-        // it cannot run while this `&self` borrow exists. Timeout is 1s as
-        // a liveness fallback — normal wakeups come from pcap_getevent
-        // immediately.
+        let event = {
+            let rx = self.rx.lock().map_err(|_| Error::CaptureClosed)?;
+            rx.event
+        };
+        if event == 0 {
+            return Err(Error::CaptureClosed);
+        }
+        let handles = [event, self.close_event];
+        // SAFETY: `handles` outlives the call; close_event stays open for the
+        // whole duration (it is closed only in `Drop`, which needs
+        // `&mut self`). Timeout is 1s as a liveness fallback - normal
+        // wakeups come from pcap_getevent immediately.
         let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 1000) };
         if status == WAIT_OBJECT_0 + 1 {
             return Err(Error::CaptureClosed);
@@ -491,17 +547,17 @@ impl PcapCapture {
 
     #[expect(
         unsafe_code,
-        reason = "wpcap FFI: pcap_next_ex header/data pointers are used only when it returns 1, and the packet bytes are copied out before the lock releases"
+        reason = "wpcap FFI: pcap_next_ex header/data pointers are used only when it returns 1, and the packet bytes are copied out before the RX lock releases"
     )]
     fn read_impl(&self) -> Result<Option<Vec<u8>>, Error> {
-        let state = self.state.lock().map_err(|_| Error::CaptureClosed)?;
-        if state.closed || state.handle.is_null() {
+        let rx = self.rx.lock().map_err(|_| Error::CaptureClosed)?;
+        if self.closed.load(Ordering::SeqCst) || rx.handle.is_null() {
             return Err(Error::CaptureClosed);
         }
         let mut header: *const PktHdr = std::ptr::null();
         let mut data: *const u8 = std::ptr::null();
         // SAFETY: handle is live; out-pointers are valid stack slots.
-        let status = unsafe { (self.procs.next_ex)(state.handle, &mut header, &mut data) };
+        let status = unsafe { (self.procs.next_ex)(rx.handle, &mut header, &mut data) };
         if status < 0 {
             return Err(Error::PcapDisconnected);
         }
@@ -512,7 +568,9 @@ impl PcapCapture {
             return Ok(None);
         }
         // SAFETY: pcap guarantees `caplen` readable bytes at `data` until the
-        // next pcap_next_ex call, which cannot happen while we hold the lock.
+        // next pcap_next_ex call on this handle, and only the RX lock excludes
+        // one, so the copy must stay under it (TX and host injection have
+        // their own handles and locks and run in parallel).
         let caplen = unsafe { (*header).caplen as usize };
         if !(14..=MAX_HOST_CAPTURE_SIZE).contains(&caplen) {
             return Ok(None);
@@ -530,23 +588,16 @@ impl PcapCapture {
         if !(14..=65_536).contains(&frame.len()) {
             return Err(Error::FrameLength(frame.len()));
         }
-        let state = self.state.lock().map_err(|_| Error::CaptureClosed)?;
-        if state.closed || state.handle.is_null() {
-            return Err(Error::CaptureClosed);
-        }
-        let handle = if host {
-            state.host_handle
-        } else {
-            state.handle
-        };
-        if handle.is_null() {
+        let slot = if host { &self.host } else { &self.tx };
+        let send = slot.lock().map_err(|_| Error::CaptureClosed)?;
+        if self.closed.load(Ordering::SeqCst) || send.handle.is_null() {
             return Err(Error::CaptureClosed);
         }
         let Ok(len) = i32::try_from(frame.len()) else {
             return Err(Error::FrameLength(frame.len()));
         };
         // SAFETY: `frame` is live and readable for `len` bytes during the call.
-        let status = unsafe { (self.procs.send_packet)(handle, frame.as_ptr(), len) };
+        let status = unsafe { (self.procs.send_packet)(send.handle, frame.as_ptr(), len) };
         if status < 0 {
             return Err(Error::PcapSend);
         }
@@ -555,38 +606,30 @@ impl PcapCapture {
 
     #[expect(
         unsafe_code,
-        reason = "wpcap/kernel32 FFI: pcap handles are owned here, closed exactly once and nulled; close_event is only signalled, never closed here — a concurrent wait_impl may still hold a snapshot of it, so it is closed in Drop instead"
+        reason = "wpcap FFI: pcap handles are owned here, closed exactly once and nulled; close_event is only signalled, never closed here - a concurrent wait_impl may still hold a snapshot of it, so it is closed in Drop instead"
     )]
     fn close_impl(&self) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        state.closed = true;
-        if state.close_event != 0 {
+        self.closed.store(true, Ordering::SeqCst);
+        if self.close_event != 0 {
             // SAFETY: close_event is a live manual-reset event owned here.
             // It is deliberately not closed here: `wait_impl` snapshots the
-            // handle value under the lock and waits on it after releasing
-            // the lock, so closing it now would race that wait (and invite
-            // a reused-handle mixup). Signalling is enough to wake the
-            // waiter; `Drop` closes the handle once no `&self` can exist.
+            // handle value and waits on it after releasing the lock, so
+            // closing it now would race that wait (and invite a reused-handle
+            // mixup). Signalling is enough to wake the waiter; `Drop` closes
+            // the handle once no `&self` can exist.
             unsafe {
-                SetEvent(state.close_event);
+                SetEvent(self.close_event);
             }
         }
-        if !state.handle.is_null() {
-            // SAFETY: handle came from pcap_create and is nulled after close.
-            unsafe {
-                (self.procs.close)(state.handle);
-            }
-            state.handle = std::ptr::null_mut();
-            state.event = 0;
+        if let Ok(mut rx) = self.rx.lock() {
+            close_slot(&self.procs, &mut rx.handle);
+            rx.event = 0;
         }
-        if !state.host_handle.is_null() {
-            // SAFETY: same ownership argument as the main handle.
-            unsafe {
-                (self.procs.close)(state.host_handle);
-            }
-            state.host_handle = std::ptr::null_mut();
+        if let Ok(mut tx) = self.tx.lock() {
+            close_slot(&self.procs, &mut tx.handle);
+        }
+        if let Ok(mut host) = self.host.lock() {
+            close_slot(&self.procs, &mut host.handle);
         }
     }
 }
@@ -608,61 +651,46 @@ impl CaptureDevice for PcapCapture {
         self.write_impl(frame, true)
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "wpcap FFI: swapped-out handles are closed exactly once; fresh handles were just opened above"
-    )]
     fn reopen(&self) -> Result<(), Error> {
-        let (handle, event, host_handle) =
-            open_capture_pair(&self.procs, &self.guid, self.promiscuous)?;
-        {
-            let Ok(mut state) = self.state.lock() else {
-                // SAFETY: fresh handles must not leak on the poisoned path.
-                unsafe {
-                    (self.procs.close)(handle);
-                    (self.procs.close)(host_handle);
-                }
-                return Err(Error::CaptureClosed);
-            };
-            if state.closed {
-                // SAFETY: fresh handles are closed instead of installed.
-                unsafe {
-                    (self.procs.close)(handle);
-                    (self.procs.close)(host_handle);
-                }
-                return Err(Error::CaptureClosed);
-            }
-            if !state.handle.is_null() {
-                // SAFETY: old handle is owned here and replaced below.
-                unsafe {
-                    (self.procs.close)(state.handle);
-                }
-            }
-            if !state.host_handle.is_null() {
-                // SAFETY: old host handle is owned here and replaced below.
-                unsafe {
-                    (self.procs.close)(state.host_handle);
-                }
-            }
-            state.handle = handle;
-            state.host_handle = host_handle;
-            state.event = event;
+        let fresh = open_capture_bundle(&self.procs, &self.guid, self.promiscuous)?;
+        // One lock order everywhere (rx -> tx -> host) so reopen and close
+        // can never interleave half-way.
+        let Ok(mut rx) = self.rx.lock() else {
+            close_fresh(&self.procs, fresh);
+            return Err(Error::CaptureClosed);
+        };
+        let Ok(mut tx) = self.tx.lock() else {
+            close_fresh(&self.procs, fresh);
+            return Err(Error::CaptureClosed);
+        };
+        let Ok(mut host) = self.host.lock() else {
+            close_fresh(&self.procs, fresh);
+            return Err(Error::CaptureClosed);
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            close_fresh(&self.procs, fresh);
+            return Err(Error::CaptureClosed);
         }
+        close_slot(&self.procs, &mut rx.handle);
+        close_slot(&self.procs, &mut tx.handle);
+        close_slot(&self.procs, &mut host.handle);
+        rx.handle = fresh.rx;
+        rx.event = fresh.event;
+        tx.handle = fresh.tx;
+        host.handle = fresh.host;
         Ok(())
     }
 
     #[expect(
         unsafe_code,
-        reason = "kernel32 FFI: close_event is a live manual-reset event owned by this state"
+        reason = "kernel32 FFI: close_event is a live manual-reset event owned by this capture"
     )]
     fn signal_close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            if state.close_event != 0 {
-                // SAFETY: live manual-reset event owned by this state.
-                unsafe {
-                    SetEvent(state.close_event);
-                }
+        self.closed.store(true, Ordering::SeqCst);
+        if self.close_event != 0 {
+            // SAFETY: live manual-reset event owned by this capture.
+            unsafe {
+                SetEvent(self.close_event);
             }
         }
     }
@@ -670,6 +698,16 @@ impl CaptureDevice for PcapCapture {
     fn close(&self) {
         self.close_impl();
     }
+}
+
+/// Closes every handle of a freshly opened bundle that was not installed.
+fn close_fresh(procs: &PcapProcs, fresh: CaptureHandles) {
+    let mut rx = fresh.rx;
+    let mut tx = fresh.tx;
+    let mut host = fresh.host;
+    close_slot(procs, &mut rx);
+    close_slot(procs, &mut tx);
+    close_slot(procs, &mut host);
 }
 
 impl Drop for PcapCapture {
@@ -682,21 +720,17 @@ impl Drop for PcapCapture {
         // `close_impl` deliberately leaves `close_event` open (a concurrent
         // `wait_impl` may hold a snapshot of it). Here it is finally closed:
         // `Drop` needs `&mut self`, which for an `Arc<PcapCapture>` exists
-        // only at refcount zero — no caller can be inside `wait_impl` (that
+        // only at refcount zero - no caller can be inside `wait_impl` (that
         // needs a shared `&self` from a live `Arc`) any more. The hub joins
         // its receive thread before closing, so in the hub path the waiter
         // is already gone long before this runs.
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.close_event != 0 {
+        if self.close_event != 0 {
             // SAFETY: close_event is a live manual-reset event owned by this
-            // state and closed exactly once here; zeroed right after.
+            // capture and closed exactly once here.
             unsafe {
-                CloseHandle(state.close_event);
+                CloseHandle(self.close_event);
             }
-            state.close_event = 0;
+            self.close_event = 0;
         }
     }
 }
@@ -798,15 +832,20 @@ mod tests {
                 send_packet: dummy_send_packet,
                 close: dummy_close,
             }),
-            // The dangling main handle is never dereferenced: the dummy
+            // The dangling RX handle is never dereferenced: the dummy
             // `pcap_close` ignores it and `next_ex` is never called here.
-            state: Mutex::new(CaptureState {
+            rx: Mutex::new(RxHandle {
                 handle: std::ptr::NonNull::<RawVoid>::dangling().as_ptr(),
-                host_handle: std::ptr::null_mut(),
                 event,
-                close_event,
-                closed: false,
             }),
+            tx: Mutex::new(SendHandle {
+                handle: std::ptr::null_mut(),
+            }),
+            host: Mutex::new(SendHandle {
+                handle: std::ptr::null_mut(),
+            }),
+            close_event,
+            closed: AtomicBool::new(false),
             guid: String::new(),
             promiscuous: false,
         })

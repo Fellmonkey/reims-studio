@@ -123,61 +123,114 @@ impl Translator {
             .is_ok_and(|guard| guard.set.contains(&addr))
     }
 
+    /// Wired outbound decision: whether the frame may go to the wire.
+    ///
+    /// Valid ARP/IPv4/IPv6 traffic from this guest is accepted verbatim
+    /// (the Go wired branch, including not forcing the DHCP broadcast
+    /// flag or touching ARP); the caller can write the borrowed frame
+    /// directly instead of copying it into a fresh `Vec`.
+    pub fn outbound_accepts(&self, frame: &[u8]) -> bool {
+        frame.len() >= 14 && frame[6..12] == self.guest && valid_frame_type(frame)
+    }
+
     /// Wired outbound: guest frames keep the guest MAC and payload verbatim.
     ///
     /// Returns `None` for frames that are not valid ARP/IPv4/IPv6 traffic
-    /// from this guest (mirrors the Go wired branch, including not forcing
-    /// the DHCP broadcast flag or touching ARP).
+    /// from this guest.
     pub fn outbound(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        if frame.len() < 14 || frame[6..12] != self.guest {
-            return None;
-        }
-        if !valid_frame_type(frame) {
-            return None;
-        }
-        Some(frame.to_vec())
+        self.outbound_accepts(frame).then(|| frame.to_vec())
     }
 
-    /// Wired inbound: unicast frames must be addressed to the guest MAC,
-    /// broadcast/multicast pass, and the capture loopback of the guest's
-    /// own transmitted frames is dropped.
-    pub fn inbound(&self, frame: &[u8]) -> Option<Vec<u8>> {
+    /// Wired inbound decision: unicast frames must be addressed to the
+    /// guest MAC, broadcast/multicast pass, and the capture loopback of
+    /// the guest's own transmitted frames is dropped. The hot path uses
+    /// this to decide without materializing a per-guest copy.
+    pub fn inbound_accepts(&self, frame: &[u8]) -> bool {
         if frame.len() < 14 {
-            return None;
+            return false;
         }
         if frame[6..12] == self.guest {
-            return None;
+            return false;
         }
         if !valid_frame_type(frame) {
-            return None;
+            return false;
         }
-        if frame[0] & 1 == 0 && frame[0..6] != self.guest {
-            return None;
+        frame[0] & 1 != 0 || frame[0..6] == self.guest
+    }
+
+    /// Wired inbound: the accepted frame verbatim (see [`Self::inbound_accepts`]).
+    pub fn inbound(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        self.inbound_accepts(frame).then(|| frame.to_vec())
+    }
+}
+
+/// Streaming ones-complement 16-bit checksum over several slices.
+///
+/// The concatenation of every [`Self::update`] slice is summed as if it
+/// were one buffer, so a pseudo-header plus a transport payload can be
+/// folded without copying them together. An odd tail byte carries into
+/// the next slice as the high half of the following 16-bit word, exactly
+/// like the concatenated buffer would.
+#[derive(Default)]
+pub struct Sum16 {
+    sum: u32,
+    pending: Option<u8>,
+}
+
+impl Sum16 {
+    /// Creates an empty accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the next slice of the byte stream.
+    pub fn update(&mut self, data: &[u8]) {
+        let mut data = data;
+        if let Some(high) = self.pending.take() {
+            match data.split_first() {
+                Some((&low, rest)) => {
+                    self.sum += u32::from(u16::from_be_bytes([high, low]));
+                    data = rest;
+                }
+                None => {
+                    self.pending = Some(high);
+                    return;
+                }
+            }
         }
-        Some(frame.to_vec())
+        let (chunks, rem) = data.as_chunks::<2>();
+        for pair in chunks {
+            self.sum += u32::from(u16::from_be_bytes(*pair));
+        }
+        if let Some(&byte) = rem.first() {
+            self.pending = Some(byte);
+        }
+    }
+
+    /// Folds the carries and returns the complemented checksum.
+    pub fn finish(self) -> u16 {
+        let mut sum = self.sum;
+        if let Some(high) = self.pending {
+            sum += u32::from(high) << 8;
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        // sum fits u16 here; the complement cannot truncate.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "sum is folded to 16 bits immediately above"
+        )]
+        let folded = sum as u16;
+        !folded
     }
 }
 
 /// Ones-complement checksum used by IPv4/ICMPv6/transport headers.
 pub fn frame_sum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let (chunks, rem) = data.as_chunks::<2>();
-    for pair in chunks {
-        sum += u32::from(u16::from_be_bytes(*pair));
-    }
-    if !rem.is_empty() {
-        sum += u32::from(rem[0]) << 8;
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    // sum fits u16 here; the complement cannot truncate.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "sum is folded to 16 bits immediately above"
-    )]
-    let folded = sum as u16;
-    !folded
+    let mut sum = Sum16::new();
+    sum.update(data);
+    sum.finish()
 }
 
 /// Whether the frame has a supported EtherType and minimum L3 length.

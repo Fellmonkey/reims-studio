@@ -7,6 +7,7 @@
 //! connections by a shared byte budget, so stalled connections cannot
 //! starve `/health` or the other small routes.
 
+mod clipboard_bytes;
 mod clipboard_http;
 mod dispatch;
 pub(crate) mod dns;
@@ -237,7 +238,7 @@ async fn handle_connection(
             body.len()
         )));
     }
-    let result = dispatch::dispatch(&mut stream, &state, &method, &target, &body, &header).await;
+    let result = dispatch::dispatch(&mut stream, &state, &method, &target, body, &header).await;
     drop(body_permit);
     result
 }

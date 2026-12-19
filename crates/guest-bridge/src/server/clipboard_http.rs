@@ -10,41 +10,51 @@ use crate::{
     cap_to_usize, is_valid_clipboard_name, portal_upload_dir,
 };
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 /// True when a strictly padded base64 string is longer than any encoding of
 /// `max_decoded` bytes, so oversize payloads are rejected before decoding.
 fn base64_len_exceeds(encoded_len: usize, max_decoded: usize) -> bool {
     encoded_len > max_decoded.div_ceil(3) * 4
 }
 
-/// One file entry of a `POST /clipboard.json` files payload.
+/// One file entry of a `POST /clipboard.json` files payload. Fields
+/// borrow from the request body when JSON leaves them unescaped (the
+/// normal base64 case) and fall back to owned only for escaped strings,
+/// so parsing never duplicates the whole base64 body.
 #[derive(serde::Deserialize)]
-struct ClipboardFilePost {
-    name: String,
-    data_base64: String,
+struct ClipboardFilePost<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow)]
+    data_base64: Cow<'a, str>,
 }
 
 /// Body of `POST /clipboard.json`; fields other than `kind` are required
 /// only for the matching kind and are validated by the handler. Generic
 /// over the kind representation so the handler can re-parse with a plain
 /// `String` kind to tell an unknown kind string apart from malformed
-/// JSON (see the `POST /clipboard.json` handler).
+/// JSON (see the `POST /clipboard.json` handler). The payload strings
+/// borrow from the body (`Cow` keeps escaped strings working), so the
+/// parse itself holds nothing but the envelope and the file-name vector.
 #[derive(serde::Deserialize)]
-struct ClipboardPost<K> {
+struct ClipboardPost<'a, K> {
     kind: K,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
     #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    files: Option<Vec<ClipboardFilePost>>,
-    #[serde(default)]
-    png_base64: Option<String>,
+    files: Option<Vec<ClipboardFilePost<'a>>>,
+    #[serde(default, borrow)]
+    png_base64: Option<Cow<'a, str>>,
     /// How the payload reached the host clipboard (`drag` for a host
     /// drop onto the guest window, `copy` for a clipboard capture):
     /// additive display metadata the guest overlay renders as a
     /// method chip. Absent from older posters and ignored (`None`)
     /// when unrecognized — the payload itself is never refused over
     /// its method spelling.
-    #[serde(default)]
-    method: Option<String>,
+    #[serde(default, borrow)]
+    method: Option<Cow<'a, str>>,
 }
 
 /// Builds the `GET /clipboard/meta` body for the current payload.
@@ -142,7 +152,7 @@ async fn respond_clipboard_disabled(
 /// has been switched off entirely (see `ClipboardState::revoke_if_forbidden`).
 /// Returns the policy snapshot, or `None` when the `503` already went out.
 /// The returned `Err` is a transport failure while answering.
-async fn ensure_enabled(
+pub(super) async fn ensure_enabled(
     stream: &mut TcpStream,
     state: &State,
 ) -> Result<Option<ClipboardPolicy>, BridgeError> {
@@ -236,12 +246,14 @@ pub(super) async fn handle_clipboard_get(
         return Ok(());
     }
     // Legacy plaintext mirror: text payloads read as their text,
-    // files/image payloads read as an empty body.
+    // files/image payloads read as an empty body. The bytes are shared
+    // behind an Arc, so the clone under the lock is O(1) and the
+    // response is written outside it.
     let text = {
         let clipboard = state.clipboard.lock().await;
         match clipboard.payload() {
-            ClipboardPayload::Text { text, .. } => text.clone(),
-            ClipboardPayload::Files { .. } | ClipboardPayload::Image { .. } => String::new(),
+            ClipboardPayload::Text { text, .. } => Arc::clone(text),
+            ClipboardPayload::Files { .. } | ClipboardPayload::Image { .. } => Arc::from(""),
         }
     };
     respond(
@@ -324,10 +336,11 @@ async fn handle_clipboard_meta_like(
         content_type: &'static str,
         make_body: fn(&ClipboardPayload) -> String,
     ) -> Result<(), BridgeError> {
-        let body = {
-            let clipboard = state.clipboard.lock().await;
-            make_body(clipboard.payload())
-        };
+        // Cloning the payload out of the lock shares the byte buffers
+        // (Arc) and copies only the small file-name list; serializing
+        // runs outside the critical section.
+        let payload = state.clipboard.lock().await.payload().clone();
+        let body = make_body(&payload);
         let header = policy.header_value();
         respond_extra(
             stream,
@@ -422,7 +435,7 @@ pub(super) async fn handle_clipboard_json_get(
 pub(super) async fn handle_clipboard_json_post(
     stream: &mut TcpStream,
     state: &State,
-    body: &[u8],
+    body: Vec<u8>,
     request_header: &str,
 ) -> Result<(), BridgeError> {
     // Disabled answers 503 before any parsing; the per-kind write gate
@@ -438,17 +451,18 @@ pub(super) async fn handle_clipboard_json_post(
     // shapes), so an unknown kind keeps its pre-enum
     // `400 unknown kind` response while everything else stays
     // `400 bad json`, byte for byte.
-    let post = match serde_json::from_slice::<ClipboardPost<ClipboardKind>>(body) {
+    let post = match serde_json::from_slice::<ClipboardPost<ClipboardKind>>(&body) {
         Ok(post) => post,
-        Err(_) if serde_json::from_slice::<ClipboardPost<String>>(body).is_ok() => {
+        Err(_) if serde_json::from_slice::<ClipboardPost<String>>(&body).is_ok() => {
             return respond(stream, "400 Bad Request", "text/plain", b"unknown kind").await;
         }
         Err(_) => {
             return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
         }
     };
+    let kind = post.kind;
     let Some((policy, host_origin)) =
-        ensure_write_allowed(stream, state, request_header, post.kind).await?
+        ensure_write_allowed(stream, state, request_header, kind).await?
     else {
         return Ok(());
     };
@@ -461,14 +475,19 @@ pub(super) async fn handle_clipboard_json_post(
     let text_cap = cap_to_usize(policy.limits.max_text_bytes);
     let files_cap = cap_to_usize(policy.limits.max_files_bytes);
     let image_cap = cap_to_usize(policy.limits.max_image_bytes);
-    match post.kind {
+    match kind {
         ClipboardKind::Text => {
-            let Some(text) = post.text else {
+            let Some(text) = post.text.as_deref() else {
                 return respond(stream, "400 Bad Request", "text/plain", b"missing text").await;
             };
             if text.len() > text_cap {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
+            // One copy into the payload (serde used to copy the same way),
+            // then release the whole request body before storing.
+            let text: Arc<str> = Arc::from(text);
+            drop(post);
+            drop(body);
             state
                 .clipboard
                 .lock()
@@ -476,7 +495,7 @@ pub(super) async fn handle_clipboard_json_post(
                 .set_text_with_method(text, method);
         }
         ClipboardKind::Files => {
-            let Some(files) = post.files else {
+            let Some(files) = post.files.as_deref() else {
                 return respond(stream, "400 Bad Request", "text/plain", b"missing files").await;
             };
             if files.is_empty() {
@@ -484,11 +503,11 @@ pub(super) async fn handle_clipboard_json_post(
             }
             let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
             let mut total: usize = 0;
-            for file in &files {
+            for file in files {
                 if !is_valid_clipboard_name(&file.name) {
                     return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
                 }
-                if entries.iter().any(|(name, _)| name == &file.name) {
+                if entries.iter().any(|(name, _)| name == file.name.as_ref()) {
                     return respond(stream, "400 Bad Request", "text/plain", b"duplicate name")
                         .await;
                 }
@@ -504,8 +523,17 @@ pub(super) async fn handle_clipboard_json_post(
                     return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
                         .await;
                 }
-                entries.push((file.name.clone(), bytes));
+                entries.push((file.name.to_string(), bytes));
             }
+            drop(post);
+            drop(body);
+            // Only after the body is gone are the decoded buffers wrapped:
+            // the Arc conversion is the one remaining copy, and it must
+            // not overlap the still-live base64 request body.
+            let entries: Vec<(String, Arc<[u8]>)> = entries
+                .into_iter()
+                .map(|(name, bytes)| (name, Arc::from(bytes)))
+                .collect();
             state
                 .clipboard
                 .lock()
@@ -513,13 +541,13 @@ pub(super) async fn handle_clipboard_json_post(
                 .set_files_with_method(entries, method);
         }
         ClipboardKind::Image => {
-            let Some(png_base64) = post.png_base64 else {
+            let Some(png_base64) = post.png_base64.as_deref() else {
                 return respond(stream, "400 Bad Request", "text/plain", b"missing image").await;
             };
             if base64_len_exceeds(png_base64.len(), image_cap) {
                 return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
             }
-            let Some(png) = base64_decode_strict(&png_base64) else {
+            let Some(png) = base64_decode_strict(png_base64) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"bad base64").await;
             };
             if png.len() > image_cap {
@@ -528,6 +556,9 @@ pub(super) async fn handle_clipboard_json_post(
             if !has_png_signature(&png) {
                 return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
             }
+            drop(post);
+            drop(body);
+            let png: Arc<[u8]> = Arc::from(png);
             state
                 .clipboard
                 .lock()
@@ -535,7 +566,7 @@ pub(super) async fn handle_clipboard_json_post(
                 .set_image_with_method(png, method);
         }
     }
-    count_accepted_post(state, host_origin, post.kind).await;
+    count_accepted_post(state, host_origin, kind).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
@@ -782,12 +813,12 @@ pub(super) async fn handle_clipboard_image_get(
     let png = {
         let clipboard = state.clipboard.lock().await;
         match clipboard.payload() {
-            ClipboardPayload::Image { png, .. } => Some(png.clone()),
+            ClipboardPayload::Image { png, .. } => Some(Arc::clone(png)),
             _ => None,
         }
     };
     match png {
-        Some(png) => respond(stream, "200 OK", "image/png", &png).await,
+        Some(png) => respond(stream, "200 OK", "image/png", png.as_ref()).await,
         None => respond(stream, "404 Not Found", "text/plain", b"not found").await,
     }
 }
@@ -809,7 +840,7 @@ pub(super) async fn handle_clipboard_image_post(
     if !has_png_signature(body) {
         return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
     }
-    state.clipboard.lock().await.set_image(body.to_vec());
+    state.clipboard.lock().await.set_image(body);
     count_accepted_post(state, host_origin, ClipboardKind::Image).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
@@ -896,7 +927,7 @@ pub(super) async fn handle_clipboard_from_files(
             return respond(stream, "400 Bad Request", "text/plain", b"duplicate name").await;
         }
     }
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(names.len());
+    let mut entries: Vec<(String, Arc<[u8]>)> = Vec::with_capacity(names.len());
     let mut total: usize = 0;
     for name in &names {
         // Prefer this batch's isolated portal staging copy; fall back
@@ -935,7 +966,7 @@ pub(super) async fn handle_clipboard_from_files(
                     return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
                         .await;
                 }
-                entries.push((name.clone(), bytes));
+                entries.push((name.clone(), Arc::from(bytes)));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return respond(stream, "404 Not Found", "text/plain", b"not found").await;
@@ -974,43 +1005,4 @@ pub(super) async fn handle_clipboard_from_files(
         assigned_id.to_string().as_bytes(),
     )
     .await
-}
-
-pub(super) async fn handle_clipboard_bytes(
-    stream: &mut TcpStream,
-    state: &State,
-    path: &str,
-) -> Result<(), BridgeError> {
-    if ensure_enabled(stream, state).await?.is_none() {
-        return Ok(());
-    }
-    let rest = &path["/clipboard/bytes/".len()..];
-    let requested: Option<(u64, String)> = match rest.split_once('/') {
-        Some((id_text, raw_name)) if !raw_name.contains('/') => id_text
-            .parse::<u64>()
-            .ok()
-            .zip(crate::dav::percent_decode(raw_name).ok()),
-        _ => None,
-    };
-    let bytes = match requested {
-        Some((id, name)) => {
-            let clipboard = state.clipboard.lock().await;
-            match clipboard.payload() {
-                ClipboardPayload::Files {
-                    id: payload_id,
-                    entries,
-                    ..
-                } if *payload_id == id => entries
-                    .iter()
-                    .find(|(entry_name, _)| entry_name == &name)
-                    .map(|(_, bytes)| bytes.clone()),
-                _ => None,
-            }
-        }
-        None => None,
-    };
-    match bytes {
-        Some(bytes) => respond(stream, "200 OK", "application/octet-stream", &bytes).await,
-        None => respond(stream, "404 Not Found", "text/plain", b"not found").await,
-    }
 }

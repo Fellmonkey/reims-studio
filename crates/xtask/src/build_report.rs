@@ -667,7 +667,7 @@ fn make_leg_fragment(args: &Args) -> Result<(), Failure> {
             "--suffix is required for --kind leg-fragment",
         ));
     }
-    let artifacts = crate::report::list_artifacts(&args.dist)?;
+    let entries = crate::report::list_entries(&args.dist)?;
     let fragment = Value::object(vec![
         ("schema_version", Value::Int(SCHEMA_VERSION)),
         ("kind", Value::string("leg")),
@@ -676,9 +676,9 @@ fn make_leg_fragment(args: &Args) -> Result<(), Failure> {
         (
             "artifacts",
             Value::Array(
-                artifacts
-                    .iter()
-                    .map(|artifact| Value::String(artifact.name.clone()))
+                entries
+                    .into_iter()
+                    .map(|(name, _, _)| Value::String(name))
                     .collect(),
             ),
         ),

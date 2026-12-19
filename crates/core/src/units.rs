@@ -195,27 +195,45 @@ fn base64_value(byte: u8) -> Option<u32> {
 /// canonical padding and zero trailing bits are not required here.
 #[must_use]
 pub fn base64_decode_lenient(input: &[u8]) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input.iter().copied().filter(|byte| *byte != b'=').collect();
-    let mut output = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut accumulator: u32 = 0;
-        for (index, byte) in chunk.iter().enumerate() {
-            accumulator |= base64_value(*byte)? << (18 - 6 * index);
+    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+    let mut chunk = [0u8; 4];
+    let mut len = 0;
+    for &byte in input {
+        if byte == b'=' {
+            continue;
         }
-        let full = chunk.len() == 4;
-        // The accumulator packs three 8-bit groups into its low 24 bits
-        // (six bits per input byte, shifted 18/12/6/0); the big-endian
-        // bytes are exactly the three groups, top byte is zero padding.
-        let packed = accumulator.to_be_bytes();
-        output.push(packed[1]);
-        if full || chunk.len() > 2 {
-            output.push(packed[2]);
-        }
-        if full {
-            output.push(packed[3]);
+        chunk[len] = byte;
+        len += 1;
+        if len == 4 {
+            base64_decode_chunk(&chunk, &mut output)?;
+            len = 0;
         }
     }
+    if len > 0 {
+        base64_decode_chunk(&chunk[..len], &mut output)?;
+    }
     Some(output)
+}
+
+/// Decodes one quantum of 1..=4 filtered base64 bytes into `output`.
+fn base64_decode_chunk(chunk: &[u8], output: &mut Vec<u8>) -> Option<()> {
+    let mut accumulator: u32 = 0;
+    for (index, byte) in chunk.iter().enumerate() {
+        accumulator |= base64_value(*byte)? << (18 - 6 * index);
+    }
+    let full = chunk.len() == 4;
+    // The accumulator packs three 8-bit groups into its low 24 bits
+    // (six bits per input byte, shifted 18/12/6/0); the big-endian
+    // bytes are exactly the three groups, top byte is zero padding.
+    let packed = accumulator.to_be_bytes();
+    output.push(packed[1]);
+    if full || chunk.len() > 2 {
+        output.push(packed[2]);
+    }
+    if full {
+        output.push(packed[3]);
+    }
+    Some(())
 }
 
 /// Percent-encodes `input` byte-wise: RFC 3986 unreserved bytes

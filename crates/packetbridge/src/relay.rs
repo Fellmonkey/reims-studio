@@ -17,11 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::Error;
 use crate::unix_sock::{StreamRead, StreamWrite, UnixListener, UnixStream};
-use crate::{Error, read_stream_frame};
 
 const MAX_EARLY_FRAMES: usize = 32;
 const MAX_PENDING: usize = 16;
+/// Per-write stall budget toward the management chardev, set once per
+/// claimed connection instead of on every packet.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Decides whether a just-accepted peer may use the relay.
 pub type PeerAuthorizer = Arc<dyn Fn(&UnixStream) -> bool + Send + Sync>;
@@ -210,6 +213,9 @@ fn claim(
     }
     match stream.try_clone() {
         Ok(clone) => {
+            // The stall budget belongs to the connection: one setsockopt
+            // here instead of one per forwarded packet.
+            let _ = clone.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
             *guard = Some(Arc::new(clone));
             true
         }
@@ -266,19 +272,15 @@ fn clear_slot(slot: &Mutex<Option<Arc<UnixStream>>>) {
 }
 
 fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
+    // One buffer per connection, holding the length prefix plus payload so
+    // forwarding never re-copies the frame.
+    let mut packet = Vec::new();
     loop {
-        let Some(mut frame) = read_stream_frame(conn).unwrap_or_default() else {
-            return;
-        };
-        strip_management_routes(&mut frame);
-        let mut packet = Vec::with_capacity(4 + frame.len());
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "frame length was validated <= 65536 by read_stream_frame"
-        )]
-        let len = frame.len() as u32;
-        packet.extend_from_slice(&len.to_be_bytes());
-        packet.extend_from_slice(&frame);
+        match crate::read_stream_frame_into(conn, &mut packet) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return,
+        }
+        strip_management_routes(&mut packet[4..]);
 
         let target: Option<Arc<UnixStream>> = core
             .in_conn
@@ -292,7 +294,7 @@ fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
             if let Ok(mut early) = core.early_frames.lock()
                 && early.len() < MAX_EARLY_FRAMES
             {
-                early.push(packet);
+                early.push(packet.clone());
             }
             continue;
         }
@@ -306,7 +308,6 @@ fn write_packet(core: &Arc<RelayCore>, target: &UnixStream, packet: &[u8]) -> bo
     let Ok(_guard) = core.write_mu.lock() else {
         return false;
     };
-    let _ = target.set_write_timeout(Some(Duration::from_secs(3)));
     match target.write_all(packet) {
         Ok(()) => true,
         Err(_) => {
@@ -397,7 +398,7 @@ pub fn strip_management_routes(frame: &mut [u8]) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::write_stream_frame;
+    use crate::{read_stream_frame, write_stream_frame};
     use std::io::{self as std_io, Read, Write};
 
     pub(crate) fn build_dhcp_frame(options: &[u8]) -> Vec<u8> {
