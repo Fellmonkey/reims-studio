@@ -22,7 +22,8 @@ usage: vm set [--vm <name>] [--cpus N] [--memory SIZE] [--resolution WxH] \
 [--audio|--no-audio]  (at least one field is required)";
 
 pub(super) const GIB_BYTES: u64 = 1024 * 1024 * 1024;
-/// macOS version the wizard seeds; the CLI default for `--macos-version`.
+/// The CLI default for `--macos-version` (the wizard seeds `tahoe`; the CLI
+/// keeps an exact release so both online and offline defaults are installable).
 pub(super) const DEFAULT_MACOS_VERSION: &str = "26.4";
 
 // ---------------------------------------------------------------------

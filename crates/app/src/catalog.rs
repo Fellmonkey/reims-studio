@@ -840,14 +840,5 @@ pub fn release_url(engine: &EngineRelease) -> Option<String> {
     Some(format!("{prefix}/releases/tag/{tag}"))
 }
 
-/// Returns true when an engine build advertises support for a macOS version.
-///
-/// Accepts every selector form [`crate::macos_version::MacOsVersion`] parses;
-/// numeric releases are compared with the engine's range, while `latest`,
-/// marketing names and build ids pass through for `reims-util` to resolve.
-pub fn supports_macos(engine: &EngineRelease, version: &str) -> bool {
-    crate::macos_version::supports_macos_range(&engine.supported_macos_range, version)
-}
-
 #[cfg(test)]
 mod tests;

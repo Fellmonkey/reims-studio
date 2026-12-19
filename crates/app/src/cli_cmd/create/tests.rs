@@ -248,36 +248,81 @@ fn create_rejects_invalid_macos_selectors_naming_the_accepted_forms() {
 }
 
 #[test]
-fn engine_range_check_names_the_engine_range_and_refuses_releases_below_it() {
-    let engine_id = String::from("test-engine");
-    let mut engine = reims_testkit::release();
-    engine.engine_id = engine_id.clone();
-    engine.supported_macos_range = String::from("26.4+");
-    let preflight = super::sizing::EnginePreflight {
-        settings: reims_core::prelude::Settings::for_host(reims_core::prelude::HostOs::current()),
-        engines: vec![engine],
-        engine_id: engine_id.clone(),
-    };
-    for version in ["26.4", "26.4.1", "latest", "tahoe", "25G83"] {
+fn macos_installability_check_accepts_real_families_and_refuses_unknown_ones() {
+    use super::args::InstallerPlan;
+    let online = InstallerPlan::Online;
+    for version in [
+        "26.4", "26.4.1", "26.3", "15.2", "latest", "tahoe", "sequoia", "10.15",
+    ] {
         assert!(
-            super::sizing::check_engine_supports_macos(&preflight, version).is_ok(),
+            super::sizing::check_macos_installable(&online, version).is_ok(),
             "{version}"
         );
     }
-    for version in ["26.3", "25", "10.15"] {
-        let error = super::sizing::check_engine_supports_macos(&preflight, version)
+    // macOS 27 exists (Golden Gate) but runs only on Apple Silicon: never
+    // say the release does not exist.
+    for version in ["27.0", "27.5", "27"] {
+        let error = super::sizing::check_macos_installable(&online, version)
+            .expect_err("newer than bundled installer");
+        assert!(
+            error.contains(&format!("macOS {version} runs only on Apple Silicon")),
+            "{error}"
+        );
+        assert!(
+            error.contains("tahoe (26)"),
+            "error must name the newest family: {error}"
+        );
+        assert!(!error.contains("does not exist"), "{error}");
+    }
+    for version in ["10.12", "25", "10"] {
+        let error = super::sizing::check_macos_installable(&online, version)
             .expect_err("unsupported release");
         assert!(
             error.contains(&format!(
-                "macOS {version} is not supported by engine {engine_id}"
+                "macOS {version} cannot be installed by the bundled installer"
             )),
             "{error}"
         );
         assert!(
-            error.contains("26.4+"),
-            "error must name the range: {error}"
+            error.contains("tahoe (26)"),
+            "error must name the newest family: {error}"
         );
     }
+    let build_error =
+        super::sizing::check_macos_installable(&online, "25G83").expect_err("online build id");
+    assert!(build_error.contains("25G83"), "{build_error}");
+    assert!(build_error.contains("offline"), "{build_error}");
+    assert!(build_error.contains("tahoe (26)"), "{build_error}");
+
+    let offline = InstallerPlan::Offline;
+    for version in ["25G83", "11", "15.2", "26", "26.4"] {
+        assert!(
+            super::sizing::check_macos_installable(&offline, version).is_ok(),
+            "{version}"
+        );
+    }
+    for version in ["tahoe", "sequoia", "latest"] {
+        assert!(
+            super::sizing::check_macos_installable(&offline, version).is_ok(),
+            "offline resolves names inside 11-26: {version}"
+        );
+    }
+    for version in ["10.15", "10.13"] {
+        assert!(
+            super::sizing::check_macos_installable(&offline, version).is_err(),
+            "the 10.x line is online-only: {version}"
+        );
+    }
+    let offline_27 =
+        super::sizing::check_macos_installable(&offline, "27.0").expect_err("offline 27.0");
+    assert!(
+        offline_27.contains("macOS 27.0 runs only on Apple Silicon"),
+        "{offline_27}"
+    );
+    assert!(offline_27.contains("tahoe (26)"), "{offline_27}");
+    // A custom image takes any parsed selector.
+    let custom = InstallerPlan::Custom(std::path::PathBuf::from("custom.dmg"));
+    assert!(super::sizing::check_macos_installable(&custom, "27.0").is_ok());
 }
 
 #[test]

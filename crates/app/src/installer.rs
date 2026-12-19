@@ -190,28 +190,27 @@ fn open_on_linux(target: &str, url: bool) -> std::io::Result<()> {
 
 /// Maps the wizard's macOS version to a `reims-util online-installer` version.
 pub(crate) fn installer_version(version: &str) -> String {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return String::from("latest");
+    }
     // Apple build ids are case-sensitive (`25G83`, never `25g83`) and have
     // no marketing slug: hand the canonical spelling through untouched.
     if let Ok(crate::macos_version::MacOsVersion::Build(build)) =
-        crate::macos_version::MacOsVersion::parse(version)
+        crate::macos_version::MacOsVersion::parse(trimmed)
     {
         return build;
     }
-    let value = version.trim().to_ascii_lowercase();
-    let value = value.strip_prefix("macos").unwrap_or(&value).trim();
-    let major = value.split('.').next().unwrap_or(value);
-    let slug = match major {
-        "26" => "tahoe",
-        "15" => "sequoia",
-        "14" => "sonoma",
-        "13" => "ventura",
-        "12" => "monterey",
-        "11" => "big-sur",
-        "10" if value.starts_with("10.15") => "catalina",
-        _ if value.is_empty() => "latest",
-        _ => value,
-    };
-    slug.to_owned()
+    // Every named family maps to its listed slug (`26.4` -> tahoe, `15.2` ->
+    // sequoia, `10.15.7` -> catalina); an unnamed release stays numeric so
+    // validation can refuse it instead of inventing a family.
+    if let Some(name) = crate::macos_version::marketing_name(trimmed) {
+        return name.to_owned();
+    }
+    crate::macos_version::MacOsVersion::parse(trimmed).map_or_else(
+        |_| trimmed.to_ascii_lowercase(),
+        |parsed| parsed.to_string(),
+    )
 }
 
 /// Starts the automatic installer download on a background task so the GUI

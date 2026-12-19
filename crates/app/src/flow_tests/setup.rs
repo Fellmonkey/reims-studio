@@ -60,7 +60,7 @@ fn apply_edit_routes_every_field_to_its_own_state() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
     for (field, value) in [
-        (Field::MacVersion, "26.4"),
+        (Field::MacVersion, "tahoe"),
         (Field::VmName, "vm-name"),
         (Field::Ram, "16384"),
         (Field::Vcpus, "8"),
@@ -72,7 +72,7 @@ fn apply_edit_routes_every_field_to_its_own_state() {
     ] {
         apply_edit(&mut studio, field, value.to_owned());
     }
-    assert_eq!(studio.form.macos_version, "26.4");
+    assert_eq!(studio.form.macos_version, "tahoe");
     assert_eq!(studio.vm.name, "vm-name");
     assert_eq!(studio.form.ram, "16384");
     assert_eq!(studio.form.vcpus, "8");
@@ -963,7 +963,11 @@ fn can_continue_matrix() {
     }
     fn engine_and_unsupported(studio: &mut Studio) {
         engine_installed(studio);
-        studio.form.macos_version = String::from("26.3");
+        studio.form.macos_version = String::from("27.0");
+    }
+    fn engine_and_sequoia(studio: &mut Studio) {
+        engine_installed(studio);
+        studio.form.macos_version = String::from("15.2");
     }
     fn engine_and_blank(studio: &mut Studio) {
         engine_installed(studio);
@@ -1075,11 +1079,18 @@ fn can_continue_matrix() {
             reason: "",
         },
         ContinueCase {
-            name: "configure rejects an unsupported macOS version",
+            name: "configure rejects an uninstallable macOS version",
             step: SetupStep::Configure,
             setup: engine_and_unsupported,
             allowed: false,
-            reason: "Finish the guest settings before continuing.",
+            reason: "macOS 27.0 runs only on Apple Silicon Macs, so it cannot run in this Intel VM; the newest supported family is tahoe (26).",
+        },
+        ContinueCase {
+            name: "configure accepts a real family below the advisory range",
+            step: SetupStep::Configure,
+            setup: engine_and_sequoia,
+            allowed: true,
+            reason: "",
         },
         ContinueCase {
             name: "configure rejects a blank macOS version",

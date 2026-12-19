@@ -295,7 +295,7 @@ pub(super) fn boot_from_with_probe(
         seed::form_state(&portable_root, &boot_vm, &settings, vm_config.as_ref());
     // With no VM on disk the wizard is naming the one it is about to make:
     // the untouched name follows the version it starts on (`macos-tahoe`
-    // for the seeded 26.4), and the Configure step keeps it in step with
+    // for the seeded `tahoe`), and the Configure step keeps it in step with
     // later version edits. An existing VM keeps its own name.
     let vm_name = if has_existing_vms {
         boot_vm.clone()

@@ -12,9 +12,9 @@ use super::args::{
     parse_import_args, resolve_name,
 };
 use super::sizing::{
-    HostDefaults, RegisterVm, ResolvedSizing, ToolResolver, bundle_tool,
-    check_engine_supports_macos, disk_space_warning, host_defaults, host_limit_failure,
-    preflight_engine, preflight_engine_with, resolve_sizing, validate_sizing,
+    HostDefaults, RegisterVm, ResolvedSizing, ToolResolver, bundle_tool, check_macos_installable,
+    disk_space_warning, host_defaults, host_limit_failure, preflight_engine, preflight_engine_with,
+    resolve_sizing, validate_sizing,
 };
 
 /// The creation job for one resolved sizing, with the wizard's first-run
@@ -241,7 +241,7 @@ where
         .macos_version
         .clone()
         .unwrap_or_else(|| String::from(DEFAULT_MACOS_VERSION));
-    if let Err(error) = check_engine_supports_macos(&preflight, &macos_version) {
+    if let Err(error) = check_macos_installable(&parsed.installer_plan, &macos_version) {
         return CmdOutcome::usage(format!("{error}\n{CREATE_USAGE}"));
     }
     let warning = disk_space_warning(&sizing, &defaults);

@@ -11,11 +11,11 @@ use crate::test_support::boot_with_root;
 fn the_untouched_vm_name_follows_the_selected_version() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = boot_with_root(directory.path());
-    // The wizard seeds macOS 26.4, whose marketing name is Tahoe.
-    assert_eq!(studio.form.macos_version, "26.4");
+    // The wizard seeds macOS `tahoe` (26), whose marketing name is Tahoe.
+    assert_eq!(studio.form.macos_version, "tahoe");
     assert_eq!(
         studio.vm.name,
-        crate::macos_version::default_vm_name("26.4")
+        crate::macos_version::default_vm_name("tahoe")
     );
     assert_eq!(studio.vm.name, "macos-tahoe");
 

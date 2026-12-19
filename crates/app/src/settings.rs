@@ -45,6 +45,8 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
             if untouched {
                 studio.vm.name = crate::macos_version::default_vm_name(&studio.form.macos_version);
             }
+            // A picked row (and any edit) settles the inline version list.
+            studio.theme.open_dropdown = None;
         }
         Field::VmName => studio.vm.name = value,
         Field::Ram => studio.form.ram = value,
@@ -148,16 +150,31 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                 (false, tr("continue-vm-creating"))
             } else {
                 // An existing disk needs no macOS version (nothing is
-                // downloaded and no engine range applies): a non-empty
-                // path to an existing image file is its whole version
-                // check, beside the ordinary guest-settings validation
-                // (which also refuses a blanked-out source via the path).
+                // downloaded): a non-empty path to an existing image file
+                // is its whole version check, beside the ordinary
+                // guest-settings validation (which also refuses a blanked-out
+                // source via the path). Otherwise the selected engine must
+                // exist and the selector must be one the chosen installer
+                // source can install; the engine range is advisory and does
+                // not narrow it (15.2 stays allowed under 26.4+). An
+                // uninstallable selector reports its own sentence naming the
+                // newest supported family.
                 let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
+                let engine_selected = selected(studio).is_some();
+                let kind = studio.installer.kind;
+                let version_problem = (!existing_disk && engine_selected)
+                    .then(|| {
+                        crate::vm::macos_version_error(
+                            kind,
+                            &studio.form.macos_version,
+                            studio.locale.active,
+                        )
+                    })
+                    .flatten();
                 let version_ok = existing_disk
-                    || crate::vm::macos_version_supported(
-                        selected(studio),
-                        &studio.form.macos_version,
-                    );
+                    || (engine_selected
+                        && version_problem.is_none()
+                        && crate::vm::macos_version_supported(kind, &studio.form.macos_version));
                 // A raw passthrough names a device, not a file: its
                 // check is the device spelling (the contract validation
                 // behind `vm_config` judges it again, with the path).
@@ -171,7 +188,10 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                 if version_ok && source_ok && vm_config(studio).is_ok() {
                     (true, String::new())
                 } else {
-                    (false, tr("continue-guest-settings"))
+                    (
+                        false,
+                        version_problem.unwrap_or_else(|| tr("continue-guest-settings")),
+                    )
                 }
             }
         }

@@ -344,6 +344,10 @@ fn registers_vm_with_bundled_reims_ctl() {
 fn installer_version_maps_wizard_versions_to_reims_util_slugs() {
     assert_eq!(installer_version("26.4"), "tahoe");
     assert_eq!(installer_version("15"), "sequoia");
+    assert_eq!(installer_version("15.2"), "sequoia");
+    assert_eq!(installer_version("10.15.7"), "catalina");
+    assert_eq!(installer_version("10.14.6"), "mojave");
+    assert_eq!(installer_version("10.13"), "high-sierra");
     assert_eq!(installer_version("macOS Tahoe"), "tahoe");
     assert_eq!(installer_version(""), "latest");
     // Build ids are case-sensitive: never lowercase `25G83` into `25g83`.

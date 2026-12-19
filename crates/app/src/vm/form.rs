@@ -66,16 +66,69 @@ pub(crate) struct VmForm<'a> {
     pub(crate) locale: crate::i18n::Locale,
 }
 
-/// Whether a macOS selector field is valid for the selected engine.
+/// Whether a macOS selector field is valid for the chosen installer source.
 ///
-/// Every form `reims-ctl create --macos` accepts is valid; numeric releases
-/// must also fall inside the engine's advertised range.
-pub(crate) fn macos_version_supported(
-    engine: Option<&reims_core::prelude::EngineRelease>,
+/// Online accepts the nine families the bundled `reims-util` lists, numeric
+/// releases inside them (10.13 through 26), and `latest`; an online build
+/// id is refused (they are offline-only). Offline accepts one exact release
+/// of macOS 11 through 26 and build ids, refusing the online-only 10.13 to
+/// 10.15 line, marketing names and `latest`. Custom accepts any parsed
+/// selector, and an existing disk asks for none. The engine's advertised
+/// range is advisory and does not narrow this check, so `sequoia` or `15.2`
+/// stays selectable below a `26.4+` engine.
+pub(crate) fn macos_version_supported(kind: InstallerKind, value: &str) -> bool {
+    if kind == InstallerKind::ExistingDisk {
+        return true;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match kind {
+        InstallerKind::ExistingDisk => true,
+        InstallerKind::Custom => crate::macos_version::MacOsVersion::parse(trimmed).is_ok(),
+        InstallerKind::Online => crate::macos_version::installable_online(trimmed),
+        InstallerKind::Offline => crate::macos_version::installable_offline(trimmed),
+    }
+}
+
+/// The localized sentence for a well-formed selector the chosen installer
+/// source cannot install, naming the newest supported family.
+///
+/// A release newer than every listed family (`27`, `27.0`, `27.5`) is real
+/// macOS (27 is Golden Gate) that the bundled installer does not know yet,
+/// so it gets wording saying the bundled installer does not support it yet,
+/// never that the release does not exist. `None` when the value is
+/// acceptable or when it is blank/malformed (the generic form reason covers
+/// those, matching [`macos_version_supported`]).
+pub(crate) fn macos_version_error(
+    kind: InstallerKind,
     value: &str,
-) -> bool {
-    !value.trim().is_empty()
-        && engine.is_some_and(|engine| crate::catalog::supports_macos(engine, value))
+    locale: crate::i18n::Locale,
+) -> Option<String> {
+    let trimmed = value.trim();
+    let parsed = crate::macos_version::MacOsVersion::parse(trimmed).ok()?;
+    if macos_version_supported(kind, trimmed) {
+        return None;
+    }
+    let tr = crate::i18n::Translator::new(locale);
+    let newest = crate::macos_version::newest_supported_family();
+    let args = crate::i18n::make_args([
+        ("version", crate::i18n::str_arg(trimmed)),
+        ("newest", crate::i18n::str_arg(&newest)),
+    ]);
+    let key = if kind == InstallerKind::Online
+        && matches!(parsed, crate::macos_version::MacOsVersion::Build(_))
+    {
+        "continue-macos-build-online"
+    } else if matches!(kind, InstallerKind::Online | InstallerKind::Offline)
+        && crate::macos_version::newer_than_bundled_supports(trimmed)
+    {
+        "continue-macos-too-new"
+    } else {
+        "continue-macos-unsupported"
+    };
+    Some(tr.format_args(key, Some(&args)))
 }
 
 /// The forwards the wizard's three network toggles ask for, in a fixed order:

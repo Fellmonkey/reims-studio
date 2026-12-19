@@ -9,40 +9,60 @@ use super::vm_cards::{GRAPHICS_OPTIONS, GraphicsOption, graphics_selector_value}
 use crate::i18n::Locale;
 use crate::ui::screens::setup::configure::{macos_label_stacks, macos_version_options};
 
-fn macos_engine(range: &str) -> reims_core::prelude::EngineRelease {
-    let mut engine = reims_testkit::release();
-    engine.supported_macos_range = range.to_owned();
-    engine
-}
-
 /// Values of the `(value, label)` suggestion pairs.
 fn values(options: Vec<(String, String)>) -> Vec<String> {
     options.into_iter().map(|(value, _)| value).collect()
 }
 
 #[test]
-fn macos_version_options_follow_the_engine_range() {
-    let engine = macos_engine("26.4+");
-    let options = values(macos_version_options(Some(&engine), "26.4"));
-    assert_eq!(options.first().map(String::as_str), Some("26.4"));
-    assert!(options.iter().any(|version| version == "26.5"));
-    assert!(options.iter().any(|version| version == "27.0"));
-    assert!(options.iter().any(|version| version == "latest"));
-    assert!(options.len() <= 13, "{options:?}");
-    assert_eq!(options.last().map(String::as_str), Some("latest"));
+fn macos_version_options_follow_the_installer_families() {
+    let options = values(macos_version_options("26.4"));
+    assert_eq!(options.first().map(String::as_str), Some("tahoe"));
+    for family in [
+        "tahoe",
+        "sequoia",
+        "sonoma",
+        "ventura",
+        "monterey",
+        "big-sur",
+        "catalina",
+        "mojave",
+        "high-sierra",
+    ] {
+        assert!(
+            options.iter().any(|version| version == family),
+            "{family:?}: {options:?}"
+        );
+    }
+    assert!(!options.iter().any(|version| version == "latest"));
+    // The engine range is advisory: it never fabricates a newer major.
+    assert!(!options.iter().any(|version| version.starts_with("27.")));
+    assert_eq!(options.len(), 10, "{options:?}");
+    assert_eq!(options.last().map(String::as_str), Some("26.4"));
+    let decorated = macos_version_options("sequoia");
+    let tahoe_label = decorated
+        .iter()
+        .find(|(value, _)| value == "tahoe")
+        .map(|(_, label)| label.as_str());
+    assert_eq!(tahoe_label, Some("tahoe (26)"));
 }
 
 #[test]
 fn macos_version_options_keep_a_current_value_outside_the_range() {
-    let engine = macos_engine("26.4+");
-    let options = values(macos_version_options(Some(&engine), "tahoe"));
-    assert!(
-        options.iter().any(|version| version == "tahoe"),
+    let options = values(macos_version_options("tahoe"));
+    assert_eq!(
+        options.iter().filter(|version| *version == "tahoe").count(),
+        1,
         "{options:?}"
     );
-    assert_eq!(options.last().map(String::as_str), Some("tahoe"));
-    // A current value already covered by the derived list is not duplicated.
-    let options = values(macos_version_options(Some(&engine), "latest"));
+    // A real family below the engine's 26.4+ range stays selectable and is
+    // listed once.
+    let below = values(macos_version_options("15.2"));
+    assert!(below.iter().any(|version| version == "15.2"), "{below:?}");
+    assert_eq!(below.last().map(String::as_str), Some("15.2"));
+    // A current `latest` is kept once as the current value (it is no longer
+    // a suggested family).
+    let options = values(macos_version_options("latest"));
     assert_eq!(
         options
             .iter()
@@ -50,19 +70,24 @@ fn macos_version_options_keep_a_current_value_outside_the_range() {
             .count(),
         1
     );
+    // An uninstallable current value is never offered.
+    let invalid = values(macos_version_options("27.0"));
+    assert!(
+        !invalid.iter().any(|version| version == "27.0"),
+        "{invalid:?}"
+    );
 }
 
 #[test]
-fn macos_version_options_handle_exact_ranges_and_no_engine() {
-    let engine = macos_engine("26.4");
-    assert_eq!(
-        values(macos_version_options(Some(&engine), "")),
-        vec![String::from("26.4"), String::from("latest")]
-    );
-    assert_eq!(
-        values(macos_version_options(None, "26.6.2")),
-        vec![String::from("latest"), String::from("26.6.2")]
-    );
+fn macos_version_options_handle_empty_and_current_values() {
+    let empty = values(macos_version_options(""));
+    assert_eq!(empty.len(), 9, "{empty:?}");
+    assert_eq!(empty.first().map(String::as_str), Some("tahoe"));
+    assert_eq!(empty.last().map(String::as_str), Some("high-sierra"));
+    let saved = values(macos_version_options("26.6.2"));
+    assert_eq!(saved.len(), 10, "{saved:?}");
+    assert!(saved.contains(&String::from("tahoe")), "{saved:?}");
+    assert_eq!(saved.last().map(String::as_str), Some("26.6.2"));
 }
 
 #[test]

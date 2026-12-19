@@ -321,7 +321,7 @@ pub(super) fn form_state(
     let seed_limit_image_mib = mib(seed_clipboard.limits.max_image_bytes);
     let seed_limit_files_mib = mib(seed_clipboard.limits.max_files_bytes);
     let form = VmFormState {
-        macos_version: String::from("26.4"),
+        macos_version: String::from("tahoe"),
         ram: seed_ram,
         vcpus: seed_vcpus,
         disk_size_gib: String::from("128"),

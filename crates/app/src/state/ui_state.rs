@@ -409,7 +409,7 @@ impl LocaleState {
     }
 }
 
-/// Which dropdown (if any) is expanded in the Settings card.
+/// Which dropdown (if any) is expanded in Settings or the setup wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropdown {
     /// Interface language.
@@ -418,6 +418,8 @@ pub(crate) enum Dropdown {
     Base,
     /// Accent color preset.
     Accent,
+    /// macOS version suggestions in the Configure step.
+    MacOsVersion,
 }
 
 /// Appearance chosen in Settings and persisted in `ui_settings.toml`.

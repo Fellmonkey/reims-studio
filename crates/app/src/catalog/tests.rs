@@ -14,7 +14,7 @@ use crate::catalog::parse_index;
 use crate::catalog::preferred_engine_index;
 use crate::catalog::release_url;
 use crate::catalog::resolve_engine_id;
-use crate::catalog::supports_macos;
+use crate::macos_version::supports_macos_range;
 use reims_core::prelude::Channel;
 use reims_core::prelude::EngineIndex;
 use reims_core::prelude::EngineRelease;
@@ -214,12 +214,12 @@ fn release_url_points_to_the_tag_page() {
 #[test]
 fn macos_range_filters_builds() {
     let mut engine = engine("win64-master-a", HostOs::Windows);
-    assert!(supports_macos(&engine, "26.4"));
-    assert!(supports_macos(&engine, "27.1"));
-    assert!(!supports_macos(&engine, "26.3"));
+    assert!(supports_macos_range(&engine.supported_macos_range, "26.4"));
+    assert!(supports_macos_range(&engine.supported_macos_range, "27.1"));
+    assert!(!supports_macos_range(&engine.supported_macos_range, "26.3"));
     engine.supported_macos_range = String::from("26.4");
-    assert!(supports_macos(&engine, "26.4"));
-    assert!(!supports_macos(&engine, "26.5"));
+    assert!(supports_macos_range(&engine.supported_macos_range, "26.4"));
+    assert!(!supports_macos_range(&engine.supported_macos_range, "26.5"));
 }
 
 fn engine(id: &str, os: HostOs) -> EngineRelease {
@@ -991,7 +991,7 @@ fn supports_macos_table() {
         let mut release = engine("host-master-aaa", HostOs::current());
         release.supported_macos_range = String::from(range);
         assert_eq!(
-            supports_macos(&release, version),
+            supports_macos_range(&release.supported_macos_range, version),
             expected,
             "range {range:?} version {version:?}"
         );

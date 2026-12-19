@@ -5,7 +5,7 @@ use reims_engine_mgr::{Tool, engine_dir, tool};
 use serde_json::json;
 
 use super::super::{CmdOutcome, settings};
-use super::args::{GIB_BYTES, SizingFlags};
+use super::args::{GIB_BYTES, InstallerPlan, SizingFlags};
 
 // ---------------------------------------------------------------------
 // Host defaults (over the wizard's pure bounds)
@@ -172,7 +172,6 @@ pub(super) fn disk_space_warning(
 
 pub(super) struct EnginePreflight {
     pub(super) settings: reims_core::prelude::Settings,
-    pub(super) engines: Vec<reims_core::prelude::EngineRelease>,
     pub(super) engine_id: String,
 }
 
@@ -234,7 +233,6 @@ pub(super) fn preflight_engine_with(
             return Err(format!("cannot read the engine catalog: {error}"));
         }
     };
-    let engines = loaded.unwrap_or_default();
     let missing =
         |tool_name: &str| format!("engine tool {tool_name} is missing from the installed bundle");
     if !resolve_tool(root, &engine_id, Tool::QemuImg).is_file() {
@@ -251,28 +249,45 @@ pub(super) fn preflight_engine_with(
     }
     Ok(EnginePreflight {
         settings,
-        engines,
         engine_id,
     })
 }
 
-pub(super) fn check_engine_supports_macos(
-    preflight: &EnginePreflight,
-    version: &str,
-) -> Result<(), String> {
-    let Some(engine) = preflight
-        .engines
-        .iter()
-        .find(|engine| engine.engine_id == preflight.engine_id)
-    else {
-        return Ok(());
+pub(super) fn check_macos_installable(plan: &InstallerPlan, version: &str) -> Result<(), String> {
+    let installable = match plan {
+        InstallerPlan::Online => crate::macos_version::installable_online(version),
+        InstallerPlan::Offline | InstallerPlan::Skip => {
+            crate::macos_version::installable_offline(version)
+        }
+        InstallerPlan::Custom(_) => crate::macos_version::MacOsVersion::parse(version).is_ok(),
     };
-    if crate::catalog::supports_macos(engine, version) {
+    if installable {
         return Ok(());
     }
+    let newest = crate::macos_version::newest_supported_family();
+    let build_online = matches!(plan, InstallerPlan::Online)
+        && matches!(
+            crate::macos_version::MacOsVersion::parse(version),
+            Ok(crate::macos_version::MacOsVersion::Build(_))
+        );
+    if build_online {
+        return Err(format!(
+            "macOS build {version} can only be installed from an offline installer \
+             (newest supported family: {newest})"
+        ));
+    }
+    if matches!(
+        plan,
+        InstallerPlan::Online | InstallerPlan::Offline | InstallerPlan::Skip
+    ) && crate::macos_version::newer_than_bundled_supports(version)
+    {
+        return Err(format!(
+            "macOS {version} runs only on Apple Silicon Macs, so it cannot run in \
+             this Intel VM (newest supported family: {newest})"
+        ));
+    }
     Err(format!(
-        "macOS {version} is not supported by engine {} (engine supports {})",
-        preflight.engine_id,
-        engine.supported_macos_range.trim()
+        "macOS {version} cannot be installed by the bundled installer \
+         (newest supported family: {newest})"
     ))
 }
