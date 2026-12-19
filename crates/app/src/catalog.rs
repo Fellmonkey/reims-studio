@@ -11,7 +11,7 @@ use reims_core::prelude::{
     Channel, EngineIndex, EngineManifest, EngineRelease, HostArch, HostOs, Validate, load_json,
     parse_json, size,
 };
-use reims_engine_mgr::{DEFAULT_VM, engine_dir, unpack_tar_zst, verify_archive, vm_dir};
+use reims_engine_mgr::{DEFAULT_VM, engine_dir, unpack_verified_tar_zst, vm_dir};
 
 /// Release download root; each channel publishes `engines-<channel>/index.json`
 /// and ARM bundles a separate `engines-arm-<channel>/index.json`.
@@ -464,13 +464,17 @@ pub fn install_with_cancel(
         None,
         &cancel,
         |_| {},
-        |path| {
-            verify_archive(path, &engine.archive_sha256)
-                .map_err(|error| AppError::Task(error.to_string()))
+        |_| {
+            // The archive is hashed while it is unpacked below
+            // (`unpack_verified_tar_zst`), which installs nothing on a
+            // mismatch; verifying here as well would read the whole file
+            // twice and defeat the single-pass install.
+            Ok(())
         },
     )?;
     let destination = engine_dir(root, &engine.engine_id);
-    unpack_tar_zst(&archive, &destination).map_err(|error| AppError::Task(error.to_string()))?;
+    unpack_verified_tar_zst(&archive, &destination, &engine.archive_sha256)
+        .map_err(|error| AppError::Task(error.to_string()))?;
     // The index is only a claim about the archive; the manifest unpacked
     // from it is what will actually run. Refuse (and remove the partial
     // install, so `engine_is_installed` cannot claim this bundle) when the

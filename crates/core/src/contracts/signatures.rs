@@ -1,8 +1,9 @@
 //! Crash-signature catalog (`signatures.json`).
 
 use std::fmt;
+use std::sync::Arc;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 
 use super::SIGNATURES_SCHEMA_VERSION;
@@ -68,15 +69,13 @@ pub struct CrashSignature {
 }
 
 impl CrashSignature {
-    fn compile(&self) -> Result<CompiledSignature, ContractError> {
-        let pattern = compile_pattern(&self.id, &self.pattern)?;
-        let excludes = self
-            .excludes
-            .iter()
-            .map(|exclude| compile_pattern(&self.id, exclude))
-            .collect::<Result<Vec<_>, _>>()?;
+    /// Compiles the entry's regular expressions, sharing the entry itself
+    /// instead of copying its strings.
+    fn compile(signature: Arc<Self>) -> Result<CompiledSignature, ContractError> {
+        let pattern = compile_pattern(&signature.id, &signature.pattern)?;
+        let excludes = compile_excludes(&signature.id, &signature.excludes)?;
         Ok(CompiledSignature {
-            signature: self.clone(),
+            signature,
             pattern,
             excludes,
         })
@@ -88,6 +87,56 @@ fn compile_pattern(id: &str, pattern: &str) -> Result<Regex, ContractError> {
         id: id.to_owned(),
         source,
     })
+}
+
+/// A signature's compiled exclusions.
+///
+/// Normally one [`RegexSet`] automaton; when the combined set exceeds the
+/// regex size limit (every expression still compiles on its own) the
+/// individually compiled expressions are kept instead, so a catalog that
+/// loaded before the set optimization keeps working.
+#[derive(Debug)]
+enum Excludes {
+    Set(RegexSet),
+    Each(Vec<Regex>),
+}
+
+impl Excludes {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Set(set) => set.is_match(text),
+            Self::Each(regexes) => regexes.iter().any(|regex| regex.is_match(text)),
+        }
+    }
+}
+
+/// Compiles every exclusion into one [`RegexSet`], falling back to the
+/// individually compiled expressions on a set-only failure.
+///
+/// On failure the exclusions are retried one by one so a syntax error is
+/// attributed to its exact pattern, as the former per-pattern compile did;
+/// when all of them compile, the set failed only on its combined size.
+fn compile_excludes(id: &str, excludes: &[String]) -> Result<Excludes, ContractError> {
+    compile_excludes_with(id, excludes, |excludes| RegexSet::new(excludes))
+}
+
+/// [`compile_excludes`] with an injectable set builder, so a test can force
+/// the size-limit failure without a multi-megabyte catalog.
+fn compile_excludes_with(
+    id: &str,
+    excludes: &[String],
+    build_set: impl FnOnce(&[String]) -> Result<RegexSet, regex::Error>,
+) -> Result<Excludes, ContractError> {
+    match build_set(excludes) {
+        Ok(set) => Ok(Excludes::Set(set)),
+        Err(_set_error) => {
+            let regexes = excludes
+                .iter()
+                .map(|exclude| compile_pattern(id, exclude))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Excludes::Each(regexes))
+        }
+    }
 }
 
 /// Rejects regular-expression text that compiles but can never behave as
@@ -129,7 +178,14 @@ impl Validate for CrashSignature {
         for exclude in &self.excludes {
             validate_pattern_text("excludes", exclude)?;
         }
-        self.compile().map(|_| ())
+        // Syntax-check every expression but keep nothing: the caller that
+        // wants matchers calls `compile`, so validation must not build (or
+        // clone) a compiled entry that is immediately dropped.
+        compile_pattern(&self.id, &self.pattern)?;
+        for exclude in &self.excludes {
+            compile_pattern(&self.id, exclude)?;
+        }
+        Ok(())
     }
 }
 
@@ -167,14 +223,17 @@ impl Validate for SignatureCatalog {
 impl SignatureCatalog {
     /// Compiles every signature pattern and exclusion once.
     ///
+    /// Takes the catalog by value: the compiled entries own their
+    /// [`CrashSignature`] behind an [`Arc`], so no entry is copied.
+    ///
     /// # Errors
     ///
     /// Returns [`ContractError::Pattern`] when a regular expression is invalid.
-    pub fn compile(&self) -> Result<CompiledCatalog, ContractError> {
+    pub fn compile(self) -> Result<CompiledCatalog, ContractError> {
         let entries = self
             .signatures
-            .iter()
-            .map(CrashSignature::compile)
+            .into_iter()
+            .map(|signature| CrashSignature::compile(Arc::new(signature)))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(CompiledCatalog { entries })
     }
@@ -196,9 +255,11 @@ impl CompiledCatalog {
 /// One [`CrashSignature`] with its compiled regular expressions.
 #[derive(Debug)]
 pub struct CompiledSignature {
-    signature: CrashSignature,
+    signature: Arc<CrashSignature>,
     pattern: Regex,
-    excludes: Vec<Regex>,
+    /// Every exclusion in one automaton: matching runs once, not once per
+    /// exclusion (or as individual expressions when the set is too large).
+    excludes: Excludes,
 }
 
 impl CompiledSignature {
@@ -223,7 +284,7 @@ impl CompiledSignature {
     /// Whether `text` matches the pattern and no exclusion.
     #[must_use]
     pub fn matches(&self, text: &str) -> bool {
-        self.pattern.is_match(text) && !self.excludes.iter().any(|exclude| exclude.is_match(text))
+        self.pattern.is_match(text) && !self.excludes.is_match(text)
     }
 
     /// Byte offset of the first pattern match in `text`, if any.
@@ -237,7 +298,7 @@ impl CompiledSignature {
 mod tests {
     use std::path::Path;
 
-    use super::Scope;
+    use super::{Excludes, Scope, compile_excludes_with};
     use crate::contracts::{
         ContractError, CrashSignature, SIGNATURES_SCHEMA_VERSION, Severity, SignatureCatalog,
         Validate, parse_json,
@@ -377,6 +438,21 @@ mod tests {
     }
 
     #[test]
+    fn any_exclusion_suppresses_a_match() {
+        let mut entry = signature("guarded", "device lost");
+        entry.excludes = vec![String::from("precision"), String::from("benign")];
+        let catalog = SignatureCatalog {
+            schema_version: SIGNATURES_SCHEMA_VERSION,
+            signatures: vec![entry],
+        };
+        let compiled = catalog.compile().expect("compile catalog");
+        let compiled = compiled.entries().next().expect("one entry");
+        assert!(compiled.matches("device lost"));
+        assert!(!compiled.matches("precision: device lost"));
+        assert!(!compiled.matches("benign device lost"));
+    }
+
+    #[test]
     fn compile_rejects_an_invalid_exclusion() {
         let mut broken = signature("broken", "ok");
         broken.excludes = vec![String::from("(")];
@@ -385,5 +461,23 @@ mod tests {
             signatures: vec![broken],
         };
         assert!(catalog.compile().is_err());
+    }
+
+    #[test]
+    fn a_set_only_size_failure_falls_back_to_individual_excludes() {
+        let excludes = vec![String::from("precision"), String::from("benign")];
+        // A tiny size limit fails the combined automaton while both
+        // expressions still compile on their own: the catalog must keep
+        // working instead of rejecting (or lazily panicking on) the set.
+        let compiled = compile_excludes_with("guarded", &excludes, |excludes| {
+            regex::RegexSetBuilder::new(excludes).size_limit(16).build()
+        })
+        .expect("a set-only failure must not reject the exclusions");
+        assert!(
+            matches!(&compiled, Excludes::Each(_)),
+            "the per-pattern form must be kept when the set is too large"
+        );
+        assert!(compiled.is_match("precision: device lost"));
+        assert!(!compiled.is_match("device lost"));
     }
 }

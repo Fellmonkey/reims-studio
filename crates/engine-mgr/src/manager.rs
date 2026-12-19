@@ -76,6 +76,10 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
 }
 
+/// Read buffer for hashing a file: one MiB keeps the syscall count low on
+/// multi-hundred-megabyte engine bundles without holding the archive in RAM.
+const HASH_BUFFER_BYTES: usize = 1024 * 1024;
+
 /// Computes the lowercase SHA256 digest of a file.
 ///
 /// # Errors
@@ -84,7 +88,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 pub fn sha256_file(path: &Path) -> Result<String, EngineError> {
     let mut file = std::fs::File::open(path).map_err(|source| EngineError::io(path, source))?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
     loop {
         let read = file
             .read(&mut buffer)
@@ -104,7 +108,7 @@ pub fn sha256_file(path: &Path) -> Result<String, EngineError> {
 /// Returns [`EngineError::HashMismatch`] for a corrupted or replaced asset.
 pub fn verify_archive(path: &Path, expected: &str) -> Result<(), EngineError> {
     let actual = sha256_file(path)?;
-    if actual != expected.to_ascii_lowercase() {
+    if !actual.eq_ignore_ascii_case(expected) {
         return Err(EngineError::HashMismatch {
             expected: expected.to_owned(),
             actual,

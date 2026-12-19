@@ -211,17 +211,17 @@ unsafe extern "system" fn vkGetInstanceProcAddr(
     // SAFETY: the loader passes a null-terminated function name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
     match name {
-        b"vkGetInstanceProcAddr\0" => {
+        b"vkGetInstanceProcAddr" => {
             // SAFETY: both function pointer types have the system ABI.
             Some(unsafe {
                 std::mem::transmute::<PfnGetInstanceProcAddr, PfnVoid>(vkGetInstanceProcAddr)
             })
         }
-        b"vkCreateInstance\0" => {
+        b"vkCreateInstance" => {
             // SAFETY: both function pointer types have the system ABI.
             Some(unsafe { std::mem::transmute::<PfnCreateInstance, PfnVoid>(vkCreateInstance) })
         }
-        b"vkEnumeratePhysicalDevices\0" => {
+        b"vkEnumeratePhysicalDevices" => {
             // SAFETY: both function pointer types have the system ABI.
             Some(unsafe {
                 std::mem::transmute::<PfnEnumeratePhysicalDevices, PfnVoid>(
@@ -345,7 +345,7 @@ mod tests {
     use crate::{
         DEVICE_SELECT_VARIABLE, LOADER_LAYER_INTERFACE_VERSION, VK_ERROR_INITIALIZATION_FAILED,
         VK_SUCCESS, VkNegotiateLayerInterface, parse_device_select, selected_ids_from,
-        selected_index, vkNegotiateLoaderLayerInterfaceVersion,
+        selected_index, vkGetInstanceProcAddr, vkNegotiateLoaderLayerInterfaceVersion,
     };
 
     #[test]
@@ -408,5 +408,22 @@ mod tests {
     #[test]
     fn interface_version_is_v2() {
         assert_eq!(LOADER_LAYER_INTERFACE_VERSION, 2);
+    }
+
+    #[test]
+    fn proc_addr_returns_the_layer_entry_points() {
+        // The loader asks for these by name; the layer must answer itself
+        // (the byte comparison is against `CStr::to_bytes`, without the NUL).
+        for name in [
+            c"vkGetInstanceProcAddr",
+            c"vkCreateInstance",
+            c"vkEnumeratePhysicalDevices",
+        ] {
+            // SAFETY: the call only compares the null-terminated name and
+            // returns our own entry point; a null instance is valid for
+            // those, and the pointer comes from a `c"..."` literal.
+            let returned = unsafe { vkGetInstanceProcAddr(std::ptr::null_mut(), name.as_ptr()) };
+            assert!(returned.is_some(), "{name:?}");
+        }
     }
 }

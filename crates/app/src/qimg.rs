@@ -149,6 +149,35 @@ pub(crate) fn progress_permille(text: &str) -> Option<u64> {
     Some((whole.saturating_mul(10) + tenths).min(1000))
 }
 
+/// Bytes of the most recent `qemu-img -p` output kept between reads: one
+/// progress update is a short line, so a KiB holds the freshest percentage
+/// even when the tool writes a separator-free run.
+const PROGRESS_TAIL_BYTES: usize = 1024;
+
+/// Feeds one stdout chunk into `buffer` and answers the freshest progress
+/// permille it spells.
+///
+/// `qemu-img convert -p` separates updates with carriage returns, so only
+/// the tail after the last `\r`/`\n` can still change: the rest is parsed
+/// once and dropped. A long convert therefore stays linear in its output
+/// (instead of rescanning every byte written so far on each read) and the
+/// buffer holds a few KiB instead of the whole stream. The tail is capped
+/// at [`PROGRESS_TAIL_BYTES`] in case a chunk arrives without a separator.
+pub(crate) fn progress_from_chunk(buffer: &mut Vec<u8>, chunk: &[u8]) -> Option<u64> {
+    buffer.extend_from_slice(chunk);
+    let permille = progress_permille(&String::from_utf8_lossy(buffer));
+    if let Some(cut) = buffer
+        .iter()
+        .rposition(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        buffer.drain(..=cut);
+    }
+    if let Some(excess) = buffer.len().checked_sub(PROGRESS_TAIL_BYTES) {
+        buffer.drain(..excess);
+    }
+    permille
+}
+
 /// What `qemu-img info --output=json` reported about one disk image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Qcow2Info {
@@ -401,8 +430,7 @@ pub(crate) fn convert_checked(
         match stdout.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
-                buffer.extend_from_slice(&chunk[..read]);
-                if let Some(permille) = progress_permille(&String::from_utf8_lossy(&buffer)) {
+                if let Some(permille) = progress_from_chunk(&mut buffer, &chunk[..read]) {
                     progress.store(permille, Ordering::Relaxed);
                 }
             }
@@ -688,6 +716,63 @@ mod tests {
         assert_eq!(
             crate::qimg::Qcow2CreateOptions::import_defaults().option_string(),
             "compat=1.1,cluster_size=65536,lazy_refcounts=off,extended_l2=off,refcount_bits=16"
+        );
+    }
+
+    /// A long convert streams thousands of `-p` updates through the same
+    /// buffer; keeping the whole output made every read rescan it and the
+    /// buffer grow with the image. The tail parse must stay at one read's
+    /// worth and still report the freshest permille.
+    #[test]
+    fn progress_chunks_keep_a_bounded_tail_and_the_last_permille() {
+        use crate::qimg::progress_from_chunk;
+
+        let mut buffer = Vec::new();
+        let mut last = None;
+        for index in 0..10_000_u32 {
+            // qemu-img shape: `(done/total) xx.xx%` terminated by `\r`.
+            let line = format!("({index}/10000) {}.{:02}%\r", index / 100, index % 100);
+            last = progress_from_chunk(&mut buffer, line.as_bytes());
+        }
+        assert_eq!(last, Some(999));
+        // The pre-fix buffer held every update (~240 KB) and never shrank;
+        // one bounded tail fits in a few KiB.
+        assert!(
+            buffer.capacity() <= 8192,
+            "retained capacity {} bytes",
+            buffer.capacity()
+        );
+        assert!(buffer.len() <= 1024, "retained {} bytes", buffer.len());
+    }
+
+    /// A chunk without a separator must not grow the tail past its cap.
+    #[test]
+    fn progress_chunks_cap_a_separator_free_run() {
+        use crate::qimg::progress_from_chunk;
+
+        let mut buffer = Vec::new();
+        for _ in 0..10_000 {
+            let _ = progress_from_chunk(&mut buffer, &[b'x'; 4096]);
+        }
+        assert!(
+            buffer.capacity() <= 8192,
+            "retained capacity {} bytes",
+            buffer.capacity()
+        );
+        assert!(buffer.len() <= 1024, "retained {} bytes", buffer.len());
+    }
+
+    /// An update split across two reads still parses once completed.
+    #[test]
+    fn progress_parsing_survives_a_split_update() {
+        use crate::qimg::progress_from_chunk;
+
+        let mut buffer = Vec::new();
+        assert_eq!(progress_from_chunk(&mut buffer, b"(1024/2048) 5"), None);
+        assert_eq!(progress_from_chunk(&mut buffer, b"0.00%\r"), Some(500));
+        assert_eq!(
+            progress_from_chunk(&mut buffer, b"(2048/2048) 100.00%"),
+            Some(1000)
         );
     }
 }

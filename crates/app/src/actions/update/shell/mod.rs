@@ -26,12 +26,13 @@ mod setup;
 mod tray;
 mod window;
 
-pub(super) use logs::{recompute_log_filter, spawn_tail_read};
+pub(super) use logs::spawn_tail_read;
 pub(super) use setup::rerun_setup;
 
+use crate::log_view::{app_view_len, recompute_log_filter};
 use logs::{
-    app_view_len, copy_log_text, on_log_refresh, on_log_resize_move, on_log_tab_selected,
-    on_log_tail_loaded, persist_log_height, snap_log_to_end,
+    copy_log_text, on_log_refresh, on_log_resize_move, on_log_tab_selected, on_log_tail_loaded,
+    persist_log_height, snap_log_to_end,
 };
 use setup::on_setup_next;
 use tray::{on_star_on_github, on_tray_screenshot, on_tray_screenshot_finished};

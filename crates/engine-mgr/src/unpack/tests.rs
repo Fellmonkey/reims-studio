@@ -3,7 +3,9 @@ use std::io::Write as _;
 use tar::EntryType;
 
 use crate::EngineError;
+use crate::sha256_file;
 use crate::unpack_tar_zst;
+use crate::unpack_verified_tar_zst;
 use std::path::Path;
 
 fn write_archive(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), Box<dyn std::error::Error>> {
@@ -439,4 +441,197 @@ fn rejects_a_non_zstd_file() {
         unpack_tar_zst(&archive, dir.path()),
         Err(EngineError::InvalidArchive(_))
     ));
+}
+
+/// Lowercase SHA256 of the archive file, as the release index would carry it.
+fn digest(path: &Path) -> String {
+    sha256_file(path).expect("digest")
+}
+
+/// Asserts that no staging or backup sibling survived next to `destination`.
+fn assert_no_siblings(destination: &Path) {
+    let parent = destination.parent().expect("destination parent");
+    let leftovers: Vec<String> = std::fs::read_dir(parent)
+        .expect("destination parent")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".staging") || name.contains(".backup-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "staging/backup trees must not survive: {leftovers:?}"
+    );
+}
+
+#[test]
+fn verified_unpack_installs_a_matching_archive() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("engine.tar.zst");
+    write_archive(&archive, &[("firmware/OVMF_CODE.fd", b"firmware data")]).expect("archive");
+    let expected = digest(&archive);
+    let destination = dir.path().join("engines");
+    unpack_verified_tar_zst(&archive, &destination, &expected.to_ascii_uppercase())
+        .expect("uppercase digest is accepted");
+    assert_eq!(
+        std::fs::read(destination.join("firmware/OVMF_CODE.fd")).expect("content"),
+        b"firmware data"
+    );
+    assert_no_siblings(&destination);
+}
+
+#[test]
+fn verified_unpack_rejects_a_mismatch_and_installs_nothing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("engine.tar.zst");
+    write_archive(&archive, &[("firmware/OVMF_CODE.fd", b"firmware data")]).expect("archive");
+    let wrong = "0".repeat(64);
+
+    // An existing destination is left exactly as it was.
+    let destination = dir.path().join("engines");
+    std::fs::create_dir_all(&destination).expect("destination");
+    std::fs::write(destination.join("keep.txt"), b"keep").expect("sentinel");
+    assert!(matches!(
+        unpack_verified_tar_zst(&archive, &destination, &wrong),
+        Err(EngineError::HashMismatch { .. })
+    ));
+    assert_eq!(
+        std::fs::read(destination.join("keep.txt")).expect("sentinel"),
+        b"keep"
+    );
+    assert!(!destination.join("firmware").exists());
+    assert_no_siblings(&destination);
+
+    // A fresh destination is not even created.
+    let fresh = dir.path().join("fresh");
+    assert!(matches!(
+        unpack_verified_tar_zst(&archive, &fresh, &wrong),
+        Err(EngineError::HashMismatch { .. })
+    ));
+    assert!(!fresh.exists());
+    assert_no_siblings(&fresh);
+}
+
+#[test]
+fn verified_unpack_rejects_a_corrupt_archive_before_installing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("broken.tar.zst");
+    std::fs::write(&archive, b"not zstd").expect("corrupt archive");
+    let destination = dir.path().join("engines");
+    assert!(matches!(
+        unpack_verified_tar_zst(&archive, &destination, &"0".repeat(64)),
+        Err(EngineError::InvalidArchive(_))
+    ));
+    assert!(!destination.exists());
+    assert_no_siblings(&destination);
+}
+
+#[test]
+fn verified_unpack_rejects_traversal_and_cleans_the_staging_tree() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("evil.tar.zst");
+    with_tar(&archive, |tar| {
+        let mut header = raw_header("../escape.txt", 7);
+        header.set_cksum();
+        tar.append(&header, b"escaped".as_slice())
+            .expect("append entry");
+    })
+    .expect("archive");
+    let expected = digest(&archive);
+    let destination = dir.path().join("engines");
+    assert!(matches!(
+        unpack_verified_tar_zst(&archive, &destination, &expected),
+        Err(EngineError::UnsafePath(_))
+    ));
+    assert!(!destination.exists());
+    assert!(!dir.path().join("escape.txt").exists());
+    assert_no_siblings(&destination);
+}
+
+#[test]
+fn verified_unpack_hashes_the_whole_file_not_only_the_tar_stream() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("trailing.tar.zst");
+    write_archive(&archive, &[("firmware/OVMF_CODE.fd", b"data")]).expect("archive");
+    // Bytes after the zstd frame are still part of the asset the index hashes;
+    // the one-pass reader must not stop hashing where the tar stream ends.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&archive)
+        .expect("open archive");
+    file.write_all(b"trailing bytes outside the zstd frame")
+        .expect("append trailing bytes");
+    drop(file);
+    let expected = digest(&archive);
+    let destination = dir.path().join("engines");
+    unpack_verified_tar_zst(&archive, &destination, &expected).expect("whole-file digest matches");
+    assert_eq!(
+        std::fs::read(destination.join("firmware/OVMF_CODE.fd")).expect("content"),
+        b"data"
+    );
+}
+
+#[test]
+fn verified_unpack_clears_a_staging_tree_left_by_a_crashed_attempt() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("engine.tar.zst");
+    write_archive(&archive, &[("firmware/OVMF_CODE.fd", b"new")]).expect("archive");
+    let expected = digest(&archive);
+    let destination = dir.path().join("engines");
+    // The deterministic staging name is what lets this attempt find the
+    // half-unpacked tree a crashed one left behind.
+    let staging = dir.path().join(".engines.staging");
+    std::fs::create_dir_all(staging.join("firmware")).expect("stale staging");
+    std::fs::write(staging.join("firmware/OVMF_CODE.fd"), b"stale").expect("stale file");
+    unpack_verified_tar_zst(&archive, &destination, &expected).expect("unpack");
+    assert_eq!(
+        std::fs::read(destination.join("firmware/OVMF_CODE.fd")).expect("content"),
+        b"new"
+    );
+    assert_no_siblings(&destination);
+}
+
+#[test]
+fn verified_unpack_restores_a_backup_left_by_a_crashed_commit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("engine.tar.zst");
+    write_archive(&archive, &[("firmware/OVMF_CODE.fd", b"new")]).expect("archive");
+    let expected = digest(&archive);
+    let destination = dir.path().join("engines");
+    std::fs::create_dir_all(&destination).expect("destination");
+    std::fs::write(destination.join("old.txt"), b"old").expect("old install");
+    // The crash window: the old tree is parked and nothing is installed yet.
+    let backup = dir.path().join(".engines.backup-1-0");
+    std::fs::rename(&destination, &backup).expect("park the old tree");
+    unpack_verified_tar_zst(&archive, &destination, &expected).expect("unpack");
+    assert_eq!(
+        std::fs::read(destination.join("firmware/OVMF_CODE.fd")).expect("content"),
+        b"new"
+    );
+    assert!(
+        !destination.join("old.txt").exists(),
+        "the restored tree is replaced by the new install, not merged"
+    );
+    assert!(!backup.exists(), "the parked tree is recovered, not leaked");
+    assert_no_siblings(&destination);
+}
+
+#[test]
+fn verified_unpack_replaces_an_existing_install() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("engine.tar.zst");
+    write_archive(&archive, &[("firmware/OVMF_CODE.fd", b"new")]).expect("archive");
+    let expected = digest(&archive);
+    let destination = dir.path().join("engines");
+    std::fs::create_dir_all(&destination).expect("destination");
+    std::fs::write(destination.join("stale.txt"), b"stale").expect("stale file");
+    unpack_verified_tar_zst(&archive, &destination, &expected).expect("reinstall");
+    assert!(
+        !destination.join("stale.txt").exists(),
+        "a reinstall must not merge stale files into the new bundle"
+    );
+    assert_eq!(
+        std::fs::read(destination.join("firmware/OVMF_CODE.fd")).expect("content"),
+        b"new"
+    );
+    assert_no_siblings(&destination);
 }

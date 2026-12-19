@@ -31,15 +31,16 @@
 //! Zero-dependency constraint: no `fork`/`setsid` (that would need
 //! libc). Instead the write path is two processes of this same binary:
 //!
-//! 1. **Parent** reads the payload from stdin to EOF, creates a unique
-//!    readiness-file path in the temp dir, generates a per-invocation
-//!    nonce (16 bytes from `/dev/urandom`, hex-encoded; if that read
-//!    fails, time+pid salting — see the `daemon` module), unlinks any
-//!    stale ready file at that path, and spawns itself as a child
-//!    with `REIMS_CLIP_TOOL_DAEMON=1`, `REIMS_CLIP_TOOL_READY=<path>`,
+//! 1. **Parent** creates a unique readiness-file path in the temp dir,
+//!    generates a per-invocation nonce (16 bytes from `/dev/urandom`,
+//!    hex-encoded; if that read fails, time+pid salting - see the
+//!    `daemon` module), unlinks any stale ready file at that path, and
+//!    spawns itself as a child with `REIMS_CLIP_TOOL_DAEMON=1`,
+//!    `REIMS_CLIP_TOOL_READY=<path>`,
 //!    `REIMS_CLIP_TOOL_READY_NONCE=<nonce>`, the canonical args
-//!    `-selection <sel> -t <mime>`, stdin piped. It writes the payload
-//!    to the child's stdin and closes it.
+//!    `-selection <sel> -t <mime>`, stdin piped. It streams its own
+//!    stdin into the child's stdin and closes it (the child buffers the
+//!    payload it must serve; the parent keeps no second copy).
 //! 2. **Child** reads the payload, connects to X11, creates a window,
 //!    claims the selection (`SetSelectionOwner`), verifies ownership
 //!    (`GetSelectionOwner`), creates the readiness file containing

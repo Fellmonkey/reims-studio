@@ -12,7 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::http::{authorized, header_value, http_date, respond, respond_extra, respond_file};
+use crate::dav_propfind::handle_propfind;
+use crate::http::{authorized, header_value, respond, respond_extra, respond_file};
 use crate::{BridgeError, MAX_DAV_BYTES, REQUEST_TIMEOUT, State};
 
 pub(crate) fn is_dav_path(target: &str) -> bool {
@@ -47,7 +48,7 @@ pub(crate) fn percent_decode(input: &str) -> Result<String, String> {
 pub fn percent_encode_segment(segment: &str) -> String {
     reims_core::units::percent_encode_segment(segment)
 }
-fn xml_escape(text: &str) -> String {
+pub(crate) fn xml_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -107,7 +108,7 @@ fn resolve_share_path(share_dir: &std::path::Path, relative: &str) -> Result<Pat
     }
     Ok(resolved)
 }
-fn dav_href(href_prefix: &str, segments: &[String], is_dir: bool) -> String {
+pub(crate) fn dav_href(href_prefix: &str, segments: &[String], is_dir: bool) -> String {
     let mut href = href_prefix.to_string();
     for segment in segments {
         href.push('/');
@@ -117,33 +118,6 @@ fn dav_href(href_prefix: &str, segments: &[String], is_dir: bool) -> String {
         href.push('/');
     }
     href
-}
-fn dav_response_xml(href: &str, display_name: &str, metadata: &std::fs::Metadata) -> String {
-    let is_dir = metadata.is_dir();
-    let mut xml = format!(
-        "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname>",
-        xml_escape(href),
-        xml_escape(display_name)
-    );
-    if is_dir {
-        xml.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
-    } else {
-        xml.push_str("<D:resourcetype/>");
-        xml.push_str(&format!(
-            "<D:getcontentlength>{}</D:getcontentlength>",
-            metadata.len()
-        ));
-    }
-    if let Ok(modified) = metadata.modified()
-        && let Ok(seconds) = modified.duration_since(std::time::UNIX_EPOCH)
-    {
-        xml.push_str(&format!(
-            "<D:getlastmodified>{}</D:getlastmodified>",
-            http_date(i64::try_from(seconds.as_secs()).unwrap_or(i64::MAX))
-        ));
-    }
-    xml.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
-    xml
 }
 /// Why a WebDAV target could not be resolved to a folder. Callers map
 /// `UnknownFolder` to 404 and the rest to 400.
@@ -600,51 +574,7 @@ pub(crate) async fn dispatch_dav(
             )
             .await
         }
-        "PROPFIND" => {
-            let Ok(metadata) = tokio::fs::metadata(&resolved).await else {
-                return respond(stream, "404 Not Found", "text/plain", b"not found").await;
-            };
-            let depth_zero = header_value(header, "depth").is_some_and(|depth| depth == "0");
-            let display_name = segments.last().cloned().unwrap_or_default();
-            let mut xml = String::from(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV\">",
-            );
-            xml.push_str(&dav_response_xml(
-                &dav_href(&href_prefix, &segments, metadata.is_dir()),
-                &display_name,
-                &metadata,
-            ));
-            if metadata.is_dir() && !depth_zero {
-                let mut entries = Vec::new();
-                let mut listing = tokio::fs::read_dir(&resolved).await?;
-                while let Some(entry) = listing.next_entry().await? {
-                    entries.push(entry);
-                }
-                entries.sort_by_key(|entry| entry.file_name());
-                for entry in entries {
-                    let Ok(child_meta) = entry.metadata().await else {
-                        continue;
-                    };
-                    let child_name = entry.file_name().to_string_lossy().into_owned();
-                    let mut child_segments = segments.clone();
-                    child_segments.push(child_name.clone());
-                    xml.push_str(&dav_response_xml(
-                        &dav_href(&href_prefix, &child_segments, child_meta.is_dir()),
-                        &child_name,
-                        &child_meta,
-                    ));
-                }
-            }
-            xml.push_str("</D:multistatus>");
-            respond_extra(
-                stream,
-                "207 Multi-Status",
-                "application/xml; charset=utf-8",
-                xml.as_bytes(),
-                &[("DAV", "1")],
-            )
-            .await
-        }
+        "PROPFIND" => handle_propfind(stream, &resolved, &href_prefix, segments, header).await,
         "GET" | "HEAD" => {
             let Ok(metadata) = tokio::fs::metadata(&resolved).await else {
                 return respond(stream, "404 Not Found", "text/plain", b"not found").await;
@@ -1098,12 +1028,20 @@ pub(crate) async fn handle_dav_put(
         path: tmp.clone(),
         armed: true,
     };
-    let mut file = tokio::fs::File::create(&tmp).await?;
+    // 64 KiB reads (one syscall each instead of eight 8 KiB ones) and a
+    // buffered writer over the upload file: every read still carries its
+    // own deadline, so a slow-but-progressing upload is never cut off by a
+    // single overall timeout, while a stalled one still times out.
+    const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+    let mut file = tokio::io::BufWriter::with_capacity(
+        UPLOAD_CHUNK_BYTES,
+        tokio::fs::File::create(&tmp).await?,
+    );
     let mut written: u64 = 0;
     let first = &initial[..initial.len().min(content_length)];
     file.write_all(first).await?;
     written += first.len() as u64;
-    let mut chunk = [0_u8; 8192];
+    let mut chunk = [0_u8; UPLOAD_CHUNK_BYTES];
     let mut truncated = false;
     // `written` stays in u64 so the loop bounds need no narrowing cast;
     // it never exceeds `content_length` (each `take` is capped by the

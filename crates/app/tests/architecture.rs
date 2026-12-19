@@ -1204,9 +1204,12 @@ fn production_lines_stay_reviewable() {
         // the second analysis wave; the handful of raised caps are real
         // code growth from that wave (bounded runner, DAV path hardening,
         // proptest suite, new guards), not formatting.
+        // bridge.rs 1658 -> 1686 (2026-12-19): the P0 memory fix caps the
+        // upload-response accumulation and parses the body in place; the
+        // growth is production code the ratchet cannot split into tests.
         ("crates/core/src/contracts/vm.rs", 2253),
         ("crates/guest-agent/src/agent/share.rs", 2041),
-        ("crates/guest-agent/src/bridge.rs", 1658),
+        ("crates/guest-agent/src/bridge.rs", 1686),
         ("crates/platform/src/preflight.rs", 1367),
         ("crates/packetbridge/src/lib.rs", 1410),
         ("crates/packetbridge/src/tap_windows.rs", 1309),

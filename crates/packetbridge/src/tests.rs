@@ -4,6 +4,7 @@
 //! access is preserved because this module is a child of the root.
 
 use super::*;
+use crate::unix_sock::{StreamRead, StreamWrite};
 use std::io::{Cursor, Read, Write};
 use std::net::IpAddr;
 
@@ -21,36 +22,6 @@ impl StreamWrite for Pipe {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.write(buf)
     }
-}
-
-#[test]
-fn stream_framing_round_trip_and_header() {
-    let pipe = Pipe(Mutex::new(Cursor::new(Vec::new())));
-    let payload: Vec<u8> = (0..42u8).collect();
-    write_stream_frame(&pipe, &payload).unwrap_or_else(|e| panic!("{e}"));
-    {
-        let guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = guard.get_ref();
-        assert_eq!(&bytes[0..4], &42u32.to_be_bytes(), "length must be BE u32");
-        assert_eq!(&bytes[4..], payload.as_slice());
-    }
-    {
-        let mut guard = pipe.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.set_position(0);
-    }
-    let back = read_stream_frame(&pipe).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(back.as_deref(), Some(payload.as_slice()));
-
-    // Clean EOF at a frame boundary reads as None.
-    let empty = Pipe(Mutex::new(Cursor::new(Vec::new())));
-    assert_eq!(
-        read_stream_frame(&empty).unwrap_or_else(|e| panic!("{e}")),
-        None
-    );
-
-    // Bogus length (below minimum frame) is rejected.
-    let bad = Pipe(Mutex::new(Cursor::new(vec![0, 0, 0, 3, 9, 9, 9])));
-    assert!(read_stream_frame(&bad).is_err());
 }
 
 #[test]
@@ -123,7 +94,7 @@ fn parse_mac_variants() {
     assert!(parse_mac("zz:54:00:11:22:33").is_err());
 }
 
-struct FakeCapture {
+pub(crate) struct FakeCapture {
     written: Mutex<Vec<Vec<u8>>>,
     host_written: Mutex<Vec<Vec<u8>>>,
 }
@@ -156,7 +127,7 @@ impl CaptureDevice for FakeCapture {
     fn close(&self) {}
 }
 
-fn test_hub(host_mac: [u8; 6]) -> (Arc<HubInner>, Arc<FakeCapture>) {
+pub(crate) fn test_hub(host_mac: [u8; 6]) -> (Arc<HubInner>, Arc<FakeCapture>) {
     let fake = Arc::new(FakeCapture {
         written: Mutex::new(Vec::new()),
         host_written: Mutex::new(Vec::new()),
@@ -200,14 +171,19 @@ fn hub_learns_mac_to_bridge_and_forwards_locally() {
     let b_to_a = guest_ipv4_frame(guest_a, guest_b);
     b.handle_guest_frame(&b_to_a);
     {
-        let table = hub.mac_table.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(table.get(&guest_b), Some(&2), "MAC->bridge learning");
+        let table = hub.mac_table.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            table.get(&guest_b).map(|entry| entry.bridge_id),
+            Some(2),
+            "MAC->bridge learning"
+        );
     }
-    // A received the peer frame through its queue.
+    // A received the peer frame through its queue (payload after the
+    // 4-byte stream length prefix).
     let got_a = rx_a
         .recv_timeout(Duration::from_secs(2))
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(got_a, b_to_a);
+    assert_eq!(&got_a[4..], b_to_a.as_slice());
 
     // A replies to B using the learned route.
     let a_to_b = guest_ipv4_frame(guest_b, guest_a);
@@ -215,7 +191,7 @@ fn hub_learns_mac_to_bridge_and_forwards_locally() {
     let got_b = rx_b
         .recv_timeout(Duration::from_secs(2))
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(got_b, a_to_b);
+    assert_eq!(&got_b[4..], a_to_b.as_slice());
 }
 
 #[test]
@@ -229,7 +205,7 @@ fn forward_local_nonblocking_when_peer_stalled() {
     hub.attach(&a);
     hub.attach(&b);
     // Stall B: one frame already fills its 1-slot queue.
-    b.enqueue(vec![0u8; 1]);
+    b.enqueue(stream_packet(&[0u8; 1]));
 
     let frame = guest_ipv4_frame(guest_b, guest_a);
     let start = std::time::Instant::now();
@@ -252,6 +228,47 @@ fn forward_local_nonblocking_when_peer_stalled() {
     reflected[19] = 4;
     hub.dispatch_inbound(&reflected);
     assert_eq!(a.received.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn multicast_inbound_shares_one_buffer_across_guests() {
+    let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+    let guest_a = [0x52, 0x54, 0, 0, 0, 1];
+    let guest_b = [0x52, 0x54, 0, 0, 0, 2];
+    let (hub, _fake) = test_hub(host_mac);
+    let (a, rx_a) = BridgeCore::new_for_test(1, guest_a, Arc::clone(&hub), 4);
+    let (b, rx_b) = BridgeCore::new_for_test(2, guest_b, Arc::clone(&hub), 4);
+    hub.attach(&a);
+    hub.attach(&b);
+
+    let frame = guest_ipv4_frame([0xffu8; 6], [0x02, 0, 0, 0, 0, 0xf1]);
+    hub.dispatch_inbound(&frame);
+    let to_a = rx_a.try_recv().unwrap_or_else(|e| panic!("{e}"));
+    let to_b = rx_b.try_recv().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        Arc::ptr_eq(&to_a, &to_b),
+        "multicast to N guests must share one buffer, not copy per guest"
+    );
+    assert_eq!(&to_a[4..], frame.as_slice(), "length prefix + payload");
+}
+
+#[test]
+fn mac_routes_age_out_and_relearn() {
+    let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+    let (hub, _fake) = test_hub(host_mac);
+    let mac = [0x52, 0x54, 0, 0, 0, 9];
+    hub.learn_mac(mac, 7);
+    assert_eq!(hub.lookup_mac(&mac), Some(7), "fresh route is live");
+    if let Ok(mut table) = hub.mac_table.write()
+        && let Some(entry) = table.get_mut(&mac)
+    {
+        entry.learned_at = Instant::now()
+            .checked_sub(MAC_ENTRY_TTL + Duration::from_secs(1))
+            .unwrap_or_else(|| panic!("instant underflow"));
+    }
+    assert_eq!(hub.lookup_mac(&mac), None, "expired route is a miss");
+    hub.learn_mac(mac, 8);
+    assert_eq!(hub.lookup_mac(&mac), Some(8), "relearn refreshes");
 }
 
 #[test]
@@ -279,7 +296,7 @@ fn dispatch_host_frame_reaches_guest() {
     let got = rx_a
         .recv_timeout(Duration::from_secs(2))
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(got, frame);
+    assert_eq!(&got[4..], frame.as_slice());
 
     // Same source MAC but a foreign source IP must be dropped.
     frame[28..32].copy_from_slice(&[192, 0, 2, 99]);

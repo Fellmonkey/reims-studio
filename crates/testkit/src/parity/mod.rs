@@ -49,11 +49,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::source::{line_brace_deltas, strip_cfg_test_regions};
+use reims_core::units::hex_lower;
+
+use crate::source::strip_cfg_test_regions_with_deltas;
 
 mod cfg;
 
-use cfg::{CfgExpr, attribute_end, parse_attribute};
+use cfg::{AttributeScan, CfgExpr, parse_attribute};
 
 /// Manifest file at the workspace root.
 pub const MANIFEST: &str = "platform-parity.toml";
@@ -182,27 +184,39 @@ impl fmt::Display for ParityReport {
     }
 }
 
-/// One item found in a source file, with its combined `cfg` gates.
+/// Identity and stripped text of one scanned source file, shared by every
+/// item it yields.
 #[derive(Debug)]
-struct GatedItem {
-    path: String,
+struct FileInfo {
+    rel: String,
     crate_dir: String,
     family: String,
-    kind: String,
+    /// The file text with `#[cfg(test)]` regions removed.
+    stripped: String,
+    /// Brace delta of every kept line, indexed like `stripped.lines()`.
+    deltas: Vec<i64>,
+}
+
+/// One item found in a source file, with its combined `cfg` gates.
+#[derive(Debug)]
+struct GatedItem<'a> {
+    file: &'a FileInfo,
+    kind: &'static str,
     name: String,
     public: bool,
     cfg: Vec<CfgExpr>,
     /// Atoms a build script of the same crate may set: unknown, not facts.
-    blind: BTreeSet<String>,
-    body: String,
+    blind: &'a BTreeSet<String>,
+    /// The item's lines, a slice of `file.stripped`.
+    body: &'a str,
 }
 
-impl GatedItem {
+impl GatedItem<'_> {
     /// Three-valued availability for one platform pair.
     fn available(&self, os: &str, arch: &str) -> Option<bool> {
         let mut result = Some(true);
         for expr in &self.cfg {
-            match expr.eval_with(os, arch, &self.blind) {
+            match expr.eval_with(os, arch, self.blind) {
                 Some(false) => return Some(false),
                 None => result = None,
                 Some(true) => {}
@@ -389,59 +403,109 @@ fn emitted_cfg_atoms(text: &str) -> BTreeSet<String> {
     atoms
 }
 
-/// Scans one source text into gated items. `blind` holds the cfg names the
-/// crate's build script may set.
-fn scan_file(rel: &str, text: &str, blind: &BTreeSet<String>) -> Vec<GatedItem> {
-    let crate_dir = rel.split('/').take(2).collect::<Vec<_>>().join("/");
-    let family = family(rel);
-    let stripped = strip_cfg_test_regions(text);
-    let lines: Vec<&str> = stripped.lines().collect();
-    let deltas = line_brace_deltas(&stripped);
+/// One logical line's outcome, see [`scan_line`].
+enum LineScan {
+    /// The line declares an item.
+    Item(ItemHead),
+    /// Nothing to do; `pending` attributes keep waiting for their item
+    /// (a blank line, a comment, or an attribute still open at EOF).
+    KeepPending,
+    /// The line is not an item; `pending` attributes are spent.
+    Spent,
+}
+
+/// Walks one logical line (a line plus the continuation lines of a
+/// multi-line attribute), collecting `#[cfg]` attributes into `pending` and
+/// advancing `index` over the continuation lines it consumed.
+///
+/// A loop rather than recursion: an item line can carry arbitrarily many
+/// attributes (generated code especially), and the depth of a recursive
+/// call per attribute would equal that count.
+fn scan_line(
+    lines: &[&str],
+    index: &mut usize,
+    current: &str,
+    pending: &mut Vec<CfgExpr>,
+) -> LineScan {
+    // The logical line: `current`, joined with continuation lines only when
+    // an attribute really spans lines. `position` is the byte offset of the
+    // not-yet-scanned remainder in it, consumed attribute by attribute.
+    let mut joined: Option<String> = None;
+    let mut position = 0usize;
+    loop {
+        let line: &str = joined.as_deref().unwrap_or(current);
+        let rest = &line[position..];
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            return LineScan::KeepPending;
+        }
+        if trimmed.starts_with("#[") {
+            let attribute_start = position + (rest.len() - trimmed.len());
+            // Join continuation lines only when the attribute really spans
+            // lines, and resume the bracket scan where the last line stopped.
+            let mut scan = AttributeScan::default();
+            let mut end = scan.scan(&line[attribute_start..]);
+            while end.is_none() && *index + 1 < lines.len() {
+                *index += 1;
+                let buffer = joined.get_or_insert_with(|| current.to_owned());
+                buffer.push('\n');
+                buffer.push_str(lines[*index]);
+                let line: &str = joined.as_deref().unwrap_or(current);
+                end = scan.scan(&line[attribute_start..]);
+            }
+            let Some(end) = end else {
+                return LineScan::KeepPending;
+            };
+            let attribute_end = attribute_start + end;
+            let line: &str = joined.as_deref().unwrap_or(current);
+            if let Some(expr) = parse_attribute(&line[attribute_start + 2..attribute_end - 1]) {
+                pending.push(expr);
+            }
+            position = attribute_end;
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Another attribute (or a doc comment) belongs to the same item.
+            return LineScan::Spent;
+        }
+        return match parse_item(trimmed) {
+            Some(head) => LineScan::Item(head),
+            None => LineScan::Spent,
+        };
+    }
+}
+
+/// Scans one stripped source file into gated items. `blind` holds the cfg
+/// names the crate's build script may set.
+fn scan_file<'a>(file: &'a FileInfo, blind: &'a BTreeSet<String>) -> Vec<GatedItem<'a>> {
+    let lines: Vec<&str> = file.stripped.lines().collect();
+    // Byte offset of every line, so an item body is a slice of `stripped`
+    // instead of a joined copy per item.
+    let mut offsets = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    for chunk in file.stripped.split_inclusive('\n') {
+        offsets.push(at);
+        at += chunk.len();
+    }
     let mut depths = Vec::with_capacity(lines.len());
     let mut depth: i64 = 0;
     for index in 0..lines.len() {
         depths.push(depth);
-        depth += deltas.get(index).copied().unwrap_or(0);
+        depth += file.deltas.get(index).copied().unwrap_or(0);
     }
     let mut items = Vec::new();
     let mut pending: Vec<CfgExpr> = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        let mut current = lines[index].to_owned();
-        loop {
-            let trimmed = current.trim_start().to_owned();
-            if trimmed.is_empty() || trimmed.starts_with("//") {
-                break;
-            }
-            if trimmed.starts_with("#[") {
-                let mut joined = trimmed;
-                while attribute_end(&joined).is_none() && index + 1 < lines.len() {
-                    index += 1;
-                    joined.push('\n');
-                    joined.push_str(lines[index]);
-                }
-                let Some(end) = attribute_end(&joined) else {
-                    break;
-                };
-                if let Some(expr) = parse_attribute(&joined[2..end - 1]) {
-                    pending.push(expr);
-                }
-                current = joined[end..].trim_start().to_owned();
-                continue;
-            }
-            if trimmed.starts_with('#') {
-                // Another attribute (or a doc comment) belongs to the same item.
-                break;
-            }
-            if let Some(head) = parse_item(&trimmed)
-                && !pending.is_empty()
-            {
+        let line = lines[index];
+        match scan_line(&lines, &mut index, line, &mut pending) {
+            LineScan::Item(head) if !pending.is_empty() => {
                 let base = depths[index];
                 let mut end = index;
                 let mut running = base;
                 let mut opened = false;
                 while end < lines.len() {
-                    running += deltas.get(end).copied().unwrap_or(0);
+                    running += file.deltas.get(end).copied().unwrap_or(0);
                     if running > base {
                         opened = true;
                     }
@@ -458,20 +522,22 @@ fn scan_file(rel: &str, text: &str, blind: &BTreeSet<String>) -> Vec<GatedItem> 
                     }
                     end += 1;
                 }
+                let body_end = offsets
+                    .get(end.min(lines.len()))
+                    .copied()
+                    .unwrap_or(file.stripped.len());
                 items.push(GatedItem {
-                    path: rel.to_owned(),
-                    crate_dir: crate_dir.clone(),
-                    family: family.clone(),
-                    kind: head.kind.to_owned(),
+                    file,
+                    kind: head.kind,
                     name: head.name,
                     public: head.public,
-                    cfg: pending.clone(),
-                    blind: blind.clone(),
-                    body: lines[index..end.min(lines.len())].join("\n"),
+                    cfg: std::mem::take(&mut pending),
+                    blind,
+                    body: &file.stripped[offsets[index]..body_end],
                 });
             }
-            pending.clear();
-            break;
+            LineScan::Item(_) | LineScan::Spent => pending.clear(),
+            LineScan::KeepPending => {}
         }
         index += 1;
     }
@@ -490,13 +556,23 @@ struct Divergence {
 
 /// Normalized body digest for duplicate detection.
 fn body_digest(body: &str) -> String {
-    let normalized: String = body
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
-        .collect();
-    let digest = Sha256::digest(normalized.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut hasher = Sha256::new();
+    // Per-line scratch: the normalized text is fed to the hasher line by
+    // line instead of being collected into one String first.
+    let mut scratch = String::new();
+    for line in body.lines() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        if line.chars().any(char::is_whitespace) {
+            scratch.clear();
+            scratch.extend(line.chars().filter(|c| !c.is_whitespace()));
+            hasher.update(scratch.as_bytes());
+        } else {
+            hasher.update(line.as_bytes());
+        }
+    }
+    hex_lower(&hasher.finalize())
 }
 
 /// Runs the parity scan against `root`'s manifest.
@@ -566,8 +642,7 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
             .extend(emitted_cfg_atoms(&text));
     }
 
-    let mut items = Vec::new();
-    let no_atoms = BTreeSet::new();
+    let mut files = Vec::new();
     for path in source_files(root) {
         let rel = path
             .strip_prefix(root)
@@ -581,13 +656,28 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
             report.config_errors.push(format!("cannot read {rel}"));
             continue;
         };
-        let crate_dir = rel.split('/').take(2).collect::<Vec<_>>().join("/");
-        let blind = blind_atoms.get(&crate_dir).unwrap_or(&no_atoms);
-        items.extend(scan_file(&rel, &text, blind));
+        let (stripped, deltas) = strip_cfg_test_regions_with_deltas(&text);
+        files.push(FileInfo {
+            crate_dir: rel.split('/').take(2).collect::<Vec<_>>().join("/"),
+            family: family(&rel),
+            rel,
+            stripped,
+            deltas,
+        });
+    }
+
+    let mut items = Vec::new();
+    let no_atoms = BTreeSet::new();
+    for file in &files {
+        let blind = blind_atoms.get(&file.crate_dir).unwrap_or(&no_atoms);
+        items.extend(scan_file(file, blind));
     }
 
     // Every crate with gated items must declare its platform matrix.
-    let crates_seen: BTreeSet<&str> = items.iter().map(|item| item.crate_dir.as_str()).collect();
+    let crates_seen: BTreeSet<&str> = items
+        .iter()
+        .map(|item| item.file.crate_dir.as_str())
+        .collect();
     for crate_dir in &crates_seen {
         if !manifest.matrix.contains_key(*crate_dir) {
             report.config_errors.push(format!(
@@ -603,7 +693,7 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
         if !item.public || item.cfg.is_empty() {
             continue;
         }
-        let key = (item.family.as_str(), item.kind.as_str(), item.name.as_str());
+        let key = (item.file.family.as_str(), item.kind, item.name.as_str());
         // An item can gate on both dimensions; classify each independently so
         // the architecture half is not swallowed by the OS half.
         if item.cfg.iter().any(CfgExpr::mentions_os) {
@@ -616,7 +706,7 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
 
     let mut os_detected = Vec::new();
     for ((family, kind, name), occurrences) in &os_groups {
-        let Some(matrix) = manifest.matrix.get(&occurrences[0].crate_dir) else {
+        let Some(matrix) = manifest.matrix.get(&occurrences[0].file.crate_dir) else {
             continue;
         };
         for platform in &matrix.os {
@@ -654,14 +744,14 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
                 item: format!("{kind} {name}"),
                 missing: vec![platform.clone()],
                 present,
-                evidence: occurrences[0].path.to_owned(),
+                evidence: occurrences[0].file.rel.clone(),
             });
         }
     }
 
     let mut arch_detected = Vec::new();
     for ((family, kind, name), occurrences) in &arch_groups {
-        let Some(matrix) = manifest.matrix.get(&occurrences[0].crate_dir) else {
+        let Some(matrix) = manifest.matrix.get(&occurrences[0].file.crate_dir) else {
             continue;
         };
         for architecture in &matrix.arch {
@@ -699,7 +789,7 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
                 item: format!("{kind} {name}"),
                 missing: vec![architecture.clone()],
                 present,
-                evidence: occurrences[0].path.to_owned(),
+                evidence: occurrences[0].file.rel.clone(),
             });
         }
     }
@@ -769,8 +859,8 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
     }
 
     // 2. Pure functions behind a platform gate, budgeted per crate.
-    let mut pure_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut digests: BTreeMap<String, Vec<(&GatedItem, String)>> = BTreeMap::new();
+    let mut pure_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut digests: BTreeMap<String, Vec<(&GatedItem<'_>, String)>> = BTreeMap::new();
     for item in &items {
         if item.kind != "fn" || !item.cfg.iter().any(CfgExpr::gates_on_platform) {
             continue;
@@ -778,9 +868,9 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
         if IMPURE_TOKENS.iter().any(|token| item.body.contains(token)) {
             continue;
         }
-        *pure_counts.entry(item.crate_dir.clone()).or_default() += 1;
+        *pure_counts.entry(item.file.crate_dir.as_str()).or_default() += 1;
         let platforms: Vec<String> = {
-            let Some(matrix) = manifest.matrix.get(&item.crate_dir) else {
+            let Some(matrix) = manifest.matrix.get(&item.file.crate_dir) else {
                 continue;
             };
             let mut platforms = Vec::new();
@@ -794,13 +884,16 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
             platforms
         };
         digests
-            .entry(body_digest(&item.body))
+            .entry(body_digest(item.body))
             .or_default()
             .push((item, platforms.join("+")));
     }
-    report.pure_counts = pure_counts.clone();
+    report.pure_counts = pure_counts
+        .iter()
+        .map(|(crate_dir, count)| ((*crate_dir).to_owned(), *count))
+        .collect();
     for (crate_dir, count) in &pure_counts {
-        match manifest.pure_budget.get(crate_dir) {
+        match manifest.pure_budget.get(*crate_dir) {
             Some(budget) if budget == count => {}
             Some(budget) => report.pure_budget.push(format!(
                 "{crate_dir}: {count} pure gated fn(s), budget {budget} \
@@ -812,7 +905,7 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
         }
     }
     for (crate_dir, budget) in &manifest.pure_budget {
-        if !pure_counts.contains_key(crate_dir) && *budget != 0 {
+        if !pure_counts.contains_key(crate_dir.as_str()) && *budget != 0 {
             report.pure_budget.push(format!(
                 "{crate_dir}: budget {budget} but no pure gated fn remains (set it to 0 or delete it)"
             ));
@@ -833,7 +926,7 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
         }
         let places: Vec<String> = occurrences
             .iter()
-            .map(|(item, platforms)| format!("{} {} [{}]", item.path, item.name, platforms))
+            .map(|(item, platforms)| format!("{} {} [{}]", item.file.rel, item.name, platforms))
             .collect();
         report.duplicates.push(format!(
             "digest {digest}: identical gated bodies (extract them or declare pure_duplicate):\n    {}",
@@ -857,9 +950,33 @@ fn check_with(root: &Path, manifest_text: &str) -> ParityReport {
 
 #[cfg(test)]
 mod tests {
-    use super::cfg::parse_cfg;
+    use super::cfg::{AttributeScan, parse_cfg};
     use super::{CfgExpr, check_with, emitted_cfg_atoms, family, parse_attribute, parse_item};
     use crate::temp_root;
+
+    #[test]
+    fn attribute_scan_resumes_where_the_previous_line_stopped() {
+        // Brackets in strings and a string continued across lines with a
+        // trailing backslash: the resumed scan must carry depth and string
+        // state exactly like one scan over the joined text.
+        let attribute = "#[cfg_attr(\n    feature = \"a\\\n    b]\",\n    cfg(all(windows, target_os = \"linux[\"))\n)]";
+        let one_shot = AttributeScan::default().scan(attribute);
+        let mut scan = AttributeScan::default();
+        let mut joined = String::new();
+        let mut resumed = None;
+        for line in attribute.lines() {
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(line);
+            resumed = scan.scan(&joined);
+            if resumed.is_some() {
+                break;
+            }
+        }
+        assert_eq!(resumed, one_shot, "{attribute}");
+        assert_eq!(one_shot, Some(attribute.len()), "{attribute}");
+    }
 
     #[test]
     fn cfg_values_in_quotes_parse_and_evaluate() {
@@ -1014,6 +1131,28 @@ schema = 1
         );
         let report = check_with(root.path(), &declared);
         assert_eq!(report.duplicates.len(), 1, "{report}");
+    }
+
+    #[test]
+    fn multiline_cfg_attribute_still_gates_the_item_below() {
+        let root = temp_root();
+        root.write(
+            "crates/a/src/split.rs",
+            "#[cfg(\n windows\n)]\npub fn split_gate() { std::process::id(); }\n",
+        );
+        let manifest = r#"
+schema = 1
+[matrix]
+"crates/a" = { os = ["windows", "linux"], arch = ["x86_64"] }
+"#;
+        let report = check_with(root.path(), manifest);
+        assert!(
+            report
+                .undeclared_os
+                .iter()
+                .any(|line| line.contains("fn split_gate") && line.contains("linux")),
+            "a cfg split across lines must still gate its item: {report}"
+        );
     }
 
     #[test]

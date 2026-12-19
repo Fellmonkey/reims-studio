@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -327,29 +327,56 @@ impl HttpResponse {
 }
 
 /// Splits one raw bridge response into status, headers and body
-/// (the bridge always sends `Content-Length` and closes).
-fn parse_response(raw: &[u8]) -> Result<HttpResponse, ExchangeError> {
+/// (the bridge always sends `Content-Length` and closes). Takes the
+/// buffer by value: the body is carved out of the same allocation by
+/// shifting the header prefix away, so a large body is never copied
+/// into a second buffer.
+fn parse_response(mut raw: Vec<u8>) -> Result<HttpResponse, ExchangeError> {
     let header_end = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| ExchangeError::BadResponse(String::from("response without headers")))?;
-    let header = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let mut lines = header.lines();
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| ExchangeError::BadResponse(format!("bad status line: {status_line}")))?;
-    let headers = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
-        .collect();
+    let (status, headers) = {
+        let header = String::from_utf8_lossy(&raw[..header_end]);
+        let mut lines = header.lines();
+        let status_line = lines.next().unwrap_or_default();
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| ExchangeError::BadResponse(format!("bad status line: {status_line}")))?;
+        let headers = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+            .collect();
+        (status, headers)
+    };
+    let body_start = header_end + 4;
+    let body_len = raw.len() - body_start;
+    raw.copy_within(body_start.., 0);
+    raw.truncate(body_len);
     Ok(HttpResponse {
         status,
         headers,
-        body: raw[header_end + 4..].to_vec(),
+        body: raw,
     })
+}
+
+/// Appends one read chunk to a buffered upload answer, refusing the
+/// chunk that would push it past [`MAX_RESPONSE_HEADER_BYTES`]: the
+/// answer is a status line plus headers (at most a tiny body), never a
+/// payload, so anything larger is a misbehaving peer rather than a
+/// transfer to buffer. `reserve_exact` keeps the vector's capacity at
+/// its length, so the buffer can never report more than the cap.
+fn push_response_chunk(raw: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ExchangeError> {
+    if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_HEADER_BYTES {
+        return Err(ExchangeError::BadResponse(format!(
+            "upload response exceeds {MAX_RESPONSE_HEADER_BYTES} bytes"
+        )));
+    }
+    raw.reserve_exact(chunk.len());
+    raw.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Percent-encodes one URL path segment: RFC 3986 unreserved bytes
@@ -654,7 +681,7 @@ impl BridgeClient {
         let raw_response = timeout(total_timeout, exchange)
             .await
             .map_err(|_| ExchangeError::Timeout)??;
-        parse_response(&raw_response)
+        parse_response(raw_response)
     }
 
     /// The raw foreground meta longpoll, with the shell
@@ -1099,8 +1126,10 @@ impl BridgeClient {
     /// the tail of the shell `transfer_wait_bg` loop. `sent` is the
     /// body byte count already written; a cancel here still reports
     /// [`TransferOutcome::Cancelled`], exactly like killing the curl.
-    async fn read_upload_response<F: FnMut(u64) -> bool>(
-        stream: &mut TcpStream,
+    /// Generic over the transport so the cap and cancel behaviour are
+    /// testable without a loopback socket.
+    async fn read_upload_response<R: AsyncRead + Unpin, F: FnMut(u64) -> bool>(
+        stream: &mut R,
         started: Instant,
         max_time: Duration,
         sent: u64,
@@ -1123,11 +1152,11 @@ impl BridgeClient {
                     if count == 0 {
                         break;
                     }
-                    raw.extend_from_slice(&buffer[..count]);
+                    push_response_chunk(&mut raw, &buffer[..count])?;
                 }
             }
         }
-        let response = parse_response(&raw)?;
+        let response = parse_response(raw)?;
         response.ensure_success()?;
         Ok(TransferOutcome::Completed { bytes: sent })
     }
@@ -1160,7 +1189,7 @@ impl BridgeClient {
         // read, which `parse_response` keeps as the response body).
         let mut raw: Vec<u8> = Vec::new();
         let mut buffer = [0_u8; DOWNLOAD_CHUNK];
-        let header_end = loop {
+        loop {
             if started.elapsed() > DOWNLOAD_MAX_TIME {
                 return Err(ExchangeError::Timeout);
             }
@@ -1178,8 +1207,8 @@ impl BridgeClient {
                         )));
                     }
                     raw.extend_from_slice(&buffer[..count]);
-                    if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break position;
+                    if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
                     }
                     if raw.len() > MAX_RESPONSE_HEADER_BYTES {
                         return Err(ExchangeError::BadResponse(String::from(
@@ -1188,9 +1217,8 @@ impl BridgeClient {
                     }
                 }
             }
-        };
-        let _ = header_end;
-        let response = parse_response(&raw)?;
+        }
+        let response = parse_response(raw)?;
         response.ensure_success()?;
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
@@ -1780,12 +1808,146 @@ mod tests {
 
     #[test]
     fn response_parsing_splits_status_headers_body() {
-        let raw = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nRetry-After: 5\r\nConnection: close\r\n\r\nno! ";
+        let raw = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nRetry-After: 5\r\nConnection: close\r\n\r\nno! ".to_vec();
         let response = parse_response(raw).expect("response");
         assert_eq!(response.status, 503);
         assert_eq!(response.header("retry-after"), Some("5"));
         assert_eq!(response.body, b"no! ");
-        assert!(parse_response(b"nonsense").is_err());
+        assert!(parse_response(b"nonsense".to_vec()).is_err());
+    }
+
+    #[test]
+    fn response_buffer_never_exceeds_the_cap() {
+        let mut raw = Vec::new();
+        let mut accepted = 0;
+        for chunk_len in [
+            1usize, 7, 4096, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+        ] {
+            let chunk = vec![b'x'; chunk_len];
+            if push_response_chunk(&mut raw, &chunk).is_err() {
+                break;
+            }
+            accepted += 1;
+            assert!(raw.len() <= MAX_RESPONSE_HEADER_BYTES);
+            assert!(
+                raw.capacity() <= MAX_RESPONSE_HEADER_BYTES,
+                "capacity {} after {} bytes",
+                raw.capacity(),
+                raw.len()
+            );
+        }
+        assert!(accepted >= 8, "everything below the cap is accepted");
+        let mut exact = vec![b'x'; MAX_RESPONSE_HEADER_BYTES];
+        assert!(
+            push_response_chunk(&mut exact, b"y").is_err(),
+            "one byte over the cap is refused"
+        );
+        assert_eq!(exact.len(), MAX_RESPONSE_HEADER_BYTES);
+    }
+
+    /// A/B measurement, run with `--nocapture`: the old header-slice
+    /// body copy versus the owned in-place parse of a synthetic 32 MiB
+    /// response. The pointer assertion is the proof: the parsed body
+    /// still starts at the input allocation, so nothing was copied.
+    #[test]
+    fn response_parse_keeps_the_body_in_the_input_allocation() {
+        const BODY: usize = 32 * 1024 * 1024;
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\nConnection: close\r\n\r\n");
+        let mut raw = head.as_bytes().to_vec();
+        raw.resize(head.len() + BODY, b'x');
+        let input_ptr = raw.as_ptr();
+
+        // Before: the body is copied out of a borrowed response.
+        let started = Instant::now();
+        let header_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("synthetic headers");
+        let copied = raw[header_end + 4..].to_vec();
+        let copy_elapsed = started.elapsed();
+        drop(copied);
+
+        // After: the body is carved out of the owned buffer in place.
+        let started = Instant::now();
+        let response = parse_response(raw).expect("synthetic response");
+        let parse_elapsed = started.elapsed();
+        println!(
+            "32 MiB response: copy elapsed={copy_elapsed:?}; \
+             in-place elapsed={parse_elapsed:?}"
+        );
+        assert_eq!(response.body.len(), BODY);
+        assert_eq!(
+            response.body.as_ptr(),
+            input_ptr,
+            "the parsed body must stay in the input allocation (no copy)"
+        );
+    }
+
+    /// A scripted in-memory transport for the upload-response reader:
+    /// the real socket's read shape (at most 8 KiB per call, EOF at the
+    /// end of the script) without a loopback port.
+    struct ScriptedReader {
+        script: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ScriptedReader {
+        fn new(script: Vec<u8>) -> Self {
+            Self { script, pos: 0 }
+        }
+    }
+
+    impl tokio::io::AsyncRead for ScriptedReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let remaining = this.script.len() - this.pos;
+            let count = remaining.min(buf.remaining()).min(8192);
+            let start = this.pos;
+            buf.put_slice(&this.script[start..start + count]);
+            this.pos += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A well-formed bridge answer carrying `body_len` filler body
+    /// bytes (the shape a misbehaving peer could send an upload).
+    fn synthetic_response(body_len: usize) -> Vec<u8> {
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+        response.resize(response.len() + body_len, b'x');
+        response
+    }
+
+    #[tokio::test]
+    async fn oversized_upload_response_is_refused_at_the_cap() {
+        let response = synthetic_response(MAX_RESPONSE_HEADER_BYTES * 4);
+        let response_len = response.len();
+        let mut transport = ScriptedReader::new(response);
+        let error = BridgeClient::read_upload_response(
+            &mut transport,
+            Instant::now(),
+            Duration::from_secs(5),
+            0,
+            &mut |_| false,
+        )
+        .await
+        .expect_err("an oversized upload response must be refused");
+        assert!(matches!(error, ExchangeError::BadResponse(_)), "{error:?}");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+        // The buffer never grew past the cap: reading stopped at the
+        // first chunk that would have crossed it (the transport is not
+        // drained into the guest's memory).
+        assert!(
+            transport.pos <= MAX_RESPONSE_HEADER_BYTES + 8192,
+            "read {} of {response_len} bytes",
+            transport.pos
+        );
     }
 
     #[test]

@@ -51,6 +51,59 @@ async fn dav_propfind_lists_the_share_root() {
 }
 
 #[tokio::test]
+async fn dav_propfind_streams_a_large_listing_with_an_exact_content_length() {
+    let fixture = fixture().await;
+    tokio::fs::create_dir_all(&fixture.share)
+        .await
+        .expect("share dir");
+    // Long names so the listing crosses the 64 KiB streaming flush
+    // threshold several times: the streamed body's length must still
+    // match the Content-Length computed before the first byte.
+    for index in 0..600 {
+        tokio::fs::write(
+            fixture
+                .share
+                .join(format!("entry-{index:03}-{}", "n".repeat(180))),
+            b"",
+        )
+        .await
+        .expect("entry");
+    }
+    let response = request_bytes(
+        fixture.address,
+        b"PROPFIND /dav/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nDepth: 1\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    let separator = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header end");
+    let header = String::from_utf8_lossy(&response[..separator]);
+    let declared: usize = header
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .expect("content length")
+        .trim()
+        .parse()
+        .expect("numeric content length");
+    let body = &response[separator + 4..];
+    assert_eq!(
+        declared,
+        body.len(),
+        "streamed body must match the declared Content-Length"
+    );
+    let body = String::from_utf8_lossy(body);
+    assert_eq!(body.matches("<D:response>").count(), 601, "self plus 600");
+    assert!(body.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus"));
+    assert!(body.ends_with("</D:multistatus>"));
+    // Directory order is not defined, but the response must be sorted.
+    let first = body.find("entry-000").expect("first entry");
+    let middle = body.find("entry-300").expect("middle entry");
+    let last = body.find("entry-599").expect("last entry");
+    assert!(first < middle && middle < last, "entries must stay sorted");
+}
+
+#[tokio::test]
 async fn dav_put_get_delete_round_trips_with_basic_auth() {
     let fixture = fixture().await;
     // base64("secret:") == "c2VjcmV0Og=="; the guest WebDAV client sends

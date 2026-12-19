@@ -134,9 +134,7 @@ impl Sha256 {
         }
         while rest.len() >= 64 {
             let (head, tail) = rest.split_at(64);
-            let mut block = [0u8; 64];
-            block.copy_from_slice(head);
-            self.compress(&block);
+            self.compress(head);
             rest = tail;
         }
         if !rest.is_empty() {
@@ -178,7 +176,8 @@ impl Sha256 {
         text
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
+    fn compress(&mut self, block: &[u8]) {
+        debug_assert_eq!(block.len(), 64, "compress takes full SHA-256 blocks");
         let mut schedule = [0u32; 64];
         let (words, _) = block.as_chunks::<4>();
         for (index, word) in words.iter().enumerate() {

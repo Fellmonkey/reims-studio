@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::io::{
     ContractError, ROM_FILENAME_REASON, Validate, check_schema, has_extension,
-    is_safe_relative_path,
+    is_safe_relative_path, is_sha256,
 };
 use super::{INDEX_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION};
 
@@ -268,30 +268,41 @@ impl Validate for EngineManifest {
             "va_driver_name",
             "va_driver_name and va_drivers_relpath must be both set or both absent",
         )?;
+        // Each loop tests its predicate first: the reason (which names the
+        // offending entry) is formatted only on the failing path.
         for (path, digest) in &self.files {
-            ContractError::require(
-                is_safe_relative_path(path),
-                "files",
-                format!("unsafe path: {path}"),
-            )?;
-            ContractError::require_sha256("files", digest, format!("{path} has no SHA256 digest"))?;
+            if !is_safe_relative_path(path) {
+                return Err(ContractError::Invalid {
+                    field: "files",
+                    reason: format!("unsafe path: {path}"),
+                });
+            }
+            if !is_sha256(digest) {
+                return Err(ContractError::Invalid {
+                    field: "files",
+                    reason: format!("{path} has no SHA256 digest"),
+                });
+            }
         }
         for kext in &self.guest_kexts {
-            ContractError::require(
-                is_safe_relative_path(kext),
-                "guest_kexts",
-                format!("unsafe path: {kext}"),
-            )?;
+            if !is_safe_relative_path(kext) {
+                return Err(ContractError::Invalid {
+                    field: "guest_kexts",
+                    reason: format!("unsafe path: {kext}"),
+                });
+            }
         }
         for capability in &self.capabilities {
-            ContractError::require(
-                !capability.is_empty()
-                    && capability
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-                "capabilities",
-                format!("unsafe capability name: {capability}"),
-            )?;
+            let safe = !capability.is_empty()
+                && capability
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if !safe {
+                return Err(ContractError::Invalid {
+                    field: "capabilities",
+                    reason: format!("unsafe capability name: {capability}"),
+                });
+            }
         }
         if let Some(minimum) = &self.min_launcher_version {
             ContractError::require(

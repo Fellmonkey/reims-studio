@@ -1,5 +1,6 @@
 //! VM configuration (`vm.toml`) and its sub-contracts.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -1954,13 +1955,13 @@ impl Validate for VmConfig {
         for device in &self.usb_devices {
             device.validate()?;
         }
-        for (index, forward) in self.forwards.iter().enumerate() {
+        let mut forward_keys = HashSet::with_capacity(self.forwards.len());
+        for forward in &self.forwards {
             forward.validate()?;
-            let duplicate = self.forwards[..index].iter().any(|other| {
-                other.protocol == forward.protocol && other.host_port == forward.host_port
-            });
+            // Insert reports whether the (protocol, host port) pair is new:
+            // one pass instead of rescanning every earlier forward.
             ContractError::require(
-                !duplicate,
+                forward_keys.insert((forward.protocol.as_str(), forward.host_port)),
                 "forwards",
                 "one host port under one protocol may be forwarded only once",
             )?;
@@ -1998,13 +1999,11 @@ impl Validate for VmConfig {
         if let Some(provision) = &self.provision {
             provision.validate()?;
         }
-        for (index, folder) in self.shared_folders.iter().enumerate() {
+        let mut folder_ids = HashSet::with_capacity(self.shared_folders.len());
+        for folder in &self.shared_folders {
             folder.validate()?;
-            let duplicate = self.shared_folders[..index]
-                .iter()
-                .any(|other| other.id == folder.id);
             ContractError::require(
-                !duplicate,
+                folder_ids.insert(folder.id.as_str()),
                 "shared_folders.id",
                 "one folder id may be mounted only once",
             )?;

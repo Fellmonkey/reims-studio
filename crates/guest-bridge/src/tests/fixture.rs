@@ -64,6 +64,34 @@ pub(crate) async fn fixture_with_policy(
     )
 }
 
+/// A fixture whose bridge has `resolver` injected and the system DNS
+/// policy on: the resolver is a public injection point a test can hold
+/// requests open on to observe how many connections are handled at once.
+pub(crate) async fn fixture_with_dns_resolver(
+    resolver: std::sync::Arc<dyn crate::DnsResolver>,
+) -> Fixture {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let share = directory.path().join("share");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
+    let config = BridgeConfig::new(0, "secret", share.clone())
+        .with_dns_policy(reims_core::contracts::DnsConfig {
+            mode: reims_core::contracts::DnsMode::System,
+            ..reims_core::contracts::DnsConfig::off()
+        })
+        .with_dns_resolver(resolver);
+    let server = tokio::spawn(serve_on(listener, config));
+    Fixture {
+        _directory: directory,
+        address,
+        server,
+        share,
+        extra: PathBuf::from("unused"),
+        readonly: PathBuf::from("unused"),
+    }
+}
+
 async fn fixture_inner(extra_folders: bool) -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let share = directory.path().join("share");

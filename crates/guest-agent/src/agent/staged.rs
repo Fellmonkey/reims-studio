@@ -212,27 +212,35 @@ impl Agent {
             .probe()
             .map(|probe| probe.change_count)
             .map_err(|_| ())?;
-        let snapshot = self.pasteboard.snapshot_flavors().map_err(|_| ())?;
         // Detached flavour bins first (a write failure aborts before
         // the manifest); the per-item index counts only captured
-        // flavours, like the snippet's `typeIndex`.
+        // flavours, like the snippet's `typeIndex`. One flavour is in
+        // memory at a time: each is persisted before the next arrives.
         let mut manifest = String::new();
         let mut current_item: Option<usize> = None;
         let mut captured_in_item: usize = 0;
-        for flavor in &snapshot.flavors {
-            if current_item != Some(flavor.item_index) {
-                current_item = Some(flavor.item_index);
-                captured_in_item = 0;
-            }
-            let file_name = format!("snap-{}-{captured_in_item}.bin", flavor.item_index);
-            captured_in_item += 1;
-            if !write_atomic(&snap_dir.join(&file_name), &flavor.data) {
-                return Err(());
-            }
-            manifest.push_str(&format!(
-                "{}\t{}\t{file_name}\n",
-                flavor.item_index, flavor.type_name
-            ));
+        let mut captured_total: usize = 0;
+        let mut write_failed = false;
+        let item_count = self
+            .pasteboard
+            .visit_flavors(&mut |item_index, type_name, data| {
+                if current_item != Some(item_index) {
+                    current_item = Some(item_index);
+                    captured_in_item = 0;
+                }
+                let file_name = format!("snap-{item_index}-{captured_in_item}.bin");
+                captured_in_item += 1;
+                if !write_atomic(&snap_dir.join(&file_name), data) {
+                    write_failed = true;
+                    return false;
+                }
+                manifest.push_str(&format!("{item_index}\t{type_name}\t{file_name}\n"));
+                captured_total += 1;
+                true
+            })
+            .map_err(|_| ())?;
+        if write_failed {
+            return Err(());
         }
         // A copy landing during the capture invalidates it (the
         // snippet's post-capture changeCount comparison).
@@ -247,7 +255,7 @@ impl Agent {
         // A pasteboard whose every flavour is promised would be
         // destroyed by staging+restore (an empty manifest restores
         // empty): refuse before clearing anything.
-        if snapshot.item_count > 0 && snapshot.flavors.is_empty() {
+        if item_count > 0 && captured_total == 0 {
             return Err(());
         }
         // The manifest lands BEFORE the clear, atomically: the type
@@ -331,28 +339,40 @@ impl Agent {
             }
         }
         let manifest_text = fs::read_to_string(snap_dir.join("manifest.txt")).unwrap_or_default();
-        let mut flavors: Vec<crate::SnapshotFlavor> = Vec::new();
-        for line in manifest_text.lines() {
-            if line.is_empty() {
-                continue;
+        // One bin at a time: each manifest line's bytes are handed to
+        // the backend before the next line is read, so the restore
+        // never holds the whole snapshot. The on-disk format is the
+        // shell's (`item\ttype\tfile`), so snapshots written by older
+        // agents restore unchanged.
+        let mut lines = manifest_text.lines();
+        let mut next = move || -> Option<crate::SnapshotFlavor> {
+            for line in lines.by_ref() {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.split('\t');
+                let (Some(item), Some(type_name), Some(file_name), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Ok(item_index) = item.parse::<usize>() else {
+                    continue;
+                };
+                let Ok(data) = fs::read(snap_dir.join(file_name)) else {
+                    continue;
+                };
+                return Some(crate::SnapshotFlavor {
+                    item_index,
+                    type_name: type_name.to_owned(),
+                    data,
+                });
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() != 3 {
-                continue;
-            }
-            let Ok(item_index) = parts[0].parse::<usize>() else {
-                continue;
-            };
-            let Ok(data) = fs::read(snap_dir.join(parts[2])) else {
-                continue;
-            };
-            flavors.push(crate::SnapshotFlavor {
-                item_index,
-                type_name: parts[1].to_owned(),
-                data,
-            });
-        }
-        self.pasteboard.restore_flavors(&flavors).map_err(|_| ())?;
+            None
+        };
+        self.pasteboard
+            .restore_flavors_from(&mut next)
+            .map_err(|_| ())?;
         Ok(RestoreOutcome::Restored)
     }
 
@@ -655,7 +675,230 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        FakePasteboard, PasteboardError, PasteboardSnapshot, Probe, SnapshotFlavor, TYPE_PNG,
+        TYPE_STRING,
+    };
+
     use super::*;
+
+    /// What crossed the streaming boundary: how many flavours each way
+    /// and any use of the aggregate snapshot/restore API, which is
+    /// exactly the regression these tests guard. A per-flavour "peak" is
+    /// deliberately not recorded: a restore backend must hold every item
+    /// until its single publish (AppKit's `writeObjects:`), so the
+    /// largest flavour that crossed says nothing about what is retained.
+    #[derive(Debug, Clone, Default)]
+    struct StreamGauge {
+        visited: usize,
+        restored: usize,
+        aggregate_snapshots: usize,
+        aggregate_restores: usize,
+    }
+
+    /// The counting wrapper around the pasteboard boundary. It stores
+    /// no clipboard bytes itself: it measures each flavour as it
+    /// crosses and records whether the staged machine took the
+    /// memory-bounded path.
+    struct CountingPasteboard {
+        inner: Arc<FakePasteboard>,
+        gauge: Arc<Mutex<StreamGauge>>,
+    }
+
+    impl CountingPasteboard {
+        fn gauge(&self) -> std::sync::MutexGuard<'_, StreamGauge> {
+            self.gauge
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    impl Pasteboard for CountingPasteboard {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        fn probe(&self) -> Result<Probe, PasteboardError> {
+            self.inner.probe()
+        }
+
+        fn types(&self) -> Result<Vec<String>, PasteboardError> {
+            self.inner.types()
+        }
+
+        fn text(&self) -> Result<Option<String>, PasteboardError> {
+            self.inner.text()
+        }
+
+        fn write_text(&self, text: &str, stealth: bool) -> Result<(), PasteboardError> {
+            self.inner.write_text(text, stealth)
+        }
+
+        fn write_files(&self, paths: &[PathBuf]) -> Result<(), PasteboardError> {
+            self.inner.write_files(paths)
+        }
+
+        fn image_png(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+            self.inner.image_png()
+        }
+
+        fn image_tiff(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+            self.inner.image_tiff()
+        }
+
+        fn write_image_png(&self, png: &[u8]) -> Result<(), PasteboardError> {
+            self.inner.write_image_png(png)
+        }
+
+        fn snapshot_flavors(&self) -> Result<PasteboardSnapshot, PasteboardError> {
+            self.gauge().aggregate_snapshots += 1;
+            self.inner.snapshot_flavors()
+        }
+
+        fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
+            self.gauge().aggregate_restores += 1;
+            self.inner.restore_flavors(flavors)
+        }
+
+        fn visit_flavors(
+            &self,
+            visit: &mut dyn FnMut(usize, &str, &[u8]) -> bool,
+        ) -> Result<usize, PasteboardError> {
+            let gauge = Arc::clone(&self.gauge);
+            self.inner
+                .visit_flavors(&mut |item_index, type_name, data| {
+                    gauge
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .visited += 1;
+                    visit(item_index, type_name, data)
+                })
+        }
+
+        fn restore_flavors_from(
+            &self,
+            next: &mut dyn FnMut() -> Option<SnapshotFlavor>,
+        ) -> Result<(), PasteboardError> {
+            let gauge = Arc::clone(&self.gauge);
+            self.inner.restore_flavors_from(&mut || {
+                let flavor = next()?;
+                gauge
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .restored += 1;
+                Some(flavor)
+            })
+        }
+
+        fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
+            self.inner.frontmost_bundle_id()
+        }
+    }
+
+    /// Stages and restores `items` through the counting wrapper,
+    /// returning (elapsed, the aggregate path's peak for the A/B
+    /// record, what crossed the stream, the pasteboard).
+    fn run_staged_round_trip(
+        items: Vec<Vec<(String, Vec<u8>)>>,
+    ) -> (std::time::Duration, usize, StreamGauge, Arc<FakePasteboard>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let snap_dir = state_dir.join("paste-snap");
+        std::fs::create_dir_all(&snap_dir).expect("snap dir");
+        let fake = Arc::new(FakePasteboard::new());
+        fake.user_copy_flavors(items);
+        // What the old aggregate path held at once: every flavour.
+        let aggregate_peak: usize = fake
+            .snapshot_flavors()
+            .expect("aggregate snapshot")
+            .flavors
+            .iter()
+            .map(|flavor| flavor.data.len())
+            .sum();
+        let gauge = Arc::new(Mutex::new(StreamGauge::default()));
+        let agent = Agent::new(
+            AgentConfig::new("127.0.0.1:9", "token", state_dir),
+            Box::new(CountingPasteboard {
+                inner: Arc::clone(&fake),
+                gauge: Arc::clone(&gauge),
+            }),
+        );
+        let started = std::time::Instant::now();
+        agent
+            .stage_paste_snapshot(&snap_dir, "queued text")
+            .expect("stage");
+        agent
+            .restore_paste_snapshot(None, &snap_dir)
+            .expect("restore");
+        let elapsed = started.elapsed();
+        let gauge = gauge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        (elapsed, aggregate_peak, gauge, fake)
+    }
+
+    #[test]
+    fn staged_snapshot_round_trips_multiflavor_through_the_streaming_api() {
+        let items = vec![
+            vec![
+                (TYPE_STRING.to_owned(), b"user buffer text".to_vec()),
+                (String::from("com.example.custom"), vec![7_u8; 4096]),
+            ],
+            vec![(TYPE_PNG.to_owned(), crate::SAMPLE_PNG_1X1.to_vec())],
+            vec![(String::from("com.example.big"), vec![9_u8; 8192])],
+        ];
+        let flavour_count: usize = items.iter().map(Vec::len).sum();
+        let (elapsed, aggregate_peak, gauge, fake) = run_staged_round_trip(items.clone());
+        println!("staged snapshot: elapsed={elapsed:?} aggregate_peak={aggregate_peak}");
+        assert_eq!(
+            gauge.aggregate_snapshots, 0,
+            "the stage must stream, not snapshot the whole clipboard"
+        );
+        assert_eq!(
+            gauge.aggregate_restores, 0,
+            "the restore must stream, not rebuild the whole snapshot"
+        );
+        assert_eq!(gauge.visited, flavour_count);
+        assert_eq!(gauge.restored, flavour_count);
+        // The round trip put back exactly the original clipboard,
+        // item grouping included.
+        let restored = fake.snapshot_flavors().expect("re-snapshot");
+        let expected: Vec<SnapshotFlavor> = items
+            .iter()
+            .enumerate()
+            .flat_map(|(item_index, item)| {
+                item.iter().map(move |(type_name, data)| SnapshotFlavor {
+                    item_index,
+                    type_name: type_name.clone(),
+                    data: data.clone(),
+                })
+            })
+            .collect();
+        assert_eq!(restored.flavors, expected);
+    }
+
+    /// A/B timing measurement, run with `--nocapture`: a synthetic
+    /// 32 MiB multi-flavour clipboard staged and restored. `aggregate_peak`
+    /// is what the old whole-snapshot path held at once; the streaming path
+    /// never calls it. No per-flavour peak is asserted: the restore backend
+    /// necessarily holds every published item until its single write, so
+    /// such an assertion could never fail.
+    #[test]
+    fn staged_snapshot_timing_measurement_32_mib() {
+        const FLAVOUR: usize = 8 * 1024 * 1024;
+        let items: Vec<Vec<(String, Vec<u8>)>> = (0..4_u8)
+            .map(|index| vec![(format!("com.example.flavour-{index}"), vec![index; FLAVOUR])])
+            .collect();
+        let (elapsed, aggregate_peak, gauge, _fake) = run_staged_round_trip(items);
+        println!("staged snapshot 32 MiB: elapsed={elapsed:?} aggregate_peak={aggregate_peak}");
+        assert_eq!(
+            gauge.aggregate_restores, 0,
+            "the restore must stream, not rebuild the whole snapshot"
+        );
+    }
 
     #[tokio::test]
     async fn paste_hold_awaits_the_timer_without_blocking_the_runtime() {

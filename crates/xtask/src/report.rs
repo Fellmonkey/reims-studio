@@ -44,12 +44,15 @@ impl Artifact {
     }
 }
 
-/// `{name, size, sha256}` for every file in `dist`, sorted by name.
+/// Every file in `dist` as `(name, size, path)`, sorted by name.
+///
+/// Callers that only need the shipped file names (the leg fragment) skip
+/// hashing entirely; [`list_artifacts`] adds the digests.
 ///
 /// # Errors
 ///
-/// Fails when `dist` does not exist or a file cannot be hashed.
-pub fn list_artifacts(dist: &Path) -> Result<Vec<Artifact>, Failure> {
+/// Fails when `dist` does not exist or a file's metadata cannot be read.
+pub fn list_entries(dist: &Path) -> Result<Vec<(String, u64, PathBuf)>, Failure> {
     if !dist.is_dir() {
         return Err(Failure::error(format!(
             "dist directory does not exist: {}",
@@ -72,7 +75,7 @@ pub fn list_artifacts(dist: &Path) -> Result<Vec<Artifact>, Failure> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
-    let mut artifacts = Vec::with_capacity(paths.len());
+    let mut listed = Vec::with_capacity(paths.len());
     for path in paths {
         let name = path
             .file_name()
@@ -82,6 +85,20 @@ pub fn list_artifacts(dist: &Path) -> Result<Vec<Artifact>, Failure> {
             .metadata()
             .map(|meta| meta.len())
             .map_err(|error| Failure::error(format!("cannot read {}: {error}", path.display())))?;
+        listed.push((name, size, path));
+    }
+    Ok(listed)
+}
+
+/// `{name, size, sha256}` for every file in `dist`, sorted by name.
+///
+/// # Errors
+///
+/// Fails when `dist` does not exist or a file cannot be hashed.
+pub fn list_artifacts(dist: &Path) -> Result<Vec<Artifact>, Failure> {
+    let entries = list_entries(dist)?;
+    let mut artifacts = Vec::with_capacity(entries.len());
+    for (name, size, path) in entries {
         let digest = sha256::file(&path)
             .map_err(|error| Failure::error(format!("cannot hash {}: {error}", path.display())))?;
         artifacts.push(Artifact {
@@ -140,14 +157,20 @@ fn parse_sums(path: &Path) -> Result<Vec<(String, String)>, Failure> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| Failure::error(format!("{}: {error}", path.display())))?;
     let mut entries: Vec<(String, String)> = Vec::new();
+    // First-seen position per name: a duplicate line updates its digest in
+    // place instead of moving the entry.
+    let mut positions: BTreeMap<String, usize> = BTreeMap::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
             let name = parts[1].trim_start_matches('*').to_owned();
             let digest = parts[0].to_lowercase();
-            match entries.iter_mut().find(|(existing, _)| existing == &name) {
-                Some((_, current)) => *current = digest,
-                None => entries.push((name, digest)),
+            match positions.get(&name) {
+                Some(&index) => entries[index].1 = digest,
+                None => {
+                    positions.insert(name.clone(), entries.len());
+                    entries.push((name, digest));
+                }
             }
         }
     }
@@ -200,8 +223,16 @@ fn verify_checksums(dist: &Path, artifacts: &[Artifact]) -> Result<usize, Failur
         )));
     }
     let merged = parse_sums(&sums_path)?;
+    let merged_by_name: BTreeMap<&str, &str> = merged
+        .iter()
+        .map(|(name, digest)| (name.as_str(), digest.as_str()))
+        .collect();
+    let artifacts_by_name: BTreeMap<&str, &Artifact> = artifacts
+        .iter()
+        .map(|artifact| (artifact.name.as_str(), artifact))
+        .collect();
     for (name, digest) in &merged {
-        let Some(artifact) = artifacts.iter().find(|artifact| &artifact.name == name) else {
+        let Some(artifact) = artifacts_by_name.get(name.as_str()) else {
             return Err(Failure::error(format!(
                 "{CHECKSUMS_FILE} lists {name}, which is not in dist/"
             )));
@@ -217,10 +248,7 @@ fn verify_checksums(dist: &Path, artifacts: &[Artifact]) -> Result<usize, Failur
             continue;
         }
         for (name, digest) in parse_sums(&path)? {
-            let merged_digest = merged
-                .iter()
-                .find(|(merged_name, _)| merged_name == &name)
-                .map(|(_, merged_digest)| merged_digest.as_str());
+            let merged_digest = merged_by_name.get(name.as_str()).copied();
             if merged_digest != Some(digest.as_str()) {
                 return Err(Failure::error(format!(
                     "{} disagrees with {CHECKSUMS_FILE} on {name}",
@@ -235,9 +263,7 @@ fn verify_checksums(dist: &Path, artifacts: &[Artifact]) -> Result<usize, Failur
         .iter()
         .map(|artifact| artifact.name.as_str())
         .filter(|name| {
-            !merged.iter().any(|(merged_name, _)| merged_name == name)
-                && !is_checksum_file(name)
-                && !is_report_name(name)
+            !merged_by_name.contains_key(*name) && !is_checksum_file(name) && !is_report_name(name)
         })
         .collect();
     uncovered.sort_unstable();

@@ -54,6 +54,9 @@ pub mod dns_proxy;
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod pasteboard;
+
+pub(crate) use pasteboard::{for_each_flavor_group, group_flavors};
 
 pub use agent::{
     Agent, AgentConfig, AgentConfigError, FileLockGuard, MountBackend, RealMountBackend,
@@ -181,27 +184,6 @@ pub struct SnapshotFlavor {
     pub type_name: String,
     /// The flavour's detached data bytes.
     pub data: Vec<u8>,
-}
-
-/// Groups captured flavours by consecutive `item_index`: one group
-/// per run of equal indices, in order (a non-consecutive repeat of
-/// an earlier index starts a fresh group, exactly like the shell
-/// restore's manifest walk). Shared by the fake's restore and the
-/// macOS backend's restore so both publish identical groupings.
-#[must_use]
-pub(crate) fn group_flavors(flavors: &[SnapshotFlavor]) -> Vec<Vec<&SnapshotFlavor>> {
-    let mut groups: Vec<Vec<&SnapshotFlavor>> = Vec::new();
-    let mut current: Option<usize> = None;
-    for flavor in flavors {
-        if current != Some(flavor.item_index) {
-            groups.push(Vec::new());
-            current = Some(flavor.item_index);
-        }
-        if let Some(group) = groups.last_mut() {
-            group.push(flavor);
-        }
-    }
-    groups
 }
 
 /// The result of one [`Pasteboard::snapshot_flavors`] capture: every
@@ -342,6 +324,32 @@ pub trait Pasteboard {
     /// missing flavour is an empty field, never an error.
     fn probe(&self) -> Result<Probe, PasteboardError>;
 
+    /// The pasteboard change count, bumped by every write or copy
+    /// (`NSPasteboard.changeCount` on macOS, so a copy in any process
+    /// is seen). The cheapest change signal; the default pays one full
+    /// [`Pasteboard::probe`] for backends with no cheaper answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn change_count(&self) -> Result<i64, PasteboardError> {
+        Ok(self.probe()?.change_count)
+    }
+
+    /// One detection probe for the hot sync loop: like
+    /// [`Pasteboard::probe`], but the image lengths may be left at 0
+    /// because that caller captures image bytes itself through
+    /// [`Pasteboard::image_png`] / [`Pasteboard::image_tiff`]. The
+    /// default keeps the full probe for backends whose probe copies
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn probe_detection(&self) -> Result<Probe, PasteboardError> {
+        self.probe()
+    }
+
     /// The advertised pasteboard types/flavours, in backend order.
     ///
     /// # Errors
@@ -413,7 +421,9 @@ pub trait Pasteboard {
     /// Captures every capturable flavour as detached bytes (the shell
     /// staged-paste snapshot): promised/dynamic types are skipped via
     /// [`is_promised_flavor`] and flavours without data are dropped,
-    /// while the total item count is preserved in the result.
+    /// while the total item count is preserved in the result. For a
+    /// memory-bounded walk over the same flavours use
+    /// [`Pasteboard::visit_flavors`].
     ///
     /// # Errors
     ///
@@ -423,13 +433,72 @@ pub trait Pasteboard {
     /// Replaces the pasteboard with the captured `flavors` (the shell
     /// restore: one `NSPasteboardItem` per consecutive `item_index`
     /// group, `setData:forType:` per flavour, then `writeObjects:` —
-    /// an empty list clears the pasteboard and writes nothing).
+    /// an empty list clears the pasteboard and writes nothing). For a
+    /// pull-based restore that never holds the whole snapshot use
+    /// [`Pasteboard::restore_flavors_from`].
     ///
     /// # Errors
     ///
     /// Returns [`PasteboardError::WriteRefused`] when the backend
     /// refuses the write.
     fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError>;
+
+    /// Streams every capturable flavour to `visit`, one at a time, in
+    /// pasteboard item/type order (the memory-bounded form of
+    /// [`Pasteboard::snapshot_flavors`]): promised/dynamic types are
+    /// skipped via [`is_promised_flavor`] exactly as there, and the
+    /// total item count is returned (items whose every flavour was
+    /// promised stay counted). The bytes are borrowed for the call
+    /// only; `visit` returning `false` stops the walk early.
+    ///
+    /// The staged-paste machine persists each flavour before the next
+    /// one is handed over, so a large clipboard is never held whole.
+    /// Implementations that do not override this fall back to the
+    /// aggregate [`Pasteboard::snapshot_flavors`]; the visitor must
+    /// not call back into the pasteboard (the fake holds its lock for
+    /// the walk).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn visit_flavors(
+        &self,
+        visit: &mut dyn FnMut(usize, &str, &[u8]) -> bool,
+    ) -> Result<usize, PasteboardError> {
+        let snapshot = self.snapshot_flavors()?;
+        for flavor in &snapshot.flavors {
+            if !visit(flavor.item_index, &flavor.type_name, &flavor.data) {
+                break;
+            }
+        }
+        Ok(snapshot.item_count)
+    }
+
+    /// Restores flavours pulled from `next` until it returns `None`
+    /// (the memory-bounded form of [`Pasteboard::restore_flavors`]):
+    /// one pasteboard item per consecutive `item_index` group is built
+    /// as the flavours arrive, so the caller reads one flavour from its
+    /// backing store at a time instead of materializing the whole
+    /// snapshot first.
+    ///
+    /// Implementations that do not override this fall back to the
+    /// aggregate [`Pasteboard::restore_flavors`] (collecting the
+    /// stream first).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError::WriteRefused`] when the backend
+    /// refuses the write.
+    fn restore_flavors_from(
+        &self,
+        next: &mut dyn FnMut() -> Option<SnapshotFlavor>,
+    ) -> Result<(), PasteboardError> {
+        let mut flavors = Vec::new();
+        while let Some(flavor) = next() {
+            flavors.push(flavor);
+        }
+        self.restore_flavors(&flavors)
+    }
 
     /// The bundle identifier of the frontmost application
     /// (`NSWorkspace.frontmostApplication`), when one is reported.
@@ -696,16 +765,18 @@ impl FakePasteboard {
     }
 
     /// Arms (or clears) snapshot failure injection: while armed,
-    /// [`Pasteboard::snapshot_flavors`] refuses without touching the
+    /// [`Pasteboard::snapshot_flavors`] and
+    /// [`Pasteboard::visit_flavors`] refuse without touching the
     /// contents, like a stage that dies before the clear.
     pub fn set_snapshot_fails(&self, fails: bool) {
         self.lock().snapshot_fails = fails;
     }
 
     /// Arms (or clears) restore failure injection: while armed,
-    /// [`Pasteboard::restore_flavors`] refuses without touching the
-    /// contents — the wedge-quarantine tests drive the staged machine
-    /// through a restore that keeps failing.
+    /// [`Pasteboard::restore_flavors`] and
+    /// [`Pasteboard::restore_flavors_from`] refuse without touching
+    /// the contents — the wedge-quarantine tests drive the staged
+    /// machine through a restore that keeps failing.
     pub fn set_restore_fails(&self, fails: bool) {
         self.lock().restore_fails = fails;
     }
@@ -737,6 +808,10 @@ impl Pasteboard for FakePasteboard {
 
     fn probe(&self) -> Result<Probe, PasteboardError> {
         Ok(self.lock().probe())
+    }
+
+    fn change_count(&self) -> Result<i64, PasteboardError> {
+        Ok(self.lock().change_count)
     }
 
     fn types(&self) -> Result<Vec<String>, PasteboardError> {
@@ -826,6 +901,29 @@ impl Pasteboard for FakePasteboard {
         })
     }
 
+    fn visit_flavors(
+        &self,
+        visit: &mut dyn FnMut(usize, &str, &[u8]) -> bool,
+    ) -> Result<usize, PasteboardError> {
+        let inner = self.lock();
+        if inner.snapshot_fails {
+            return Err(PasteboardError::WriteRefused(String::from(
+                "simulated snapshot failure",
+            )));
+        }
+        'items: for (item_index, item) in inner.items.iter().enumerate() {
+            for (type_name, data) in item {
+                if is_promised_flavor(type_name) {
+                    continue;
+                }
+                if !visit(item_index, type_name, data) {
+                    break 'items;
+                }
+            }
+        }
+        Ok(inner.items.len())
+    }
+
     fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
         let mut inner = self.lock();
         if inner.restore_fails {
@@ -846,6 +944,30 @@ impl Pasteboard for FakePasteboard {
                     .collect()
             })
             .collect();
+        Ok(())
+    }
+
+    fn restore_flavors_from(
+        &self,
+        next: &mut dyn FnMut() -> Option<SnapshotFlavor>,
+    ) -> Result<(), PasteboardError> {
+        let mut inner = self.lock();
+        if inner.restore_fails {
+            return Err(PasteboardError::WriteRefused(String::from(
+                "simulated restore failure",
+            )));
+        }
+        inner.replace();
+        let mut items: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
+        for_each_flavor_group(next, |group| {
+            items.push(
+                group
+                    .into_iter()
+                    .map(|flavor| (flavor.type_name, flavor.data))
+                    .collect(),
+            );
+        });
+        inner.items = items;
         Ok(())
     }
 
@@ -1309,5 +1431,84 @@ mod tests {
         );
         fake.set_frontmost_bundle_id(None);
         assert_eq!(fake.frontmost_bundle_id().expect("frontmost"), None);
+    }
+
+    #[test]
+    fn visit_flavors_streams_the_same_flavours_as_the_snapshot() {
+        let fake = FakePasteboard::new();
+        fake.user_copy_flavors(vec![
+            vec![
+                (TYPE_STRING.to_owned(), b"hi".to_vec()),
+                (
+                    "com.apple.pasteboard.promised-file".to_owned(),
+                    b"lazy".to_vec(),
+                ),
+            ],
+            vec![(TYPE_PNG.to_owned(), SAMPLE_PNG_1X1.to_vec())],
+        ]);
+        let snapshot = fake.snapshot_flavors().expect("snapshot");
+        let mut seen: Vec<(usize, String, Vec<u8>)> = Vec::new();
+        let item_count = fake
+            .visit_flavors(&mut |item_index, type_name, data| {
+                seen.push((item_index, type_name.to_owned(), data.to_vec()));
+                true
+            })
+            .expect("visit");
+        assert_eq!(item_count, snapshot.item_count);
+        let expected: Vec<(usize, String, Vec<u8>)> = snapshot
+            .flavors
+            .into_iter()
+            .map(|flavor| (flavor.item_index, flavor.type_name, flavor.data))
+            .collect();
+        assert_eq!(seen, expected);
+        // A visitor returning false stops the walk without an error.
+        let mut first_only = 0;
+        let item_count = fake
+            .visit_flavors(&mut |_, _, _| {
+                first_only += 1;
+                false
+            })
+            .expect("visit");
+        assert_eq!(first_only, 1);
+        assert_eq!(
+            item_count, 2,
+            "the item count is still the whole pasteboard"
+        );
+    }
+
+    #[test]
+    fn for_each_flavor_group_matches_group_flavors() {
+        let flavor = |item_index: usize, type_name: &str| SnapshotFlavor {
+            item_index,
+            type_name: type_name.to_owned(),
+            data: Vec::new(),
+        };
+        let stream = vec![
+            flavor(0, "a"),
+            flavor(0, "b"),
+            flavor(1, "c"),
+            flavor(0, "d"),
+            flavor(0, "e"),
+            flavor(2, "f"),
+        ];
+        let expected: Vec<Vec<String>> = group_flavors(&stream)
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|flavor| flavor.type_name.clone())
+                    .collect()
+            })
+            .collect();
+        let mut queue = stream.into_iter();
+        let mut pulled: Vec<Vec<String>> = Vec::new();
+        for_each_flavor_group(&mut || queue.next(), |group| {
+            pulled.push(group.into_iter().map(|flavor| flavor.type_name).collect());
+        });
+        assert_eq!(pulled, expected);
+        // An empty stream publishes nothing (an empty restore clears).
+        let mut published = 0;
+        for_each_flavor_group(&mut || None, |_| published += 1);
+        assert_eq!(published, 0);
     }
 }

@@ -5,7 +5,7 @@
 //! responses. Route and WebDAV semantics live in [`crate::server`] and
 //! [`crate::dav`].
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -69,6 +69,23 @@ pub(crate) fn parse_request_line(header: &str) -> Result<(String, String), Bridg
     }
     Ok((method.to_owned(), target.to_owned()))
 }
+/// Minimum sustained throughput accepted from a client reading a streamed
+/// response, in bytes per second.
+///
+/// A per-write deadline alone lets a client that reads one byte just before
+/// every deadline hold a connection slot forever; a total budget that grows
+/// with the body at this rate gives a large response all the time it needs
+/// while a stalled or trickling one still ends.
+const MIN_STREAM_BYTES_PER_SEC: u64 = 64 * 1024;
+
+/// Total time allowed to move `bytes` to a client: the base request
+/// deadline plus the time those bytes need at [`MIN_STREAM_BYTES_PER_SEC`].
+pub(crate) fn stream_deadline(bytes: u64) -> std::time::Duration {
+    REQUEST_TIMEOUT.saturating_add(std::time::Duration::from_secs(
+        bytes / MIN_STREAM_BYTES_PER_SEC,
+    ))
+}
+
 pub(crate) async fn respond(
     stream: &mut TcpStream,
     status: &str,
@@ -99,16 +116,20 @@ pub(crate) async fn respond_extra(
         header.push_str(&format!("{name}: {value}\r\n"));
     }
     header.push_str("\r\n");
-    // Bound every write: a client that stops reading must not pin this
-    // connection task forever.
-    timeout(REQUEST_TIMEOUT, async {
+    // One deadline for the whole response, scaled to its size: a fresh
+    // deadline per write lets a trickling client hold the slot forever,
+    // while a large body that keeps up with the minimum rate is never
+    // killed by a single fixed timeout.
+    timeout(stream_deadline((header.len() + body.len()) as u64), async {
         stream.write_all(header.as_bytes()).await?;
-        stream.write_all(body).await?;
-        stream.flush().await?;
-        Ok(())
+        for piece in body.chunks(FILE_STREAM_CHUNK_BYTES) {
+            stream.write_all(piece).await?;
+        }
+        stream.flush().await
     })
     .await
-    .map_err(|_| BridgeError::Timeout)?
+    .map_err(|_| BridgeError::Timeout)??;
+    Ok(())
 }
 pub(crate) fn bearer(header: &str) -> Option<&str> {
     header_value(header, "authorization")?.strip_prefix("Bearer ")
@@ -171,7 +192,7 @@ pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
     if padding > 0 && base64_value(bytes[last_data - 1])? & trailing_mask != 0 {
         return None;
     }
-    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut output = Vec::with_capacity(bytes.len() / 4 * 3 - padding);
     for chunk in bytes.chunks(4) {
         let mut accumulator: u32 = 0;
         for (index, byte) in chunk.iter().enumerate() {
@@ -245,6 +266,10 @@ pub(crate) fn http_date(unix_seconds: i64) -> String {
         day_seconds % 60
     )
 }
+/// Read size for streamed file bodies: 64 KiB keeps syscalls and timeout
+/// timers down without holding a large buffer per connection.
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 pub(crate) async fn respond_file(
     stream: &mut TcpStream,
     path: &std::path::Path,
@@ -257,20 +282,58 @@ pub(crate) async fn respond_file(
         }
         Err(error) => return Err(error.into()),
     };
+    #[cfg(test)]
+    stream_probe::record(path);
     let length = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     );
-    // Bound the header write, the body copy and the flush alike: a
-    // client that stops reading must not pin this connection task forever.
-    timeout(REQUEST_TIMEOUT, async {
-        stream.write_all(header.as_bytes()).await?;
-        if !head_only {
-            tokio::io::copy(&mut file, stream).await?;
-        }
-        stream.flush().await?;
-        Ok(())
-    })
+    // One deadline for the whole transfer, scaled to the file size: a large
+    // download that keeps up with the minimum rate is never killed by a
+    // single fixed timeout (the old `tokio::io::copy` under one 10 s timeout
+    // did exactly that), while a client that stalls or trickles still
+    // cannot pin this task forever.
+    timeout(
+        stream_deadline((header.len() as u64).saturating_add(length)),
+        async {
+            stream.write_all(header.as_bytes()).await?;
+            if !head_only {
+                let mut chunk = [0_u8; FILE_STREAM_CHUNK_BYTES];
+                loop {
+                    let read = file.read(&mut chunk).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    stream.write_all(&chunk[..read]).await?;
+                }
+            }
+            stream.flush().await
+        },
+    )
     .await
-    .map_err(|_| BridgeError::Timeout)?
+    .map_err(|_| BridgeError::Timeout)??;
+    Ok(())
+}
+
+/// Test-only record of the files [`respond_file`] streamed, so a route
+/// test can assert a download took the streaming path: reading a file to
+/// the end and then responding leaves no trace to observe from outside.
+#[cfg(test)]
+pub(crate) mod stream_probe {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static STREAMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(path: &Path) {
+        if let Ok(mut streamed) = STREAMED.lock() {
+            streamed.push(path.to_path_buf());
+        }
+    }
+
+    pub(crate) fn contains(path: &Path) -> bool {
+        STREAMED
+            .lock()
+            .is_ok_and(|streamed| streamed.iter().any(|entry| entry == path))
+    }
 }

@@ -73,6 +73,20 @@ impl Pasteboard for SharedPasteboard {
         self.0.restore_flavors(flavors)
     }
 
+    fn visit_flavors(
+        &self,
+        visit: &mut dyn FnMut(usize, &str, &[u8]) -> bool,
+    ) -> Result<usize, PasteboardError> {
+        self.0.visit_flavors(visit)
+    }
+
+    fn restore_flavors_from(
+        &self,
+        next: &mut dyn FnMut() -> Option<SnapshotFlavor>,
+    ) -> Result<(), PasteboardError> {
+        self.0.restore_flavors_from(next)
+    }
+
     fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
         self.0.frontmost_bundle_id()
     }

@@ -15,11 +15,9 @@ fn post_host_text_task(studio: &Studio, port: u16, token: String, value: String)
     let locale = studio.locale.active;
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                post_clipboard(port, &token, &value, &crate::i18n::Translator::new(locale))
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+            tokio::task::spawn_blocking(move || post_clipboard(port, &token, &value, locale))
+                .await
+                .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
         },
         Message::ClipboardPosted,
     )

@@ -37,7 +37,12 @@ schema = 1
 # raise it in the same change that explains why the logic is platform-bound.
 [pure_budget]
 "crates/app" = 44
-"crates/clip-tool" = 6
+# 6 -> 8 (2026-12-19): serving_target_map/resolve_target_atom are pure
+# atom-id lookups added for the serving loop's pre-interned target table.
+# clip-tool deliberately gates every pure item in targets.rs together (its
+# serving loop is Linux-only) instead of silencing dead code, and tests
+# them on every host; the gate is the module policy, not hidden logic.
+"crates/clip-tool" = 8
 "crates/engine-mgr" = 1
 "crates/guest-agent" = 14
 "crates/packetbridge" = 10

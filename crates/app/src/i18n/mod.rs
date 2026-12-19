@@ -391,6 +391,8 @@ impl Translator {
 /// CI fail loudly on a broken bundle while a release build degrades to
 /// the fallback instead of bricking startup.
 fn bundle_for(locale: Locale) -> FluentBundle<FluentResource> {
+    #[cfg(test)]
+    note_bundle_parse();
     let tag = locale.tag();
     let langid: LanguageIdentifier = tag.parse().unwrap_or_default();
     let mut bundle = FluentBundle::new(vec![langid]);
@@ -417,6 +419,30 @@ fn bundle_for(locale: Locale) -> FluentBundle<FluentResource> {
         }
     }
     bundle
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bundles parsed on this thread, so a test can pin that the bridge
+    /// poll's happy path builds no translator.
+    static BUNDLE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_bundle_parse() {
+    BUNDLE_PARSES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// Bundles parsed on this test thread since the last reset.
+#[cfg(test)]
+pub(crate) fn bundle_parse_count() -> u64 {
+    BUNDLE_PARSES.with(std::cell::Cell::get)
+}
+
+/// Zeroes this test thread's bundle-parse counter.
+#[cfg(test)]
+pub(crate) fn reset_bundle_parse_count() {
+    BUNDLE_PARSES.with(|count| count.set(0));
 }
 
 #[cfg(test)]

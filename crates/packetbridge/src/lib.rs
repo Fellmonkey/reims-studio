@@ -1,6 +1,6 @@
 //! User-space Ethernet bridge between QEMU guests and a physical uplink:
 //! the port of the Reims-Go `packetbridge` + management relay. On Windows
-//! one Npcap capture pair is shared per uplink by a hub (one capture, many
+//! one Npcap capture set is shared per uplink by a hub (one capture, many
 //! VM sockets); guest chardevs speak the QEMU stream format — 4-byte
 //! big-endian length-prefixed Ethernet frames — over AF_UNIX sockets in a
 //! per-VM directory. On Linux the guest's main NIC never enters this hub:
@@ -37,7 +37,15 @@ pub mod host;
 pub mod relay;
 
 mod capture;
+mod guest_conn;
+mod stream;
 mod unix_sock;
+
+#[cfg(feature = "bench-api")]
+#[doc(hidden)]
+pub mod bench_api;
+
+pub use stream::{read_stream_frame, write_stream_frame};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod adapters_other;
@@ -123,14 +131,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use capture::CaptureDevice;
 use frame::Translator;
+use guest_conn::{ConnHandles, accept_loop, write_loop};
 use host::{HostLink, normalize_host_frames};
-use unix_sock::{StreamRead, StreamWrite, UnixListener, UnixStream};
+use stream::{read_stream_frame_into, stream_packet};
+use unix_sock::{UnixListener, UnixStream};
 
 /// Bounded per-bridge guest send queue (Go `bridgeSendQueueSize`).
 pub const BRIDGE_SEND_QUEUE_SIZE: usize = 512;
@@ -487,58 +497,6 @@ pub fn require_unix_endpoint(path: &Path, legacy_port: u32) -> Result<(), Error>
     Ok(())
 }
 
-fn read_exact_into<R: StreamRead>(reader: &R, buf: &mut [u8]) -> io::Result<()> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = reader.read_some(&mut buf[filled..])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "stream ended mid-frame",
-            ));
-        }
-        filled += n;
-    }
-    Ok(())
-}
-
-/// Writes one QEMU-stream frame (4-byte big-endian length + payload).
-pub fn write_stream_frame<W: StreamWrite>(writer: &W, frame: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(frame)
-}
-
-/// Reads one QEMU-stream frame. `Ok(None)` means clean EOF at a frame
-/// boundary; lengths outside `14..=65536` are rejected.
-pub fn read_stream_frame<R: StreamRead>(reader: &R) -> io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 4];
-    let mut filled = 0;
-    while filled < header.len() {
-        let n = reader.read_some(&mut header[filled..])?;
-        if n == 0 {
-            if filled == 0 {
-                return Ok(None);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "stream ended inside frame header",
-            ));
-        }
-        filled += n;
-    }
-    let len = u32::from_be_bytes(header) as usize;
-    if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&len) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid stream frame length {len}"),
-        ));
-    }
-    let mut frame = vec![0u8; len];
-    read_exact_into(reader, &mut frame)?;
-    Ok(Some(frame))
-}
-
 /// Lists physical adapters usable as uplinks.
 pub fn list_adapters() -> Result<Vec<Adapter>, Error> {
     adapters_impl::list_adapters()
@@ -704,6 +662,18 @@ struct HostPacket {
     frame: Vec<u8>,
 }
 
+/// One learned MAC route: which bridge last sourced the address and when,
+/// so stale entries age out instead of pinning traffic forever.
+struct MacEntry {
+    bridge_id: u64,
+    learned_at: Instant,
+}
+
+/// Entries older than this are treated as unlearned (and pruned).
+const MAC_ENTRY_TTL: Duration = Duration::from_secs(300);
+/// Table size at which expired entries are swept on the next learn.
+const MAC_TABLE_PRUNE_AT: usize = 4096;
+
 /// Shared capture hub for one uplink: one capture, many guest bridges.
 struct HubInner {
     key: String,
@@ -713,8 +683,11 @@ struct HubInner {
     host: HostLink,
     host_tx: SyncSender<HostPacket>,
     host_rx: Mutex<Option<Receiver<HostPacket>>>,
-    bridges: Mutex<HashMap<u64, Weak<BridgeCore>>>,
-    mac_table: Mutex<HashMap<[u8; 6], u64>>,
+    /// Read by every received frame (iterate under the read guard; enqueue
+    /// is a non-blocking `try_send`), written only when a bridge attaches
+    /// or detaches.
+    bridges: RwLock<HashMap<u64, Weak<BridgeCore>>>,
+    mac_table: RwLock<HashMap<[u8; 6], MacEntry>>,
     refs: Mutex<usize>,
     closed: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -738,8 +711,8 @@ impl HubInner {
             host,
             host_tx,
             host_rx: Mutex::new(Some(host_rx)),
-            bridges: Mutex::new(HashMap::new()),
-            mac_table: Mutex::new(HashMap::new()),
+            bridges: RwLock::new(HashMap::new()),
+            mac_table: RwLock::new(HashMap::new()),
             refs: Mutex::new(1),
             closed: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
@@ -772,7 +745,7 @@ impl HubInner {
     }
 
     fn attach(&self, core: &Arc<BridgeCore>) {
-        if let Ok(mut bridges) = self.bridges.lock() {
+        if let Ok(mut bridges) = self.bridges.write() {
             bridges.insert(core.id, Arc::downgrade(core));
         }
     }
@@ -781,15 +754,14 @@ impl HubInner {
     /// hub reached zero references with no bridges left (caller shuts down).
     fn release(&self, bridge_id: Option<u64>) -> bool {
         if let Some(id) = bridge_id
-            && let Ok(mut bridges) = self.bridges.lock()
+            && let Ok(mut bridges) = self.bridges.write()
         {
             bridges.remove(&id);
         }
-        if bridge_id.is_some()
-            && let Ok(mut table) = self.mac_table.lock()
+        if let Some(id) = bridge_id
+            && let Ok(mut table) = self.mac_table.write()
         {
-            let id = bridge_id.unwrap_or(0);
-            table.retain(|_, owner| *owner != id);
+            table.retain(|_, entry| entry.bridge_id != id);
         }
         let refs_zero = {
             let Ok(mut refs) = self.refs.lock() else {
@@ -798,7 +770,7 @@ impl HubInner {
             *refs = refs.saturating_sub(1);
             *refs == 0
         };
-        let no_bridges = self.bridges.lock().is_ok_and(|bridges| bridges.is_empty());
+        let no_bridges = self.bridges.read().is_ok_and(|bridges| bridges.is_empty());
         refs_zero && no_bridges
     }
 
@@ -813,18 +785,28 @@ impl HubInner {
         self.capture.close();
     }
 
-    fn snapshot_bridges(&self) -> Vec<Arc<BridgeCore>> {
-        let Ok(mut bridges) = self.bridges.lock() else {
-            return Vec::new();
-        };
-        bridges.retain(|_, weak| weak.upgrade().is_some());
-        bridges.values().filter_map(Weak::upgrade).collect()
+    fn learn_mac(&self, mac: [u8; 6], bridge_id: u64) {
+        let now = Instant::now();
+        if let Ok(mut table) = self.mac_table.write() {
+            table.insert(
+                mac,
+                MacEntry {
+                    bridge_id,
+                    learned_at: now,
+                },
+            );
+            if table.len() > MAC_TABLE_PRUNE_AT {
+                table.retain(|_, entry| now.duration_since(entry.learned_at) < MAC_ENTRY_TTL);
+            }
+        }
     }
 
-    fn learn_mac(&self, mac: [u8; 6], bridge_id: u64) {
-        if let Ok(mut table) = self.mac_table.lock() {
-            table.insert(mac, bridge_id);
-        }
+    /// The live bridge for `mac`, if the route was learned within the TTL.
+    fn lookup_mac(&self, mac: &[u8; 6]) -> Option<u64> {
+        let now = Instant::now();
+        let table = self.mac_table.read().ok()?;
+        let entry = table.get(mac)?;
+        (now.duration_since(entry.learned_at) < MAC_ENTRY_TTL).then_some(entry.bridge_id)
     }
 
     fn receive_loop(&self) {
@@ -860,11 +842,15 @@ impl HubInner {
         if frame.len() < 14 {
             return;
         }
-        let bridges = self.snapshot_bridges();
+        let Ok(bridges) = self.bridges.read() else {
+            return;
+        };
         // Physical TX and host injections are both recaptured; never echo a
         // guest's own frame back to any guest.
-        for bridge in &bridges {
-            if frame[6..12] == bridge.translator.guest_mac() {
+        for weak in bridges.values() {
+            if let Some(bridge) = weak.upgrade()
+                && frame[6..12] == bridge.translator.guest_mac()
+            {
                 return;
             }
         }
@@ -872,19 +858,41 @@ impl HubInner {
             if !self.host.from_host(frame) {
                 return;
             }
-            for bridge in &bridges {
-                if let Some(packet) = bridge.translator.host_inbound(frame) {
-                    bridge.enqueue(packet);
-                    bridge.received.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-            return;
-        }
-        for bridge in &bridges {
-            if let Some(packet) = bridge.translator.inbound(frame) {
+            // Multicast host frames are identical for every guest, so one
+            // framed buffer is shared; unicast frames get their MAC
+            // rewritten per guest and must stay private.
+            let multicast = frame[0] & 1 != 0;
+            let mut shared: Option<Arc<[u8]>> = None;
+            for weak in bridges.values() {
+                let Some(bridge) = weak.upgrade() else {
+                    continue;
+                };
+                let packet = if multicast {
+                    shared.get_or_insert_with(|| stream_packet(frame)).clone()
+                } else {
+                    match bridge.translator.host_inbound_framed(frame) {
+                        Some(packet) => packet,
+                        None => continue,
+                    }
+                };
                 bridge.enqueue(packet);
                 bridge.received.fetch_add(1, Ordering::SeqCst);
             }
+            return;
+        }
+        // Wired inbound is verbatim for every accepting guest: frame once,
+        // share the `Arc` with all of them (never N+1 copies).
+        let mut shared: Option<Arc<[u8]>> = None;
+        for weak in bridges.values() {
+            let Some(bridge) = weak.upgrade() else {
+                continue;
+            };
+            if !bridge.translator.inbound_accepts(frame) {
+                continue;
+            }
+            let packet = shared.get_or_insert_with(|| stream_packet(frame)).clone();
+            bridge.enqueue(packet);
+            bridge.received.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -894,28 +902,40 @@ impl HubInner {
         if frame.len() < 6 {
             return false;
         }
-        let bridges = self.snapshot_bridges();
+        let Ok(bridges) = self.bridges.read() else {
+            return false;
+        };
         let is_multicast = frame[0] & 1 != 0;
         if is_multicast {
-            for peer in &bridges {
+            let mut shared: Option<Arc<[u8]>> = None;
+            for weak in bridges.values() {
+                let Some(peer) = weak.upgrade() else {
+                    continue;
+                };
                 if peer.id != sender.id {
-                    peer.enqueue(frame.to_vec());
+                    let packet = shared.get_or_insert_with(|| stream_packet(frame)).clone();
+                    peer.enqueue(packet);
                 }
             }
             return false;
         }
         let dst: [u8; 6] = frame[0..6].try_into().unwrap_or([0u8; 6]);
-        if let Ok(table) = self.mac_table.lock()
-            && let Some(owner) = table.get(&dst).copied()
+        if let Some(owner) = self.lookup_mac(&dst)
             && owner != sender.id
-            && let Some(peer) = bridges.iter().find(|b| b.id == owner)
+            && let Some(peer) = bridges
+                .values()
+                .filter_map(Weak::upgrade)
+                .find(|b| b.id == owner)
         {
-            peer.enqueue(frame.to_vec());
+            peer.enqueue(stream_packet(frame));
             return true;
         }
-        for peer in &bridges {
+        for weak in bridges.values() {
+            let Some(peer) = weak.upgrade() else {
+                continue;
+            };
             if peer.id != sender.id && peer.translator.guest_mac() == dst {
-                peer.enqueue(frame.to_vec());
+                peer.enqueue(stream_packet(frame));
                 return true;
             }
         }
@@ -1049,19 +1069,13 @@ fn release_hub(hub: &Arc<HubInner>, bridge_id: Option<u64>) {
     hub.shutdown();
 }
 
-struct ConnHandles {
-    id: u64,
-    read: UnixStream,
-    write: UnixStream,
-}
-
 /// Shared per-bridge state used by all bridge/hub threads.
 struct BridgeCore {
     id: u64,
     cfg: BridgeConfig,
     hub: Arc<HubInner>,
     translator: Translator,
-    send_tx: SyncSender<Vec<u8>>,
+    send_tx: SyncSender<Arc<[u8]>>,
     conn: Mutex<Option<ConnHandles>>,
     conn_seq: AtomicU64,
     pending: AtomicUsize,
@@ -1077,7 +1091,7 @@ impl BridgeCore {
         cfg: BridgeConfig,
         hub: Arc<HubInner>,
         queue_capacity: usize,
-    ) -> (Arc<Self>, Receiver<Vec<u8>>) {
+    ) -> (Arc<Self>, Receiver<Arc<[u8]>>) {
         let (send_tx, rx) = sync_channel(queue_capacity);
         let translator = Translator::new(cfg.guest_mac, hub.host_mac);
         (
@@ -1105,7 +1119,7 @@ impl BridgeCore {
         guest_mac: [u8; 6],
         hub: Arc<HubInner>,
         queue_capacity: usize,
-    ) -> (Arc<Self>, Receiver<Vec<u8>>) {
+    ) -> (Arc<Self>, Receiver<Arc<[u8]>>) {
         Self::new(
             id,
             BridgeConfig::new(PathBuf::from("unused.sock"), guest_mac, String::new(), 0),
@@ -1114,8 +1128,8 @@ impl BridgeCore {
         )
     }
 
-    fn enqueue(&self, frame: Vec<u8>) {
-        match self.send_tx.try_send(frame) {
+    fn enqueue(&self, packet: Arc<[u8]>) {
+        match self.send_tx.try_send(packet) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -1142,24 +1156,27 @@ impl BridgeCore {
         if self.hub.forward_host(self, frame) {
             return;
         }
-        if let Some(packet) = self.translator.outbound(frame)
-            && self.hub.capture.write_packet(&packet).is_ok()
-        {
+        if self.translator.outbound_accepts(frame) && self.hub.capture.write_packet(frame).is_ok() {
             self.sent.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    fn write_handle(&self) -> Option<UnixStream> {
+    /// The write handle installed by the serve thread, if any: an `Arc`
+    /// clone, never a fresh socket duplicate.
+    fn write_handle(&self) -> Option<Arc<UnixStream>> {
         let guard = self.conn.lock().ok()?;
-        guard.as_ref()?.write.try_clone().ok()
+        guard.as_ref().map(|handles| Arc::clone(&handles.write))
     }
 
     fn shutdown_conn(&self) {
         if let Ok(guard) = self.conn.lock()
             && let Some(handles) = guard.as_ref()
         {
+            // Duplicates share one socket, so shutting the accepted handle
+            // down wakes reads and writes on every clone (including the
+            // write `Arc` held by `write_loop`) without contending on the
+            // clone's own stream lock.
             let _ = handles.read.shutdown_both();
-            let _ = handles.write.shutdown_both();
         }
     }
 }
@@ -1174,110 +1191,8 @@ impl unix_sock::AcceptState for BridgeCore {
     }
 }
 
-/// Simplified MVP peer authorization.
-///
-/// The per-VM socket lives in a directory the launcher creates for that
-/// one VM; any AF_UNIX peer able to connect is therefore that VM's QEMU
-/// chardev. The Go implementation's full PID + executable-image + pidfile
-/// verification is a documented follow-up for the integration phase.
-fn authorize_peer(_stream: &UnixStream, _cfg: &BridgeConfig) -> bool {
-    true
-}
-
 fn open_bridge_listener(path: &Path) -> Result<Arc<UnixListener>, Error> {
     Ok(Arc::new(unix_sock::bind_listener(path)?))
-}
-
-fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
-    if !authorize_peer(&stream, &core.cfg) {
-        return;
-    }
-    let write = match stream.try_clone() {
-        Ok(handle) => handle,
-        Err(_) => return,
-    };
-    let id = core.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    {
-        let Ok(mut slot) = core.conn.lock() else {
-            return;
-        };
-        if core.closed.load(Ordering::SeqCst) || slot.is_some() {
-            return;
-        }
-        *slot = Some(ConnHandles {
-            id,
-            read: stream,
-            write,
-        });
-    }
-    let read_handle = {
-        let Ok(slot) = core.conn.lock() else {
-            return;
-        };
-        match slot.as_ref().and_then(|h| h.read.try_clone().ok()) {
-            Some(handle) => handle,
-            None => return,
-        }
-    };
-    while let Ok(Some(frame)) = read_stream_frame(&read_handle) {
-        core.handle_guest_frame(&frame);
-    }
-    if let Ok(mut slot) = core.conn.lock()
-        && slot.as_ref().is_some_and(|h| h.id == id)
-    {
-        *slot = None;
-    }
-}
-
-/// Maximum guest connections parked in `serve_guest_conn` at once;
-/// further connects are dropped until a parked one finishes.
-const MAX_PENDING_GUEST_CONNS: usize = 16;
-
-fn accept_loop(
-    core: Arc<BridgeCore>,
-    listener: Arc<UnixListener>,
-    serve_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
-) {
-    unix_sock::accept_loop(
-        &core,
-        &listener,
-        MAX_PENDING_GUEST_CONNS,
-        &serve_threads,
-        |core, conn| serve_guest_conn(Arc::clone(core), conn),
-    );
-}
-
-fn write_loop(core: Arc<BridgeCore>, rx: Receiver<Vec<u8>>) {
-    loop {
-        if core.closed.load(Ordering::SeqCst) {
-            return;
-        }
-        let frame = match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(frame) => frame,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-        };
-        let Some(handle) = core.write_handle() else {
-            continue;
-        };
-        let _ = handle.set_write_timeout(Some(WRITE_STALL_TIMEOUT));
-        match write_stream_frame(&handle, &frame) {
-            Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                // The guest stopped reading (QEMU RX backpressure): drop
-                // this frame and keep the channel, like Go does.
-                core.dropped.fetch_add(1, Ordering::SeqCst);
-            }
-            Err(_) => {
-                core.shutdown_conn();
-            }
-        }
-    }
 }
 
 /// One guest bridge: an AF_UNIX chardev endpoint forwarding to a hub.

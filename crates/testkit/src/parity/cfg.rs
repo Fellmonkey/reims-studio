@@ -288,31 +288,53 @@ pub(super) fn parse_attribute(text: &str) -> Option<CfgExpr> {
     }
 }
 
-/// Byte offset just past the `]` closing the `#[…]` attribute at the start
-/// of `text`, when it is complete: brackets are balanced and string literals
-/// are skipped.
-pub(super) fn attribute_end(text: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, ch) in text.char_indices().skip(2) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
+/// Resumable scan for the `]` closing a `#[…]` attribute.
+///
+/// A caller that grows the attribute text line by line feeds each new suffix
+/// to [`scan`](Self::scan): the bracket depth and string state carry over, so
+/// the whole attribute is lexed once instead of once per appended line.
+#[derive(Default)]
+pub(super) struct AttributeScan {
+    at: usize,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl AttributeScan {
+    /// Byte offset just past the `]` closing the attribute at the start of
+    /// `text`, scanning only the bytes not seen by an earlier call (brackets
+    /// are balanced and string literals skipped).
+    pub(super) fn scan(&mut self, text: &str) -> Option<usize> {
+        let from = self.at.min(text.len());
+        for (offset, ch) in text[from..].char_indices() {
+            let offset = from + offset;
+            // The leading `#` and `[` of the attribute open nothing.
+            if offset < 2 {
+                continue;
             }
-            continue;
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == '"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => self.in_string = true,
+                '[' => self.depth += 1,
+                ']' if self.depth == 0 => {
+                    self.at = offset + 1;
+                    return Some(offset + 1);
+                }
+                ']' => self.depth -= 1,
+                _ => {}
+            }
         }
-        match ch {
-            '"' => in_string = true,
-            '[' => depth += 1,
-            ']' if depth == 0 => return Some(offset + 1),
-            ']' => depth -= 1,
-            _ => {}
-        }
+        self.at = text.len();
+        None
     }
-    None
 }

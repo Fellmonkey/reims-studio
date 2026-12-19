@@ -3,44 +3,9 @@
 use iced::{Task, clipboard};
 
 use super::super::current_ui_prefs;
+use crate::log_view::{app_view_len, recompute_log_filter};
 use crate::ui::theme::Notice;
 use crate::{Message, Studio};
-
-/// Logical App lines the view may show: everything, or only up to the
-/// freeze point while paused.
-pub(super) fn app_view_len(studio: &Studio) -> usize {
-    studio
-        .logs_ui
-        .frozen_len
-        .map_or_else(|| studio.logs.len(), |frozen| frozen.min(studio.logs.len()))
-}
-
-/// Rebuilds the filtered-index cache for the active tab. Runs in update
-/// handlers only — never in view — over logical lines (App duplicates
-/// count once; their `(xN)` suffix is display-only).
-pub(crate) fn recompute_log_filter(studio: &mut Studio) {
-    let tab = studio.logs_ui.tab;
-    let query = studio.logs_ui.query.clone();
-    let errors_only = studio.logs_ui.errors_only;
-    let indices = match tab.file_index() {
-        Some(index) => crate::log_view::filter_indices(
-            studio.logs_ui.tails[index].lines.iter().map(String::as_str),
-            &query,
-            errors_only,
-        ),
-        None => {
-            let end = app_view_len(studio);
-            let texts: Vec<&str> = studio
-                .logs
-                .entries()
-                .take(end)
-                .map(|(text, _)| text)
-                .collect();
-            crate::log_view::filter_indices(texts.into_iter(), &query, errors_only)
-        }
-    };
-    studio.logs_ui.filtered_cache = indices;
-}
 
 /// The rendered text of one logical App entry (the `(xN)` collapse).
 fn render_app_entry(text: &str, repeats: usize) -> String {
@@ -235,7 +200,9 @@ pub(super) fn on_log_tail_loaded(
             }
         }
         None => {
-            studio.logs_ui.vm_launch_text = String::from_utf8_lossy(&bytes).into_owned();
+            studio
+                .logs_ui
+                .set_vm_launch_text(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
     recompute_log_filter(studio);

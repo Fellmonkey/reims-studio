@@ -17,6 +17,9 @@
 mod actions;
 mod args;
 mod autoinstall;
+#[cfg(feature = "bench-api")]
+#[doc(hidden)]
+pub mod bench_api;
 mod boot;
 mod bridge;
 mod catalog;

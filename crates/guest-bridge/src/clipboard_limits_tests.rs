@@ -182,6 +182,29 @@ async fn lowered_policy_limits_reject_over_cap_payloads_on_every_route() {
     );
 }
 
+/// The buffered-body read gate follows the live policy too: a declared
+/// body over the derived cap is refused with 413 before any of it is
+/// read. Only the header block is sent, so a server that tried to buffer
+/// the declared body first could never answer.
+#[tokio::test]
+async fn lowered_policy_shrinks_the_read_gate_before_the_body() {
+    let limits = ClipboardLimits {
+        max_text_bytes: 16,
+        max_image_bytes: 16,
+        max_files_bytes: 16,
+    };
+    let (fixture, _handle) = fixture_with_policy(policy_with_cap(16)).await;
+    let over_cap = buffered_body_cap(&limits) + 1;
+    let raw = format!(
+        "POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: {over_cap}\r\n\r\n"
+    );
+    let response = request(fixture.address, raw.as_bytes()).await;
+    assert!(
+        response.contains("413 Payload Too Large"),
+        "got: {response}"
+    );
+}
+
 #[tokio::test]
 async fn raised_policy_limits_admit_payloads_over_the_old_defaults() {
     let policy = ClipboardPolicy {
