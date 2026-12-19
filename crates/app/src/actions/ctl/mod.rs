@@ -22,48 +22,52 @@ use crate::state::Studio;
 
 pub(crate) mod argv;
 mod env;
+mod fragments;
 mod launch;
 mod lifecycle;
 mod network;
 mod probe;
 mod registration;
 mod socket;
+mod vm_config;
 
 pub(crate) use registration::{
-    RegistrationExpectation, TOOL_DEFAULT_DISK_CONTROLLER, controller_set_args,
-    ctl_registered_displays, ctl_registered_resolution, ctl_registration_stale,
-    disk_cache_set_args, resume_resolution_update, usb_set_args,
+    RegistrationExpectation, TOOL_DEFAULT_DISK_CONTROLLER, ctl_registered_displays,
+    ctl_registered_resolution, ctl_registration_stale, resume_resolution_update,
 };
+#[cfg(test)]
+pub(crate) use registration::{controller_set_args, disk_cache_set_args, usb_set_args};
 pub(crate) use socket::{qmp_socket_for_dir, qmp_socket_path};
 
 pub(crate) use env::{
     ASPECT_LOCK_ENV, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, graphics_flag_value,
     host_drop_env_enabled, legacy_aspect_lock_env, win32_native_aio_refusal,
 };
+pub(crate) use fragments::owned_network_fragments;
+#[cfg(test)]
+use fragments::owned_network_fragments_with_tap;
+use fragments::{RegistrationContext, RegistrationExtras, VmRegistration};
 #[cfg(not(target_os = "linux"))]
 pub(crate) use network::bridge_tap_ifname;
-pub(crate) use network::{merge_owned_fragments, network_socket_paths, owned_network_fragments};
+pub(crate) use network::network_socket_paths;
 #[cfg(test)]
-use network::{owned_network_fragments_with_tap, tap_ifname_decision};
-
-// Test-only network names the ctl tests reach through `super::`.
-#[cfg(test)]
-use network::{NetworkSockets, strip_owned_fragments};
+use network::{NetworkSockets, tap_ifname_decision};
 
 #[cfg(test)]
 use socket::{OWN_QMP_SOCKET, hashed_socket_name, qmp_socket_made};
 #[cfg(all(test, not(windows)))]
 use socket::{parse_user_id, qmp_runtime_dir_in, qmp_socket_made_at};
 
-use launch::ctl_network_mac;
+pub(crate) use launch::ctl_vm_dir;
 pub(crate) use launch::{
-    check_forward_port_free, ctl_vm_dir, delete_args, prepare_ctl_command, wait_qemu_dead,
+    check_forward_port_free, delete_args, prepare_ctl_command, wait_qemu_dead,
 };
 #[cfg(test)]
 use launch::{delete_help_supports_keep_files, write_vm_launch_log};
 use probe::flag_support;
 #[cfg(test)]
 use probe::stream_netdev_supported;
+pub(crate) use vm_config::CtlVmConfig;
 
 /// `path` as a plain absolute argument: drops a Windows verbatim
 /// (`\\?\`, `\\?\UNC\`) prefix so qemu-img records and opens the plain
@@ -180,11 +184,13 @@ struct CreateFlagSupport {
 /// (starting with `create`), ready to hand to a [`Command`].
 ///
 /// This is the single source of the create argv and of its refusals:
-/// [`CtlClient::create_command`] and therefore `register` delegate here,
-/// so pinning a plan in a unit test pins what registration will run —
-/// no stub tool, subprocess or filesystem is needed. The `root` is what
-/// the `--dir`/`--disk`/`--opencore`/`--installer` paths in the argv are
-/// derived from.
+/// [`CtlClient::plan`] and therefore `register` delegate here, and the
+/// test-only `create_command` wraps the planned argv, so pinning a plan in
+/// a unit test pins what registration will run - no stub tool, subprocess
+/// or filesystem is needed. The `root` is what the
+/// `--dir`/`--disk`/`--opencore`/`--installer` paths in the argv are
+/// derived from, and `firmware_share` is the bundle's `share/qemu` when it
+/// ships one.
 ///
 /// Refusal precedence is graphics first, then displays, then forwards,
 /// then the network mode (bridge/off without a `stream` netdev), then
@@ -201,6 +207,10 @@ struct RegistrationPlan {
     /// the portable root reach the tool byte-for-byte instead of being
     /// lossy-decoded; a path with spaces stays one element).
     argv: Vec<OsString>,
+    /// The follow-up work the same spec implies: `extra_args` and the
+    /// post-register `set`/`usb` argv, rendered once by
+    /// [`VmRegistration::render`].
+    extras: RegistrationExtras,
 }
 
 /// The `reims-ctl create` argv for `config`, or the refusal for a tool
@@ -232,6 +242,7 @@ fn plan_registration(
     offline: bool,
     gpu_select: &str,
     flags: CreateFlagSupport,
+    context: &RegistrationContext<'_>,
 ) -> AppResult<RegistrationPlan> {
     let graphics_flag = graphics_flag_value(config.graphics, flags.graphics_supported);
     if config.graphics == GraphicsMode::SvgaSafe && graphics_flag.is_none() {
@@ -334,19 +345,27 @@ fn plan_registration(
     };
     let opencore_path = vm_dir.join("OpenCore.qcow2");
     let installer_path = vm_dir.join("installer.img");
+    // One typed per-VM spec owns every fragment-bearing decision: the
+    // create argv reads its fields, and its `render` produces the
+    // `extra_args` string and post-register argv exactly once.
+    let usb_ids = fragments::usb_ids(&config.usb_devices);
+    let registration = VmRegistration {
+        name: &config.name,
+        firmware_share: context.firmware_share,
+        network: fragments::NetworkFragments::for_config(config, &context.sockets),
+        disk_controller: config.disk_bus,
+        disk_cache: config.disk_cache,
+        usb_ids: &usb_ids,
+        forwards: &config.forwards,
+        forwards_supported: flags.forwards_supported,
+        offline,
+        disk_cache_create_supported: flags.disk_cache_supported,
+    };
+    let extras = registration.render();
     // Path components go in as native `OsString`s (never lossy-decoded),
     // non-path values as owned strings; each element is exactly one
     // argv entry, so a root containing spaces stays a single argument.
-    let forwards: Vec<String> =
-        if flags.forwards_supported && matches!(network_mode, NetworkMode::Nat) {
-            config
-                .forwards
-                .iter()
-                .map(|forward| forward.hostfwd())
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let forwards = registration.create_forwards();
     let gpu_select = gpu_select.trim();
     // The reduced shape when locked, supported and the probe says this
     // tool understands shapes; the plain size otherwise (the legacy env
@@ -373,7 +392,7 @@ fn plan_registration(
         // the release while it installs. Bridge/off modes also register
         // `--network false`: the tool's own main NIC would collide with
         // the owned fragments applied by the post-register `set`.
-        network: !offline && matches!(network_mode, NetworkMode::Nat),
+        network: registration.network_flag(),
         mac,
         graphics: graphics_flag,
         displays: config.displays,
@@ -383,8 +402,7 @@ fn plan_registration(
         // advertises the flag; on a set-only tool it is applied after
         // registration (the plan already refused a tool offering neither).
         // The default cache passes no flag at all.
-        disk_cache: (config.disk_cache != DiskCache::Default && flags.disk_cache_supported)
-            .then(|| config.disk_cache.ctl_value()),
+        disk_cache: registration.disk_cache_create(),
         // Only an attached installer belongs into the registration; after an
         // eject the VM must boot the installed system, not the installer.
         installer_path: config
@@ -393,6 +411,7 @@ fn plan_registration(
     };
     Ok(RegistrationPlan {
         argv: argv::create_args(&spec),
+        extras,
     })
 }
 
@@ -537,6 +556,7 @@ impl CtlClient {
     /// `usb` command has no `--add` (USB never rides this `create`
     /// argv), or a non-default disk cache on a tool offering
     /// `--disk-cache` on neither `create` nor `set`.
+    #[cfg(test)]
     fn create_command(
         &self,
         config: &VmConfig,
@@ -545,10 +565,33 @@ impl CtlClient {
         gpu_select: &str,
         flags: CreateFlagSupport,
     ) -> AppResult<Command> {
-        let plan = plan_registration(&self.root, config, mac, offline, gpu_select, flags)?;
+        let plan = self.plan(config, mac, offline, gpu_select, flags)?;
         let mut command = self.command();
         command.args(&plan.argv);
         Ok(command)
+    }
+
+    /// The full registration plan for `config`: the create argv plus the
+    /// follow-up work, rendered from one spec. The `-L` firmware share is
+    /// included only when the engine bundle actually ships `share/qemu`.
+    fn plan(
+        &self,
+        config: &VmConfig,
+        mac: &str,
+        offline: bool,
+        gpu_select: &str,
+        flags: CreateFlagSupport,
+    ) -> AppResult<RegistrationPlan> {
+        let share = engine_dir(&self.root, &self.engine_id)
+            .join("share")
+            .join("qemu");
+        let context = RegistrationContext {
+            firmware_share: share.is_dir().then_some(share.as_path()),
+            sockets: network_socket_paths(&self.root, &config.name),
+        };
+        plan_registration(
+            &self.root, config, mac, offline, gpu_select, flags, &context,
+        )
     }
 
     /// Registers the launcher's already-provisioned disk, OpenCore image and
@@ -615,15 +658,14 @@ impl CtlClient {
         // recreate, exactly as the firmware variables are kept below. A VM
         // registered for the first time gets the configured MAC instead of a
         // random one, so its address on the network is stable.
-        let preserved_mac = std::fs::read_to_string(ctl_dir.join("vm.toml"))
-            .ok()
-            .and_then(|text| ctl_network_mac(&text));
+        let preserved_mac = CtlVmConfig::load(&ctl_dir.join("vm.toml"))
+            .and_then(|registered| registered.network_mac());
         let mac = preserved_mac.unwrap_or_else(|| config.mac.clone());
         // Build (but do not run) the create command here, sequenced with
         // the forwarded-port check by `registration_preflight`. This
         // ordering is load-bearing — preflight before mutation: building
         // the command plans the registration (`plan_registration`, via
-        // `create_command`), which is where the tool-flag refusals
+        // `CtlClient::plan`), which is where the tool-flag refusals
         // live (Safe Mode without `--graphics` first, then several
         // displays without `--displays`, then configured forwards
         // without `--forward`), and the port-busy refusal
@@ -639,15 +681,15 @@ impl CtlClient {
         // fake port check); do not move this call below the deletion
         // steps. The built command runs unchanged after the directory
         // is recreated.
-        let mut command = registration_preflight(
-            self.create_command(config, &mac, offline, gpu_select, flags),
-            || {
+        let plan =
+            registration_preflight(self.plan(config, &mac, offline, gpu_select, flags), || {
                 for forward in &config.forwards {
                     check_forward_port_free(forward)?;
                 }
                 Ok(())
-            },
-        )?;
+            })?;
+        let mut command = self.command();
+        command.args(&plan.argv);
         // Re-registration recreates this directory and reims-ctl generates a
         // fresh OVMF_VARS template into it: keep the live firmware variables
         // (boot order, NVRAM entries) across the recreate, preferring the
@@ -683,31 +725,14 @@ impl CtlClient {
                 stderr(&output)
             )));
         }
-        // Bundled QEMU keeps its BIOS ROMs in share/qemu, not in the data dir
-        // reims-ctl assumes. `-L` must use forward slashes: extra_args is
-        // shell-split and backslashes would be eaten.
-        let bios = engine_dir(&self.root, &self.engine_id)
-            .join("share")
-            .join("qemu");
         // One `set --extra-args` carries both: the `-L` firmware share
         // (when the bundle has one) and this launcher's owned network
-        // fragments for bridge/off modes, merged idempotently so a
-        // re-registration never stacks or strands socket paths.
-        // extra_args is shell-split: paths are quoted because the
-        // portable folder may contain spaces (e.g. "C:\Users\me\Documents\reims studio").
-        let share_arg = if bios.is_dir() {
-            format!("-L \"{}\"", bios.to_string_lossy().replace('\\', "/"))
-        } else {
-            String::new()
-        };
-        let extra_args = merge_owned_fragments(
-            &share_arg,
-            config,
-            &network_socket_paths(&self.root, &config.name),
-        );
-        if !extra_args.is_empty() {
+        // fragments for bridge/off modes, rendered once from the typed
+        // registration spec (idempotent by construction: the spec owns the
+        // whole string, never a partial concatenation).
+        if !plan.extras.extra_args.is_empty() {
             let mut set = self.command();
-            set.args(argv::set_extra_args(&config.name, &extra_args));
+            set.args(argv::set_extra_args(&config.name, &plan.extras.extra_args));
             let result = set
                 .output()
                 .map_err(|error| AppError::Ctl(format!("cannot set QEMU data dir: {error}")))?;
@@ -721,7 +746,7 @@ impl CtlClient {
         // A non-default disk controller has no `create` flag: apply it
         // with `set` right after registration (the plan already refused
         // a tool that cannot take it, before anything was deleted).
-        if let Some(args) = controller_set_args(config) {
+        if let Some(args) = plan.extras.controller_set {
             let mut set = self.command();
             set.args(&args);
             let result = set
@@ -737,7 +762,7 @@ impl CtlClient {
         // A non-default disk cache on a tool whose `create` has no
         // `--disk-cache` rides a post-register `set` instead (the plan
         // already refused a tool offering neither spelling).
-        if let Some(args) = disk_cache_set_args(config, flags.disk_cache_supported) {
+        if let Some(args) = plan.extras.disk_cache_set {
             let mut set = self.command();
             set.args(&args);
             let result = set
@@ -756,7 +781,7 @@ impl CtlClient {
         // anything was deleted). A tool failure here is propagated, not
         // swallowed: the devices the user configured must not silently
         // vanish from the boot.
-        if let Some(args) = usb_set_args(config) {
+        if let Some(args) = plan.extras.usb_set {
             let mut usb = self.command();
             usb.args(&args);
             let result = usb

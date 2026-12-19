@@ -1,14 +1,16 @@
-use crate::pipe_server::Request;
+use crate::Message;
+use crate::pipe_bridge::PipeRequest;
+use crate::pipe_proto::PipeAttempt;
+use crate::pipe_proto::Request;
+use crate::pipe_proto::Response;
+use crate::pipe_proto::try_request;
 use crate::pipe_server::serve;
+use crate::update;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-use crate::pipe_proto::PipeAttempt;
-use crate::pipe_proto::Response;
-use crate::pipe_proto::try_request;
-use std::path::Path;
 
 /// Retries `attempt` until it yields a value or a 5 s deadline passes,
 /// instead of sleeping a fixed slice and hoping the server thread has
@@ -73,34 +75,123 @@ fn test_endpoint(tag: &str) -> (tempfile::TempDir, String) {
     (directory, endpoint)
 }
 
-#[test]
-fn pipe_round_trip_answers_status_for_an_empty_root() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let root = directory.path().to_path_buf();
-    let focus = Arc::new(AtomicBool::new(false));
-    assert!(
-        serve(
-            root.clone(),
-            focus.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(std::sync::atomic::AtomicU8::new(0)),
-        ),
-        "bind pipe"
-    );
-
-    let request = Request::new(&["vm", "status"], Vec::new(), true, false);
-    let response = request_with_retry(&root, &request);
-    assert!(response.ok, "error: {:?}", response.error);
-    let data = response.data.expect("data");
-    assert_eq!(data["launched"], false);
-
-    let focus_request = Request::new(&["focus"], Vec::new(), false, false);
-    let focus_response = request_with_retry(&root, &focus_request);
-    assert!(focus_response.ok);
-    assert!(focus.load(Ordering::Relaxed));
+/// One test instance of the update loop: consumes requests arriving on a
+/// really served endpoint and answers them the way the app does.
+struct TestLoop {
+    studio: crate::Studio,
+    inbox: tokio::sync::mpsc::UnboundedReceiver<PipeRequest>,
 }
 
-/// Two VM folders on a temp root, for the v2 `vm` target tests.
+impl TestLoop {
+    /// Binds `root`'s endpoint and boots the reducer state next to it.
+    fn start(root: &Path) -> Self {
+        let (requests, inbox) = tokio::sync::mpsc::unbounded_channel();
+        assert!(serve(root.to_path_buf(), requests), "bind pipe");
+        Self {
+            studio: crate::test_support::boot_with_root(root),
+            inbox,
+        }
+    }
+
+    /// Handles the next request: the request message through the reducer,
+    /// then - when the reducer spawned a worker - the real blocking half the
+    /// iced executor would run and its completion message through the
+    /// reducer again. Returns the request-handling task's units.
+    fn answer_next(&mut self) -> usize {
+        let pipe_request = self.inbox.blocking_recv().expect("pipe request");
+        let request = pipe_request.request.clone();
+        let reply = pipe_request.reply.clone();
+        let task = update(&mut self.studio, Message::PipeCommand(pipe_request));
+        let units = task.units();
+        drop(task);
+        // Focus and ping are answered inline; everything else ran on the
+        // worker the reducer just spawned.
+        if units > 0
+            && !matches!(request.cmd.as_slice(), [only] if only == "focus" || only == "ping")
+        {
+            // The app's executor is async; this sync harness drives exactly
+            // the same worker future on a small runtime instead of
+            // re-implementing its body.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let completion = runtime.block_on(crate::actions::run_pipe_command(
+                self.studio.portable_root.clone(),
+                request,
+                reply,
+            ));
+            let _ = update(&mut self.studio, completion);
+        }
+        units
+    }
+}
+
+/// The whole chain: a client on the pipe, the serving thread, the request
+/// queue, the reducer and the reply channel back to the client. A status
+/// request executes through the reducer's worker; a focus request is a UI
+/// action applied inline (the window state flips without a tick).
+#[test]
+fn a_request_round_trips_through_the_update_loop() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path().to_path_buf();
+    let mut running = TestLoop::start(&root);
+
+    let request = Request::new(&["vm", "status"], Vec::new(), true, false);
+    let client = {
+        let root = root.clone();
+        let request = request.clone();
+        std::thread::spawn(move || request_with_retry(&root, &request))
+    };
+    let units = running.answer_next();
+    assert!(units > 0, "a status request goes through the worker");
+    let response = client.join().expect("client thread");
+    assert!(response.ok, "error: {:?}", response.error);
+    assert_eq!(response.data.expect("data")["launched"], false);
+
+    running.studio.tray.hidden = true;
+    let focus = Request::new(&["focus"], Vec::new(), false, false);
+    let client = {
+        let root = root.clone();
+        std::thread::spawn(move || request_with_retry(&root, &focus))
+    };
+    let units = running.answer_next();
+    assert!(units > 0, "focus schedules the window task");
+    let response = client.join().expect("client thread");
+    assert!(response.ok, "error: {:?}", response.error);
+    assert_eq!(response.data.expect("data")["focused"], true);
+    assert!(
+        !running.studio.tray.hidden,
+        "focus restored the window state in the reducer"
+    );
+}
+
+/// A request at protocol v2 naming another VM reaches the executor with that
+/// target, and the reply carries the requested VM's status (not the
+/// default's) - the reducer, not the connection thread, owns the choice.
+#[test]
+fn the_reducer_targets_the_v2_vm() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path().to_path_buf();
+    write_two_vm_fixture(&root);
+    let mut running = TestLoop::start(&root);
+
+    let mut request = Request::new(&["vm", "status"], Vec::new(), true, false);
+    request.vm = Some(String::from("other-vm"));
+    let client = {
+        let root = root.clone();
+        let request = request.clone();
+        std::thread::spawn(move || request_with_retry(&root, &request))
+    };
+    assert!(running.answer_next() > 0);
+    let response = client.join().expect("client thread");
+    assert!(response.ok, "error: {:?}", response.error);
+    let data = response.data.expect("data");
+    assert_eq!(data["name"], "other-vm");
+    assert_eq!(data["launched"], false);
+}
+
+/// Two VM folders on a temp root, for the v2 `vm` target test.
 fn write_two_vm_fixture(root: &Path) {
     std::fs::write(
         root.join("settings.toml"),
@@ -118,229 +209,6 @@ fn write_two_vm_fixture(root: &Path) {
         .expect("vm.toml");
         std::fs::write(vm_dir.join("disk.qcow2"), b"disk").expect("disk");
     }
-}
-
-/// Protocol v2: a request naming `other-vm` is executed against
-/// that VM by `handle_line` itself (no pipe round-trip needed to
-/// prove the target reaches the executor), and an unsafe name is
-/// refused in the reply instead of being executed.
-#[test]
-fn handle_line_targets_the_v2_vm_and_refuses_unsafe_names() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let root = directory.path();
-    write_two_vm_fixture(root);
-    let flags = || {
-        (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(std::sync::atomic::AtomicU8::new(0)),
-        )
-    };
-
-    let mut request = Request::new(&["vm", "status"], Vec::new(), true, false);
-    request.vm = Some(String::from("other-vm"));
-    let (focus, inflight, event) = flags();
-    let reply = super::handle_line(
-        root,
-        &focus,
-        &inflight,
-        &event,
-        &request.encode().expect("request encodes"),
-    );
-    let response = Response::decode(&reply).expect("reply decodes");
-    assert!(response.ok, "error: {:?}", response.error);
-    let data = response.data.expect("data");
-    assert_eq!(data["name"], "other-vm");
-    assert_eq!(data["launched"], false);
-
-    // The same request without a vm still targets the default VM.
-    let request = Request::new(&["vm", "status"], Vec::new(), true, false);
-    let (focus, inflight, event) = flags();
-    let reply = super::handle_line(
-        root,
-        &focus,
-        &inflight,
-        &event,
-        &request.encode().expect("request encodes"),
-    );
-    let response = Response::decode(&reply).expect("reply decodes");
-    assert!(response.ok, "error: {:?}", response.error);
-    assert_eq!(
-        response.data.expect("data")["name"],
-        reims_engine_mgr::DEFAULT_VM
-    );
-
-    // An unsafe vm is a usage error in the reply, never executed:
-    // hand-craft the line so no client-side validation can hide it.
-    let (focus, inflight, event) = flags();
-    let reply = super::handle_line(
-        root,
-        &focus,
-        &inflight,
-        &event,
-        r#"{"v":2,"id":9,"cmd":["vm","status"],"args":[],"vm":"../escape"}"#,
-    );
-    let response = Response::decode(&reply).expect("reply decodes");
-    assert!(!response.ok, "unsafe vm must be refused: {response:?}");
-    assert!(
-        response
-            .error
-            .as_ref()
-            .expect("error")
-            .contains("--vm requires a VM folder name"),
-        "{response:?}"
-    );
-}
-
-/// The per-command option group crosses the pipe inside `options`: the
-/// serving side rebuilds the executor's flags from it, so an invalid
-/// `--keymap`/`--channel` value or a conflict of two option groups is a
-/// usage error in the reply instead of being ignored.
-#[test]
-fn handle_line_carries_per_command_options_to_the_executor() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let root = directory.path();
-    let flags = || {
-        (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(std::sync::atomic::AtomicU8::new(0)),
-        )
-    };
-    for (line, expected) in [
-        (
-            r#"{"v":3,"id":1,"cmd":["key"],"args":["esc"],"options":{"kind":"keymap","keymap":null,"invalid":true}}"#,
-            "--keymap requires a value",
-        ),
-        (
-            r#"{"v":3,"id":1,"cmd":["update","check"],"args":[],"options":{"kind":"update-check","channel":null,"invalid":true}}"#,
-            "--channel expects one of",
-        ),
-        (
-            r#"{"v":3,"id":1,"cmd":["vm","start"],"args":[],"options":{"kind":"conflict","first":"--keymap","second":"--channel"}}"#,
-            "cannot be combined",
-        ),
-    ] {
-        let (focus, inflight, event) = flags();
-        let reply = super::handle_line(root, &focus, &inflight, &event, line);
-        let response = Response::decode(&reply).expect("reply decodes");
-        assert!(!response.ok, "{line}");
-        let error = response.error.expect("usage error reply");
-        assert!(error.contains(expected), "{line}: {error}");
-    }
-}
-
-/// A `ping` answers ok but must never raise the focus flag: a
-/// `--background` second launch against this instance exits
-/// silently in the newcomer and leaves this window alone.
-#[test]
-fn pipe_ping_answers_without_requesting_focus() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let root = directory.path().to_path_buf();
-    let focus = Arc::new(AtomicBool::new(false));
-    assert!(
-        serve(
-            root.clone(),
-            focus.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(std::sync::atomic::AtomicU8::new(0)),
-        ),
-        "bind pipe"
-    );
-
-    let ping = Request::new(&["ping"], Vec::new(), false, false);
-    let response = request_with_retry(&root, &ping);
-    assert!(response.ok, "error: {:?}", response.error);
-    let data = response.data.expect("data");
-    assert_eq!(data["pong"], true);
-    assert!(
-        !focus.load(Ordering::Relaxed),
-        "ping must not set the focus flag"
-    );
-}
-
-/// A `vm delete` arriving over the pipe runs through the shared
-/// executor and records the lifecycle event for the GUI tick
-/// (1 = deleted full, 2 = deleted keep-files); the in-flight flag is
-/// cleared again by the time the reply lands.
-#[test]
-fn pipe_delete_records_the_vm_event() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let root = directory.path().to_path_buf();
-    std::fs::write(
-        root.join("settings.toml"),
-        "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
-    )
-    .expect("settings");
-    let op_inflight = Arc::new(AtomicBool::new(false));
-    let vm_event = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    assert!(
-        serve(
-            root.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::clone(&op_inflight),
-            Arc::clone(&vm_event),
-        ),
-        "bind pipe"
-    );
-
-    let mut request = Request::new(&["vm", "delete"], Vec::new(), true, true);
-    let response = request_with_retry(&root, &request);
-    assert!(response.ok, "error: {:?}", response.error);
-    let data = response.data.expect("data");
-    assert_eq!(data["deleted"], true);
-    assert_eq!(data["existed"], false);
-    assert_eq!(vm_event.load(Ordering::Relaxed), 1);
-    assert!(!op_inflight.load(Ordering::Relaxed));
-
-    vm_event.store(0, Ordering::Relaxed);
-    request.keep_files = true;
-    let response = request_with_retry(&root, &request);
-    assert!(response.ok, "error: {:?}", response.error);
-    assert_eq!(vm_event.load(Ordering::Relaxed), 2);
-    assert!(!op_inflight.load(Ordering::Relaxed));
-}
-
-#[test]
-fn vm_pipe_op_classifies_only_lifecycle_commands() {
-    use super::{VmPipeOp, vm_pipe_op};
-    let cmd = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "delete"]), false),
-        Some(VmPipeOp::Delete)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "start"]), false),
-        Some(VmPipeOp::Start)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "restart"]), false),
-        Some(VmPipeOp::Restart)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "resume"]), false),
-        Some(VmPipeOp::Resume)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "force-stop"]), false),
-        Some(VmPipeOp::ForceStop)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "stop"]), true),
-        Some(VmPipeOp::ForceStop)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "create"]), false),
-        Some(VmPipeOp::Create)
-    );
-    assert_eq!(
-        vm_pipe_op(&cmd(&["vm", "import"]), false),
-        Some(VmPipeOp::Import)
-    );
-    assert_eq!(vm_pipe_op(&cmd(&["vm", "set"]), false), Some(VmPipeOp::Set));
-    assert_eq!(vm_pipe_op(&cmd(&["vm", "stop"]), false), None);
-    assert_eq!(vm_pipe_op(&cmd(&["vm", "status"]), true), None);
-    assert_eq!(vm_pipe_op(&cmd(&["focus"]), true), None);
 }
 
 /// Proves handlers are not serialized: a request whose line contains
@@ -507,9 +375,10 @@ fn pipe_idle_client_is_disconnected_after_the_read_timeout() {
     assert_eq!(reply.trim(), "reply:hello");
 }
 
-/// Slow-drip guard for the absolute deadline on both platforms: one    /// byte every 600 ms keeps arriving inside any per-read slice, but the
-/// line must still die at the 2 s test deadline - the newline sent
-/// after it is never processed and the connection is closed.
+/// Slow-drip guard for the absolute deadline on both platforms: one byte
+/// every 600 ms keeps arriving inside any per-read slice, but the line
+/// must still die at the 2 s test deadline - the newline sent after it is
+/// never processed and the connection is closed.
 #[test]
 fn pipe_slow_drip_client_is_disconnected_at_the_absolute_deadline() {
     use super::platform::serve as platform_serve;
@@ -556,7 +425,7 @@ fn pipe_slow_drip_client_is_disconnected_at_the_absolute_deadline() {
 
 /// Windows client parity regression: a server that accepts and
 /// answers far too late must surface as a timed-out `Failed`
-/// attempt from the client's own `IdleReadGuard` watchdog — not
+/// attempt from the client's own `IdleReadGuard` watchdog - not
 /// block the exchange until the late reply arrives (the old
 /// timeout-free behaviour), and never as `NoInstance`.
 #[cfg(windows)]

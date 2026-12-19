@@ -61,30 +61,6 @@ pub(crate) fn ctl_vm_dir(root: &Path, name: &str) -> PathBuf {
     root.join("reims-ctl").join("vms").join(name)
 }
 
-/// The MAC a `reims-ctl` settings file names in its `[network]` table, where
-/// it names one. Read as text, as the other registration checks read it: the
-/// file is reims-ctl's, and only this one value is the launcher's business.
-pub(super) fn ctl_network_mac(text: &str) -> Option<String> {
-    let mut in_network = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_network = line == "[network]";
-            continue;
-        }
-        if in_network
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "mac"
-        {
-            let mac = value.trim().trim_matches('"');
-            if !mac.is_empty() {
-                return Some(mac.to_owned());
-            }
-        }
-    }
-    None
-}
-
 /// Whether a forward's host port can be bound on this host right now, as QEMU
 /// would bind it at the next start. A port already in use is refused here,
 /// while the refusal can still say which forward and what to change.

@@ -15,8 +15,8 @@ use shadcn_iced::theme::Accent;
 use shadcn_iced::theme::BaseColor;
 use shadcn_iced::theme::Radius;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU8};
 
 /// One in-flight "send incoming files to the guest frontmost app" action:
 /// the files were written to the host clipboard, and the paste chord is
@@ -649,7 +649,7 @@ impl LogUiState {
     }
 }
 
-/// System-tray presence and the single-instance pipe focus flag.
+/// System-tray presence and preferences.
 pub(crate) struct TrayState {
     /// Hide to the tray instead of quitting when the window closes,
     /// from `ui_settings.toml` (`tray_hide`; migrated from the former
@@ -686,18 +686,18 @@ pub(crate) struct TrayState {
     /// tick handler clears it when it announces the tray became
     /// available, so the ready line is logged exactly once.
     pub(crate) tray_watcher_absent_logged: bool,
-    /// Set by the pipe server thread when a `--cli focus` (or a second GUI
-    /// launch) asks this instance to come forward; consumed on tick.
-    pub(crate) pipe_focus: Arc<AtomicBool>,
-    /// Set by the pipe server thread while a `vm delete|restart|force-stop`
-    /// request executes here, so the tick can tell a CLI-driven lifecycle
-    /// change from one it started itself. Plumbing only for now: the GUI
-    /// consumption of these two flags is a later step.
-    pub(crate) pipe_op_inflight: Arc<AtomicBool>,
-    /// Last successful pipe lifecycle operation, for the GUI tick:
-    /// 1 = VM deleted (full), 2 = VM deleted (`--keep-files`),
-    /// 3 = VM restarted. Cleared by the consumer.
-    pub(crate) pipe_vm_event: Arc<AtomicU8>,
+}
+
+/// The single-instance pipe's UI-side state: how many lifecycle operations
+/// are in flight, which the liveness watchdog reads.
+pub(crate) struct PipeUiState {
+    /// Pipe-driven VM lifecycle commands currently executing on workers.
+    /// The liveness watchdog must not count the briefly missing QEMU pid
+    /// as a crash while our own command has the VM stopped between phases.
+    /// A counter, not a flag: a concurrent status request completing (or a
+    /// second overlapping lifecycle op) must not clear the suppression
+    /// while another lifecycle op still runs.
+    pub(crate) op_inflight: usize,
 }
 
 /// Fullscreen-hotkey preference mirror and service plumbing.

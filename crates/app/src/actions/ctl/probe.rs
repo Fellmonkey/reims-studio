@@ -707,6 +707,31 @@ mod tests {
     }
 
     #[test]
+    fn help_probes_are_read_from_the_cache_at_every_call_site() {
+        let root = tempfile::tempdir().expect("temp dir");
+        // A file that cannot run as a command: a cache miss would probe it,
+        // fail, and return empty help text - so non-empty text below can
+        // only come from the cached entry, never from a re-run.
+        let hash = write_fake_tool(root.path(), ENGINE, b"not an executable tool");
+        seed_advertising_probes(root.path(), ENGINE, &hash);
+        let client = crate::actions::CtlClient::at(root.path(), ENGINE);
+        for _ in 0..3 {
+            assert!(client.create_help_text().contains("--graphics"));
+            assert!(client.set_help_text().contains("--disk-controller"));
+            assert!(client.usb_help_text().contains("--add"));
+        }
+        // The manifest, when it speaks, is preferred over even the cache.
+        write_manifest(
+            root.path(),
+            ENGINE,
+            &format!(r#"{{"capabilities":["{CAP_CREATE_GRAPHICS}"]}}"#),
+        );
+        let help = client.create_help_text();
+        assert!(help.contains("--graphics"));
+        assert!(!help.contains("--forward"), "{help}");
+    }
+
+    #[test]
     fn cache_hits_by_engine_and_tool_hash_and_misses_for_each_key_part() {
         let root = tempfile::tempdir().expect("temp dir");
         let path = probe_cache_path(root.path(), ENGINE, HASH_OLD);

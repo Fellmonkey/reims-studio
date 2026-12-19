@@ -40,6 +40,7 @@ mod log_view;
 mod macos_version;
 mod mcp;
 mod output;
+mod pipe_bridge;
 mod pipe_proto;
 mod pipe_server;
 mod provision;

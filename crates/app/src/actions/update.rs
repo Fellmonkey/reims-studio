@@ -17,6 +17,7 @@ mod doctor;
 pub(crate) mod engine_update;
 mod form;
 mod install;
+mod pipe;
 mod shell;
 mod snapshots;
 mod telemetry;
@@ -25,6 +26,8 @@ mod vm;
 mod vms;
 
 pub(crate) use engine_update::{engine_catalogs_task, evaluate_engine_update};
+#[cfg(test)]
+pub(crate) use pipe::run_pipe_command;
 pub(crate) use snapshots::list_snapshots_task;
 pub(crate) use vms::scan_vms_task;
 
@@ -51,6 +54,8 @@ enum Domain {
     Vms,
     /// Settings data-folder move.
     DataMigrate,
+    /// Single-instance pipe requests and their worker completions.
+    Pipe,
 }
 
 /// Routes one message to its domain handler.
@@ -66,6 +71,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::Form => form::on_form(studio, message),
         Domain::Vms => vms::on_vms(studio, message),
         Domain::DataMigrate => datamigrate::on_datamigrate(studio, message),
+        Domain::Pipe => pipe::on_pipe(studio, message),
     }
 }
 
@@ -158,6 +164,7 @@ fn apply_ui_prefs(studio: &mut Studio) {
 fn domain(message: &Message) -> Domain {
     match message {
         Message::Tick
+        | Message::AdoptProbed(_)
         | Message::AnimationTick
         | Message::DismissToast(_)
         | Message::Stage(_)
@@ -277,7 +284,6 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleFullscreen
         | Message::VmRestarted(_)
         | Message::VmDeleted(_)
-        | Message::PipeVmEvent(_)
         | Message::VmStatus
         | Message::SnapshotVm
         | Message::ListSnapshots
@@ -434,6 +440,7 @@ fn domain(message: &Message) -> Domain {
         | Message::StartDataMigration
         | Message::CancelDataMigration
         | Message::DataMigrationFinished { .. } => Domain::DataMigrate,
+        Message::PipeCommand(_) | Message::PipeCommandFinished { .. } => Domain::Pipe,
     }
 }
 

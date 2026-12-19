@@ -128,31 +128,23 @@ pub(crate) fn with_share_path(args: &str, bios: &Path) -> String {
 }
 
 /// Reads the `extra_args` of a `reims-ctl` VM configuration as one
-/// shell-split string.
+/// shell-quoted string.
 ///
 /// Current `reims-ctl` writes an array (`["-L", "D:/portable macOS/..."]`);
 /// older records used a plain string. Reading only the string form silently
 /// dropped the `-L` firmware path on resume, and QEMU then exited failing
-/// to find its ROM files.
+/// to find its ROM files. The file is read through the same typed
+/// `CtlVmConfig` model the registration check uses, so both shapes (and
+/// their quoting rules) are decided in one place; the tokens are re-quoted
+/// for the shell-grammar readers in the lifecycle.
 pub(crate) fn read_extra_args(config_path: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(config_path) else {
+    let Some(config) = crate::actions::ctl::CtlVmConfig::load(config_path) else {
         return String::new();
     };
-    let Ok(value) = text.parse::<toml::Table>() else {
+    let Some(extra_args) = config.extra_args.as_ref() else {
         return String::new();
     };
-    match value.get("extra_args") {
-        Some(toml::Value::String(args)) => args.clone(),
-        Some(toml::Value::Array(items)) => {
-            let tokens: Vec<String> = items
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
-            join_args(&tokens)
-        }
-        _ => String::new(),
-    }
+    join_args(&extra_args.tokens())
 }
 
 /// A fresh bridge token: 128 random bits as 32 lowercase hex digits, the

@@ -22,8 +22,8 @@ use crate::state::Load;
 use crate::state::{
     BridgeUiState, DataMigrateUiState, DiskImportUiState, DoctorUiState, EngineInstallState,
     EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, InstallerUiState,
-    LocaleState, MetricsState, PreviewState, SnapshotUiState, SuspendUiState, ThemeState,
-    TrayState, UpdateUiState, VmManagerUiState, VmRuntimeState,
+    LocaleState, MetricsState, PipeUiState, PreviewState, SnapshotUiState, SuspendUiState,
+    ThemeState, TrayState, UpdateUiState, VmManagerUiState, VmRuntimeState,
 };
 use crate::tray;
 use crate::ui;
@@ -92,14 +92,13 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     // functional everywhere, so it is logged (like the catalog failure
     // in `boot_from`) instead of shown as a status notice.
     let pipe_root = studio.portable_root.clone();
-    if !pipe_server::serve(
-        pipe_root,
-        studio.tray.pipe_focus.clone(),
-        studio.tray.pipe_op_inflight.clone(),
-        studio.tray.pipe_vm_event.clone(),
-    ) {
+    let (pipe_requests, pipe_inbox) = tokio::sync::mpsc::unbounded_channel();
+    if !pipe_server::serve(pipe_root, pipe_requests) {
         studio.push_log(studio.locale.tr("act-boot-pipe-unavailable-log"));
     }
+    // The request queue drains into the same reducer as GUI actions; the
+    // stream lives for the whole session (it ends only at shutdown).
+    let pipe_task = crate::pipe_bridge::pipe_task(pipe_inbox);
     // Host checks run on every launch, off the UI thread. The window opens
     // immediately; the settings card reports progress and the result.
     let doctor = if studio.stage == Stage::Dashboard {
@@ -202,6 +201,7 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
             window_prime,
             autostart_vm_task,
             autostart_heal_task,
+            pipe_task,
         ]),
     )
 }
@@ -531,10 +531,8 @@ pub(super) fn boot_from_with_probe(
             available: false,
             init_retry_ticks: 0,
             tray_watcher_absent_logged: false,
-            pipe_focus: Arc::new(AtomicBool::new(false)),
-            pipe_op_inflight: Arc::new(AtomicBool::new(false)),
-            pipe_vm_event: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         },
+        pipe: PipeUiState { op_inflight: 0 },
         fullscreen_hotkey: FullscreenHotkeyState {
             enabled: prefs.fullscreen_hotkey_enabled,
             chord_draft: prefs.fullscreen_hotkey.clone(),

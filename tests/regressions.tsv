@@ -61,7 +61,7 @@ local/060	Scrolling re-resampled the full 1080p guest frame every redraw on the 
 local/061	--cli dropped the positional arguments after the command words, so snapshot create NAME, shot path and qmp JSON never reached the executor	splits_command_words_from_positional_args
 local/062	Destructive snapshot ops read settings and resolved the toolchain before the --yes check, reporting a config failure instead of the usage error	snapshot_restore_requires_confirmation
 local/063	The --cli version JSON embedded the raw Result envelope around the channel name instead of the plain string	version_reports_the_recorded_engine
-local/064	A --cli call against a running GUI must round-trip over the named-pipe endpoint through the shared executor	pipe_round_trip_answers_status_for_an_empty_root
+local/064	A --cli call against a running GUI must round-trip over the named-pipe endpoint through the shared executor	a_request_round_trips_through_the_update_loop
 local/065	Guest input was only reachable as hand-written raw QMP JSON; key/type/click/mouse sugar maps text and chords to send-key and input-send-event	type_maps_characters_to_key_chords
 local/066	QMP socket resolution hardcoded the VM directory, so suspend/shot/input broke against reims-ctl builds that place the socket in the runtime directory under an FNV-1a hash	qmp_socket_prefers_the_made_path_and_falls_back_to_the_old_one
 local/067	Forwarded host ports had no saved config or registration path, so a guest service could not be made reachable from the host's network	vm_config_forwards_round_trip_and_spell_as_hostfwd
@@ -85,7 +85,7 @@ local/084	The cached QMP session keyed by (socket, port) split one connection in
 local/085	Dropped symlinks were followed out of the picked tree	dropped_symlinks_are_skipped_not_followed
 local/086	A connected pipe client that timed out executed the command again in-process while the running GUI still executed it, opening two QMP sessions on one VM	only_an_unreached_instance_allows_the_in_process_fallback
 local/087	On Windows the pipe watchdog only cancelled idle reads, so a client dripping bytes kept a handler thread past the absolute deadline	pipe_slow_drip_client_is_disconnected_at_the_absolute_deadline
-local/088	Registration staleness folded path case on Linux, so a wrong-case registration looked fresh and the VM failed to start	registration_paths_follow_the_host_case_rules
+local/088	Registration staleness folded path case on Linux, so a wrong-case registration looked fresh and the VM failed to start	path_mentions_follow_the_host_case_rules
 local/089	WebDAV lock keys folded case only on Windows, so a case-insensitive share on Linux let a second writer bypass a held lock	lock_keys_fold_ascii_case_only_under_the_case_insensitive_policy
 local/090	Windows pipe client ignored the reply timeout and blocked forever on a silent instance	windows_client_times_out_waiting_for_a_silent_server
 local/091	Linux clipboard sequence preferred wl-paste unconditionally, pinning host capture at zero on X11 sessions	linux_clipboard_sequence_tracks_stub_content

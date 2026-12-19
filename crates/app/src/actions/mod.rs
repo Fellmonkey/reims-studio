@@ -7,6 +7,8 @@ pub(crate) mod ctl;
 mod update;
 
 pub(crate) use ctl::{CtlClient, CtlReplyKind};
+#[cfg(test)]
+pub(crate) use update::run_pipe_command;
 pub(crate) use update::{
     current_ui_prefs, engine_catalogs_task, evaluate_engine_update, list_snapshots_task, update,
 };

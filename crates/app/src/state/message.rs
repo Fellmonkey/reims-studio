@@ -32,6 +32,9 @@ use std::path::PathBuf;
 pub(crate) enum Message {
     /// Periodic timer tick.
     Tick,
+    /// Off-thread pidfile adopt probe finished with this start time
+    /// (`None` when no VM is running).
+    AdoptProbed(Option<std::time::Instant>),
     /// Redraw driver for the toast spinner (no app state changes).
     AnimationTick,
     /// Dismiss a toast by id.
@@ -353,9 +356,20 @@ pub(crate) enum Message {
     VmRestarted(Result<crate::VmRestartOutcome, crate::VmRestartError>),
     /// Result of a VM deletion on a background task.
     VmDeleted(Result<crate::VmDeleteOutcome, String>),
-    /// A VM lifecycle operation finished over the pipe (CLI): 1 = deleted
-    /// (full), 2 = deleted keeping files, 3 = restarted.
-    PipeVmEvent(u8),
+    /// A `--cli` request arrived over the single-instance pipe: the reducer
+    /// validates and runs it, then answers through `reply` (the same
+    /// command layer GUI actions use).
+    PipeCommand(crate::pipe_bridge::PipeRequest),
+    /// A pipe command finished on its worker: apply its GUI state effects
+    /// and send the response back to the waiting connection.
+    PipeCommandFinished {
+        /// The request being answered.
+        request: crate::pipe_proto::Request,
+        /// What the shared CLI executor returned.
+        outcome: crate::cli_cmd::CmdOutcome,
+        /// Where the response goes.
+        reply: crate::pipe_bridge::ReplySender,
+    },
     /// Rescan the `vms/` inventory for the Machines page.
     RefreshVms,
     /// Result of an inventory scan.

@@ -61,6 +61,7 @@ fn write_setup_done_flag(studio: &mut Studio) {
 pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
         Message::Tick => on_tick(studio),
+        Message::AdoptProbed(started) => super::tick::on_adopt_probed(studio, started),
         Message::GuestWindowDiscovered(generation, pid, window) => {
             on_guest_window_discovered(studio, generation, pid, window)
         }

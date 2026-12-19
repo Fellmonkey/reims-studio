@@ -601,18 +601,18 @@ mod option_parse_tests {
 }
 
 /// Spawns (or flag-resumes) the unattended-install worker inside the
-/// long-lived GUI process. The pipe server intercepts
-/// `vm autoinstall start|resume` and calls this on its handler thread,
-/// so the spawn returns at once and no pipe reply budget is spent on
-/// the install itself; a direct `--cli` invocation never reaches it
-/// (see `cli_cmd::autoinstall`).
+/// long-lived GUI process. The pipe request handler in the reducer
+/// intercepts `vm autoinstall start|resume` and calls this, so the spawn
+/// returns at once and no pipe reply budget is spent on the install
+/// itself; a direct `--cli` invocation never reaches it (see
+/// `cli_cmd::autoinstall`).
 pub(crate) fn autoinstall_pipe_spawn(root: &Path, vm_name: &str, resume: bool) -> CmdOutcome {
     autoinstall::pipe_spawn_outcome(root, vm_name, resume)
 }
 
 /// First-launch autoinstall automation after a pipe-driven VM start
 /// (see `autoinstall::autostart_after_vm_start`); called by the pipe
-/// server on its handler thread inside the GUI process.
+/// command's completion handler in the reducer.
 pub(crate) fn autoinstall_after_vm_start(root: &Path, vm_name: &str) {
     autoinstall::autostart_after_vm_start(root, vm_name);
 }

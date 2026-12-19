@@ -1,7 +1,6 @@
 //! Tick phases for jobs, meters, liveness, the tray menu and the log tail.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -43,6 +42,8 @@ struct TickMemo {
     last_host_sample: Option<Instant>,
     /// When the adopt probe was last spawned.
     last_adopt_probe: Option<Instant>,
+    /// Whether a spawned adopt probe has not answered yet.
+    adopt_probe_in_flight: bool,
     /// Inputs of the tray render last accepted by the platform tray.
     tray_key: Option<crate::tray::TrayRenderKey>,
     /// Consecutive failed tray creations, for the retry backoff.
@@ -325,7 +326,7 @@ pub(super) fn tick_liveness_and_preview(
             .pending_action
             .as_ref()
             .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
-            || studio.tray.pipe_op_inflight.load(Ordering::Relaxed);
+            || studio.pipe.op_inflight > 0;
         if studio.ticks.is_multiple_of(periodic) {
             if vm_is_running(studio) {
                 studio.vm.liveness_misses = 0;
@@ -417,10 +418,6 @@ pub(super) fn tick_tray(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
     } else {
         retry_tray_init(studio, tasks, key);
     }
-    // A `--cli focus` (or a second GUI launch) asked this instance forward.
-    if studio.tray.pipe_focus.swap(false, Ordering::Relaxed) {
-        tasks.push(crate::tray::tray_open_task(studio));
-    }
 }
 
 /// Rebuilds the tray menu, tooltip and status icon for `key` and records the
@@ -487,58 +484,25 @@ fn retry_tray_init(
     studio.tray.init_retry_ticks = crate::tray::tray_retry_delay(level);
 }
 
-/// Reconcile a CLI-driven VM operation reported over the pipe.
-pub(super) fn tick_pipe_vm_event(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
-    // A CLI-driven VM delete/restart over the pipe finished: reconcile the
-    // cached run state with what the pipe thread just did to the VM.
-    let pipe_event = studio.tray.pipe_vm_event.swap(0, Ordering::Relaxed);
-    if pipe_event != 0 {
-        tasks.push(Task::done(Message::PipeVmEvent(pipe_event)));
-    }
-}
-
-/// Off-thread adopt-probe state: the worker writes the answer and the next
-/// tick consumes it (an ordinary tick is the wake-up message).
-#[derive(Default)]
-enum AdoptProbe {
-    /// Nothing spawned, nothing pending.
-    #[default]
-    Idle,
-    /// A worker is reading the pidfile; do not spawn a second one.
-    InFlight,
-    /// The worker finished with this answer.
-    Answered(Option<Instant>),
-}
-
-static ADOPT_PROBE: Mutex<AdoptProbe> = Mutex::new(AdoptProbe::Idle);
-
-fn adopt_probe_lock() -> std::sync::MutexGuard<'static, AdoptProbe> {
-    ADOPT_PROBE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Whether the next adopt probe is due after `last_probe`.
 #[must_use]
 fn adopt_probe_due(last_probe: Option<Instant>, now: Instant) -> bool {
     last_probe.is_none_or(|last| now.saturating_duration_since(last) >= ADOPT_PROBE_INTERVAL)
 }
 
-/// Spawns one blocking pidfile probe on a worker. The answer lands in
-/// [`ADOPT_PROBE`] and re-enters the UI as an ordinary tick.
-fn adopt_probe_task(ctl_dir: std::path::PathBuf) -> Task<Message> {
-    Task::perform(
-        async move {
-            // A panicking worker loses only this probe; the next one retries.
-            tokio::task::spawn_blocking(move || crate::adopted_vm_started_at(&ctl_dir))
-                .await
-                .unwrap_or(None)
-        },
-        |started| {
-            *adopt_probe_lock() = AdoptProbe::Answered(started);
-            Message::Tick
-        },
-    )
+/// Applies one finished adopt probe: clears the in-flight mark and, while
+/// the probe gate still holds, adopts the externally started VM. A stale
+/// answer (the VM was launched or the page changed since the probe was
+/// spawned) is dropped, so it can never adopt a VM the user has stopped.
+pub(crate) fn on_adopt_probed(studio: &mut Studio, started: Option<Instant>) -> Task<Message> {
+    memo(|memo| memo.adopt_probe_in_flight = false);
+    let Some(started) = started else {
+        return Task::none();
+    };
+    if studio.stage != Stage::Dashboard || studio.vm.launched {
+        return Task::none();
+    }
+    super::super::vm::adopt_running_vm(studio, started)
 }
 
 /// Adopt an externally started VM and retry a bridge that exited.
@@ -550,48 +514,28 @@ pub(super) fn tick_adopt_vm_and_retry_bridge(
     // Adopt a VM that started while this launcher was closed or through a
     // `--cli vm start`: the pidfile is authoritative over the cached state.
     // The probe (a blocking file read plus a process probe) runs on a
-    // worker, at most every ADOPT_PROBE_INTERVAL; its answer arrives as a
-    // tick. A stale answer is dropped when the gate no longer holds, so it
-    // can never adopt a VM the user has since stopped.
+    // worker, at most every ADOPT_PROBE_INTERVAL; its answer returns as
+    // `Message::AdoptProbed`, handled by the reducer like any other message.
     let probe_active = studio.stage == Stage::Dashboard && !studio.vm.launched;
-    let answered = {
-        let mut slot = adopt_probe_lock();
-        match std::mem::take(&mut *slot) {
-            AdoptProbe::Answered(started) => Some(started),
-            other => {
-                *slot = other;
-                None
-            }
-        }
-    };
-    if let Some(Some(started)) = answered {
-        if probe_active {
-            studio.vm.launched = true;
-            studio.vm.started_at = Some(started);
-            studio.vm.launch_error = None;
-            studio.suspend.info = None;
-            studio.push_log(studio.locale.tr("act-vm-adopted-log"));
-            tasks.push(crate::start_bridge(studio));
-        }
-    } else if answered.is_none() && probe_active {
+    if probe_active {
         let now = Instant::now();
-        let due = memo(|memo| adopt_probe_due(memo.last_adopt_probe, now));
+        let due =
+            memo(|memo| adopt_probe_due(memo.last_adopt_probe, now) && !memo.adopt_probe_in_flight);
         if due {
-            let spawn = {
-                let mut slot = adopt_probe_lock();
-                if matches!(*slot, AdoptProbe::InFlight) {
-                    false
-                } else {
-                    *slot = AdoptProbe::InFlight;
-                    true
-                }
-            };
-            if spawn {
-                memo(|memo| memo.last_adopt_probe = Some(now));
-                let ctl_dir =
-                    crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
-                tasks.push(adopt_probe_task(ctl_dir));
-            }
+            memo(|memo| {
+                memo.last_adopt_probe = Some(now);
+                memo.adopt_probe_in_flight = true;
+            });
+            let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
+            tasks.push(Task::perform(
+                async move {
+                    // A panicking worker loses only this probe; the next one retries.
+                    tokio::task::spawn_blocking(move || crate::adopted_vm_started_at(&ctl_dir))
+                        .await
+                        .unwrap_or(None)
+                },
+                Message::AdoptProbed,
+            ));
         }
     }
     // A bridge that exited at adoption (e.g. its bind raced the
@@ -648,7 +592,10 @@ pub(super) fn tick_logs(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADOPT_PROBE_INTERVAL, adopt_probe_due, host_metrics_due, preview_capture_due};
+    use super::{
+        ADOPT_PROBE_INTERVAL, adopt_probe_due, host_metrics_due, on_adopt_probed,
+        preview_capture_due,
+    };
     use crate::{SetupStep, Stage};
     use std::time::{Duration, Instant};
 
@@ -751,6 +698,31 @@ mod tests {
         assert!(adopt_probe_due(None, now), "first probe is immediate");
         assert!(!adopt_probe_due(Some(now - Duration::from_secs(4)), now));
         assert!(adopt_probe_due(Some(now - ADOPT_PROBE_INTERVAL), now));
+    }
+
+    /// The probe answer is an ordinary message now: it adopts only while the
+    /// probe gate still holds, so a stale answer can never resurrect a VM the
+    /// user has since stopped (or adopt one from another page).
+    #[test]
+    fn an_adopt_probe_answer_adopts_only_while_the_gate_holds() {
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.stage = Stage::Dashboard;
+        studio.vm.launched = false;
+        let started = Instant::now() - Duration::from_secs(30);
+        let _task = on_adopt_probed(&mut studio, Some(started));
+        assert!(studio.vm.launched, "the answer adopts the running VM");
+        assert_eq!(studio.vm.started_at, Some(started));
+
+        // The gate no longer holds: a late answer is dropped.
+        studio.vm.launched = false;
+        studio.stage = Stage::Settings;
+        let _task = on_adopt_probed(&mut studio, Some(Instant::now()));
+        assert!(!studio.vm.launched, "a stale answer must not adopt");
+
+        // No running VM: nothing to adopt either.
+        studio.stage = Stage::Dashboard;
+        let _task = on_adopt_probed(&mut studio, None);
+        assert!(!studio.vm.launched);
     }
 
     /// The preview capture passes the real hidden state: a tray-hidden

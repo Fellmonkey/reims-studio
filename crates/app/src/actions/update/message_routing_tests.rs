@@ -30,6 +30,7 @@ fn diagnostics_export_fixture() -> crate::DiagnosticsDialogData {
 fn every_message() -> Vec<Message> {
     vec![
         Message::Tick,
+        Message::AdoptProbed(None),
         Message::AnimationTick,
         Message::DismissToast(1),
         Message::Stage(Stage::Dashboard),
@@ -120,7 +121,15 @@ fn every_message() -> Vec<Message> {
             suspended: false,
         })),
         Message::VmDeleted(Err(String::from("x"))),
-        Message::PipeVmEvent(1),
+        Message::PipeCommand(crate::pipe_bridge::PipeRequest {
+            request: crate::pipe_proto::Request::new(&["ping"], Vec::new(), false, false),
+            reply: std::sync::mpsc::channel().0,
+        }),
+        Message::PipeCommandFinished {
+            request: crate::pipe_proto::Request::new(&["ping"], Vec::new(), false, false),
+            outcome: crate::cli_cmd::CmdOutcome::ok(serde_json::json!({}), String::new()),
+            reply: std::sync::mpsc::channel().0,
+        },
         Message::VmStatus,
         Message::ScreenCaptured(Err(String::from("no QMP"))),
         Message::BridgeExited(Ok(())),
@@ -413,6 +422,7 @@ fn every_message() -> Vec<Message> {
 fn expected_domain(message: &Message) -> Domain {
     match message {
         Message::Tick
+        | Message::AdoptProbed(_)
         | Message::AnimationTick
         | Message::DismissToast(_)
         | Message::Stage(_)
@@ -532,7 +542,6 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleFullscreen
         | Message::VmRestarted(_)
         | Message::VmDeleted(_)
-        | Message::PipeVmEvent(_)
         | Message::VmStatus
         | Message::SnapshotVm
         | Message::ListSnapshots
@@ -689,6 +698,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::StartDataMigration
         | Message::CancelDataMigration
         | Message::DataMigrationFinished { .. } => Domain::DataMigrate,
+        Message::PipeCommand(_) | Message::PipeCommandFinished { .. } => Domain::Pipe,
     }
 }
 
@@ -712,6 +722,7 @@ fn every_message_has_a_handler() {
         Domain::Form,
         Domain::Vms,
         Domain::DataMigrate,
+        Domain::Pipe,
     ] {
         assert!(
             messages.iter().any(|message| domain(message) == category),

@@ -7,7 +7,6 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use reims_core::prelude::VmConfig;
@@ -121,13 +120,13 @@ fn lifecycle_work_explains_a_missing_pid_and_suppresses_the_miss() {
 
     // A pipe (CLI) lifecycle operation in flight explains it the same way.
     studio.pending_action = None;
-    studio.tray.pipe_op_inflight.store(true, Ordering::Relaxed);
+    studio.pipe.op_inflight = 1;
     tick(&mut studio, 16);
-    assert!(studio.vm.launched, "pipe_op_inflight must suppress misses");
+    assert!(studio.vm.launched, "pipe op_inflight must suppress misses");
     assert_eq!(studio.vm.liveness_misses, 0);
 
     // Once nothing is in flight, the dead pid is a real stop again.
-    studio.tray.pipe_op_inflight.store(false, Ordering::Relaxed);
+    studio.pipe.op_inflight = 0;
     tick(&mut studio, 16);
     assert!(!studio.vm.launched);
 }

@@ -19,8 +19,8 @@ const IDLE_TICK: std::time::Duration = std::time::Duration::from_secs(2);
 /// Period of the tick while the window is hidden to the tray: nobody can
 /// see the UI, and tray clicks, window events and close requests arrive
 /// through their own event streams, not the tick. The tick still runs so
-/// tick-polled facts (pipe focus, a CLI-driven VM lifecycle event, the
-/// adopt probe, the update check) keep working while hidden.
+/// tick-polled facts (the adopt probe, the update check) keep working
+/// while hidden.
 const HIDDEN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Period of the tick while hidden but a bridge operation with a

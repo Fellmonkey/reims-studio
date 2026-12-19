@@ -248,7 +248,6 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         }
         Message::VmRestarted(result) => on_vm_restarted(studio, result),
         Message::VmDeleted(result) => on_vm_deleted(studio, result),
-        Message::PipeVmEvent(event) => on_pipe_vm_event(studio, event),
         Message::VmStatus => on_vm_status(studio),
         Message::SnapshotVm => on_snapshot_vm(studio),
         Message::ListSnapshots => list_snapshots_task(studio),
@@ -748,8 +747,8 @@ fn on_resize_finished(
 
 /// Resets every piece of state that described the deleted VM. Shared by
 /// the dashboard's own deletion and a CLI deletion reconciled over the
-/// pipe (`PipeVmEvent` 1/2).
-fn apply_vm_deleted(studio: &mut Studio, keep_files: bool) -> Task<Message> {
+/// pipe (`Message::PipeCommandFinished`).
+pub(super) fn apply_vm_deleted(studio: &mut Studio, keep_files: bool) -> Task<Message> {
     stop_bridge(studio);
     studio.vm.mark_stopped();
     studio.reset_vm_run_state();
@@ -767,29 +766,23 @@ fn apply_vm_deleted(studio: &mut Studio, keep_files: bool) -> Task<Message> {
     }
 }
 
-/// Reconciles a VM lifecycle operation that finished over the pipe: a
-/// deletion applies the same reset as the dashboard's own, a restart
-/// adopts the new boot the way the tick adoption does (real start time
-/// from the pidfile, guest-window cache dropped for the new process).
-fn on_pipe_vm_event(studio: &mut Studio, event: u8) -> Task<Message> {
-    match event {
-        1 => apply_vm_deleted(studio, false),
-        2 => apply_vm_deleted(studio, true),
-        3 => {
-            let ctl_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
-            studio.vm.launched = true;
-            studio.vm.started_at = Some(
-                crate::adopted_vm_started_at(&ctl_dir).unwrap_or_else(std::time::Instant::now),
-            );
-            studio.vm.liveness_misses = 0;
-            studio.vm.launch_error = None;
-            studio.suspend.info = None;
-            studio.vm.clear_guest_window_state();
-            studio.push_log(studio.locale.tr("act-vm-adopted-log"));
-            start_bridge(studio)
-        }
-        _ => Task::none(),
-    }
+/// Adopts a VM that is already running outside this launcher's own start
+/// path (an external start, or a pipe-driven one): marks it launched with
+/// its real start time, clears the stale stopped-state caches, and brings
+/// the guest bridge up. Shared by the pidfile adopt probe and the pipe
+/// completion so both reconcile exactly the same way.
+pub(super) fn adopt_running_vm(
+    studio: &mut Studio,
+    started_at: std::time::Instant,
+) -> Task<Message> {
+    studio.vm.launched = true;
+    studio.vm.started_at = Some(started_at);
+    studio.vm.liveness_misses = 0;
+    studio.vm.launch_error = None;
+    studio.suspend.info = None;
+    studio.vm.clear_guest_window_state();
+    studio.push_log(studio.locale.tr("act-vm-adopted-log"));
+    start_bridge(studio)
 }
 
 /// `reims-ctl show` on a worker thread.

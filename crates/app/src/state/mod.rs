@@ -16,8 +16,8 @@ pub(crate) use ui_state::GithubStarPhase;
 pub(crate) use ui_state::{
     BridgeUiState, DataMigrateUiState, DiagnosticsDialogData, DoctorUiState, Dropdown,
     EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GithubStarUiState, GpuUiState,
-    LocaleState, LogUiState, MetricsState, PendingFrontmostPaste, ThemeState, TrayState,
-    UpdateUiState,
+    LocaleState, LogUiState, MetricsState, PendingFrontmostPaste, PipeUiState, ThemeState,
+    TrayState, UpdateUiState,
 };
 pub(crate) use vm_state::{
     AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,
@@ -90,6 +90,8 @@ pub(crate) struct Studio {
     pub(crate) update: UpdateUiState,
     pub(crate) engine_update: EngineUpdateUiState,
     pub(crate) tray: TrayState,
+    /// Single-instance pipe lifecycle counter.
+    pub(crate) pipe: PipeUiState,
     pub(crate) fullscreen_hotkey: FullscreenHotkeyState,
     /// Settings data-folder move state.
     pub(crate) data_migrate: DataMigrateUiState,

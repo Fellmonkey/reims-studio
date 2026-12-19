@@ -89,12 +89,30 @@ fn plan_argv_at(
     gpu_select: &str,
     flags: super::CreateFlagSupport,
 ) -> Result<Vec<String>, AppError> {
-    super::plan_registration(root, config, mac, offline, gpu_select, flags).map(|plan| {
+    super::plan_registration(
+        root,
+        config,
+        mac,
+        offline,
+        gpu_select,
+        flags,
+        &registration_context(root),
+    )
+    .map(|plan| {
         plan.argv
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
     })
+}
+
+/// Registration context at `root` with no firmware share: the argv tests
+/// judge the create command, not the extra-args tail.
+fn registration_context(root: &Path) -> super::RegistrationContext<'_> {
+    super::RegistrationContext {
+        firmware_share: None,
+        sockets: super::network_socket_paths(root, "vm1"),
+    }
 }
 
 /// A config whose every argv-bound field is pinned here, so the exact
@@ -190,27 +208,6 @@ fn env_of(command: &Command) -> Vec<(String, String)> {
             ))
         })
         .collect()
-}
-
-/// Windows paths are case-insensitive, Linux paths are not: a
-/// registration with the wrong case is fresh only on Windows, while
-/// separator differences are normalized on both hosts.
-#[test]
-fn registration_paths_follow_the_host_case_rules() {
-    use super::registration::paths_match;
-
-    let registered = r"disk = 'C:\Users\Alice\ReimsStudio\vms\vm1\disk.qcow2'";
-    let actual = "C:/Users/Alice/ReimsStudio/vms/vm1/disk.qcow2";
-    // Backslash/slash differences never matter.
-    assert!(paths_match(registered, actual, false));
-    assert!(paths_match(registered, actual, true));
-    // A case-only difference is the same path on Windows...
-    assert!(paths_match(registered, &actual.to_lowercase(), true));
-    // ...but a different path on Linux.
-    assert!(!paths_match(registered, &actual.to_lowercase(), false));
-    // And a genuinely different path matches nowhere.
-    assert!(!paths_match(registered, "C:/Other/vm1/disk.qcow2", true));
-    assert!(!paths_match(registered, "C:/Other/vm1/disk.qcow2", false));
 }
 
 #[test]
@@ -811,6 +808,7 @@ fn registration_preflight_reports_planner_refusal_before_port_busy() {
             disk_cache_set_supported: false,
             stream_supported: true,
         },
+        &registration_context(Path::new("C:/ReimsStudio")),
     );
     let port_check_ran = Cell::new(false);
     let error = super::registration_preflight(plan_result, || {
@@ -853,6 +851,7 @@ fn registration_preflight_reports_planner_refusal_before_port_busy() {
             disk_cache_set_supported: true,
             stream_supported: true,
         },
+        &registration_context(Path::new("C:/ReimsStudio")),
     );
     let port_check_ran = Cell::new(false);
     let error = super::registration_preflight(plan_result, || {
@@ -893,6 +892,7 @@ fn registration_preflight_reports_port_busy_when_the_plan_passes() {
             disk_cache_set_supported: true,
             stream_supported: true,
         },
+        &registration_context(Path::new("C:/ReimsStudio")),
     );
     let error = super::registration_preflight(plan_result, || {
         Err(AppError::Ctl(String::from(
@@ -929,6 +929,7 @@ fn registration_preflight_returns_the_plan_unchanged_when_both_pass() {
         false,
         "",
         flags,
+        &registration_context(Path::new("C:/ReimsStudio")),
     )
     .expect("supported plan");
     let plan_result = super::plan_registration(
@@ -938,6 +939,7 @@ fn registration_preflight_returns_the_plan_unchanged_when_both_pass() {
         false,
         "",
         flags,
+        &registration_context(Path::new("C:/ReimsStudio")),
     );
     let plan =
         super::registration_preflight(plan_result, || Ok(())).expect("both preflight checks pass");
@@ -1429,38 +1431,6 @@ fn usb_set_args_adds_each_configured_device_once() {
     );
 }
 
-#[test]
-fn a_usb_device_change_makes_the_registration_stale() {
-    use super::registration::ctl_usb_stale;
-    use reims_core::contracts::UsbDevice;
-
-    let expected = [UsbDevice {
-        vid: String::from("1234"),
-        pid: String::from("5678"),
-    }];
-
-    assert!(
-        ctl_usb_stale("disk = 'x'\n", &expected),
-        "no [[usb]] while a device is expected is stale"
-    );
-    assert!(!ctl_usb_stale(
-        "[[usb]]\nvid = \"1234\"\npid = \"5678\"\n",
-        &expected
-    ));
-    assert!(!ctl_usb_stale("[[usb]]\nid = \"1234:5678\"\n", &expected));
-    assert!(
-        ctl_usb_stale(
-            "[[usb]]\nvid = \"1234\"\npid = \"5678\"\n[[usb]]\nvid = \"9999\"\npid = \"8888\"\n",
-            &expected
-        ),
-        "an extra registered device is stale"
-    );
-    assert!(
-        !ctl_usb_stale("disk = 'x'\n", &[]),
-        "no devices expected and none registered is fresh"
-    );
-}
-
 /// Sizing/audio/gpu/controller staleness: a present value that
 /// disagrees is stale, a matching one is fresh, and an absent key
 /// (whose older-tool spelling no fixture pins) is never stale.
@@ -1869,12 +1839,12 @@ fn plan_registration_bridge_and_off_pass_network_false_and_refuse_without_stream
     assert_eq!(value_after(&argv, "--network"), Some("true"), "{argv:?}");
 }
 
-/// Owned-fragment merge/strip: merging strips the previous owned set
-/// (including stale socket paths) before appending the current one, so
-/// two merges equal one; NAT owns nothing and strips leftovers; the
-/// foreign `-L` arg survives every pass.
+/// Owned-fragment rendering by mode: bridge renders exactly one main netdev
+/// plus the management set, off only the management set, NAT none. The
+/// stale-shape markers are what re-registration replaces wholesale, so no
+/// merge/strip layer exists to test.
 #[test]
-fn owned_fragments_merge_is_idempotent_and_strip_removes_leftovers() {
+fn owned_fragments_render_one_main_netdev_per_mode() {
     use reims_core::contracts::{NetworkConfig, NetworkMode};
     use std::path::PathBuf;
 
@@ -1892,75 +1862,53 @@ fn owned_fragments_merge_is_idempotent_and_strip_removes_leftovers() {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
 
-    let share = "-L \"C:/Reims Studio/engines/e/share/qemu\"";
-    let once = super::merge_owned_fragments(share, &bridge, &sockets);
-    assert!(once.contains("-L"), "{once}");
+    let rendered = super::owned_network_fragments(&bridge, &sockets);
     // The main netdev shape is platform-split: Linux registers the
     // kernel TAP netdev, everywhere else the packetbridge stream.
     #[cfg(target_os = "linux")]
     {
-        assert!(once.contains("-netdev tap,ifname="), "{once}");
-        assert!(once.contains("id=reimsbridge0"), "{once}");
-        assert!(!once.contains("stream,id=reimsbridge0"), "{once}");
+        assert!(rendered.contains("-netdev tap,ifname="), "{rendered}");
+        assert!(rendered.contains("id=reimsbridge0"), "{rendered}");
+        assert!(!rendered.contains("stream,id=reimsbridge0"), "{rendered}");
     }
     #[cfg(not(target_os = "linux"))]
-    assert!(once.contains("stream,id=reimsbridge0"), "{once}");
-    assert!(once.contains("user,id=reimstools-net,ipv6=off"), "{once}");
+    assert!(rendered.contains("stream,id=reimsbridge0"), "{rendered}");
     assert!(
-        once.contains("guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd"),
-        "{once}"
+        rendered.contains("user,id=reimstools-net,ipv6=off"),
+        "{rendered}"
     );
-    assert!(once.contains("mac=52:54:00:aa:bb:cc"), "{once}");
     assert!(
-        !once.contains("filter-redirector"),
-        "no redirector on the management netdev (every wiring starved SLIRP DHCP): {once}"
+        rendered.contains("guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("mac=52:54:00:aa:bb:cc"), "{rendered}");
+    assert!(
+        !rendered.contains("filter-redirector"),
+        "no redirector on the management netdev (every wiring starved SLIRP DHCP): {rendered}"
+    );
+    assert_eq!(
+        rendered.matches("id=reimsbridge0").count(),
+        1,
+        "exactly one main netdev: {rendered}"
     );
 
-    // Idempotent: merging the merged result changes nothing.
-    let twice = super::merge_owned_fragments(&once, &bridge, &sockets);
-    assert_eq!(twice, once);
-
-    // A stale socket path from an older registration is replaced, not
-    // kept alongside the current one.
-    let stale = format!(
-        "{share} -chardev socket,id=reimsbridge0-chardev,path=/old/bridge.sock \
-         -netdev stream,id=reimsbridge0,chardev=reimsbridge0-chardev"
-    );
-    let merged = super::merge_owned_fragments(&stale, &bridge, &sockets);
-    assert!(!merged.contains("/old/bridge.sock"), "{merged}");
-    #[cfg(target_os = "linux")]
-    {
-        assert!(!merged.contains("bridge.sock"), "{merged}");
-        assert_eq!(
-            merged.matches("tap,ifname=").count(),
-            1,
-            "exactly one main netdev survives: {merged}"
-        );
-        assert_eq!(merged.matches("id=reimsbridge0").count(), 1, "{merged}");
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert!(merged.contains("/tmp/vm/bridge.sock"), "{merged}");
-        assert_eq!(
-            merged.matches("id=reimsbridge0,addr").count(),
-            1,
-            "exactly one main netdev survives: {merged}"
-        );
-    }
-
-    // NAT owns nothing: merging strips every owned leftover and keeps
-    // only the foreign args; stripping is itself idempotent.
+    // Off renders the management set only; NAT owns nothing at all.
+    let mut off = bridge.clone();
+    off.set_network_config(NetworkConfig {
+        mode: NetworkMode::Off,
+        uplink_guid: None,
+        uplink_name: None,
+        mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+    });
+    let off_rendered = super::owned_network_fragments(&off, &sockets);
+    assert!(!off_rendered.contains("reimsbridge0"), "{off_rendered}");
+    assert!(off_rendered.contains("reimstools-net"), "{off_rendered}");
     let nat = planner_config(GraphicsMode::Reims);
-    let stripped = super::merge_owned_fragments(&once, &nat, &sockets);
-    assert!(!stripped.contains("reimsbridge0"), "{stripped}");
-    assert!(!stripped.contains("reimstools-"), "{stripped}");
-    assert!(stripped.contains("-L"), "{stripped}");
-    assert_eq!(super::strip_owned_fragments(&stripped), stripped);
     assert_eq!(super::owned_network_fragments(&nat, &sockets), "");
 }
 
 /// The Linux TAP shape of the owned fragments: a `tap` netdev under
-/// the same owned id (so strip/stale detection recognizes it), no
+/// the same owned id (so the stale detection recognizes it), no
 /// bridge chardev, and the management pair unchanged. Pure over the
 /// tap parameter, so it runs on every host.
 #[test]
@@ -1991,12 +1939,6 @@ fn owned_fragments_tap_shape_keeps_the_owned_id() {
     assert!(tap.contains("user,id=reimstools-net,ipv6=off"), "{tap}");
     assert!(!tap.contains("stream,id=reimsbridge0"), "{tap}");
     assert!(!tap.contains("bridge.sock"), "{tap}");
-
-    // Strip recognizes and removes the TAP shape too (owned id), and a
-    // stream registration replaced by the TAP shape leaves one main
-    // netdev: the merge is the production entry point, exercised on
-    // Linux through `owned_network_fragments` itself.
-    assert!(!super::strip_owned_fragments(&tap).contains("reimsbridge0"));
 
     // Off mode ignores the tap parameter entirely.
     let mut off = bridge.clone();

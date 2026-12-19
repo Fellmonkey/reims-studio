@@ -13,11 +13,20 @@
 //! (suspend, bootstrap typing) must never make the instance look absent
 //! to the next client, which would fall back to dialing QMP directly and
 //! collide with the GUI's own QMP session.
+//!
+//! A decoded request is not executed here: it travels to the iced update
+//! loop as [`crate::Message::PipeCommand`] (see [`crate::pipe_bridge`]) and
+//! the reducer answers over a reply channel. The connection thread only
+//! reads the request line, waits for that answer and writes it back, so
+//! every VM/studio mutation stays on the one reducer path GUI actions use.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::sync::mpsc;
+
+use crate::pipe_bridge::PipeRequest;
 use crate::pipe_proto::{PROTOCOL_VERSION, Request, Response};
 
 /// Client-side helpers re-exported so existing `pipe_server::…` paths in
@@ -76,203 +85,56 @@ impl Drop for HandlerGuard {
 /// Starts the pipe server thread for `root`. Returns whether the endpoint
 /// was bound by this process; a bind failure means another instance is
 /// already serving (the caller then just focuses it and exits).
-pub(crate) fn serve(
-    root: PathBuf,
-    focus_requested: Arc<AtomicBool>,
-    op_inflight: Arc<AtomicBool>,
-    vm_event: Arc<AtomicU8>,
-) -> bool {
+pub(crate) fn serve(root: PathBuf, requests: mpsc::UnboundedSender<PipeRequest>) -> bool {
     let endpoint = endpoint_for_root(&root);
-    platform::serve(&endpoint, move |line| {
-        handle_line(&root, &focus_requested, &op_inflight, &vm_event, line)
-    })
+    platform::serve(&endpoint, move |line| handle_line(&requests, line))
 }
 
-/// A VM lifecycle operation arriving over the pipe, by command words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VmPipeOp {
-    Delete,
-    Start,
-    Restart,
-    Resume,
-    ForceStop,
-    Create,
-    Import,
-    Set,
-}
-
-/// The lifecycle operation a request asks for, if any: `vm delete`,
-/// `vm start` / `vm restart` / `vm resume` (the adoption event makes
-/// the GUI start its guest bridge for the just-launched VM — the
-/// tick's pidfile adoption alone missed pipe starts whenever the
-/// stage gate did not fire), `vm force-stop`, `vm stop` carrying
-/// `--force`, or a `vm create` / `vm import` / `vm set` (the last
-/// three hold the in-flight flag for their whole run and raise the
-/// inventory-rescan event on success).
-fn vm_pipe_op(cmd: &[String], force: bool) -> Option<VmPipeOp> {
-    match cmd {
-        [verb, sub] if verb == "vm" && sub == "delete" => Some(VmPipeOp::Delete),
-        [verb, sub] if verb == "vm" && sub == "start" => Some(VmPipeOp::Start),
-        [verb, sub] if verb == "vm" && sub == "restart" => Some(VmPipeOp::Restart),
-        [verb, sub] if verb == "vm" && sub == "resume" => Some(VmPipeOp::Resume),
-        [verb, sub] if verb == "vm" && sub == "force-stop" => Some(VmPipeOp::ForceStop),
-        [verb, sub] if verb == "vm" && sub == "stop" && force => Some(VmPipeOp::ForceStop),
-        [verb, sub] if verb == "vm" && sub == "create" => Some(VmPipeOp::Create),
-        [verb, sub] if verb == "vm" && sub == "import" => Some(VmPipeOp::Import),
-        [verb, sub] if verb == "vm" && sub == "set" => Some(VmPipeOp::Set),
-        _ => None,
-    }
-}
-
-/// Handles one request line: focus flips the flag the GUI tick consumes;
-/// everything else dispatches through the shared CLI executor.
-fn handle_line(
-    root: &Path,
-    focus_requested: &AtomicBool,
-    op_inflight: &AtomicBool,
-    vm_event: &AtomicU8,
-    line: &str,
-) -> String {
+/// Turns one request line into a reply frame.
+///
+/// The request is forwarded to the update loop and this thread waits for
+/// the reducer's answer; a request the loop no longer accepts (shutdown)
+/// or one whose reply channel closed early still gets a well-formed error
+/// frame instead of a dropped connection. Protocol decode errors are
+/// answered here, before any request exists to forward.
+fn handle_line(requests: &mpsc::UnboundedSender<PipeRequest>, line: &str) -> String {
     let request = match Request::decode(line) {
         Ok(request) => request,
         Err(error) => {
-            return Response {
-                v: PROTOCOL_VERSION,
-                id: 0,
-                ok: false,
-                data: None,
-                error: Some(error),
-            }
-            .encode_or_error_frame();
+            return error_frame(PROTOCOL_VERSION, 0, error);
         }
     };
-    // Re-validate the v2 VM target here: the client validates its own
-    // `--vm` flag, but a hand-crafted request must never reach a path
-    // join. An unsafe name is a usage error in the reply, not a silent
-    // run against some default.
-    if let Some(vm) = &request.vm
-        && !reims_core::contracts::is_safe_name(vm)
-    {
-        return Response {
-            v: request.v,
-            id: request.id,
-            ok: false,
-            data: None,
-            error: Some(String::from(
-                "--vm requires a VM folder name (a safe single path component)",
-            )),
-        }
-        .encode_or_error_frame();
+    let (reply, reply_rx) = std::sync::mpsc::channel();
+    let forwarded = PipeRequest { request, reply };
+    // Keep the frame identity for the "closed before answering" error: a
+    // send failure hands the whole request back through `SendError`.
+    let (v, id) = (forwarded.request.v, forwarded.request.id);
+    if let Err(tokio::sync::mpsc::error::SendError(returned)) = requests.send(forwarded) {
+        let request = returned.request;
+        return error_frame(
+            request.v,
+            request.id,
+            String::from("the running instance is shutting down"),
+        );
     }
-    if request.cmd.iter().any(|part| part == "focus") && request.cmd.len() == 1 {
-        focus_requested.store(true, Ordering::Relaxed);
-        return Response {
-            v: request.v,
-            id: request.id,
-            ok: true,
-            data: Some(serde_json::json!({ "focused": true })),
-            error: None,
-        }
-        .encode_or_error_frame();
+    match reply_rx.recv() {
+        Ok(response) => response.encode_or_error_frame(),
+        Err(_) => error_frame(
+            v,
+            id,
+            String::from("the running instance closed before answering"),
+        ),
     }
-    // Liveness ping for `--background`/`--start-vm` second launches:
-    // answer ok *without* setting the focus flag, so a background
-    // relaunch against a live instance exits silently in the newcomer
-    // and never steals focus here.
-    if request.cmd.iter().any(|part| part == "ping") && request.cmd.len() == 1 {
-        return Response {
-            v: request.v,
-            id: request.id,
-            ok: true,
-            data: Some(serde_json::json!({ "pong": true })),
-            error: None,
-        }
-        .encode_or_error_frame();
-    }
-    // `vm autoinstall start|resume`: the worker thread must live in
-    // this (the GUI) process, so spawn it here and answer at once —
-    // the direct execution path refuses GUI-less starts honestly.
-    // The v2 `vm` field picks the VM (already re-validated above);
-    // a v1 request without one serves the default VM.
-    if request.cmd.len() == 2
-        && request.cmd[0] == "vm"
-        && request.cmd[1] == "autoinstall"
-        && matches!(
-            request.args.first().map(String::as_str),
-            Some("start" | "resume")
-        )
-    {
-        let resume = request.args.first().map(String::as_str) == Some("resume");
-        let target_vm = request
-            .vm
-            .clone()
-            .unwrap_or_else(|| String::from(reims_engine_mgr::DEFAULT_VM));
-        let outcome = crate::cli_cmd::autoinstall_pipe_spawn(root, &target_vm, resume);
-        return Response {
-            v: request.v,
-            id: request.id,
-            ok: outcome.code == 0,
-            data: Some(outcome.data),
-            error: (outcome.code != 0).then_some(outcome.human),
-        }
-        .encode_or_error_frame();
-    }
-    let flags = crate::cli_cmd::flags_from_request(&request);
-    let op = vm_pipe_op(&request.cmd, request.force);
-    if op.is_some() {
-        op_inflight.store(true, Ordering::Relaxed);
-    }
-    let outcome = crate::cli_cmd::execute(root, &request.cmd, &request.args, &flags);
-    if op.is_some() {
-        op_inflight.store(false, Ordering::Relaxed);
-    }
-    // First-launch automation: a successful pipe-driven start of a VM
-    // whose saved config carries an accepted autoinstall intent (and
-    // which was never started) spawns its worker right here, in the
-    // GUI process. The GUI tick hook covers dashboard/wizard starts
-    // of the active VM; this covers starts of any other VM by name.
-    if outcome.code == 0
-        && request.cmd.first().map(String::as_str) == Some("vm")
-        && matches!(
-            request.cmd.get(1).map(String::as_str),
-            Some("start" | "restart")
-        )
-    {
-        let target_vm = flags
-            .vm
-            .clone()
-            .unwrap_or_else(|| String::from(reims_engine_mgr::DEFAULT_VM));
-        crate::cli_cmd::autoinstall_after_vm_start(root, &target_vm);
-    }
-    // Record the just-finished lifecycle operation for the GUI tick to
-    // consume (the next step; here it is only plumbing): 1 = deleted full,
-    // 2 = deleted keep-files, 3 = started/restarted/resumed (adopt +
-    // guest bridge), 4 = created/imported/changed
-    // (the inventory is rescanned from disk on the next scan). Force-stop
-    // raises no event, and a failed operation raises none either.
-    if outcome.code == 0 {
-        let event = match op {
-            Some(VmPipeOp::Delete) => {
-                if request.keep_files {
-                    2
-                } else {
-                    1
-                }
-            }
-            Some(VmPipeOp::Start | VmPipeOp::Restart | VmPipeOp::Resume) => 3,
-            Some(VmPipeOp::Create | VmPipeOp::Import | VmPipeOp::Set) => 4,
-            _ => 0,
-        };
-        if event != 0 {
-            vm_event.store(event, Ordering::Relaxed);
-        }
-    }
+}
+
+/// A minimal valid response frame carrying `error`.
+fn error_frame(v: u32, id: u64, error: String) -> String {
     Response {
-        v: request.v,
-        id: request.id,
-        ok: outcome.code == 0,
-        data: Some(outcome.data),
-        error: (outcome.code != 0).then_some(outcome.human),
+        v,
+        id,
+        ok: false,
+        data: None,
+        error: Some(error),
     }
     .encode_or_error_frame()
 }

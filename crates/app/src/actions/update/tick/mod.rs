@@ -11,6 +11,7 @@ mod hotkey;
 mod jobs;
 mod window;
 
+pub(super) use jobs::on_adopt_probed;
 pub(super) use window::on_guest_window_discovered;
 
 /// Minimum interval between two preview screendumps, whatever the tick
@@ -69,7 +70,6 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     jobs::tick_liveness_and_preview(studio, &mut tasks, periodic);
     jobs::tick_vm_metrics(studio, &mut tasks, periodic);
     jobs::tick_tray(studio, &mut tasks);
-    jobs::tick_pipe_vm_event(studio, &mut tasks);
     jobs::tick_adopt_vm_and_retry_bridge(studio, &mut tasks, periodic);
     jobs::tick_logs(studio, &mut tasks);
     Task::batch(tasks)

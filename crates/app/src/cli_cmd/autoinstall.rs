@@ -7,8 +7,9 @@
 //! (`vms/<name>/autoinstall.json`). Start/resume are different — the
 //! worker thread must live in the long-lived GUI process, so a direct
 //! (GUI-less) invocation refuses instead of spawning a thread the
-//! exiting CLI process would kill; the pipe server intercepts
-//! start/resume and calls [`pipe_spawn_outcome`] inside the GUI.
+//! exiting CLI process would kill; the pipe request handler in the
+//! reducer intercepts start/resume and calls [`pipe_spawn_outcome`]
+//! inside the GUI.
 
 use std::path::Path;
 
