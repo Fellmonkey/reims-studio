@@ -669,6 +669,25 @@ pub(crate) fn parse_host_drop_events(
 }
 
 /// Drains the bridge's buffered engine drop reports
+/// (`GET /host-drop-events`) and parses them. Blocking; call on a
+/// worker.
+fn drain_host_drop_events(
+    port: u16,
+    token: &str,
+    locale: crate::i18n::Locale,
+) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
+    let body = bridge_get_text(
+        port,
+        token,
+        "/host-drop-events",
+        locale,
+        "clip-network-read-failed",
+        "clip-network-body-failed",
+    )?;
+    parse_host_drop_events(&body)
+}
+
+/// Drains the bridge's buffered engine drop reports
 /// (`GET /host-drop-events`) on a worker thread, for the tick handler
 /// to stage and paste into the guest.
 pub(crate) fn host_drop_events_task(
@@ -678,19 +697,9 @@ pub(crate) fn host_drop_events_task(
 ) -> Task<Message> {
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                let body = bridge_get_text(
-                    port,
-                    &token,
-                    "/host-drop-events",
-                    locale,
-                    "clip-network-read-failed",
-                    "clip-network-body-failed",
-                )?;
-                parse_host_drop_events(&body)
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
+            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &token, locale))
+                .await
+                .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
         },
         Message::HostDropEvents,
     )
@@ -699,8 +708,9 @@ pub(crate) fn host_drop_events_task(
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestAgentState, GuestDnsState, cached_error_text, guest_agent_state, guest_dns_state,
-        parse_guest_paste_pending, parse_host_drop_events, press_frontmost_paste_blocking,
+        GuestAgentState, GuestDnsState, cached_error_text, drain_host_drop_events,
+        guest_agent_state, guest_dns_state, parse_guest_paste_pending, parse_host_drop_events,
+        press_frontmost_paste_blocking,
     };
     use crate::i18n::Locale;
 
@@ -1120,5 +1130,46 @@ mod tests {
         });
         let error = outcome.expect_err("the dropped connection surfaces");
         assert!(error.starts_with("send-key meta_l+v failed:"), "{error}");
+    }
+
+    // Cross-module seams for the host-drop pipeline test in
+    // `actions::update::tests`: `tasks` is a private module, so tests
+    // outside it reach these helpers as methods on the studio (inherent
+    // impls resolve without naming the module).
+    impl crate::Studio {
+        /// Presses what the reducer armed on the pending send: its drop
+        /// point plus the paste chord `keys`, over a fake QMP peer.
+        /// Returns only the press's own requests (the session handshake
+        /// is filtered out).
+        pub(crate) fn press_pending_frontmost_for_test(
+            &self,
+            keys: &[&str],
+            respond: impl FnMut(&serde_json::Value) -> crate::qmp::FakeAction + Send + 'static,
+        ) -> (Result<(), String>, Vec<serde_json::Value>) {
+            let pre_click = self
+                .bridge
+                .frontmost_paste
+                .as_ref()
+                .and_then(|pending| pending.pre_click);
+            let (outcome, captured) = run_frontmost_press(keys, pre_click, respond);
+            let requests = captured
+                .into_iter()
+                .filter(|request| request["execute"] != "qmp_capabilities")
+                .collect();
+            (outcome, requests)
+        }
+
+        /// Drains the bridge's buffered drop reports through
+        /// [`drain_host_drop_events`] on a worker.
+        pub(crate) async fn drain_host_drop_events_for_test(
+            &self,
+            port: u16,
+            token: String,
+        ) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
+            let locale = self.locale.active;
+            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &token, locale))
+                .await
+                .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
+        }
     }
 }

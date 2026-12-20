@@ -154,7 +154,7 @@ local/153	The ARM host fetched the shared engines-<channel> index or cached it u
 local/154	The ARM master fallback pointed at the x86_64 master index	arm_master_fallback_never_points_at_the_x64_master
 local/155	A missing ARM master index was a catalog error instead of an empty catalog	arm_master_404_yields_an_empty_catalog
 local/156	A failed clipboard post left the Windows capture probe advanced, so the same clipboard content was never retried	a_failed_clipboard_post_forgets_the_probed_sequence
-local/157	Files dropped onto the engine window stopped reaching the guest when the launcher-window transfer was removed	host_drop_events_stage_then_send_with_the_click_armed
+local/157	Files dropped onto the engine window stopped reaching the guest when the launcher-window transfer was removed	host_drop_pipeline_from_bridge_post_to_paste_chord
 local/158	The guest-to-host clipboard contour had no end-to-end guard across the bridge	guest_clipboard_round_trips_to_the_host
 local/159	One lost loopback health probe under the guest agent's connection storm stopped every bridge poll and read as a flapping bridge	a_single_failed_probe_keeps_the_bridge_session
 local/160	Guest files landed in share/incoming or were seeded as a second clipboard copy to paste, instead of landing once in the frontmost Explorer folder or Desktop	guest_files_round_trip_to_the_host
