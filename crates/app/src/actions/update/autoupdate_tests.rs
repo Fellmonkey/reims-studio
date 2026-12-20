@@ -81,3 +81,28 @@ fn a_check_result_after_autoupdate_off_is_ignored() {
     );
     assert!(!studio.update.check_pending);
 }
+
+/// A `Ready` download that vanished before Install must keep the candidate
+/// and the error card: the retry button is the only way back to a working
+/// install, and a failure that silently returned to `Idle` would look like
+/// the update never happened. (Whether the handler also schedules `Exit` is
+/// not observable here: this iced reports `Task::done` as zero units.)
+#[test]
+fn a_failed_install_keeps_the_candidate_visible() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let candidate = candidate("1.0.0");
+    studio.update.state = UpdateState::Ready {
+        candidate: candidate.clone(),
+        path: directory.path().join("missing-update.exe"),
+    };
+
+    let _ = update(&mut studio, Message::InstallUpdate);
+    match &studio.update.state {
+        UpdateState::Failed {
+            candidate: kept, ..
+        } => assert_eq!(kept.as_ref(), Some(&candidate)),
+        other => panic!("the failed install must keep the candidate, got {other:?}"),
+    }
+    assert!(studio.update.card_open, "the failure stays visible");
+}
