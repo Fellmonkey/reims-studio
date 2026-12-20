@@ -42,12 +42,17 @@ pub(crate) fn host_drop_pre_click(event: &reims_guest_bridge::DropEvent) -> Opti
 /// Stages one host-drop report's files under `stage_dir` (see
 /// [`kick_host_drop`]): wipes this drop's stage dir and the sibling stage
 /// dirs of earlier drops, copies every path with the drop budget, and
-/// answers the staged files plus per-path failures. Blocking.
+/// answers the tablet click the report armed plus the staged files and
+/// per-path failures. Blocking.
 fn stage_host_drop_event(
-    paths: Vec<String>,
+    event: reims_guest_bridge::DropEvent,
     stage_dir: std::path::PathBuf,
     locale: crate::i18n::Locale,
-) -> Result<crate::bridge::StagedDrop, String> {
+) -> (
+    Option<(u32, u32)>,
+    Result<crate::bridge::StagedDrop, String>,
+) {
+    let pre_click = host_drop_pre_click(&event);
     let tr = crate::i18n::Translator::new(locale);
     // Payload isolation: the stage dir name derives from the in-memory
     // drop counter, which restarts at 1 on every app launch - without the
@@ -78,7 +83,7 @@ fn stage_host_drop_event(
     // Per-file staging: one failed path must neither strand the rest of
     // the batch nor vanish - the outcome carries both halves back to the
     // handler.
-    let outcome = crate::bridge::stage_dropped_files(&paths, &stage_dir, &tr);
+    let outcome = crate::bridge::stage_dropped_files(&event.paths, &stage_dir, &tr);
     // Proceed on any staged file; only a fully empty stage with failures
     // is an error (the first copy failure, as before: the handler's error
     // notice is the whole report for a total failure, so no
@@ -86,9 +91,9 @@ fn stage_host_drop_event(
     if outcome.files.is_empty()
         && let Some(first) = outcome.failures.first()
     {
-        return Err(first.error.clone());
+        return (pre_click, Err(first.error.clone()));
     }
-    Ok(outcome)
+    (pre_click, Ok(outcome))
 }
 
 /// Stages the next queued host drop when the frontmost-send slot is
@@ -113,21 +118,21 @@ pub(crate) fn kick_host_drop(studio: &mut Studio) -> Task<Message> {
     studio.bridge.host_drop_staging = true;
     studio.bridge.host_drop_counter = studio.bridge.host_drop_counter.saturating_add(1);
     let drop_id = studio.bridge.host_drop_counter;
-    let pre_click = host_drop_pre_click(&event);
     let stage_dir = studio
         .portable_root
         .join("share")
         .join(".host-drop")
         .join(drop_id.to_string());
     let locale = studio.locale.active;
-    let paths = event.paths;
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || stage_host_drop_event(paths, stage_dir, locale))
+            tokio::task::spawn_blocking(move || stage_host_drop_event(event, stage_dir, locale))
                 .await
-                .unwrap_or_else(|error| Err(format!("host drop stage task failed: {error}")))
+                .unwrap_or_else(|error| {
+                    (None, Err(format!("host drop stage task failed: {error}")))
+                })
         },
-        move |result| Message::HostDropStaged { pre_click, result },
+        move |(pre_click, result)| Message::HostDropStaged { pre_click, result },
     )
 }
 
@@ -217,12 +222,15 @@ impl crate::Studio {
     /// this method instead of naming [`stage_host_drop_event`].
     pub(crate) async fn stage_host_drop_event_for_test(
         &self,
-        paths: Vec<String>,
+        event: reims_guest_bridge::DropEvent,
         stage_dir: std::path::PathBuf,
-    ) -> Result<crate::bridge::StagedDrop, String> {
+    ) -> (
+        Option<(u32, u32)>,
+        Result<crate::bridge::StagedDrop, String>,
+    ) {
         let locale = self.locale.active;
-        tokio::task::spawn_blocking(move || stage_host_drop_event(paths, stage_dir, locale))
+        tokio::task::spawn_blocking(move || stage_host_drop_event(event, stage_dir, locale))
             .await
-            .unwrap_or_else(|error| Err(format!("host drop stage task failed: {error}")))
+            .unwrap_or_else(|error| (None, Err(format!("host drop stage task failed: {error}"))))
     }
 }

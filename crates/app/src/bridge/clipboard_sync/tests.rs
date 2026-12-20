@@ -469,9 +469,37 @@ async fn seed_files_payload(port: u16) -> u64 {
     meta.id
 }
 
-/// The guest-to-host files longpoll with `host`, exactly as the
-/// clipboard task runs it.
-async fn poll_files(
+/// The PNG the image test seeds: a real signature (the bridge validates
+/// it) followed by arbitrary bytes.
+const IMAGE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+
+/// Seeds one image payload through the same post the host capture loop
+/// uses, and returns the bridge's id for it.
+async fn seed_image_payload(port: u16) -> u64 {
+    tokio::task::spawn_blocking(move || {
+        let capture = HostTypedCapture::Image {
+            sequence: 1,
+            png: IMAGE_PNG.to_vec(),
+        };
+        post_typed_clipboard(
+            port,
+            BRIDGE_TOKEN,
+            &capture,
+            ClipboardMethod::Copy,
+            crate::i18n::Locale::ENGLISH,
+        )
+    })
+    .await
+    .expect("post task")
+    .expect("image post");
+    let meta: reims_guest_bridge::ClipboardMeta =
+        serde_json::from_str(&bridge_get(port, "/clipboard.json").await).expect("meta json");
+    meta.id
+}
+
+/// The guest-to-host longpoll with `host`, exactly as the clipboard
+/// task runs it.
+async fn poll_guest(
     root: &Path,
     port: u16,
     since: u64,
@@ -514,7 +542,7 @@ async fn guest_files_apply_outcome_table() {
         host.set_supported(supported);
         host.set_applied(applied);
 
-        let outcome = poll_files(directory.path(), port, 0, host.clone()).await;
+        let outcome = poll_guest(directory.path(), port, 0, host.clone()).await;
         let GuestTypedClipboard::Files {
             id: polled,
             dir,
@@ -555,7 +583,13 @@ async fn guest_files_apply_outcome_table() {
                     "the unacked payload stays offered for a retry"
                 );
             }
-            ClipboardWrite::Unsupported => {}
+            ClipboardWrite::Unsupported => {
+                assert_eq!(
+                    bridge_ack(port).await,
+                    0,
+                    "an unsupported write is not acked either: only an applied one is"
+                );
+            }
         }
         server.abort();
     }
@@ -574,7 +608,7 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
     let mut studio = crate::test_support::boot_with_root(directory.path());
     studio.form.clipboard = files_policy();
 
-    let first = poll_files(directory.path(), port, 0, host.clone()).await;
+    let first = poll_guest(directory.path(), port, 0, host.clone()).await;
     let GuestTypedClipboard::Files { dir, write, .. } = first.clone() else {
         panic!("a files payload must come back as files: {first:?}");
     };
@@ -601,7 +635,7 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
 
     // The retry: the same `since` still gets the same payload offered,
     // and the second attempt writes again.
-    let second = poll_files(
+    let second = poll_guest(
         directory.path(),
         port,
         studio.bridge.clipboard_guest_since,
@@ -616,7 +650,7 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
 
     // The backend recovers: the write lands, acks and advances.
     host.set_applied(true);
-    let third = poll_files(directory.path(), port, 0, host.clone()).await;
+    let third = poll_guest(directory.path(), port, 0, host.clone()).await;
     let GuestTypedClipboard::Files { write, .. } = third.clone() else {
         panic!("the third poll must offer the files payload: {third:?}");
     };
@@ -660,4 +694,78 @@ fn meta_body_limit_covers_the_policy_text_cap_after_escaping() {
         meta_body_limit(&raised),
         16 * 1024 * 1024 * 6 + reims_guest_bridge::MAX_BODY_BYTES as u64
     );
+}
+
+/// The image mirror of the files retry test: a failed PNG write is recorded
+/// through the seam, stays unacked with the cursors unchanged, is retried by
+/// the next poll, and a recovered write acks and advances.
+#[tokio::test]
+async fn a_failed_host_write_keeps_the_image_unacked_for_retry() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (port, server) = spawn_bridge(directory.path()).await;
+    let id = seed_image_payload(port).await;
+    let host = Arc::new(FakeHostClipboard::new(true, false, port));
+    let mut studio = crate::test_support::boot_with_root(directory.path());
+    studio.form.clipboard = files_policy();
+
+    let first = poll_guest(directory.path(), port, 0, host.clone()).await;
+    let GuestTypedClipboard::Image { write, .. } = first.clone() else {
+        panic!("an image payload must come back as an image: {first:?}");
+    };
+    assert_eq!(write, ClipboardWrite::Failed);
+    assert!(!write.is_settled(), "a failed write is not settled");
+    assert_eq!(
+        host.writes(),
+        vec![RecordedWrite::Png {
+            png: IMAGE_PNG.to_vec(),
+            ack_at_write: 0,
+        }],
+        "the failed PNG write was attempted before any ack"
+    );
+    assert_eq!(bridge_ack(port).await, 0, "a failed write must not ack");
+    let _ = crate::update(&mut studio, crate::Message::GuestTypedClipboard(Ok(first)));
+    assert_eq!(
+        studio.bridge.clipboard_applied_id, 0,
+        "a failed write must not advance the applied id"
+    );
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 0,
+        "the cursor stays so the next poll retries the image"
+    );
+
+    // The retry: the same `since` still gets the same payload offered,
+    // and the second attempt writes again.
+    let second = poll_guest(
+        directory.path(),
+        port,
+        studio.bridge.clipboard_guest_since,
+        host.clone(),
+    )
+    .await;
+    let GuestTypedClipboard::Image { id: second_id, .. } = second else {
+        panic!("the retry must offer the same image payload: {second:?}");
+    };
+    assert_eq!(second_id, id, "the unacked image is retried");
+    assert_eq!(host.writes().len(), 2, "the retry writes again");
+
+    // The backend recovers: the write lands, acks and advances.
+    host.set_applied(true);
+    let third = poll_guest(directory.path(), port, 0, host.clone()).await;
+    let GuestTypedClipboard::Image { write, .. } = third.clone() else {
+        panic!("the third poll must offer the image payload: {third:?}");
+    };
+    assert_eq!(write, ClipboardWrite::Applied);
+    assert_eq!(bridge_ack(port).await, id, "the applied write acks");
+    assert_eq!(
+        bridge_poll_id(port, id).await,
+        Err(304),
+        "an acked id is not re-offered"
+    );
+    let _ = crate::update(&mut studio, crate::Message::GuestTypedClipboard(Ok(third)));
+    assert_eq!(
+        studio.bridge.clipboard_applied_id, id,
+        "an applied write advances the applied id"
+    );
+    assert_eq!(studio.bridge.clipboard_guest_since, id);
+    server.abort();
 }

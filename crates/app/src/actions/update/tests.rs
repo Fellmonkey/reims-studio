@@ -169,148 +169,113 @@ fn host_drop_refusals_name_the_reason_and_never_write() {
 }
 
 /// End-to-end host drop: a real bridge accepts the engine's POST with the
-/// persistent drop token, the tick's drain reads it back, the handler
-/// stages it under `share/.host-drop/<id>/incoming`, arms the frontmost
-/// send with the drop point, and the tick presses the click plus the
-/// paste chord over QMP.
-// The architecture line ratchet counts this test-only file as
-// production; an explicit cfg(test) region is stripped from that count,
-// exactly like the inline test modules it already exempts.
+/// persistent drop token, the drain reads it back, the handler stages and
+/// arms the send, and the tick presses the click plus the paste chord.
+// The line ratchet counts this test-only file as production; cfg(test) is stripped.
 #[cfg(test)]
-#[tokio::test]
-async fn host_drop_pipeline_from_bridge_post_to_paste_chord() {
+mod host_drop_pipeline {
+    use super::*;
     use reims_guest_bridge::DropEvent;
 
-    let directory = tempfile::tempdir().expect("temp dir");
-    let mut studio = host_drop_ready_studio(directory.path());
-    let vm_dir = directory.path().join("vms").join(&studio.vm.name);
-    let drop_token = crate::host_drop_token(&vm_dir);
-    // The real bridge on an ephemeral loopback port, serving this root's
-    // share: the drop route carries the VM's drop token, the drain the
-    // guest bridge token.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind loopback");
-    let port = listener.local_addr().expect("address").port();
-    let bridge_token = String::from("pipeline-bridge-token");
-    let config = reims_guest_bridge::BridgeConfig::new(
-        port,
-        bridge_token.clone(),
-        directory.path().join("share"),
-    )
-    .with_drop_token(Some(drop_token.clone()));
-    let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
-
-    // A real temp file dropped inside the display image.
-    let source = directory.path().join("dropped-report.txt");
-    std::fs::write(&source, b"host drop payload").expect("source file");
-    let event = DropEvent {
-        display_index: 0,
-        norm_x: 0.5,
-        norm_y: 0.25,
-        in_image: true,
-        paths: vec![source.to_string_lossy().into_owned()],
-    };
-    let body = serde_json::to_string(&event).expect("event json");
-    let url = format!("http://127.0.0.1:{port}/host-drop");
-    let token = drop_token.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::http::loopback_agent(std::time::Duration::from_secs(2))
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send(body)
-            .expect("host-drop post")
-    })
-    .await
-    .expect("post task");
-
-    // Drain: the blocking read the tick task wraps, answered by the
-    // handler message; the first report starts staging.
-    let events = studio
-        .drain_host_drop_events_for_test(port, bridge_token.clone())
-        .await
-        .expect("drain");
-    assert_eq!(events, vec![event.clone()]);
-    let _ = update(&mut studio, Message::HostDropEvents(Ok(events)));
-    assert!(studio.bridge.host_drop_staging, "the drop starts staging");
-    assert_eq!(studio.bridge.host_drop_counter, 1, "first stage dir");
-
-    // Stage: the blocking copy the kick's worker wraps.
-    let stage_dir = directory.path().join("share/.host-drop/1");
-    let staged = studio
-        .stage_host_drop_event_for_test(event.paths.clone(), stage_dir.clone())
-        .await
-        .expect("stage");
-    let staged_file = stage_dir.join("incoming/dropped-report.txt");
-    assert_eq!(staged.files, vec![staged_file.clone()]);
-    assert_eq!(
-        std::fs::read(&staged_file).expect("staged file"),
-        b"host drop payload"
-    );
-
-    let pre_click = host_drop_pre_click(&event);
-    assert_eq!(pre_click, Some((16_384, 8_192)));
-    let _ = update(
-        &mut studio,
-        Message::HostDropStaged {
-            pre_click,
-            result: Ok(staged),
-        },
-    );
-    assert!(!studio.bridge.host_drop_staging);
-    assert!(studio.bridge.frontmost_write_pending, "the send started");
-
-    // The clipboard write's answer arms the pending with the drop point.
-    let _ = update(
-        &mut studio,
-        Message::FrontmostClipboardWritten(Ok((
-            vec![staged_file],
-            String::from("dropped-report.txt:17"),
-            pre_click,
-        ))),
-    );
-    let pending = studio.bridge.frontmost_paste.as_ref().expect("pending");
-    assert_eq!(pending.pre_click, pre_click, "the click rides the send");
-    assert_eq!(pending.method, reims_guest_bridge::ClipboardMethod::Drag);
-    let fingerprint = pending.expected_fingerprint.clone();
-
-    // Tick: publication sighted, then apply grace elapsed -> press armed.
-    studio.bridge.clipboard_posted_fingerprint = fingerprint;
-    if let Some(pending) = studio.bridge.frontmost_paste.as_mut() {
-        pending.started_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    /// A drop report for `paths` at normalized `norm_x`, in or out of the image.
+    fn drop_event(paths: &[&std::path::Path], norm_x: f64, in_image: bool) -> DropEvent {
+        DropEvent {
+            display_index: 0,
+            norm_x,
+            norm_y: 0.25,
+            in_image,
+            paths: paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+        }
     }
-    let _ = update(&mut studio, Message::Tick);
-    if let Some(pending) = studio.bridge.frontmost_paste.as_mut() {
-        pending.published_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+
+    /// Stages `event` into stage `id` through the kick's worker seam and
+    /// feeds the answer, returning the seam's pre-click and the staged files.
+    async fn stage(
+        studio: &mut crate::Studio,
+        event: &DropEvent,
+        id: u64,
+    ) -> (Option<(u32, u32)>, Vec<std::path::PathBuf>) {
+        let base = studio.portable_root.join("share/.host-drop");
+        let stage_dir = base.join(id.to_string());
+        let (pre_click, result) = studio
+            .stage_host_drop_event_for_test(event.clone(), stage_dir)
+            .await;
+        let files = result.as_ref().expect("stage").files.clone();
+        let _ = update(studio, Message::HostDropStaged { pre_click, result });
+        (pre_click, files)
     }
-    let _ = update(&mut studio, Message::Tick);
-    assert!(
+
+    /// Feeds the clipboard write's answer and returns the armed click.
+    fn arm(
+        studio: &mut crate::Studio,
+        files: Vec<std::path::PathBuf>,
+        pre_click: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        let _ = update(
+            studio,
+            Message::FrontmostClipboardWritten(Ok((
+                files,
+                String::from("dropped-report.txt:17"),
+                pre_click,
+            ))),
+        );
         studio
             .bridge
             .frontmost_paste
             .as_ref()
             .expect("pending")
-            .sending,
-        "the tick armed the press"
-    );
+            .pre_click
+    }
 
-    // Press: the fake QMP peer captures the click then the paste chord.
-    let keys = super::bridge::paste_chord_keys(&studio);
-    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let (outcome, requests) = studio
-        .press_pending_frontmost_for_test(&keys, |_request| crate::qmp::FakeAction::AutoReply);
-    outcome.expect("the press succeeds");
-    assert_eq!(requests.len(), 4, "{requests:?}");
-    assert_eq!(
-        requests[0]["arguments"]["events"],
-        serde_json::json!([
-            { "type": "abs", "data": { "axis": "x", "value": 16_384 } },
-            { "type": "abs", "data": { "axis": "y", "value": 8_192 } },
-        ]),
-        "the click lands on the drop point first"
-    );
-    assert_eq!(
-        requests[3],
+    /// Drives the pending send past its deadlines and presses it, returning
+    /// every captured QMP request.
+    fn tick_and_press(studio: &mut crate::Studio) -> Vec<serde_json::Value> {
+        studio.bridge.clipboard_posted_fingerprint = studio
+            .bridge
+            .frontmost_paste
+            .as_ref()
+            .expect("pending")
+            .expected_fingerprint
+            .clone();
+        let pending = studio.bridge.frontmost_paste.as_mut().expect("pending");
+        pending.started_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let _ = update(studio, Message::Tick);
+        let pending = studio.bridge.frontmost_paste.as_mut().expect("pending");
+        pending.published_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let _ = update(studio, Message::Tick);
+        assert!(
+            studio
+                .bridge
+                .frontmost_paste
+                .as_ref()
+                .expect("pending")
+                .sending,
+            "the tick armed the press"
+        );
+        let keys = crate::actions::update::bridge::paste_chord_keys(studio);
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let (outcome, requests) = studio
+            .press_pending_frontmost_for_test(&keys, |_request| crate::qmp::FakeAction::AutoReply);
+        outcome.expect("the press succeeds");
+        requests
+    }
+
+    /// The absolute click request the press sends to the drop point.
+    fn click_request() -> serde_json::Value {
+        serde_json::json!({
+            "execute": "input-send-event",
+            "arguments": { "events": [
+                { "type": "abs", "data": { "axis": "x", "value": 16_384 } },
+                { "type": "abs", "data": { "axis": "y", "value": 8_192 } },
+            ] },
+        })
+    }
+
+    /// The paste chord request the press sends.
+    fn paste_chord_request() -> serde_json::Value {
         serde_json::json!({
             "execute": "send-key",
             "arguments": {
@@ -320,58 +285,141 @@ async fn host_drop_pipeline_from_bridge_post_to_paste_chord() {
                 ],
                 "hold-time": 40,
             },
-        }),
-        "the paste chord follows the click"
-    );
+        })
+    }
 
-    // Complete the send, then queue two more reports: the first is
-    // refused at the send gate, and the handler must kick again to stage
-    // the second (a stalled queue otherwise).
-    let _ = update(&mut studio, Message::FrontmostPastePressed(Ok(())));
-    assert_eq!(studio.status.tone, Tone::Success);
-    let queued = vec![
-        DropEvent {
-            norm_x: 0.0,
-            in_image: false,
-            ..event.clone()
-        },
-        DropEvent {
-            norm_x: 0.5,
-            ..event.clone()
-        },
-    ];
-    let _ = update(&mut studio, Message::HostDropEvents(Ok(queued.clone())));
-    assert!(studio.bridge.host_drop_staging);
-    assert_eq!(
-        studio.bridge.host_drop_queue.front(),
-        Some(&queued[1]),
-        "the queue is FIFO: the first report staged, the second waits"
-    );
-    studio.form.clipboard.sync_files = false;
-    let staged = studio
-        .stage_host_drop_event_for_test(
-            queued[0].paths.clone(),
-            directory.path().join("share/.host-drop/2"),
+    /// A press's meaningful subsequence: everything but the button
+    /// press/release pair (implementation detail of the click).
+    fn click_and_chord(requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        requests
+            .iter()
+            .filter(|request| {
+                request["execute"] != "input-send-event"
+                    || request["arguments"]["events"][0]["type"] != "btn"
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn host_drop_pipeline_from_bridge_post_to_paste_chord() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = host_drop_ready_studio(directory.path());
+        let drop_token =
+            crate::host_drop_token(&directory.path().join("vms").join(&studio.vm.name));
+        // The real bridge on an ephemeral loopback port, serving this
+        // root's share: the drop route carries the VM's drop token, the
+        // drain the guest bridge token.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("address").port();
+        let bridge_token = String::from("pipeline-bridge-token");
+        let config = reims_guest_bridge::BridgeConfig::new(
+            port,
+            bridge_token.clone(),
+            directory.path().join("share"),
         )
+        .with_drop_token(Some(drop_token.clone()));
+        let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
+
+        // A real temp file dropped inside the display image.
+        let source = directory.path().join("dropped-report.txt");
+        std::fs::write(&source, b"host drop payload").expect("source file");
+        let inside = drop_event(&[&source], 0.5, true);
+        let body = serde_json::to_string(&inside).expect("event json");
+        let url = format!("http://127.0.0.1:{port}/host-drop");
+        let token = drop_token.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::http::loopback_agent(std::time::Duration::from_secs(2))
+                .post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .send(body)
+                .expect("host-drop post")
+        })
         .await
-        .expect("stage");
-    let _ = update(
-        &mut studio,
-        Message::HostDropStaged {
-            pre_click: None,
-            result: Ok(staged),
-        },
-    );
-    assert!(
-        !studio.bridge.frontmost_write_pending,
-        "the send was refused"
-    );
-    assert!(
-        studio.bridge.host_drop_staging,
-        "a refused stage kicks the next queued drop"
-    );
-    assert!(studio.bridge.host_drop_queue.is_empty());
-    server.abort();
+        .expect("post task");
+
+        // Drain -> HostDropEvents: the kick pops the report and stages it.
+        let events = studio
+            .drain_host_drop_events_for_test(port, bridge_token)
+            .await
+            .expect("drain");
+        assert_eq!(events, vec![inside.clone()]);
+        let _ = update(&mut studio, Message::HostDropEvents(Ok(events)));
+        assert!(studio.bridge.host_drop_staging);
+        assert_eq!(studio.bridge.host_drop_counter, 1);
+
+        // Stage -> HostDropStaged -> clipboard write -> tick -> press.
+        let (pre_click, files) = stage(&mut studio, &inside, 1).await;
+        assert_eq!(pre_click, Some((16_384, 8_192)));
+        assert_eq!(arm(&mut studio, files, pre_click), pre_click);
+        let pending = studio.bridge.frontmost_paste.as_ref().expect("pending");
+        assert_eq!(pending.method, reims_guest_bridge::ClipboardMethod::Drag);
+        assert_eq!(
+            click_and_chord(&tick_and_press(&mut studio)),
+            vec![click_request(), paste_chord_request()],
+            "the click lands on the drop point first, the chord follows"
+        );
+        assert_eq!(
+            std::fs::read(
+                directory
+                    .path()
+                    .join("share/.host-drop/1/incoming/dropped-report.txt")
+            )
+            .expect("staged file"),
+            b"host drop payload"
+        );
+
+        // FIFO + refusal: two more reports queue; the first is refused by
+        // the gate, the kick must stage the second, which runs to a paste.
+        let _ = update(&mut studio, Message::FrontmostPastePressed(Ok(())));
+        let outside = drop_event(&[&source], 0.0, false);
+        let second = drop_event(&[&source], 0.5, true);
+        let _ = update(
+            &mut studio,
+            Message::HostDropEvents(Ok(vec![outside.clone(), second.clone()])),
+        );
+        assert_eq!(studio.bridge.host_drop_counter, 2);
+        assert_eq!(
+            studio.bridge.host_drop_queue.front(),
+            Some(&second),
+            "the queue is FIFO: the first report staged, the second waits"
+        );
+        studio.form.clipboard.sync_files = false;
+        let _ = stage(&mut studio, &outside, 2).await;
+        assert!(
+            !studio.bridge.frontmost_write_pending,
+            "the send was refused"
+        );
+        assert_eq!(studio.bridge.host_drop_counter, 3);
+        assert!(
+            studio.bridge.host_drop_staging,
+            "a refused stage kicks the next queued drop"
+        );
+        studio.form.clipboard.sync_files = true;
+        let (pre_click, files) = stage(&mut studio, &second, 3).await;
+        assert_eq!(pre_click, Some((16_384, 8_192)));
+        assert_eq!(arm(&mut studio, files, pre_click), pre_click);
+        assert_eq!(
+            click_and_chord(&tick_and_press(&mut studio)),
+            vec![click_request(), paste_chord_request()],
+            "the second queued drop runs to its own paste"
+        );
+
+        // Outside the image: no click is armed, so the press is the chord alone.
+        let _ = update(&mut studio, Message::FrontmostPastePressed(Ok(())));
+        let outside = drop_event(&[&source], 0.0, false);
+        let events = vec![outside.clone()];
+        let _ = update(&mut studio, Message::HostDropEvents(Ok(events)));
+        assert_eq!(studio.bridge.host_drop_counter, 4);
+        let (pre_click, files) = stage(&mut studio, &outside, 4).await;
+        assert_eq!(pre_click, None);
+        assert_eq!(arm(&mut studio, files, pre_click), None);
+        let requests = tick_and_press(&mut studio);
+        assert_eq!(click_and_chord(&requests), vec![paste_chord_request()]);
+        server.abort();
+    }
 }
 
 #[test]
