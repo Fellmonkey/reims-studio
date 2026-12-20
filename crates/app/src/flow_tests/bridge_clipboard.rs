@@ -733,6 +733,13 @@ fn bridge_ready_studio(root: &Path, port: u16, policy: ClipboardPolicy) -> Studi
     studio.bridge.token = String::from(BRIDGE_TOKEN);
     studio.vm.launched = true;
     studio.bridge.healthy = true;
+    // Park the tray-creation retry for the single tick these tests run. On
+    // Linux the first tick would otherwise spawn the off-thread
+    // StatusNotifierWatcher probe, and the next studio's tick would not:
+    // the probe's `IN_FLIGHT` static stays set because tests never run the
+    // task. Tick unit counts would then differ per platform for reasons
+    // unrelated to the clipboard contour.
+    studio.tray.init_retry_ticks = 1;
     studio
 }
 
@@ -1049,8 +1056,10 @@ fn tick_does_not_arm_the_guest_longpoll_when_guest_to_host_is_forbidden() {
 /// One longpoll in flight at a time: a tick that finds
 /// `clipboard_guest_pending` set must not start a second poll (the bridge
 /// would then serve two waiters for the same payload). With guest-to-host
-/// the only direction, the host contour is off, so the idle studio's tick
-/// differs by exactly the one guest task the in-flight tick must not push.
+/// the only direction, the host capture contour never runs (its non-Windows
+/// cadence gate included), and the fixture parks the tray retry, so the
+/// idle studio's tick differs by exactly the one guest task the in-flight
+/// tick must not push on every platform.
 #[test]
 fn a_tick_while_the_guest_longpoll_is_pending_arms_no_second_poll() {
     let policy = ClipboardPolicy {
