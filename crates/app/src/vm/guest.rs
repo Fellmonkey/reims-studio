@@ -155,6 +155,30 @@ pub(crate) fn render_guest_plist(
     }
 }
 
+/// Directory under the guest user's home that holds the agent binaries
+/// and its config. The guest install script spells the same path as
+/// `$HOME/.local/share/reims`; the provision payload uses it to render a
+/// LaunchAgent whose `ProgramArguments` already name the final path.
+pub(crate) const GUEST_AGENT_HOME_DIR: &str = ".local/share/reims";
+
+/// [`render_guest_plist`] with the LaunchAgent pointing at `binary_path`
+/// instead of the `/usr/local/bin/guest-agent` placeholder the guest
+/// install script rewrites with `sed`.
+///
+/// The provision image knows the guest account before first boot, so it
+/// renders the final `/Users/<account>/.local/share/reims/guest-agent`
+/// path directly: no placeholder rewrite has to happen inside the guest.
+pub(crate) fn render_guest_plist_at(
+    binary_path: &str,
+    token: &str,
+    bridge_port: u16,
+    clipboard_text_max_bytes: u64,
+    mode: NetworkMode,
+) -> String {
+    render_guest_plist(token, bridge_port, clipboard_text_max_bytes, mode)
+        .replace("/usr/local/bin/guest-agent", binary_path)
+}
+
 /// The `curl` options every guest bridge download shares: bounded
 /// connect/total time plus a short retry, so a wedged bridge fails
 /// loudly instead of hanging the guest-side script.
@@ -464,4 +488,25 @@ pub(crate) fn prepare_guest_agent(
         std::fs::write(share.join(name), bytes).map_err(AppError::io)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GUEST_AGENT_HOME_DIR, render_guest_plist, render_guest_plist_at};
+    use reims_core::prelude::NetworkMode;
+
+    #[test]
+    fn plist_at_installs_the_agent_path_without_the_placeholder() {
+        let binary = format!("/Users/alex/{GUEST_AGENT_HOME_DIR}/guest-agent");
+        let plist = render_guest_plist_at(&binary, "tok", 8080, 0, NetworkMode::Nat);
+        assert!(
+            plist.contains(&format!("<string>{binary}</string>")),
+            "{plist}"
+        );
+        assert!(!plist.contains("/usr/local/bin/guest-agent"), "{plist}");
+        // The rest of the template is untouched: same token, host and port
+        // the placeholder form renders.
+        let base = render_guest_plist("tok", 8080, 0, NetworkMode::Nat);
+        assert_eq!(plist, base.replace("/usr/local/bin/guest-agent", &binary));
+    }
 }

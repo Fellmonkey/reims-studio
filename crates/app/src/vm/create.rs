@@ -312,6 +312,27 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 crate::provision::ProvisionAppearance::Dark
             }
         };
+        // The guest agent rides the same image when the user asked for
+        // automatic guest tools: the provision script runs as root before
+        // first boot and installs the LaunchAgent, so nothing is typed into
+        // the guest session later.
+        let guest_agent = job
+            .auto_guest_setup
+            .then(|| {
+                crate::provision::guest_agent_for_provision(
+                    &stored.account_name,
+                    &job.token,
+                    job.bridge_port
+                        .trim()
+                        .parse()
+                        .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root)),
+                    reims_core::contracts::effective_clipboard_policy(&config)
+                        .limits
+                        .max_text_bytes,
+                    reims_core::contracts::effective_network_config(&config).mode,
+                )
+            })
+            .flatten();
         crate::provision::build_provision_image(
             &vm_dir,
             crate::provision::ProvisionConfig {
@@ -321,6 +342,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 appearance,
                 sla_accepted: stored.sla_accepted,
             },
+            guest_agent.as_ref(),
         )
         .map_err(|error| AppError::Invalid(error.to_string()))?;
         config.provision = Some(stored);

@@ -222,59 +222,28 @@ esac
 mkdir -p "$D/Library/Preferences"
 defaults write "$D/Library/Preferences/com.apple.keyboardtype.plist" keyboardtype -dict-add "1-1575-0" -int 40 || true
 
-# 5. Stage Reims Guest Tools for automatic start on first login (active once NAT is enabled).
-if [ -f "$GT_SRC/${GT_PREFIX}config" ] && [ -f "$GT_SRC/${GT_PREFIX}guest-tools.sh" ]; then
-    GT_APP="$H/Library/Application Support/ReimsGuestTools"
-    mkdir -p "$GT_APP" "$H/ReimsShare" "$H/ReimsShareMount"
-    cp "$GT_SRC/${GT_PREFIX}config" "$GT_APP/config"
-    cp "$GT_SRC/${GT_PREFIX}guest-tools.sh" "$GT_APP/guest-tools.sh"
-    if [ -f "$GT_SRC/${GT_PREFIX}drop-resolve.js" ]; then
-        cp "$GT_SRC/${GT_PREFIX}drop-resolve.js" "$GT_APP/drop-resolve.js"
-        chmod 755 "$GT_APP/drop-resolve.js"
+# 5. Install the Reims guest agent and its LaunchAgent before the first
+#    login: this script runs as root (Recovery offline or the package
+#    postinstall), so macOS starts the agent at login like any other user
+#    service instead of a bootstrap command being typed into whatever has
+#    focus. The files ride the REIMSPROV volume root under GT_PREFIX and
+#    are optional: an account-only image keeps working unchanged.
+if [ -f "$GT_SRC/${GT_PREFIX}guest-agent" ]; then
+    AGENT_DIR="$H/.local/share/reims"
+    mkdir -p "$AGENT_DIR" "$H/Library/LaunchAgents" "$H/ReimsShare" "$H/ReimsShareMount"
+    for tool in guest-agent wingeom overlayd; do
+        if [ -f "$GT_SRC/${GT_PREFIX}$tool" ]; then
+            cp "$GT_SRC/${GT_PREFIX}$tool" "$AGENT_DIR/$tool"
+            chmod 755 "$AGENT_DIR/$tool"
+        fi
+    done
+    if [ -f "$GT_SRC/${GT_PREFIX}reims-clip-agent.plist" ]; then
+        cp "$GT_SRC/${GT_PREFIX}reims-clip-agent.plist" "$H/Library/LaunchAgents/reims-clip-agent.plist"
+        chmod 644 "$H/Library/LaunchAgents/reims-clip-agent.plist"
     fi
-    if [ -f "$GT_SRC/${GT_PREFIX}active-window-reporter.js" ]; then
-        cp "$GT_SRC/${GT_PREFIX}active-window-reporter.js" "$GT_APP/active-window-reporter.js"
-        chmod 755 "$GT_APP/active-window-reporter.js"
-    fi
-    chmod 600 "$GT_APP/config"
-    chmod 755 "$GT_APP/guest-tools.sh"
+    [ -f "$AGENT_DIR/overlay.conf" ] || printf 'position=top-right\nautohide_secs=6\nclickthrough=0\nshow_on_start=1\n' > "$AGENT_DIR/overlay.conf" || true
     [ -e "$H/Desktop/ReimsShare" ] || ln -s "/Users/$ACCOUNT/ReimsShare" "$H/Desktop/ReimsShare" 2>/dev/null || true
-
-    CF_ENC="0x$(printf '%X' "$USER_UID"):0x08000100:0x08000100"
-    cat >"$H/Library/LaunchAgents/com.reimsgo.guest-tools.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.reimsgo.guest-tools</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>LANG</key>
-    <string>en_US.UTF-8</string>
-    <key>LC_ALL</key>
-    <string>en_US.UTF-8</string>
-    <key>__CF_USER_TEXT_ENCODING</key>
-    <string>$CF_ENC</string>
-  </dict>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/bin/sh</string>
-    <string>/Users/$ACCOUNT/Library/Application Support/ReimsGuestTools/guest-tools.sh</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/Users/$ACCOUNT/Library/Application Support/ReimsGuestTools/agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>/Users/$ACCOUNT/Library/Application Support/ReimsGuestTools/agent.log</string>
-</dict>
-</plist>
-EOF
-    chmod 644 "$H/Library/LaunchAgents/com.reimsgo.guest-tools.plist"
-    log "staged Guest Tools LaunchAgent"
+    log "installed Reims guest agent LaunchAgent"
 fi
 
 # 6. Record a lightweight non-blocking completion marker (avoid opening

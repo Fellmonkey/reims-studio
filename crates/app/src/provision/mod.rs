@@ -24,13 +24,16 @@
 //! does not implement serde traits, and its `Debug` output redacts the
 //! password.
 //!
-//! Guest-tools files are *not* bundled into the image (the script
-//! template already stages them opportunistically when present, so it
-//! stays a no-op without them); the config therefore carries no
-//! guest-tools payload fields (the CLI's `--no-guest-tools` is
-//! accepted for compatibility and currently a no-op).
+//! Guest-tools files ride the image when the caller supplies a payload:
+//! the provision script installs the guest agent and its LaunchAgent into
+//! the new user's home, so macOS starts the agent at login instead of a
+//! bootstrap command being typed into a focused window. The payload comes
+//! from the launcher's embedded macOS binaries (see [`guest_agent`]); a
+//! build without them, or a caller that passes none, keeps the image
+//! account-only exactly as before.
 
 mod args;
+mod guest_agent;
 mod hfs;
 mod lifecycle;
 mod script;
@@ -40,6 +43,7 @@ mod xar;
 // Wiring surface for the VM lifecycle (start sync, delete, CLI): the
 // submodules stay private, these re-exports are the integration seam.
 pub(crate) use args::{merge_provision_args, strip_provision_args};
+pub(crate) use guest_agent::{ProvisionGuestAgent, guest_agent_for_provision};
 pub(crate) use lifecycle::{
     ProvisionAttachDecision, SecureRemoveOutcome, clear_provision_staged_marker,
     has_provision_staged_marker, has_provision_wipe_pending, provision_attach_decision,
@@ -241,7 +245,8 @@ pub(crate) fn has_provision_image(vm_dir: &Path) -> bool {
 /// Builds `<vm_dir>/.reims-studio-provision.img`: validates `cfg`,
 /// derives the shadow hash in memory (the plaintext password is dropped
 /// with `cfg` when this function returns and is never persisted),
-/// renders both scripts, packs `provision.pkg`, wraps everything in a
+/// renders both scripts, packs `provision.pkg`, adds the guest-agent
+/// payload (when supplied) to the volume root, wraps everything in a
 /// GPT+HFS+ image, publishes it atomically (`.tmp` + rename via
 /// [`crate::fsutil::write_atomic`]), clears any wipe-pending/ready
 /// markers, and writes the one-shot staged marker.
@@ -253,6 +258,7 @@ pub(crate) fn has_provision_image(vm_dir: &Path) -> bool {
 pub(crate) fn build_provision_image(
     vm_dir: &Path,
     mut cfg: ProvisionConfig,
+    guest_agent: Option<&ProvisionGuestAgent>,
 ) -> Result<PathBuf, ProvisionError> {
     if vm_dir.as_os_str().is_empty() {
         return Err(ProvisionError::Invalid(String::from(
@@ -272,7 +278,7 @@ pub(crate) fn build_provision_image(
 
     // The password has done its work; `cfg` (and its password string) is
     // dropped at the end of this scope and was never written anywhere.
-    let files = [
+    let mut files = vec![
         hfs::HfsPlusFile {
             name: "provision.pkg",
             mode: 0o100644,
@@ -284,6 +290,20 @@ pub(crate) fn build_provision_image(
             data: offline_script.as_bytes(),
         },
     ];
+    if let Some(payload) = guest_agent {
+        for (name, data) in &payload.binaries {
+            files.push(hfs::HfsPlusFile {
+                name,
+                mode: 0o100755,
+                data,
+            });
+        }
+        files.push(hfs::HfsPlusFile {
+            name: guest_agent::PLIST_FILE,
+            mode: 0o100644,
+            data: payload.plist.as_bytes(),
+        });
+    }
     let image_bytes = hfs::build_hfs_plus_image_bytes(PROVISION_VOLUME_NAME, &files)?;
 
     let out_path = provision_image_path(vm_dir);
@@ -437,7 +457,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let vm_dir = dir.path().join("vm");
         let cfg = valid_config();
-        let path = build_provision_image(&vm_dir, cfg).expect("build image");
+        let path = build_provision_image(&vm_dir, cfg, None).expect("build image");
         assert_eq!(path, provision_image_path(&vm_dir));
         assert!(has_provision_image(&vm_dir));
         assert!(has_provision_staged_marker(&vm_dir));
@@ -489,7 +509,7 @@ mod tests {
         let vm_dir = dir.path().join("vm");
         let mut cfg = valid_config();
         cfg.sla_accepted = false;
-        assert!(build_provision_image(&vm_dir, cfg).is_err());
+        assert!(build_provision_image(&vm_dir, cfg, None).is_err());
         assert!(!has_provision_image(&vm_dir));
     }
 
@@ -497,6 +517,6 @@ mod tests {
     fn empty_vm_dir_handling_matches_go() {
         assert_eq!(provision_image_path(Path::new("")), Path::new(""));
         assert!(!has_provision_image(Path::new("")));
-        assert!(build_provision_image(Path::new(""), valid_config()).is_err());
+        assert!(build_provision_image(Path::new(""), valid_config(), None).is_err());
     }
 }

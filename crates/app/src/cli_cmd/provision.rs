@@ -36,6 +36,9 @@ struct ProvisionArgs {
     password_stdin: bool,
     appearance: Option<ProvisionAppearance>,
     agree_sla: bool,
+    /// Skip the guest-agent payload (the `--no-guest-tools` flag): the
+    /// image then only creates the account.
+    no_guest_tools: bool,
     clear: bool,
     status: bool,
 }
@@ -70,9 +73,9 @@ fn parse_provision_args(args: &[String]) -> Result<ProvisionArgs, String> {
                 })?);
             }
             "--agree-sla" => parsed.agree_sla = true,
-            // Accepted and ignored: the generator stages guest tools
-            // opportunistically when present, never bundled.
-            "--no-guest-tools" => {}
+            // Opt out of the agent payload: the image still creates the
+            // account, but installs no guest tools.
+            "--no-guest-tools" => parsed.no_guest_tools = true,
             "--clear" | "clear" => parsed.clear = true,
             "--status" | "status" => parsed.status = true,
             other if !other.starts_with("--") && parsed.name.is_none() => {
@@ -144,13 +147,16 @@ fn generate_outcome(
 
     // The config must exist before anything is built (the section is
     // written into it after generation).
-    if let Err(error) = crate::read_vm_config(root, name) {
-        let message = format!("cannot read {name}'s vm.toml: {error}");
-        return CmdOutcome::fail_with(
-            json!({ "error": message, "vm": name, "name": name, "provisioned": false }),
-            message,
-        );
-    }
+    let config = match crate::read_vm_config(root, name) {
+        Ok(config) => config,
+        Err(error) => {
+            let message = format!("cannot read {name}'s vm.toml: {error}");
+            return CmdOutcome::fail_with(
+                json!({ "error": message, "vm": name, "name": name, "provisioned": false }),
+                message,
+            );
+        }
+    };
     if crate::provision::has_provision_image(&vm_dir) {
         let message = format!(
             "a provision image is already staged for {name}; \
@@ -172,6 +178,26 @@ fn generate_outcome(
         sla_accepted: true,
         state: ProvisionState::Staged,
     };
+    // The guest agent rides the image unless --no-guest-tools: the
+    // provision script runs as root before first boot and installs the
+    // LaunchAgent, so the agent starts at login without typing. The
+    // bridge token is the one the running launcher serves with
+    // (bridge.token beside vm.toml); a VM without one gets an
+    // account-only image, never a plist with an empty credential.
+    let guest_agent = if parsed.no_guest_tools {
+        None
+    } else {
+        let token = std::fs::read_to_string(vm_dir.join("bridge.token")).unwrap_or_default();
+        crate::provision::guest_agent_for_provision(
+            &account_name,
+            token.trim(),
+            crate::settings::bridge_port_in(root),
+            reims_core::contracts::effective_clipboard_policy(&config)
+                .limits
+                .max_text_bytes,
+            reims_core::contracts::effective_network_config(&config).mode,
+        )
+    };
     if let Err(error) = crate::provision::build_provision_image(
         &vm_dir,
         crate::provision::ProvisionConfig {
@@ -181,6 +207,7 @@ fn generate_outcome(
             appearance: provision_appearance(appearance),
             sla_accepted: true,
         },
+        guest_agent.as_ref(),
     ) {
         return match error {
             crate::provision::ProvisionError::Invalid(message) => {
@@ -213,6 +240,7 @@ fn generate_outcome(
             "image_present": true,
             "account_name": account_name,
             "appearance": appearance.as_str(),
+            "guest_agent": guest_agent.is_some(),
         }),
         format!(
             "Provision image staged for {name} (account {account_name}); \
@@ -453,6 +481,10 @@ mod tests {
         assert_eq!(outcome.data["staged"], true);
         assert_eq!(outcome.data["state"], "staged");
         assert_eq!(outcome.data["account_name"], "reimstest");
+        assert_eq!(
+            outcome.data["guest_agent"], false,
+            "no bridge token in the fixture: an account-only image, never a plist with an empty credential"
+        );
         assert!(
             !stdin_read.get(),
             "stdin is read only under --password-stdin"

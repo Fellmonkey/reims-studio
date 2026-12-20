@@ -221,6 +221,15 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
 /// then waits for the desktop, so this is not a "desktop is up" delay.
 const AUTO_SETUP_FIRST_POLL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Whether automatic typing may run for this VM config: the user opted in
+/// and no provisioning image owns guest-tool delivery. A provisioned guest
+/// has the agent installed as a LaunchAgent before its first boot, so
+/// typing into the session could only race the login agent (and land in a
+/// password field); the dashboard's manual button stays available.
+fn auto_setup_eligible(config: Option<&reims_core::prelude::VmConfig>) -> bool {
+    config.is_some_and(|config| config.auto_guest_setup && config.provision.is_none())
+}
+
 /// Opt-in automatic guest setup, once per boot.
 pub(super) fn tick_auto_guest_setup(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
     // Opt-in automatic guest setup: once per boot, and only while the agent
@@ -237,10 +246,7 @@ pub(super) fn tick_auto_guest_setup(studio: &mut Studio, tasks: &mut Vec<Task<Me
         && !studio.autoinstall.busy
         && !studio.bridge.agent_active
         && !studio.bridge.auto_setup_tried
-        && studio
-            .vm_config
-            .as_ref()
-            .is_some_and(|config| config.auto_guest_setup)
+        && auto_setup_eligible(studio.vm_config.as_ref())
         && studio
             .vm
             .started_at
@@ -248,5 +254,45 @@ pub(super) fn tick_auto_guest_setup(studio: &mut Studio, tasks: &mut Vec<Task<Me
     {
         studio.bridge.auto_setup_tried = true;
         tasks.push(type_guest_setup_task(studio));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_setup_eligible;
+    use reims_core::prelude::{ProvisionAppearance, ProvisionState, StoredProvision, VmConfig};
+
+    fn provisioned() -> StoredProvision {
+        StoredProvision {
+            full_name: String::from("Reims Test User"),
+            account_name: String::from("reimstest"),
+            appearance: ProvisionAppearance::Auto,
+            sla_accepted: true,
+            state: ProvisionState::Staged,
+        }
+    }
+
+    #[test]
+    fn automatic_typing_is_opt_in_and_yields_to_the_provision_image() {
+        assert!(!auto_setup_eligible(None), "no config, no typing");
+        let mut config = VmConfig::new("vm");
+        assert!(
+            !auto_setup_eligible(Some(&config)),
+            "auto typing is off by default"
+        );
+        config.auto_guest_setup = true;
+        assert!(auto_setup_eligible(Some(&config)), "the opt-in enables it");
+        config.provision = Some(provisioned());
+        assert!(
+            !auto_setup_eligible(Some(&config)),
+            "the provision image installs the agent before first boot"
+        );
+        // The section keeps owning delivery after the image is consumed:
+        // its state does not flip the decision back into typing.
+        config.provision = Some(StoredProvision {
+            state: ProvisionState::Wiped,
+            ..provisioned()
+        });
+        assert!(!auto_setup_eligible(Some(&config)));
     }
 }
