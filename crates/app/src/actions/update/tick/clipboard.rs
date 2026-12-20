@@ -214,3 +214,240 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
         studio.bridge.frontmost_write_pending = false;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::tick_clipboard_contours;
+    use crate::Studio;
+    use crate::test_support::boot_with_root;
+    use reims_core::prelude::{ClipboardDirection, ClipboardPolicy};
+
+    /// What one clipboard tick started: the pushed task units and the two
+    /// contour slots afterwards.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Started {
+        units: usize,
+        capture: bool,
+        guest: bool,
+    }
+
+    const fn started(units: usize, capture: bool, guest: bool) -> Started {
+        Started {
+            units,
+            capture,
+            guest,
+        }
+    }
+
+    /// A studio whose session and policy gates are all open: launched VM,
+    /// healthy bridge, bridge credentials, and a tick where both cadences
+    /// are due (`periodic = 8` runs the capture round every 4 ticks off
+    /// Windows).
+    fn ready_studio(root: &std::path::Path, policy: ClipboardPolicy) -> Studio {
+        let mut studio = boot_with_root(root);
+        studio.vm.launched = true;
+        studio.bridge.healthy = true;
+        studio.form.clipboard = policy;
+        studio.form.bridge_port = String::from("18777");
+        studio.bridge.token = String::from("tick-test-token");
+        studio.ticks = 4;
+        studio
+    }
+
+    /// One tick of the clipboard contours, observed through the same seam
+    /// the tick uses: the task units it pushed and the pending slots it
+    /// set. Each row boots its own root, so no row inherits a slot or a
+    /// probed sequence from the previous one.
+    fn row(policy: ClipboardPolicy, tweak: impl FnOnce(&mut Studio)) -> Started {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = ready_studio(directory.path(), policy);
+        tweak(&mut studio);
+        let mut tasks = Vec::new();
+        tick_clipboard_contours(&mut studio, &mut tasks, 8);
+        Started {
+            units: tasks.iter().map(|task| task.units()).sum(),
+            capture: studio.bridge.clipboard_capture_pending,
+            guest: studio.bridge.clipboard_guest_pending,
+        }
+    }
+
+    /// The gating table of the two clipboard contours: each row flips one
+    /// gate of a fully open session and asserts exactly which rounds start
+    /// (one task unit each) and which pending slots they set.
+    #[test]
+    fn clipboard_contours_start_exactly_the_allowed_rounds() {
+        let open = ClipboardPolicy::default();
+
+        assert_eq!(
+            row(open, |_| {}),
+            started(2, true, true),
+            "bidirectional policy starts the host capture and the guest longpoll"
+        );
+
+        // Session gates: a stopped VM or an unhealthy bridge runs no round.
+        assert_eq!(
+            row(open, |studio| studio.vm.launched = false),
+            started(0, false, false),
+            "a stopped VM starts no round"
+        );
+        assert_eq!(
+            row(open, |studio| studio.bridge.healthy = false),
+            started(0, false, false),
+            "an unhealthy bridge starts no round"
+        );
+
+        // Policy gates: the master switch and each direction.
+        assert_eq!(
+            row(
+                ClipboardPolicy {
+                    enabled: false,
+                    ..open
+                },
+                |_| {}
+            ),
+            started(0, false, false),
+            "a disabled policy starts no round"
+        );
+        assert_eq!(
+            row(
+                ClipboardPolicy {
+                    direction: ClipboardDirection::HostToGuest,
+                    ..open
+                },
+                |_| {}
+            ),
+            started(1, true, false),
+            "host-to-guest starts only the host capture"
+        );
+        assert_eq!(
+            row(
+                ClipboardPolicy {
+                    direction: ClipboardDirection::GuestToHost,
+                    ..open
+                },
+                |_| {}
+            ),
+            started(1, false, true),
+            "guest-to-host starts only the guest longpoll"
+        );
+        // The kind toggles are a union, not just text: with text off and
+        // files on, host-to-guest still opens. The direction stays
+        // host-to-guest so the row isolates that one contour.
+        assert_eq!(
+            row(
+                ClipboardPolicy {
+                    direction: ClipboardDirection::HostToGuest,
+                    sync_text: false,
+                    sync_files: true,
+                    ..open
+                },
+                |_| {}
+            ),
+            started(1, true, false),
+            "a files-only policy still opens the host capture"
+        );
+
+        // One round per contour: an occupied slot starts nothing more.
+        assert_eq!(
+            row(open, |studio| {
+                studio.bridge.clipboard_capture_pending = true;
+            }),
+            started(1, true, true),
+            "a capture in flight starts no second capture"
+        );
+        assert_eq!(
+            row(open, |studio| studio.bridge.clipboard_guest_pending = true),
+            started(1, true, true),
+            "a guest longpoll in flight starts no second poll"
+        );
+        assert_eq!(
+            row(open, |studio| {
+                studio.bridge.clipboard_capture_pending = true;
+                studio.bridge.clipboard_guest_pending = true;
+            }),
+            started(0, true, true),
+            "both slots occupied starts nothing"
+        );
+
+        // The guest longpoll needs bridge credentials: no port and no
+        // token leaves the worker nothing to call.
+        assert_eq!(
+            row(open, |studio| {
+                studio.form.bridge_port.clear();
+                studio.bridge.token.clear();
+            }),
+            started(1, true, false),
+            "no bridge credentials starts only the host capture"
+        );
+
+        // Cadence (off Windows; the Windows capture round is sequence-gated
+        // instead): the host capture waits for its tick multiple.
+        #[cfg(not(windows))]
+        {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut studio = ready_studio(
+                directory.path(),
+                ClipboardPolicy {
+                    direction: ClipboardDirection::HostToGuest,
+                    ..open
+                },
+            );
+            let mut tasks = Vec::new();
+            studio.ticks = 5;
+            tick_clipboard_contours(&mut studio, &mut tasks, 8);
+            assert!(tasks.is_empty(), "off the cadence the host capture waits");
+            assert!(!studio.bridge.clipboard_capture_pending);
+            studio.ticks = 4;
+            tick_clipboard_contours(&mut studio, &mut tasks, 8);
+            assert_eq!(
+                tasks.iter().map(|task| task.units()).sum::<usize>(),
+                1,
+                "on the cadence it starts exactly one capture"
+            );
+        }
+
+        // Sequence gate (Windows): an unchanged clipboard sequence skips the
+        // host capture round; a changed one starts it.
+        #[cfg(windows)]
+        {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut studio = ready_studio(
+                directory.path(),
+                ClipboardPolicy {
+                    direction: ClipboardDirection::HostToGuest,
+                    ..open
+                },
+            );
+            let sequence = reims_platform::clipboard_sequence();
+            // The probe already saw this sequence (the state a second tick
+            // inherits from the first).
+            studio.bridge.clipboard_probe_sequence = sequence;
+            let mut tasks = Vec::new();
+            tick_clipboard_contours(&mut studio, &mut tasks, 8);
+            if sequence == 0 {
+                // No OS sequence to compare: 0 is never "unchanged", so the
+                // round retries instead of going quiet.
+                assert_eq!(
+                    tasks.iter().map(|task| task.units()).sum::<usize>(),
+                    1,
+                    "a zero sequence is never unchanged: the round retries"
+                );
+                studio.bridge.clipboard_capture_pending = false;
+            } else {
+                assert!(
+                    tasks.is_empty(),
+                    "an unchanged sequence skips the host capture"
+                );
+            }
+            // Any different probe value is a change: the round starts.
+            tasks.clear();
+            studio.bridge.clipboard_probe_sequence = sequence.wrapping_add(1);
+            tick_clipboard_contours(&mut studio, &mut tasks, 8);
+            assert_eq!(
+                tasks.iter().map(|task| task.units()).sum::<usize>(),
+                1,
+                "a changed sequence starts exactly one capture"
+            );
+        }
+    }
+}

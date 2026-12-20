@@ -50,7 +50,8 @@ pub(crate) fn staged_drop(files: Vec<std::path::PathBuf>) -> StagedDrop {
 use clipboard_sync::safe_clipboard_name;
 #[cfg(test)]
 pub(crate) use clipboard_sync::{
-    expected_files_fingerprint, guest_typed_clipboard, typed_fingerprint,
+    PlatformHostClipboard, expected_files_fingerprint, guest_typed_clipboard, post_typed_clipboard,
+    typed_fingerprint,
 };
 #[cfg(test)]
 use drop_files::{
@@ -375,3 +376,110 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
 mod host_drop_tests;
 #[cfg(test)]
 mod tests;
+
+/// The reset's own guard table, inline here (not in the `tests` sibling)
+/// because that file sits at its architecture review cap: every echo guard
+/// must go back to its cold default or a restarted bridge replays stale
+/// sequences, ids and fingerprints into the new session.
+#[cfg(test)]
+mod reset_tests {
+    use super::reset_bridge_session;
+    use reims_guest_bridge::ClipboardMethod;
+
+    #[test]
+    fn reset_bridge_session_clears_every_echo_guard() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        // One non-default value per guard family the reset owns.
+        studio.bridge.clipboard_capture_pending = true;
+        studio.bridge.clipboard_guest_pending = true;
+        studio.bridge.clipboard_guest_since = 7;
+        studio.bridge.clipboard_probe_sequence = 11;
+        studio.bridge.clipboard_stats = Some(reims_guest_bridge::ClipboardStats {
+            g2h_text: 3,
+            ..reims_guest_bridge::ClipboardStats::default()
+        });
+        studio.bridge.clipboard_stats_pending = true;
+        studio.bridge.network_pending = true;
+        studio.bridge.active_window_pending = true;
+        studio.bridge.clipboard_sequence = 13;
+        studio.bridge.clipboard_applied_id = 17;
+        studio.bridge.clipboard_posted_fingerprint = String::from("notes.txt:5");
+        studio.bridge.clipboard_pending_text = Some(String::from("deferred"));
+        studio.bridge.paste_fetch_pending = true;
+        studio.bridge.paste_sending = true;
+        studio.bridge.paste_handled_seq = 19;
+        studio.bridge.paste_claim = Some((19, String::from("claim"), true));
+        studio.bridge.frontmost_paste = Some(crate::state::PendingFrontmostPaste {
+            files: vec![std::path::PathBuf::from("share/incoming/report.txt")],
+            expected_fingerprint: String::from("report.txt:5"),
+            started_at: std::time::Instant::now(),
+            published_at: None,
+            sending: false,
+            pre_click: None,
+            method: ClipboardMethod::Copy,
+        });
+        studio.bridge.frontmost_write_pending = true;
+        studio.bridge.frontmost_write_method = ClipboardMethod::Drag;
+        studio.bridge.host_drop_pending = true;
+        studio
+            .bridge
+            .host_drop_queue
+            .push_back(reims_guest_bridge::DropEvent {
+                display_index: 0,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                in_image: true,
+                paths: vec![String::from("C:/drop/report.txt")],
+            });
+        studio.bridge.host_drop_staging = true;
+        studio
+            .bridge
+            .ime_healthy_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // An installed IME hook carries its own agent gate: the reset must
+        // close it with the session (the probe is shared with the handle).
+        let (hook_tx, _hook_rx) = std::sync::mpsc::channel();
+        let hook = reims_platform::ImeHookHandle::start(hook_tx).expect("IME hook starts");
+        hook.set_agent_active(true);
+        let ime_probe = hook.probe();
+        studio.bridge.ime_hook = Some(hook);
+
+        reset_bridge_session(&mut studio);
+
+        assert!(!studio.bridge.clipboard_capture_pending);
+        assert!(!studio.bridge.clipboard_guest_pending);
+        assert_eq!(studio.bridge.clipboard_guest_since, 0);
+        assert_eq!(studio.bridge.clipboard_probe_sequence, 0);
+        assert_eq!(studio.bridge.clipboard_stats, None);
+        assert!(!studio.bridge.clipboard_stats_pending);
+        assert!(!studio.bridge.network_pending);
+        assert!(!studio.bridge.active_window_pending);
+        assert_eq!(studio.bridge.clipboard_sequence, 0);
+        assert_eq!(
+            studio.bridge.clipboard_applied_id, 0,
+            "the applied id is the echo cursor: a stale one skips the guest's first payload"
+        );
+        assert!(studio.bridge.clipboard_posted_fingerprint.is_empty());
+        assert_eq!(studio.bridge.clipboard_pending_text, None);
+        assert!(!studio.bridge.paste_fetch_pending);
+        assert!(!studio.bridge.paste_sending);
+        assert_eq!(studio.bridge.paste_handled_seq, 0);
+        assert_eq!(studio.bridge.paste_claim, None);
+        assert!(studio.bridge.frontmost_paste.is_none());
+        assert!(!studio.bridge.frontmost_write_pending);
+        assert_eq!(studio.bridge.frontmost_write_method, ClipboardMethod::Copy);
+        assert!(!studio.bridge.host_drop_pending);
+        assert!(studio.bridge.host_drop_queue.is_empty());
+        assert!(!studio.bridge.host_drop_staging);
+        assert!(
+            !studio
+                .bridge
+                .ime_healthy_flag
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            !ime_probe.snapshot().agent_active,
+            "the reset closes the IME hook's agent gate"
+        );
+    }
+}

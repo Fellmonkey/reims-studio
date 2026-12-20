@@ -705,6 +705,7 @@ fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
             sync_images: true,
             ..reims_core::prelude::ClipboardPolicy::default()
         },
+        &super::PlatformHostClipboard,
     )
     .expect("guest typed clipboard");
     drop(finish);
@@ -824,6 +825,7 @@ fn guest_typed_clipboard_stages_images_before_applying() {
             sync_images: true,
             ..reims_core::prelude::ClipboardPolicy::default()
         },
+        &super::PlatformHostClipboard,
     )
     .expect("guest typed clipboard");
     drop(finish);
