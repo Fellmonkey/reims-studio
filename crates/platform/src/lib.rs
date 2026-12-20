@@ -47,6 +47,7 @@ pub mod autostart;
 pub(crate) mod clipboard;
 pub mod cpu;
 pub mod dns;
+pub(crate) mod explorer;
 pub(crate) mod fullscreen;
 pub(crate) mod guest_window;
 pub(crate) mod hotkey;
@@ -87,6 +88,7 @@ pub use clipboard::{
 };
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
 pub use dns::{host_dns_servers, ordered_dns_servers, parse_resolv_conf, probe_host_dns_servers};
+pub use explorer::{desktop_folder, frontmost_explorer_folder};
 pub use fullscreen::{FullscreenError, WindowRect};
 pub use guest_window::{
     GuestWindowHandle, client_size, find_guest_window, forget_saved_window_style, is_fullscreen,

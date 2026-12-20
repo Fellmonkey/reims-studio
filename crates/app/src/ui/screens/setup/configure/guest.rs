@@ -17,18 +17,7 @@ pub(super) fn guest_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> 
     let tr = &studio.locale;
     let rtl = studio.locale.rtl();
     let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
-    let mut rows: Vec<Ui<'a>> = vec![t::hint(
-        row![
-            checkbox(studio.form.auto_guest_setup)
-                .label(tr.tr("cfg-auto-tools"))
-                .on_toggle(Message::ToggleAutoGuestSetup),
-            t::badge(tr.tr("cfg-recommended-badge"), t::Tone::Success),
-        ]
-        .spacing(tokens::GAP_SM)
-        .align_y(iced::Alignment::Center)
-        .wrap(),
-        tr.tr("cfg-auto-tools-tip"),
-    )];
+    let mut rows: Vec<Ui<'a>> = Vec::new();
     if !existing_disk {
         rows.push(t::divider());
         rows.push(

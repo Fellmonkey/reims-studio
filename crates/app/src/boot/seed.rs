@@ -249,7 +249,6 @@ pub(super) fn form_state(
         seed_ram,
         seed_vcpus,
         seed_resolution,
-        seed_auto_guest_setup,
         seed_audio,
         seed_graphics,
         seed_disk_bus,
@@ -270,7 +269,6 @@ pub(super) fn form_state(
             DEFAULT_RAM_MIB.to_string(),
             String::from("4"),
             String::from("1920x1080"),
-            true,
             true,
             reims_core::prelude::GraphicsMode::Reims,
             reims_core::prelude::DiskBus::Nvme,
@@ -295,7 +293,6 @@ pub(super) fn form_state(
                 config.ram_mib.to_string(),
                 config.vcpus.to_string(),
                 format!("{}x{}", config.resolution.width, config.resolution.height),
-                config.auto_guest_setup,
                 config.audio,
                 config.graphics,
                 config.disk_bus,
@@ -332,6 +329,18 @@ pub(super) fn form_state(
     let seed_limit_text_mib = mib(seed_clipboard.limits.max_text_bytes);
     let seed_limit_image_mib = mib(seed_clipboard.limits.max_image_bytes);
     let seed_limit_files_mib = mib(seed_clipboard.limits.max_files_bytes);
+    // Raw passthrough seeds from the saved config too: the Settings
+    // card edits exactly what vm.toml holds, and the wizard's
+    // ExistingDisk branch opens on the VM's current backing.
+    let (seed_raw_passthrough, seed_raw_path) = vm_config.map_or_else(
+        || (false, String::new()),
+        |config| {
+            (
+                config.disk_kind == reims_core::prelude::DiskKind::Raw,
+                config.raw_disk_path.clone().unwrap_or_default(),
+            )
+        },
+    );
     let form = VmFormState {
         macos_version: String::from("tahoe"),
         ram: seed_ram,
@@ -348,7 +357,6 @@ pub(super) fn form_state(
         network_mode: seed_network.mode,
         network_uplink_guid: seed_network.uplink_guid,
         network_uplink_name: seed_network.uplink_name,
-        auto_guest_setup: seed_auto_guest_setup,
         autoinstall_enabled: seed_autoinstall.is_some(),
         autoinstall_guest_lang: seed_autoinstall.as_ref().map_or_else(
             || reims_core::contracts::DEFAULT_GUEST_LANG.to_owned(),
@@ -385,8 +393,8 @@ pub(super) fn form_state(
         disk_bus: seed_disk_bus,
         disk_extended_l2: seed_disk_extended_l2,
         disk_cache: seed_disk_cache,
-        raw_disk_passthrough: false,
-        raw_disk_path_draft: String::new(),
+        raw_disk_passthrough: seed_raw_passthrough,
+        raw_disk_path_draft: seed_raw_path,
         raw_disk_candidates: Vec::new(),
         raw_disks_probing: false,
         keymap: reims_core::prelude::KeymapConfig::default(),

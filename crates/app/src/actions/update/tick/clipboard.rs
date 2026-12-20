@@ -1,11 +1,10 @@
-//! Tick phases for the clipboard contours, bridge polls, frontmost paste
-//! and opt-in automatic guest setup.
+//! Tick phases for the clipboard contours, bridge polls and frontmost paste.
 
 use iced::{Task, clipboard};
 
 use super::super::bridge::{
     FrontmostPasteAction, bridge_credentials, frontmost_paste_action, kick_host_drop,
-    paste_chord_keys, type_guest_setup_task,
+    paste_chord_keys,
 };
 use crate::{Message, Studio, guest_network_task, guest_paste_pending_task, vm_qmp_socket};
 
@@ -213,86 +212,5 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
         // stop transition's notice already covers the session ending).
         studio.bridge.frontmost_paste = None;
         studio.bridge.frontmost_write_pending = false;
-    }
-}
-
-/// Earliest the automatic setup starts after a VM start: QMP must be
-/// answering before the worker can read the guest screen. The worker itself
-/// then waits for the desktop, so this is not a "desktop is up" delay.
-const AUTO_SETUP_FIRST_POLL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Whether automatic typing may run for this VM config: the user opted in
-/// and no provisioning image owns guest-tool delivery. A provisioned guest
-/// has the agent installed as a LaunchAgent before its first boot, so
-/// typing into the session could only race the login agent (and land in a
-/// password field); the dashboard's manual button stays available.
-fn auto_setup_eligible(config: Option<&reims_core::prelude::VmConfig>) -> bool {
-    config.is_some_and(|config| config.auto_guest_setup && config.provision.is_none())
-}
-
-/// Opt-in automatic guest setup, once per boot.
-pub(super) fn tick_auto_guest_setup(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
-    // Opt-in automatic guest setup: once per boot, and only while the agent
-    // has not answered on its own. Typing drives the guest's keyboard, so
-    // this never runs unasked (`auto_guest_setup` in the VM config) and
-    // never twice a boot. The worker reads the guest screen and waits for
-    // the desktop itself: on a fresh install the Setup Assistant, login
-    // window or an authorization sheet can own the keyboard for minutes,
-    // and typing there lands in a password field. While the unattended
-    // install worker drives the same guest over QMP, the automatic setup
-    // stays out of its way entirely (both type; one owner at a time).
-    if studio.vm.launched
-        && studio.bridge.healthy
-        && !studio.autoinstall.busy
-        && !studio.bridge.agent_active
-        && !studio.bridge.auto_setup_tried
-        && auto_setup_eligible(studio.vm_config.as_ref())
-        && studio
-            .vm
-            .started_at
-            .is_some_and(|started| started.elapsed() >= AUTO_SETUP_FIRST_POLL_GRACE)
-    {
-        studio.bridge.auto_setup_tried = true;
-        tasks.push(type_guest_setup_task(studio));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::auto_setup_eligible;
-    use reims_core::prelude::{ProvisionAppearance, ProvisionState, StoredProvision, VmConfig};
-
-    fn provisioned() -> StoredProvision {
-        StoredProvision {
-            full_name: String::from("Reims Test User"),
-            account_name: String::from("reimstest"),
-            appearance: ProvisionAppearance::Auto,
-            sla_accepted: true,
-            state: ProvisionState::Staged,
-        }
-    }
-
-    #[test]
-    fn automatic_typing_is_opt_in_and_yields_to_the_provision_image() {
-        assert!(!auto_setup_eligible(None), "no config, no typing");
-        let mut config = VmConfig::new("vm");
-        assert!(
-            !auto_setup_eligible(Some(&config)),
-            "auto typing is off by default"
-        );
-        config.auto_guest_setup = true;
-        assert!(auto_setup_eligible(Some(&config)), "the opt-in enables it");
-        config.provision = Some(provisioned());
-        assert!(
-            !auto_setup_eligible(Some(&config)),
-            "the provision image installs the agent before first boot"
-        );
-        // The section keeps owning delivery after the image is consumed:
-        // its state does not flip the decision back into typing.
-        config.provision = Some(StoredProvision {
-            state: ProvisionState::Wiped,
-            ..provisioned()
-        });
-        assert!(!auto_setup_eligible(Some(&config)));
     }
 }

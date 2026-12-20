@@ -352,11 +352,7 @@ fn domain(message: &Message) -> Domain {
         | Message::GuestPastePending(_)
         | Message::GuestPasteSent(_)
         | Message::ClipboardWritten
-        | Message::TypeGuestSetup
-        | Message::GuestSetupTyped(_)
         | Message::ReinstallGuestAgent
-        | Message::FileDropped(_)
-        | Message::FilesDropped(_)
         | Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
@@ -374,7 +370,6 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
-        | Message::ToggleAutoGuestSetup(_)
         | Message::ToggleProvision(_)
         | Message::ToggleProvisionSla(_)
         | Message::ToggleVmAudio(_)
@@ -387,6 +382,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ProbeRawDisks
         | Message::RawDisksProbed(_)
         | Message::SelectRawDisk(_)
+        | Message::SaveRawDisk
         | Message::SetVmResolution(_)
         | Message::SaveVmSizing
         | Message::ToggleVmVerbose(_)

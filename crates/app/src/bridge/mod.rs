@@ -1,7 +1,9 @@
-//! Guest bridge: dropped-file copying and the in-process clipboard bridge.
+//! Guest bridge: file copying into the shared folder and the in-process
+//! clipboard bridge.
 mod clipboard_sync;
 mod dns;
 mod drop_files;
+mod file_delivery;
 mod headless;
 mod ime;
 mod tasks;
@@ -14,8 +16,8 @@ pub(crate) use ime::{
 };
 
 pub(crate) use clipboard_sync::{
-    ClipboardWrite, GuestTypedClipboard, HostTypedCapture, claim_paste, confirm_paste_done,
-    method_for_capture, new_paste_claim_token, post_clipboard,
+    ClipboardWrite, FilesDelivery, GuestTypedClipboard, HostTypedCapture, claim_paste,
+    confirm_paste_done, method_for_capture, new_paste_claim_token, post_clipboard,
 };
 pub(crate) use dns::dns_test_task;
 #[cfg(test)]
@@ -31,9 +33,7 @@ pub(crate) use tasks::{
     host_drop_events_task, host_typed_capture_task, parse_guest_activity,
     typed_clipboard_post_task,
 };
-pub(crate) use typing::{
-    click_at, press_keys, setup_dump_path, type_bootstrap_into_guest, type_text,
-};
+pub(crate) use typing::{click_at, press_keys, type_text};
 
 /// A staged host drop with the given files and no per-file
 /// failures (the pre-failure payload shape older handler tests
@@ -98,7 +98,7 @@ fn generate_host_drop_token() -> String {
 /// and an engine started by an earlier launcher process keeps matching
 /// the bridge instead of being answered 401 forever. A missing, empty,
 /// or garbage file is regenerated exactly once and rewritten
-/// atomically (temp + rename via [`crate::fsutil::write_atomic`],
+/// atomically (temp + rename via [`crate::fsutil::write_atomic_private`],
 /// like the other launcher-owned state files); a valid file is only
 /// ever read. Both halves of the host-drop handshake read this one
 /// value — [`start_bridge`] installs it on the bridge config and the
@@ -267,6 +267,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     studio.bridge.stop = Some(stop);
     studio.bridge.healthy = true;
+    studio.bridge.health_failures = 0;
     studio
         .bridge
         .ime_healthy_flag
@@ -362,7 +363,6 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
         studio.bridge.healthy = false;
         studio.bridge.network_report = None;
         studio.bridge.guest_activity = None;
-        studio.bridge.auto_setup_tried = false;
         studio.bridge.agent_active = false;
         reset_bridge_session(studio);
     }
@@ -371,5 +371,7 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
     disable_ime_hook(studio);
 }
 
+#[cfg(test)]
+mod host_drop_tests;
 #[cfg(test)]
 mod tests;

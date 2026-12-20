@@ -1,12 +1,19 @@
-//! File drops onto the window, the picker and the host-drop queue.
+//! Engine host drops onto the VM window: the bridge event drain, staging
+//! the dropped files and handing them to the frontmost-app send.
+//!
+//! The launcher window's own file drops are NOT part of this: that path
+//! (copy into `share/incoming` on an iced `FileDropped` event) was removed
+//! deliberately. Only reports the engine posts for drops onto its window
+//! (`POST /host-drop`, drained over `GET /host-drop-events`) are handled.
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
+use crate::ui::notice::{NoticeArg, NoticeText};
+use crate::ui::theme::{Notice, Tone};
 use crate::ui::toast::Kind as ToastKind;
 use crate::{Message, Studio};
 
-use super::frontmost::{frontmost_gate_refused, start_frontmost_send};
+use super::frontmost::start_frontmost_send;
 
 /// The absolute-tablet click point for one engine drop report, in
 /// device units (`round(norm × 32767)`, the tablet's absolute range):
@@ -118,115 +125,10 @@ pub(crate) fn kick_host_drop(studio: &mut Studio) -> Task<Message> {
     )
 }
 
-/// Host-drop messages: dropped files, the picker and the drop queue.
+/// Host-drop messages: the bridge's buffered drop reports and their
+/// staging answers.
 pub(super) fn on_host_drop(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
-        Message::FileDropped(path) => {
-            let share = studio.portable_root.join("share");
-            let locale = studio.locale.active;
-            Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::copy_dropped_file(
-                            &path,
-                            &share,
-                            &crate::i18n::Translator::new(locale),
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(format!("drop task failed: {error}")))
-                },
-                Message::FilesDropped,
-            )
-        }
-        Message::FilesDropped(result) => {
-            match result {
-                Ok(summary) => {
-                    studio.status = Notice::success(summary.clone());
-                    studio.push_log(summary);
-                }
-                Err(error) => {
-                    studio.status = Notice::error(
-                        studio
-                            .locale
-                            .tr_error("act-drop-copy-failed", error.clone()),
-                    );
-                    studio.push_log(studio.locale.tr_error("act-drop-copy-failed-log", error));
-                }
-            }
-            Task::none()
-        }
-        Message::SendIncomingToGuest => {
-            let incoming = studio.portable_root.join("share").join("incoming");
-            let files = crate::bridge::collect_incoming_files(&incoming);
-            start_frontmost_send(studio, files, None, false)
-        }
-        Message::PickFilesForGuest => {
-            // Gates first: no dialog opens for a send that cannot start.
-            if frontmost_gate_refused(studio) {
-                return Task::none();
-            }
-            if studio.bridge.frontmost_paste.is_some() || studio.bridge.frontmost_write_pending {
-                studio.status = Notice::info(studio.locale.tr("act-frontmost-sending"));
-                return Task::none();
-            }
-            // The native modal blocks the UI thread until the user
-            // answers (intentional, the form picker's pattern).
-            let picked = rfd::FileDialog::new()
-                .set_title(studio.locale.tr("dash-send-to-guest-picker"))
-                .pick_files()
-                .filter(|paths| !paths.is_empty());
-            let Some(picked) = picked else {
-                // On Linux without an xdg-desktop-portal/zenity/kdialog
-                // backend, `rfd` returns None without ever showing a
-                // dialog, indistinguishable from Cancel — say so and
-                // point at dropping files onto the window instead.
-                #[cfg(target_os = "linux")]
-                {
-                    let text = studio.locale.tr("act-frontmost-pick-unavailable");
-                    studio.status = Notice::warning(text.clone());
-                    studio.push_log(text);
-                }
-                return Task::none();
-            };
-            let share = studio.portable_root.join("share");
-            let before = crate::bridge::collect_incoming_files(&share.join("incoming"));
-            let locale = studio.locale.active;
-            Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let tr = crate::i18n::Translator::new(locale);
-                        let mut summary = String::new();
-                        for path in &picked {
-                            summary = crate::copy_dropped_file(path, &share, &tr)?;
-                        }
-                        Ok(summary)
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(format!("pick copy task failed: {error}")))
-                },
-                move |result| Message::PickedFilesCopied {
-                    before: before.clone(),
-                    result,
-                },
-            )
-        }
-        Message::PickedFilesCopied { before, result } => match result {
-            Err(error) => {
-                let text = studio
-                    .locale
-                    .tr_error("act-drop-copy-failed", error.clone());
-                studio.status = Notice::error(text.clone());
-                studio.push_log(text);
-                Task::none()
-            }
-            Ok(_) => {
-                let incoming = studio.portable_root.join("share").join("incoming");
-                let after = crate::bridge::collect_incoming_files(&incoming);
-                let files = crate::bridge::new_incoming_files(&before, &after);
-                start_frontmost_send(studio, files, None, false)
-            }
-        },
         Message::HostDropEvents(result) => {
             studio.bridge.host_drop_pending = false;
             // A failed drain is silent like the other polls: the next
@@ -241,15 +143,12 @@ pub(super) fn on_host_drop(studio: &mut Studio, message: Message) -> Task<Messag
             studio.bridge.host_drop_staging = false;
             match result {
                 Err(error) => {
-                    let text = studio
-                        .locale
-                        .tr_error("act-drop-copy-failed", error.clone());
-                    studio.status = Notice::error(text.clone());
-                    studio.push_log(text);
+                    studio.status = Notice::key_error("act-drop-copy-failed", &error);
+                    studio.push_log(studio.locale.tr_error("act-drop-copy-failed-log", error));
                     kick_host_drop(studio)
                 }
                 Ok(outcome) if outcome.files.is_empty() => {
-                    studio.status = Notice::error(studio.locale.tr("act-frontmost-no-files"));
+                    studio.status = Notice::key(Tone::Error, "act-frontmost-no-files");
                     kick_host_drop(studio)
                 }
                 Ok(outcome) => {
@@ -272,12 +171,17 @@ pub(super) fn on_host_drop(studio: &mut Studio, message: Message) -> Task<Messag
                             .map(|failure| failure.name.clone())
                             .collect::<Vec<_>>()
                             .join(", ");
-                        studio.toasts.push(
-                            studio.locale.tr_count(
+                        studio.toasts.push_notice(
+                            NoticeText::key_args(
                                 "act-drop-stage-partial",
-                                u64::try_from(outcome.failures.len()).unwrap_or(u64::MAX),
+                                [(
+                                    "count",
+                                    NoticeArg::number(
+                                        u64::try_from(outcome.failures.len()).unwrap_or(u64::MAX),
+                                    ),
+                                )],
                             ),
-                            Some(names),
+                            Some(names.into()),
                             ToastKind::Warning,
                         );
                     }

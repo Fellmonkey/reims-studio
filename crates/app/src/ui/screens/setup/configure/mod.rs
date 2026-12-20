@@ -314,8 +314,10 @@ fn display_row<'a>(control: Ui<'a>, tip: String) -> Ui<'a> {
 /// The raw-passthrough branch of the ExistingDisk source: the probed
 /// candidate select (when a probe ran), the probe button, and the
 /// manual device-path fallback. The typed/picked path is the stored
-/// `raw_disk_path`; contract validation judges its spelling.
-fn raw_disk_fields<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+/// `raw_disk_path`; contract validation judges its spelling. Shared
+/// with the Settings VM card's raw-disk editor, so both surfaces offer
+/// the same fields.
+pub(crate) fn raw_disk_fields<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let mut items: Vec<Ui<'a>> = Vec::new();
     if !studio.form.raw_disk_candidates.is_empty() {

@@ -74,6 +74,20 @@ pub(crate) enum ClipboardWrite {
     Failed,
 }
 
+/// Where one guest files payload ended up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FilesDelivery {
+    /// Delivered into a real folder (frontmost Explorer, the Desktop, or
+    /// the share's `incoming` fallback): the payload was acked, nothing
+    /// references the staging copy, and the OS clipboard was left
+    /// untouched — the landed files are the one delivery; seeding them
+    /// would make the next manual paste a second, colliding copy.
+    Folder(Vec<PathBuf>),
+    /// No folder target: the staging folder stays and this is what the
+    /// OS clipboard write did.
+    Clipboard(ClipboardWrite),
+}
+
 impl ClipboardWrite {
     /// Whether this outcome settles the payload: the handler may mark it
     /// consumed for `Applied` (it landed) and `Unsupported` (the staged
@@ -107,8 +121,15 @@ fn classify_clipboard_write(applied: bool, supported: bool) -> ClipboardWrite {
 /// the handler only updates UI state.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum GuestTypedClipboard {
-    /// The payload is the host's own echo, already applied, or empty.
-    Unchanged,
+    /// Nothing to apply: the longpoll expired (`id` 0), or the payload was
+    /// the host's own echo / already applied and was acked (`id` is that
+    /// payload). The handler must advance its longpoll `since` past `id`,
+    /// or the next poll reads the same payload again and the echo-ack
+    /// repeats in a tight loop.
+    Unchanged {
+        /// Bridge payload id consumed, 0 when nothing was delivered.
+        id: u64,
+    },
     /// Guest text to write to the host clipboard.
     Text {
         /// Bridge payload id.
@@ -116,15 +137,17 @@ pub(crate) enum GuestTypedClipboard {
         /// The text.
         text: String,
     },
-    /// Guest files downloaded to a staging folder; `write` says what the
-    /// OS clipboard write did.
+    /// Guest files downloaded to a staging folder, then either delivered
+    /// into a real folder or left staged for the OS clipboard.
     Files {
         /// Bridge payload id.
         id: u64,
-        /// Staging folder holding the downloaded files.
+        /// Where the payload now lives: the direct destination folder for
+        /// a folder delivery, else the staging folder the clipboard
+        /// references.
         dir: PathBuf,
-        /// What the OS clipboard write did (see [`ClipboardWrite`]).
-        write: ClipboardWrite,
+        /// What happened to the payload (see [`FilesDelivery`]).
+        delivery: FilesDelivery,
     },
     /// The payload's kind is forbidden for the guest-to-host direction
     /// by the current policy: nothing was downloaded or applied, and the
@@ -634,7 +657,7 @@ pub(crate) fn confirm_paste_done(
 /// relative portable root (e.g. `REIMS_PORTABLE_DIR=.`) would stage
 /// files the user then cannot paste. Already-absolute paths pass
 /// through unchanged.
-fn absolutize_paths(paths: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn absolutize_paths(paths: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
     use std::path::Component;
 
     paths
@@ -658,6 +681,41 @@ fn absolutize_paths(paths: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Reads a whole bridge response body under an explicit byte cap.
+///
+/// ureq's plain `read_to_string`/`read_to_vec` stop at a built-in 10 MiB
+/// default, smaller than the clipboard policy caps (16 MiB text, 16 MiB
+/// image and 128 MiB files by default): a guest file or image over
+/// 10 MiB uploaded to the bridge fine, but the host read then failed on
+/// that default on every poll — an empty staging dir and no delivery,
+/// while small payloads worked. Every clipboard body read therefore
+/// passes the cap its payload kind actually allows (`limit == size` is
+/// allowed by ureq, so an exactly-at-cap body still reads whole).
+fn read_body_string(body: &mut ureq::Body, limit: u64) -> Result<String, ureq::Error> {
+    body.with_config().limit(limit).read_to_string()
+}
+
+/// Bytes counterpart of [`read_body_string`]; see its ureq-default note.
+fn read_body_bytes(body: &mut ureq::Body, limit: u64) -> Result<Vec<u8>, ureq::Error> {
+    body.with_config().limit(limit).read_to_vec()
+}
+
+/// The byte cap for one clipboard meta body under `policy`.
+///
+/// Text rides inside the meta JSON, and serde_json escaping inflates a
+/// control character to at most `\u00XX` — six bytes per wire byte — so
+/// a text payload at the policy cap needs six times its length on the
+/// wire. Files and image meta carry no payload bytes (names and sizes
+/// only); the bridge's own request-body allowance bounds their envelope
+/// and entry list, since the meta is derived from an accepted body.
+fn meta_body_limit(policy: &ClipboardPolicy) -> u64 {
+    policy
+        .limits
+        .max_text_bytes
+        .saturating_mul(6)
+        .saturating_add(reims_guest_bridge::MAX_BODY_BYTES as u64)
+}
+
 /// Acknowledges a bridge clipboard payload id (plain-text body).
 fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
     let url = format!("http://127.0.0.1:{port}/clipboard/ack");
@@ -670,7 +728,14 @@ fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
 
 /// Reads the typed bridge clipboard and applies files/image to the host.
 /// Blocking; call on a worker. `posted_fingerprint` and `applied_id`
-/// recognize the host's own echo payloads.
+/// recognize the host's own echo payloads. `delivery` resolves the folder
+/// a files payload is handed to directly (frontmost Explorer, Desktop or
+/// the incoming fallback, resolved lazily only when a files payload
+/// arrives); resolving to `None` keeps the clipboard delivery. A folder
+/// delivery deliberately does not seed the OS clipboard with the landed
+/// paths: the landed file already is the delivery, and a seeded path
+/// would invite a second copy (Explorer's same-name dialogs) on the
+/// user's next paste.
 ///
 /// The meta read is a longpoll: it asks for the payload after
 /// `applied_id`, waiting up to 5 s bridge-side; a `304` (nothing new)
@@ -682,6 +747,7 @@ pub(crate) fn guest_typed_clipboard(
     port: u16,
     token: &str,
     root: &Path,
+    delivery: &dyn Fn() -> Option<PathBuf>,
     posted_fingerprint: &str,
     applied_id: u64,
     policy: &ClipboardPolicy,
@@ -692,12 +758,12 @@ pub(crate) fn guest_typed_clipboard(
     let mut response = match agent.get(&meta_url).header("Authorization", &auth).call() {
         Ok(response) => response,
         // ureq 3 surfaces the longpoll timeout as a status error.
-        Err(ureq::Error::StatusCode(304)) => return Ok(GuestTypedClipboard::Unchanged),
+        Err(ureq::Error::StatusCode(304)) => {
+            return Ok(GuestTypedClipboard::Unchanged { id: 0 });
+        }
         Err(error) => return Err(format!("clipboard meta request failed: {error}")),
     };
-    let body = response
-        .body_mut()
-        .read_to_string()
+    let body = read_body_string(response.body_mut(), meta_body_limit(policy))
         .map_err(|error| format!("clipboard meta body failed: {error}"))?;
     let meta: reims_guest_bridge::ClipboardMeta =
         serde_json::from_str(&body).map_err(|error| error.to_string())?;
@@ -715,7 +781,7 @@ pub(crate) fn guest_typed_clipboard(
     match meta.kind {
         reims_guest_bridge::ClipboardKind::Text => {
             if id == applied_id && id != 0 {
-                return Ok(GuestTypedClipboard::Unchanged);
+                return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let text = meta.text.unwrap_or_default();
             post_clipboard_ack(&agent, port, token, id);
@@ -729,7 +795,7 @@ pub(crate) fn guest_typed_clipboard(
                 || (!posted_fingerprint.is_empty() && fingerprint == posted_fingerprint)
             {
                 post_clipboard_ack(&agent, port, token, id);
-                return Ok(GuestTypedClipboard::Unchanged);
+                return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let dir = root.join("clipboard-guest").join(id.to_string());
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -752,13 +818,43 @@ pub(crate) fn guest_typed_clipboard(
                     .header("Authorization", &auth)
                     .call()
                     .map_err(|error| format!("clipboard bytes request failed: {error}"))?;
-                let bytes = file_response
-                    .body_mut()
-                    .read_to_vec()
+                // The cap is the entry's own declared size: the bridge
+                // validated it against the policy when the guest posted,
+                // and a body longer than declared is corrupt, not larger
+                // content to accept.
+                let bytes = read_body_bytes(file_response.body_mut(), entry.size)
                     .map_err(|error| format!("clipboard bytes body failed: {error}"))?;
                 let path = dir.join(name);
                 std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
                 paths.push(path);
+            }
+            // Direct folder delivery first: a real destination (the
+            // frontmost Explorer folder, the Desktop, or the share's
+            // explicit incoming fallback) is where the user is looking,
+            // so the files move there and the payload is acked. Only a
+            // failed delivery falls back to the OS clipboard.
+            if let Some(target) = delivery()
+                && !paths.is_empty()
+                && let Some(delivered) =
+                    super::file_delivery::deliver_files_to_folder(&paths, &target)
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+                // The folder keeps the files and the OS clipboard is
+                // left untouched: seeding the delivered paths would
+                // turn the user's next paste into a second copy of a
+                // file that already landed (Explorer's same-name
+                // self-copy dialog when pasting into the delivery
+                // folder, Replace/Skip against a same-named file
+                // elsewhere). The landed file is the one delivery.
+                post_clipboard_ack(&agent, port, token, id);
+                // The staging dir is gone; bound whatever older payload
+                // dirs a previous session left behind.
+                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
+                return Ok(GuestTypedClipboard::Files {
+                    id,
+                    dir: target,
+                    delivery: FilesDelivery::Folder(delivered),
+                });
             }
             // CF_HDROP needs absolute paths (see `absolutize_paths`):
             // the staging root can be relative when the portable dir
@@ -785,14 +881,18 @@ pub(crate) fn guest_typed_clipboard(
             // the previous one, and a host without a working platform
             // write must not leak one dir per guest payload.
             cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
-            Ok(GuestTypedClipboard::Files { id, dir, write })
+            Ok(GuestTypedClipboard::Files {
+                id,
+                dir,
+                delivery: FilesDelivery::Clipboard(write),
+            })
         }
         reims_guest_bridge::ClipboardKind::Image => {
             let size = meta.size.unwrap_or(0);
             let fingerprint = image_fingerprint(size);
             if id == applied_id || fingerprint == posted_fingerprint {
                 post_clipboard_ack(&agent, port, token, id);
-                return Ok(GuestTypedClipboard::Unchanged);
+                return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let url = format!("http://127.0.0.1:{port}/clipboard/image");
             let mut image_response = agent
@@ -800,9 +900,15 @@ pub(crate) fn guest_typed_clipboard(
                 .header("Authorization", &auth)
                 .call()
                 .map_err(|error| error.to_string())?;
-            let png = image_response
-                .body_mut()
-                .read_to_vec()
+            // Cap by the meta-declared size (the bridge validated it at
+            // post time); a zero/missing size falls back to the policy
+            // image cap so a malformed meta cannot zero the read.
+            let image_limit = if size > 0 {
+                size
+            } else {
+                policy.limits.max_image_bytes
+            };
+            let png = read_body_bytes(image_response.body_mut(), image_limit)
                 .map_err(|error| error.to_string())?;
             // Stage before applying, exactly like the Files branch: when the
             // platform write is unavailable (neither the bundled helper
@@ -1064,6 +1170,33 @@ mod tests {
                 .file_type()
                 .is_symlink(),
             "the symlink itself is left alone"
+        );
+    }
+
+    /// The meta read cap must cover a text payload at the policy limit
+    /// even after JSON escaping (six bytes per control character on the
+    /// wire), at the default cap and at the largest accepted cap alike —
+    /// ureq's own 10 MiB default covers neither the raised-cap text nor
+    /// the files/image bodies the meta read is sized alongside.
+    #[test]
+    fn meta_body_limit_covers_the_policy_text_cap_after_escaping() {
+        use super::meta_body_limit;
+        use reims_core::prelude::ClipboardPolicy;
+
+        let default = ClipboardPolicy::default();
+        assert_eq!(
+            meta_body_limit(&default),
+            default.limits.max_text_bytes * 6 + reims_guest_bridge::MAX_BODY_BYTES as u64
+        );
+        let mut raised = default;
+        raised.limits.max_text_bytes = 16 * 1024 * 1024;
+        assert!(
+            meta_body_limit(&raised) > 10 * 1024 * 1024,
+            "a raised text cap must not fall back under ureq's default"
+        );
+        assert_eq!(
+            meta_body_limit(&raised),
+            16 * 1024 * 1024 * 6 + reims_guest_bridge::MAX_BODY_BYTES as u64
         );
     }
 

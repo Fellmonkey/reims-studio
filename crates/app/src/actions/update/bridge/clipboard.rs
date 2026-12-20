@@ -224,7 +224,17 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
             match outcome {
                 // A `304` timeout (or an echo already consumed): restart
                 // the longpoll at once instead of waiting for a tick.
-                crate::GuestTypedClipboard::Unchanged => restart_guest_longpoll(studio),
+                crate::GuestTypedClipboard::Unchanged { id } => {
+                    // An echo or already-applied payload was acked by the
+                    // worker; move the poll position past it or the next
+                    // longpoll reads the same payload and acks it again in
+                    // a tight loop (live: hundreds of acks/s until the
+                    // Windows ephemeral ports ran out).
+                    if id > studio.bridge.clipboard_guest_since {
+                        studio.bridge.clipboard_guest_since = id;
+                    }
+                    restart_guest_longpoll(studio)
+                }
                 // Policy forbids this kind guest-to-host: never applied,
                 // only the longpoll since advances past it.
                 crate::GuestTypedClipboard::Forbidden { id } => {
@@ -255,35 +265,51 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     studio.bridge.agent_active = true;
                     clipboard::write(text).map(|_| Message::ClipboardWritten)
                 }
-                crate::GuestTypedClipboard::Files { id, dir, write } => {
+                crate::GuestTypedClipboard::Files { id, dir, delivery } => {
                     if !policy.allows_guest_to_host(ClipKind::Files) {
                         studio.bridge.clipboard_guest_since = id;
                         return restart_guest_longpoll(studio);
                     }
-                    // Only a settled write may mark the payload consumed:
-                    // `Applied` landed on the OS clipboard and
-                    // `Unsupported` means no backend exists (the staged
-                    // folder IS the delivery). `Failed` keeps the payload
-                    // for the next poll instead of acking it away.
-                    if write.is_settled() {
+                    // Only a settled outcome may mark the payload consumed:
+                    // a folder delivery landed by definition, `Applied` sits
+                    // on the OS clipboard and `Unsupported` means no backend
+                    // exists (the staged folder IS the delivery). `Failed`
+                    // keeps the payload for the next poll instead of acking
+                    // it away.
+                    let settled = match &delivery {
+                        crate::bridge::FilesDelivery::Folder(_) => true,
+                        crate::bridge::FilesDelivery::Clipboard(write) => write.is_settled(),
+                    };
+                    if settled {
                         studio.bridge.clipboard_applied_id = id;
                         studio.bridge.clipboard_guest_since = id;
                     }
                     studio.bridge.agent_active = true;
                     studio.bridge.clipboard_sequence = reims_platform::clipboard_sequence();
-                    match write {
-                        ClipboardWrite::Applied => {
+                    match delivery {
+                        crate::bridge::FilesDelivery::Folder(_) => {
+                            let text = studio.locale.tr_args(
+                                "act-guest-files-delivered-log",
+                                &crate::i18n::make_args([(
+                                    "path",
+                                    crate::i18n::owned_arg(dir.display().to_string()),
+                                )]),
+                            );
+                            studio.push_log(text);
+                        }
+                        crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Applied) => {
                             let count =
                                 std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
-                            studio.push_log(studio.locale.tr_args(
+                            let text = studio.locale.tr_args(
                                 "act-clipboard-files-applied-log",
                                 &crate::i18n::make_args([
                                     ("count", crate::i18n::num_arg(count as u64)),
                                     ("path", crate::i18n::owned_arg(dir.display().to_string())),
                                 ]),
-                            ));
+                            );
+                            studio.push_log(text);
                         }
-                        ClipboardWrite::Unsupported => {
+                        crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Unsupported) => {
                             studio.status = Notice::warning(studio.locale.tr_args(
                                 "act-clipboard-files-staged",
                                 &crate::i18n::make_args([(
@@ -292,7 +318,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                 )]),
                             ));
                         }
-                        ClipboardWrite::Failed => {
+                        crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Failed) => {
                             studio.status = Notice::warning(studio.locale.tr_args(
                                 "act-clipboard-files-not-applied",
                                 &crate::i18n::make_args([(

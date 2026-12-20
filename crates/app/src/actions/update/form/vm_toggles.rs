@@ -4,8 +4,8 @@ use iced::Task;
 
 use crate::ui::theme::{Notice, Tone};
 use crate::{
-    Message, Studio, set_vm_audio, set_vm_auto_guest_setup, set_vm_disk_bus, set_vm_disk_cache,
-    set_vm_graphics, set_vm_mac, set_vm_resolution, set_vm_sizing, set_vm_verbose,
+    Message, Studio, set_vm_audio, set_vm_disk_bus, set_vm_disk_cache, set_vm_graphics, set_vm_mac,
+    set_vm_resolution, set_vm_sizing, set_vm_verbose,
 };
 
 use super::save::{SaveTiming, announce_vm_save, parse_resolution};
@@ -33,23 +33,6 @@ pub(super) fn on_vm_toggles(studio: &mut Studio, message: Message) -> Task<Messa
         }
         Message::ToggleProvisionSla(on) => {
             studio.form.provision_sla_accepted = on;
-            Task::none()
-        }
-        Message::ToggleAutoGuestSetup(on) => {
-            studio.form.auto_guest_setup = on;
-            // In the wizard the form value alone rides the creation job;
-            // in Settings it persists into the saved VM at once.
-            if studio.vm_config.is_some() {
-                let result = set_vm_auto_guest_setup(studio, on);
-                announce_vm_save(
-                    studio,
-                    result,
-                    "act-vm-autosetup-saved",
-                    "act-vm-autosetup-saved-log",
-                    "act-vm-autosetup-not-saved",
-                    SaveTiming::NextStart,
-                );
-            }
             Task::none()
         }
         Message::ToggleVmAudio(on) => {

@@ -27,6 +27,16 @@ image = { workspace = true, features = ["png"] }
 [target.'cfg(windows)'.dependencies]
 # Windows clipboard images convert between `CF_DIB` and PNG at runtime.
 image = { workspace = true, features = ["png"] }
+# Shell automation (frontmost Explorer folder) and known folders (the
+# Desktop) for direct guest-file delivery; the app never names Win32.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

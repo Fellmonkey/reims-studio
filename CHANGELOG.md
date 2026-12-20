@@ -20,6 +20,15 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Copying files in the guest keeps them paste-able on the host: a folder delivery now seeds the host clipboard with the delivered destinations instead of only leaving the files on the Desktop.
+- The guest-to-host longpoll no longer spins on the host's own acked echo: the poll position advances past it, so a copy no longer floods acks and exhausts Windows ephemeral ports (which made the bridge look intermittently unreachable).
+- Dragging files onto the VM window works again: the engine's drop reports reach the launcher bridge (the persistent per-VM drop token, the `POST /host-drop` and `GET /host-drop-events` routes, and the staging into the guest frontmost app are restored), clicking the drop point first when it lands in the display. Dropping files onto the launcher window itself stays removed; the Settings toggle is back for engines that advertise `host-drop`.
+- Host clipboard payloads keep their transfer method in the guest overlay journal: window drops post as `Drag`, dashboard and picker sends as `Copy`.
+- Dropping files onto the guest Desktop works again: a host drop keeps its payload on the guest pasteboard, so the restored pre-click can focus the exact drop point (a Finder window or the Desktop itself) before the paste chord. Launcher sends still deliver into Finder's front window or the Desktop, and a guest without a desktop session falls back to the shared folder.
+- Guest-to-host files go to a real destination: the frontmost Explorer folder when one is open, else the Desktop, with the share's `incoming` folder only as the explicit fallback. Collision names follow Finder's ` copy` convention and the payload receipt still records what happened.
+
 ## [0.6.3] - 2026-12-19
 
 ### Highlights

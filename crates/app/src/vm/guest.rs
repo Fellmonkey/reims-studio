@@ -492,8 +492,29 @@ pub(crate) fn prepare_guest_agent(
 
 #[cfg(test)]
 mod tests {
-    use super::{GUEST_AGENT_HOME_DIR, render_guest_plist, render_guest_plist_at};
+    use super::{
+        GUEST_AGENT_BIN, GUEST_AGENT_EXPECTED_VERSION, GUEST_AGENT_HOME_DIR, render_guest_plist,
+        render_guest_plist_at,
+    };
     use reims_core::prelude::NetworkMode;
+
+    /// The prebuilt agent embedded from `assets-prebuilt/` must report the
+    /// version this launcher expects: a stale artifact made the Guest tools
+    /// panel badge an outdated agent right after a REIMSPROV install. A
+    /// plain dev build (empty embed) has nothing to check.
+    #[test]
+    fn embedded_guest_agent_reports_the_expected_version() {
+        if GUEST_AGENT_BIN.is_empty() {
+            return;
+        }
+        let needle = format!("agent_version={GUEST_AGENT_EXPECTED_VERSION}");
+        assert!(
+            GUEST_AGENT_BIN
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes()),
+            "assets-prebuilt/guest-agent is stale: it does not report {needle}"
+        );
+    }
 
     #[test]
     fn plist_at_installs_the_agent_path_without_the_placeholder() {

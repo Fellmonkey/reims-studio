@@ -28,7 +28,6 @@ pub(crate) struct VmForm<'a> {
     /// GUID is refused in [`VmForm::config`] with the picker's own
     /// sentence, before the contract sees it.
     pub(crate) network: reims_core::contracts::NetworkConfig,
-    pub(crate) auto_guest_setup: bool,
     /// The unattended-install intent the form asks for (`None` = off).
     /// An existing-disk form drops it in [`VmForm::config`]: there is no
     /// installer to boot Recovery from.
@@ -185,7 +184,6 @@ impl VmForm<'_> {
             Vec::new()
         };
         config.set_network_config(self.network.clone());
-        config.auto_guest_setup = self.auto_guest_setup;
         config.autoinstall = if self.existing_disk {
             None
         } else {
@@ -257,7 +255,6 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         resolution: &studio.form.resolution,
         forwards: &forwards,
         network: studio.form.network_config(),
-        auto_guest_setup: studio.form.auto_guest_setup,
         autoinstall: studio.form.autoinstall_config(),
         provision: studio.form.provision_config(),
         lock_aspect_ratio: studio.form.lock_aspect_ratio,

@@ -192,7 +192,6 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
             studio.form.forward_screen_sharing,
         ),
         network: studio.form.network_config(),
-        auto_guest_setup: studio.form.auto_guest_setup,
         autoinstall: studio.form.autoinstall_config(),
         provision: studio.form.provision_config(),
         // The password rides the job in memory only, exactly when the
@@ -238,7 +237,6 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         resolution: &job.resolution,
         forwards: &job.forwards,
         network: job.network.clone(),
-        auto_guest_setup: job.auto_guest_setup,
         autoinstall: job.autoinstall.clone(),
         provision: job.provision.clone(),
         lock_aspect_ratio: job.lock_aspect_ratio,
@@ -312,27 +310,23 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 crate::provision::ProvisionAppearance::Dark
             }
         };
-        // The guest agent rides the same image when the user asked for
-        // automatic guest tools: the provision script runs as root before
-        // first boot and installs the LaunchAgent, so nothing is typed into
-        // the guest session later.
-        let guest_agent = job
-            .auto_guest_setup
-            .then(|| {
-                crate::provision::guest_agent_for_provision(
-                    &stored.account_name,
-                    &job.token,
-                    job.bridge_port
-                        .trim()
-                        .parse()
-                        .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root)),
-                    reims_core::contracts::effective_clipboard_policy(&config)
-                        .limits
-                        .max_text_bytes,
-                    reims_core::contracts::effective_network_config(&config).mode,
-                )
-            })
-            .flatten();
+        // The guest agent rides the same image: the provision script
+        // runs as root before first boot and installs the LaunchAgent,
+        // so nothing is typed into the guest session later. A build
+        // without the embedded macOS binaries (or without a token)
+        // yields none and the image stays account-only.
+        let guest_agent = crate::provision::guest_agent_for_provision(
+            &stored.account_name,
+            &job.token,
+            job.bridge_port
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root)),
+            reims_core::contracts::effective_clipboard_policy(&config)
+                .limits
+                .max_text_bytes,
+            reims_core::contracts::effective_network_config(&config).mode,
+        );
         crate::provision::build_provision_image(
             &vm_dir,
             crate::provision::ProvisionConfig {

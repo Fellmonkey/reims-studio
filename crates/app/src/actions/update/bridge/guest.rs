@@ -7,10 +7,9 @@ use crate::{Message, Studio, current_clipboard_policy};
 
 use super::bridge_credentials;
 use super::frontmost::paste_chord_keys;
-use super::type_guest_setup_task;
 
 /// Guest-poll messages: the agent's reads, the paste send and the
-/// setup/reinstall answers.
+/// reinstall answer.
 pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
         Message::GuestClipboardStats(result) => {
@@ -182,31 +181,6 @@ pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
                     clipboard::write(command).map(|_| Message::ClipboardWritten)
                 }
             }
-        }
-        Message::TypeGuestSetup => {
-            if !studio.vm.launched {
-                studio.status = Notice::error(studio.locale.tr("act-start-vm-first-typing"));
-                return Task::none();
-            }
-            studio.status = Notice::info(studio.locale.tr("act-typing-setup"));
-            type_guest_setup_task(studio)
-        }
-        Message::GuestSetupTyped(result) => {
-            match result {
-                Ok(()) => {
-                    studio.status = Notice::success(studio.locale.tr("act-setup-typed"));
-                    studio.push_log(studio.locale.tr("act-bootstrap-typed-log"));
-                }
-                Err(error) => {
-                    studio.status = Notice::error(studio.locale.tr("act-typing-failed"));
-                    studio.push_log(
-                        studio
-                            .locale
-                            .tr_error("act-bootstrap-typing-failed-log", error.clone()),
-                    );
-                }
-            }
-            Task::none()
         }
         _ => Task::none(),
     }

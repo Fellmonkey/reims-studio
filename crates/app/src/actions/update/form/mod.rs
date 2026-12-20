@@ -48,7 +48,6 @@ fn group(message: &Message) -> Option<FormGroup> {
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleProvision(_)
         | Message::ToggleProvisionSla(_)
-        | Message::ToggleAutoGuestSetup(_)
         | Message::ToggleVmAudio(_)
         | Message::SetVmGraphics(_)
         | Message::SetVmDiskBus(_)
@@ -78,6 +77,7 @@ fn group(message: &Message) -> Option<FormGroup> {
         | Message::ProbeRawDisks
         | Message::RawDisksProbed(_)
         | Message::SelectRawDisk(_)
+        | Message::SaveRawDisk
         | Message::SetDnsMode(_)
         | Message::EditDnsEndpoint(_)
         | Message::SaveDnsEndpoint

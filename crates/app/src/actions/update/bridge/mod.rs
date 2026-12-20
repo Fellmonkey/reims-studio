@@ -26,11 +26,12 @@ pub(crate) use host_drop::kick_host_drop;
 enum BridgeGroup {
     /// Host clipboard capture, typed posts and the guest longpoll.
     Clipboard,
-    /// Guest polls: clipboard stats, network, active window, paste, setup.
+    /// Guest polls: clipboard stats, network, active window and paste.
     Guest,
-    /// File drops onto the window, pickers and the host-drop queue.
+    /// Engine host drops onto the VM window and their staging queue.
     HostDrop,
-    /// The frontmost-app send state machine.
+    /// The frontmost-app send state machine and the dashboard actions
+    /// that start one.
     Frontmost,
 }
 
@@ -50,19 +51,13 @@ fn group(message: &Message) -> Option<BridgeGroup> {
         | Message::GuestPastePending(_)
         | Message::GuestPasteSent(_)
         | Message::ClipboardWritten
-        | Message::ReinstallGuestAgent
-        | Message::TypeGuestSetup
-        | Message::GuestSetupTyped(_) => BridgeGroup::Guest,
-        Message::FileDropped(_)
-        | Message::FilesDropped(_)
-        | Message::SendIncomingToGuest
+        | Message::ReinstallGuestAgent => BridgeGroup::Guest,
+        Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
-        | Message::HostDropEvents(_)
-        | Message::HostDropStaged { .. } => BridgeGroup::HostDrop,
-        Message::FrontmostClipboardWritten(_) | Message::FrontmostPastePressed(_) => {
-            BridgeGroup::Frontmost
-        }
+        | Message::FrontmostClipboardWritten(_)
+        | Message::FrontmostPastePressed(_) => BridgeGroup::Frontmost,
+        Message::HostDropEvents(_) | Message::HostDropStaged { .. } => BridgeGroup::HostDrop,
         _ => return None,
     })
 }
@@ -78,6 +73,17 @@ pub(super) fn bridge_credentials(studio: &Studio) -> Option<(u16, String)> {
         .unwrap_or_else(|_| studio.bridge.token.clone());
     Some((port, token.trim().to_owned()))
 }
+
+/// Consecutive failed loopback probes before the bridge is reported down.
+///
+/// One probe is a bare 400 ms TCP connect. The guest agent's connection
+/// storm is documented to make Windows ephemeral-port collisions lose short
+/// loopback connects while the listener is up and serving
+/// (`LESSONS.local.md`, 2026-12-11); clearing `healthy` on one collision
+/// stops every bridge poll (both clipboard directions, paste, host drop)
+/// until the next probe, which reads as the bridge flapping. Three
+/// consecutive failures (~4 s at the fast tick) are an outage; one is not.
+const HEALTH_FAILURES_BEFORE_DOWN: u32 = 3;
 
 /// One loopback health probe; a closed port means the bridge is not serving.
 pub(super) fn bridge_health_task(port: u16) -> Task<Message> {
@@ -97,36 +103,6 @@ pub(super) fn bridge_health_task(port: u16) -> Task<Message> {
     )
 }
 
-/// Types the guest bootstrap command into the guest over QMP, shared by the
-/// dashboard button and the opt-in automatic attempt after a start. The
-/// worker first waits for the macOS desktop (never typing on the Setup
-/// Assistant, login window or an authorization sheet), then opens
-/// Spotlight, launches Terminal and types the curl line; see
-/// [`crate::type_bootstrap_into_guest`]. The result answers through
-/// [`Message::GuestSetupTyped`] either way.
-pub(super) fn type_guest_setup_task(studio: &Studio) -> Task<Message> {
-    let Some((port, _token)) = bridge_credentials(studio) else {
-        return Task::none();
-    };
-    let socket = crate::vm_qmp_socket(studio);
-    let dump =
-        crate::bridge::setup_dump_path(&studio.portable_root.join("vms").join(&studio.vm.name));
-    let command = format!(
-        "curl -fsS http://{}:{port}/bootstrap | sh",
-        crate::constants::bridge_host(studio.form.network_mode)
-    );
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                crate::type_bootstrap_into_guest(&socket, &command, &dump)
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("guest typing task failed: {error}")))
-        },
-        Message::GuestSetupTyped,
-    )
-}
-
 /// Guest bridge lifecycle and clipboard sync in both directions.
 ///
 /// A tick drives one read at a time, so a value that was just pushed cannot be
@@ -139,7 +115,6 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.healthy = false;
             studio.bridge.network_report = None;
             studio.bridge.guest_activity = None;
-            studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
             crate::reset_bridge_session(studio);
             studio.push_log(studio.locale.tr("act-bridge-stopped-log"));
@@ -150,7 +125,6 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.healthy = false;
             studio.bridge.network_report = None;
             studio.bridge.guest_activity = None;
-            studio.bridge.auto_setup_tried = false;
             studio.bridge.agent_active = false;
             crate::reset_bridge_session(studio);
             studio.status = Notice::warning(
@@ -163,7 +137,15 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         }
         Message::BridgeHealth(healthy) => {
             studio.bridge.health_pending = false;
-            studio.bridge.healthy = healthy;
+            if healthy {
+                studio.bridge.health_failures = 0;
+                studio.bridge.healthy = true;
+            } else {
+                studio.bridge.health_failures = studio.bridge.health_failures.saturating_add(1);
+                if studio.bridge.health_failures >= HEALTH_FAILURES_BEFORE_DOWN {
+                    studio.bridge.healthy = false;
+                }
+            }
             Task::none()
         }
         message => match group(&message) {
@@ -176,5 +158,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
     }
 }
 
+#[cfg(test)]
+mod health_tests;
 #[cfg(test)]
 mod routing_tests;

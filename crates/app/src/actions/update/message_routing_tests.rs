@@ -3,7 +3,6 @@
 
 use super::{Domain, domain};
 use crate::actions::ctl::CtlReplyKind;
-use crate::bridge::staged_drop;
 use crate::snapshot::SnapshotOp;
 use crate::{Field, InstallerKind, Message, Stage};
 use reims_core::prelude::Channel;
@@ -138,18 +137,14 @@ fn every_message() -> Vec<Message> {
         Message::ClipboardPosted(Ok(())),
         Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
         Message::TypedClipboardPosted(Ok((String::new(), 0))),
-        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged)),
+        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged { id: 0 })),
         Message::GuestClipboardStats(Ok(reims_guest_bridge::ClipboardStats::default())),
         Message::GuestNetworkRead(Ok(String::from("en0=10.0.2.15"))),
         Message::GuestActiveWindowRead(Ok(String::from("{}"))),
         Message::GuestPastePending(Ok(Some(3))),
         Message::GuestPasteSent(crate::bridge::PasteSendResult::Confirmed(3)),
         Message::ClipboardWritten,
-        Message::TypeGuestSetup,
-        Message::GuestSetupTyped(Ok(())),
         Message::ReinstallGuestAgent,
-        Message::FileDropped(std::path::PathBuf::from("C:/dropped.txt")),
-        Message::FilesDropped(Ok(String::from("copied"))),
         Message::SendIncomingToGuest,
         Message::PickFilesForGuest,
         Message::PickedFilesCopied {
@@ -159,7 +154,7 @@ fn every_message() -> Vec<Message> {
         Message::HostDropEvents(Ok(Vec::new())),
         Message::HostDropStaged {
             pre_click: None,
-            result: Ok(staged_drop(Vec::new())),
+            result: Ok(crate::bridge::staged_drop(Vec::new())),
         },
         Message::FrontmostClipboardWritten(Ok((Vec::new(), String::from("a.txt:1"), None))),
         Message::FrontmostPastePressed(Ok(())),
@@ -280,7 +275,6 @@ fn every_message() -> Vec<Message> {
         Message::ToggleSshForward(true),
         Message::ToggleSmbForward(false),
         Message::ToggleScreenSharingForward(true),
-        Message::ToggleAutoGuestSetup(false),
         Message::ToggleVmAudio(true),
         Message::SetVmGraphics(reims_core::prelude::GraphicsMode::Reims),
         Message::SetVmDiskBus(reims_core::prelude::DiskBus::Nvme),
@@ -292,6 +286,7 @@ fn every_message() -> Vec<Message> {
         Message::ProbeRawDisks,
         Message::RawDisksProbed(Ok(Vec::new())),
         Message::SelectRawDisk(String::from(r"\\.\PhysicalDrive2")),
+        Message::SaveRawDisk,
         Message::SetVmResolution(String::from("1920x1080")),
         Message::SaveVmSizing,
         Message::ToggleVmVerbose(true),
@@ -307,6 +302,7 @@ fn every_message() -> Vec<Message> {
         Message::SetDisplays(2),
         Message::ToggleAutoResolution(false),
         Message::ToggleBorderless(false),
+        Message::ToggleDropToGuest(true),
         Message::ToggleImeBridge(false),
         Message::SetFullscreenHotkeyEnabled(true),
         Message::EditFullscreenHotkeyChord(String::from("Ctrl+Shift+F")),
@@ -587,11 +583,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::GuestPastePending(_)
         | Message::GuestPasteSent(_)
         | Message::ClipboardWritten
-        | Message::TypeGuestSetup
-        | Message::GuestSetupTyped(_)
         | Message::ReinstallGuestAgent
-        | Message::FileDropped(_)
-        | Message::FilesDropped(_)
         | Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
@@ -609,7 +601,6 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)
         | Message::ToggleScreenSharingForward(_)
-        | Message::ToggleAutoGuestSetup(_)
         | Message::ToggleProvision(_)
         | Message::ToggleProvisionSla(_)
         | Message::ToggleVmAudio(_)
@@ -622,6 +613,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ProbeRawDisks
         | Message::RawDisksProbed(_)
         | Message::SelectRawDisk(_)
+        | Message::SaveRawDisk
         | Message::SetVmResolution(_)
         | Message::SaveVmSizing
         | Message::ToggleVmVerbose(_)

@@ -68,21 +68,6 @@ fn is_accent_blue(pixel: &[u8; 4]) -> bool {
     pixel[0] <= 64 && (82..=162).contains(&pixel[1]) && pixel[2] >= 215
 }
 
-/// Pixel `(x, y)` as its RGBA quadruple; `None` outside the frame or past
-/// the pixel buffer. Callers keep `x < width`, `y < height`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "phase 2 click targeting: only the accent-blue centroid below walks pixels this way, and the MVP runner never clicks blind; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
-    )
-)]
-fn pixel_at(frame: &RgbaFrame, x: u32, y: u32) -> Option<&[u8; 4]> {
-    let index = (usize::try_from(y).ok()? * usize::try_from(frame.width).ok()?)
-        .checked_add(usize::try_from(x).ok()?)?;
-    frame.pixels.as_chunks::<4>().0.get(index)
-}
-
 /// Pixel bounds `(x0, x1, y0, y1)` of a normalized region, clamped so the
 /// region is non-empty on a non-degenerate frame (callers check the frame
 /// extent first).
@@ -104,13 +89,6 @@ fn roi_bounds(frame: &RgbaFrame, roi: (f64, f64, f64, f64)) -> (u32, u32, u32, u
 /// pixel quadruples inside the declared extent over that same extent,
 /// counted in one pass.
 #[must_use]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "phase 2 click targeting: the accent-button probes below are for a future OCR/vision click; the MVP runner never clicks blind; expect unfulfilled on MSRV 1.95 where this lint does not fire yet"
-    )
-)]
 #[expect(
     clippy::cast_precision_loss,
     reason = "pixel counters fit the f64 mantissa exactly (frames are at most a few megapixels, far below 2^53)"
@@ -132,44 +110,6 @@ pub(crate) fn accent_blue_fraction(frame: &RgbaFrame) -> f64 {
         .filter(|pixel| is_accent_blue(pixel))
         .count();
     hits as f64 / limit as f64
-}
-
-/// The centroid of the accent-blue pixels as normalized coordinates
-/// (`0..1` across width/height), when at least `min_fraction` of the frame
-/// is accent blue — e.g. a primary button's centre for a click in phase 2.
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 2 click targeting: the accent-button centroid is for a future OCR/vision click; the MVP runner never clicks blind"
-    )
-)]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "pixel-coordinate sums over at most a few megapixels fit the f64 mantissa exactly (far below 2^53)"
-)]
-pub(crate) fn accent_blue_center(frame: &RgbaFrame, min_fraction: f64) -> Option<(f64, f64)> {
-    if frame.width == 0 || frame.height == 0 || accent_blue_fraction(frame) < min_fraction {
-        return None;
-    }
-    let (mut sum_x, mut sum_y, mut count) = (0u64, 0u64, 0u64);
-    for y in 0..frame.height {
-        for x in 0..frame.width {
-            if pixel_at(frame, x, y).is_some_and(is_accent_blue) {
-                sum_x += u64::from(x);
-                sum_y += u64::from(y);
-                count += 1;
-            }
-        }
-    }
-    if count == 0 {
-        return None;
-    }
-    Some((
-        sum_x as f64 / count as f64 / f64::from(frame.width),
-        sum_y as f64 / count as f64 / f64::from(frame.height),
-    ))
 }
 
 /// Mean absolute per-channel difference between two frames, `0..=255`.
@@ -233,8 +173,7 @@ pub(crate) fn classify(frame: &RgbaFrame) -> FrameClass {
     let (cx0, cx1, cy0, cy1) = (to_usize(cx0), to_usize(cx1), to_usize(cy0), to_usize(cy1));
     let (bx0, bx1, by0, by1) = (to_usize(bx0), to_usize(bx1), to_usize(by0), to_usize(by1));
 
-    // Only complete quadruples inside the declared extent count — the same
-    // set `pixel_at` can return for in-bounds coordinates.
+    // Only complete quadruples inside the declared extent count.
     let pixels = frame.pixels.as_chunks::<4>().0;
     let extent = width.saturating_mul(usize::try_from(frame.height).unwrap_or(usize::MAX));
     let limit = pixels.len().min(extent);
@@ -385,262 +324,11 @@ pub(crate) fn is_language_chooser(frame: &RgbaFrame) -> bool {
         && roi_fraction(frame, FULL, &is_dark) >= 0.5
 }
 
-/// Rec. 601 integer luma of one pixel (exact in `u32`, back to `u8`).
-#[inline]
-fn luma(pixel: &[u8; 4]) -> u8 {
-    let weighted =
-        u32::from(pixel[0]) * 299 + u32::from(pixel[1]) * 587 + u32::from(pixel[2]) * 114;
-    u8::try_from(weighted / 1000).unwrap_or(u8::MAX)
-}
-
-/// Longest run of adjacent columns inside the normalized region `x`
-/// where the luminance step between rows `y` and `y + 1` clears
-/// `threshold`, over every row pair in the normalized band `y`; returned
-/// as a fraction of the full frame width.
-///
-/// A window border, the menu bar's lower edge and a Dock's top edge all
-/// read as one such run; a smooth wallpaper gradient almost never does.
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "pixel counters fit the f64 mantissa exactly (frames are at most a few megapixels, far below 2^53)"
-)]
-fn longest_horizontal_edge_run(
-    frame: &RgbaFrame,
-    y: (f64, f64),
-    x: (f64, f64),
-    threshold: u8,
-) -> f64 {
-    if frame.width == 0 || frame.height == 0 {
-        return 0.0;
-    }
-    let width = usize::try_from(frame.width).unwrap_or(usize::MAX);
-    let (x0, x1, y0, y1) = roi_bounds(frame, (x.0, y.0, x.1, y.1));
-    let (x0, x1) = (
-        usize::try_from(x0).unwrap_or(usize::MAX),
-        usize::try_from(x1).unwrap_or(usize::MAX),
-    );
-    let (y0, y1) = (
-        usize::try_from(y0).unwrap_or(usize::MAX),
-        usize::try_from(y1).unwrap_or(usize::MAX),
-    );
-    let pixels = frame.pixels.as_chunks::<4>().0;
-    let extent = width.saturating_mul(usize::try_from(frame.height).unwrap_or(usize::MAX));
-    let limit = pixels.len().min(extent);
-    let mut best = 0usize;
-    for row in y0..y1.saturating_sub(1) {
-        let mut run = 0usize;
-        for column in x0..x1 {
-            let Some(upper) = row
-                .checked_mul(width)
-                .and_then(|base| base.checked_add(column))
-            else {
-                continue;
-            };
-            let Some(lower) = upper.checked_add(width) else {
-                continue;
-            };
-            if lower >= limit {
-                break;
-            }
-            if luma(&pixels[upper]).abs_diff(luma(&pixels[lower])) >= threshold {
-                run += 1;
-                best = best.max(run);
-            } else {
-                run = 0;
-            }
-        }
-    }
-    best as f64 / width as f64
-}
-
-/// The macOS menu bar: a near-full-width horizontal edge near the top of
-/// the frame, plus the Apple-menu glyph's light/dark contrast at its left
-/// edge (the glyph is dark on a light bar and light on a dark one, so
-/// both polarities must show).
-#[must_use]
-pub(crate) fn looks_like_menu_bar(frame: &RgbaFrame) -> bool {
-    /// Rows that can hold the bar's lower edge.
-    const BAND: (f64, f64) = (0.012, 0.045);
-    /// The bar spans the frame.
-    const X: (f64, f64) = (0.0, 1.0);
-    /// The bar's lower edge across (almost) the whole width.
-    const MIN_RUN: f64 = 0.8;
-    /// Luminance step that separates chrome from content.
-    const EDGE: u8 = 18;
-    /// The Apple menu occupies the strip's left corner.
-    const APPLE: (f64, f64, f64, f64) = (0.002, 0.0, 0.022, 0.03);
-    /// Either polarity of the glyph against its bar.
-    const GLYPH: f64 = 0.02;
-    let edge = longest_horizontal_edge_run(frame, BAND, X, EDGE);
-    edge >= MIN_RUN
-        && roi_fraction(frame, APPLE, &is_dark) >= GLYPH
-        && roi_fraction(frame, APPLE, &is_light) >= GLYPH
-}
-
-/// The macOS Dock: a horizontal edge in the bottom centre band (the dock's
-/// top border against the wallpaper), wide enough to be the icon strip and
-/// not a wallpaper detail.
-#[must_use]
-pub(crate) fn looks_like_dock(frame: &RgbaFrame) -> bool {
-    /// Rows that can hold the dock's top edge.
-    const BAND: (f64, f64) = (0.85, 0.985);
-    /// Where the dock sits horizontally (it is centred and never full-width).
-    const X: (f64, f64) = (0.2, 0.8);
-    /// A dock is at least this share of the full width wide.
-    const MIN_RUN: f64 = 0.25;
-    /// The dock border is soft; a lower step than the menu bar's.
-    const EDGE: u8 = 12;
-    longest_horizontal_edge_run(frame, BAND, X, EDGE) >= MIN_RUN
-}
-
-/// The macOS desktop: the menu bar and the Dock are both on screen. This is
-/// the only screen the guest-bootstrap typer may drive, and the probe is
-/// deliberately conservative (both markers must agree): a false "desktop"
-/// is what lets typing land in whatever field actually has focus, while a
-/// miss only makes the typer keep waiting.
-///
-/// Honest limit: these thresholds are first-cut heuristics, not validated
-/// against live Tahoe frames. The typer additionally proves every UI step
-/// (Spotlight opening, Terminal launching) before it types into it, so a
-/// miss here costs a wait, never a misfire.
-#[must_use]
-pub(crate) fn looks_like_desktop(frame: &RgbaFrame) -> bool {
-    looks_like_menu_bar(frame) && looks_like_dock(frame)
-}
-
-/// A compact modal card in the upper centre carrying an accent-blue
-/// default button over a dimmed (not mostly light) background: the shape
-/// of the macOS authorization/password sheet, the login panel and similar
-/// prompts. Checked before [`looks_like_desktop`] because the desktop
-/// stays visible behind such a sheet.
-///
-/// Honest limit: light-mode card shapes only; a sheet over a very light
-/// wallpaper can slip through, which is why the typer verifies that
-/// Spotlight actually opened before typing rather than trusting this.
-#[must_use]
-pub(crate) fn looks_like_auth_prompt(frame: &RgbaFrame) -> bool {
-    /// Where a modal card sits.
-    const CARD: (f64, f64, f64, f64) = (0.30, 0.18, 0.70, 0.62);
-    /// The whole frame, for the dimmed-background test.
-    const FULL: (f64, f64, f64, f64) = (0.0, 0.0, 1.0, 1.0);
-    /// The card surface (light, or dark in dark mode).
-    const SURFACE: f64 = 0.55;
-    /// A default button is small but unmistakably accent blue.
-    const ACCENT: f64 = 0.001;
-    /// A dialog dims the screen behind it; a light wallpaper does not.
-    const DIMMED_MAX_LIGHT: f64 = 0.35;
-    let card_light = roi_fraction(frame, CARD, &is_light);
-    let card_dark = roi_fraction(frame, CARD, &is_dark);
-    card_light.max(card_dark) >= SURFACE
-        && roi_fraction(frame, CARD, &is_accent_blue) >= ACCENT
-        && roi_fraction(frame, FULL, &is_light) < DIMMED_MAX_LIGHT
-}
-
-/// Share of the frame whose pixels changed by at least `step` on any RGB
-/// channel between the two frames: a launched app window changes most of
-/// the screen, while a closing Spotlight panel or a small dialog changes
-/// only its own region. Size mismatches are maximally changed by
-/// definition, like [`frame_diff`]'s maximal difference.
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "pixel counters fit the f64 mantissa exactly (frames are at most a few megapixels, far below 2^53)"
-)]
-pub(crate) fn changed_fraction(left: &RgbaFrame, right: &RgbaFrame, step: u8) -> f64 {
-    if left.width != right.width
-        || left.height != right.height
-        || left.pixels.len() != right.pixels.len()
-        || left.pixels.is_empty()
-    {
-        return 1.0;
-    }
-    let pixels = left.pixels.as_chunks::<4>().0;
-    let other = right.pixels.as_chunks::<4>().0;
-    let total = pixels.len().min(other.len());
-    if total == 0 {
-        return 0.0;
-    }
-    let changed = pixels
-        .iter()
-        .zip(other)
-        .filter(|(left, right)| {
-            (0..3).any(|channel| left[channel].abs_diff(right[channel]) >= step)
-        })
-        .count();
-    changed as f64 / total as f64
-}
-
-/// Mean absolute per-channel difference between two same-sized frames,
-/// restricted to the normalized region `roi`. Size mismatches are
-/// maximally different by definition, like [`frame_diff`].
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "per-channel sums over at most a few megapixels * 255 fit the f64 mantissa exactly (far below 2^53)"
-)]
-pub(crate) fn frame_diff_roi(
-    left: &RgbaFrame,
-    right: &RgbaFrame,
-    roi: (f64, f64, f64, f64),
-) -> f64 {
-    if left.width != right.width
-        || left.height != right.height
-        || left.pixels.len() != right.pixels.len()
-        || left.pixels.is_empty()
-    {
-        return f64::from(u8::MAX);
-    }
-    let Some(width) = usize::try_from(left.width).ok().filter(|width| *width > 0) else {
-        return 0.0;
-    };
-    let (x0, x1, y0, y1) = roi_bounds(left, roi);
-    let (x0, x1) = (
-        usize::try_from(x0).unwrap_or(usize::MAX),
-        usize::try_from(x1).unwrap_or(usize::MAX),
-    );
-    let (y0, y1) = (
-        usize::try_from(y0).unwrap_or(usize::MAX),
-        usize::try_from(y1).unwrap_or(usize::MAX),
-    );
-    let left_pixels = left.pixels.as_chunks::<4>().0;
-    let right_pixels = right.pixels.as_chunks::<4>().0;
-    let extent = width.saturating_mul(usize::try_from(left.height).unwrap_or(usize::MAX));
-    let limit = left_pixels.len().min(right_pixels.len()).min(extent);
-    let mut total = 0u64;
-    let mut samples = 0u64;
-    for row in y0..y1 {
-        for column in x0..x1 {
-            let Some(index) = row
-                .checked_mul(width)
-                .and_then(|base| base.checked_add(column))
-            else {
-                continue;
-            };
-            if index >= limit {
-                continue;
-            }
-            for channel in 0..3 {
-                total +=
-                    u64::from(left_pixels[index][channel].abs_diff(right_pixels[index][channel]));
-                samples += 1;
-            }
-        }
-    }
-    if samples == 0 {
-        0.0
-    } else {
-        total as f64 / samples as f64
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameClass, accent_blue_center, accent_blue_fraction, changed_fraction, classify,
-        frame_diff, frame_diff_roi, is_language_chooser, looks_like_auth_prompt,
-        looks_like_desktop, looks_like_dock, looks_like_menu_bar, looks_like_oc_picker,
-        looks_like_setup_assistant,
+        FrameClass, accent_blue_fraction, classify, frame_diff, is_language_chooser,
+        looks_like_oc_picker, looks_like_setup_assistant,
     };
     use crate::screen::RgbaFrame;
 
@@ -726,17 +414,12 @@ mod tests {
     }
 
     #[test]
-    fn accent_blue_fraction_and_center_find_the_button() {
+    fn accent_blue_fraction_finds_the_button() {
         let mut frame = solid(200, 100, [240, 240, 240, 255]);
-        // 40x20 accent rect centred: 800 of 20000 pixels = 4%.
+        // 40x20 accent rect: 800 of 20000 pixels = 4%.
         rect(&mut frame, 80, 40, 120, 60, [0, 122, 255, 255]);
         let fraction = accent_blue_fraction(&frame);
         assert!((fraction - 0.04).abs() < 0.001, "{fraction}");
-        let (cx, cy) = accent_blue_center(&frame, 0.01).expect("accent present");
-        assert!((cx - 0.5).abs() < 0.02, "{cx}");
-        assert!((cy - 0.5).abs() < 0.02, "{cy}");
-        // Below the requested share there is nothing to click.
-        assert_eq!(accent_blue_center(&frame, 0.5), None);
         assert_eq!(accent_blue_fraction(&solid(10, 10, rgb(0, 0, 0))), 0.0);
     }
 
@@ -795,115 +478,5 @@ mod tests {
         assert!(is_language_chooser(&frame));
         assert!(!is_language_chooser(&solid(200, 100, rgb(0, 0, 0))));
         assert!(!is_language_chooser(&solid(200, 100, rgb(240, 240, 240))));
-    }
-
-    /// A desktop: slate wallpaper, a light menu bar with the Apple glyph
-    /// and menu titles, and a Dock strip carrying icon blocks.
-    fn desktop() -> RgbaFrame {
-        let mut frame = solid(200, 100, rgb(60, 70, 80));
-        rect(&mut frame, 0, 0, 200, 3, rgb(230, 230, 230));
-        rect(&mut frame, 1, 0, 4, 3, rgb(20, 20, 20));
-        for x0 in [40, 70, 110, 150, 180] {
-            rect(&mut frame, x0, 0, x0 + 8, 3, rgb(20, 20, 20));
-        }
-        rect(&mut frame, 60, 93, 140, 99, rgb(210, 210, 210));
-        for (index, x0) in [64, 72, 80, 88, 96, 104, 112, 120, 128]
-            .into_iter()
-            .enumerate()
-        {
-            let shade = 40 + u8::try_from(index).expect("small icon index") * 20;
-            rect(&mut frame, x0, 94, x0 + 6, 98, rgb(shade, 100, 160));
-        }
-        frame
-    }
-
-    /// A light authorization card with an accent button over a dimmed field.
-    fn auth_sheet() -> RgbaFrame {
-        let mut frame = solid(200, 100, rgb(30, 30, 32));
-        rect(&mut frame, 60, 18, 140, 62, rgb(236, 236, 236));
-        rect(&mut frame, 68, 25, 132, 29, rgb(20, 20, 20));
-        rect(&mut frame, 68, 36, 132, 42, rgb(255, 255, 255));
-        rect(&mut frame, 118, 52, 136, 58, rgb(0, 122, 255));
-        frame
-    }
-
-    #[test]
-    fn desktop_probe_needs_menu_bar_and_dock() {
-        assert!(looks_like_menu_bar(&desktop()));
-        assert!(looks_like_dock(&desktop()));
-        assert!(looks_like_desktop(&desktop()));
-        // No chrome: neither marker.
-        let plain = solid(200, 100, rgb(60, 70, 80));
-        assert!(!looks_like_menu_bar(&plain));
-        assert!(!looks_like_dock(&plain));
-        assert!(!looks_like_desktop(&plain));
-        // Menu bar alone (a Recovery-like window) is not the desktop.
-        let mut bar_only = plain.clone();
-        rect(&mut bar_only, 0, 0, 200, 3, rgb(230, 230, 230));
-        rect(&mut bar_only, 1, 0, 4, 3, rgb(20, 20, 20));
-        assert!(looks_like_menu_bar(&bar_only));
-        assert!(!looks_like_desktop(&bar_only));
-        // Dock alone is not the desktop either.
-        let mut dock_only = plain;
-        rect(&mut dock_only, 60, 93, 140, 99, rgb(210, 210, 210));
-        assert!(looks_like_dock(&dock_only));
-        assert!(!looks_like_desktop(&dock_only));
-        // The Setup Assistant has neither.
-        let mut setup = solid(200, 100, rgb(8, 96, 184));
-        rect(&mut setup, 60, 25, 140, 75, rgb(245, 245, 245));
-        assert!(!looks_like_desktop(&setup));
-    }
-
-    #[test]
-    fn auth_prompt_probe_needs_dimmed_card_with_accent() {
-        assert!(looks_like_auth_prompt(&auth_sheet()));
-        // The same card on a bright field is not read as a modal sheet.
-        let mut bright = auth_sheet();
-        rect(&mut bright, 0, 0, 200, 100, rgb(245, 245, 245));
-        rect(&mut bright, 60, 18, 140, 62, rgb(236, 236, 236));
-        rect(&mut bright, 118, 52, 136, 58, rgb(0, 122, 255));
-        assert!(!looks_like_auth_prompt(&bright));
-        // A dimmed field without the card is not a prompt.
-        assert!(!looks_like_auth_prompt(&solid(200, 100, rgb(30, 30, 32))));
-        // The desktop (no card in the centre) is not one either.
-        assert!(!looks_like_auth_prompt(&desktop()));
-    }
-
-    #[test]
-    fn changed_fraction_separates_a_window_from_a_panel() {
-        let base = desktop();
-        // A launched window replaces most of the screen.
-        let window = solid(200, 100, rgb(250, 250, 250));
-        assert!(changed_fraction(&base, &window, 40) > 0.9);
-        // A Spotlight-sized panel over the desktop changes only its region.
-        let mut panel = base.clone();
-        rect(&mut panel, 40, 8, 160, 45, rgb(180, 190, 200));
-        let share = changed_fraction(&base, &panel, 40);
-        assert!(share > 0.15 && share < 0.5, "{share}");
-        // Identical frames change nothing, and the step threshold decides:
-        // the panel's 120-level change counts at 40, not at 200.
-        assert_eq!(changed_fraction(&base, &base.clone(), 1), 0.0);
-        assert_eq!(changed_fraction(&base, &panel, 200), 0.0);
-        // Size mismatches answer maximally changed, never a panic.
-        assert_eq!(
-            changed_fraction(&base, &solid(5, 10, rgb(0, 0, 0)), 40),
-            1.0
-        );
-    }
-
-    #[test]
-    fn frame_diff_roi_restricts_the_comparison() {
-        let left = solid(20, 10, rgb(0, 0, 0));
-        let mut right = left.clone();
-        rect(&mut right, 0, 0, 10, 10, rgb(255, 255, 255));
-        // The changed left half measures full scale; the untouched right
-        // half measures nothing.
-        assert_eq!(frame_diff_roi(&left, &right, (0.0, 0.0, 0.5, 1.0)), 255.0);
-        assert_eq!(frame_diff_roi(&left, &right, (0.5, 0.0, 1.0, 1.0)), 0.0);
-        // Size mismatches stay maximally different, never a panic.
-        assert_eq!(
-            frame_diff_roi(&left, &solid(5, 10, rgb(0, 0, 0)), (0.0, 0.0, 1.0, 1.0)),
-            255.0
-        );
     }
 }

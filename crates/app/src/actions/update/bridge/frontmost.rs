@@ -1,10 +1,12 @@
-//! The frontmost-app send: gates, deadlines and the pending-send decision.
+//! The frontmost-app send: gates, deadlines and the pending-send decision,
+//! plus the dashboard actions that start one (send the incoming folder,
+//! or pick files).
 
 use iced::Task;
 
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio, current_clipboard_policy};
 
 use super::host_drop::kick_host_drop;
@@ -155,11 +157,11 @@ pub(super) fn start_frontmost_send(
         return Task::none();
     }
     if studio.bridge.frontmost_paste.is_some() || studio.bridge.frontmost_write_pending {
-        studio.status = Notice::info(studio.locale.tr("act-frontmost-sending"));
+        studio.status = Notice::key(Tone::Info, "act-frontmost-sending");
         return Task::none();
     }
     if files.is_empty() {
-        studio.status = Notice::warning(studio.locale.tr("act-frontmost-no-files"));
+        studio.status = Notice::key(Tone::Warning, "act-frontmost-no-files");
         return Task::none();
     }
     studio.bridge.frontmost_write_pending = true;
@@ -175,7 +177,8 @@ pub(super) fn start_frontmost_send(
     )
 }
 
-/// Frontmost-send messages: the clipboard write result and the paste press.
+/// Frontmost-send messages: the clipboard write result, the paste press,
+/// and the dashboard actions that start a send.
 pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
         Message::FrontmostClipboardWritten(result) => {
@@ -242,6 +245,76 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
             // The send slot is free again: stage the next queued drop.
             kick_host_drop(studio)
         }
+        Message::SendIncomingToGuest => {
+            let incoming = studio.portable_root.join("share").join("incoming");
+            let files = crate::bridge::collect_incoming_files(&incoming);
+            start_frontmost_send(studio, files, None, false)
+        }
+        Message::PickFilesForGuest => {
+            // Gates first: no dialog opens for a send that cannot start.
+            if frontmost_gate_refused(studio) {
+                return Task::none();
+            }
+            if studio.bridge.frontmost_paste.is_some() || studio.bridge.frontmost_write_pending {
+                studio.status = Notice::key(Tone::Info, "act-frontmost-sending");
+                return Task::none();
+            }
+            // The native modal blocks the UI thread until the user
+            // answers (intentional, the form picker's pattern).
+            let picked = rfd::FileDialog::new()
+                .set_title(studio.locale.tr("dash-send-to-guest-picker"))
+                .pick_files()
+                .filter(|paths| !paths.is_empty());
+            let Some(picked) = picked else {
+                // On Linux without an xdg-desktop-portal/zenity/kdialog
+                // backend, `rfd` returns None without ever showing a
+                // dialog, indistinguishable from Cancel — say so.
+                #[cfg(target_os = "linux")]
+                {
+                    let text = studio.locale.tr("act-frontmost-pick-unavailable");
+                    studio.status = Notice::warning(text.clone());
+                    studio.push_log(text);
+                }
+                return Task::none();
+            };
+            let share = studio.portable_root.join("share");
+            let before = crate::bridge::collect_incoming_files(&share.join("incoming"));
+            let locale = studio.locale.active;
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let tr = crate::i18n::Translator::new(locale);
+                        let mut summary = String::new();
+                        for path in &picked {
+                            summary = crate::copy_dropped_file(path, &share, &tr)?;
+                        }
+                        Ok(summary)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("pick copy task failed: {error}")))
+                },
+                move |result| Message::PickedFilesCopied {
+                    before: before.clone(),
+                    result,
+                },
+            )
+        }
+        Message::PickedFilesCopied { before, result } => match result {
+            Err(error) => {
+                let text = studio
+                    .locale
+                    .tr_error("act-drop-copy-failed", error.clone());
+                studio.status = Notice::error(text.clone());
+                studio.push_log(text);
+                Task::none()
+            }
+            Ok(_) => {
+                let incoming = studio.portable_root.join("share").join("incoming");
+                let after = crate::bridge::collect_incoming_files(&incoming);
+                let files = crate::bridge::new_incoming_files(&before, &after);
+                start_frontmost_send(studio, files, None, false)
+            }
+        },
         _ => Task::none(),
     }
 }

@@ -96,6 +96,83 @@ impl Pasteboard for SharedPasteboard {
     }
 }
 
+/// A pasteboard with no desktop session behind it: probing and writing
+/// files both refuse, while every other operation still reaches the
+/// inner fake (the share fallback is keyed on exactly that shape).
+struct UnusablePasteboard(Arc<FakePasteboard>);
+
+impl Pasteboard for UnusablePasteboard {
+    fn backend_name(&self) -> &'static str {
+        self.0.backend_name()
+    }
+
+    fn probe(&self) -> Result<Probe, PasteboardError> {
+        Err(PasteboardError::WriteRefused(String::from(
+            "simulated probe failure",
+        )))
+    }
+
+    fn types(&self) -> Result<Vec<String>, PasteboardError> {
+        self.0.types()
+    }
+
+    fn text(&self) -> Result<Option<String>, PasteboardError> {
+        self.0.text()
+    }
+
+    fn write_text(&self, text: &str, stealth: bool) -> Result<(), PasteboardError> {
+        self.0.write_text(text, stealth)
+    }
+
+    fn write_files(&self, _paths: &[PathBuf]) -> Result<(), PasteboardError> {
+        Err(PasteboardError::WriteRefused(String::from(
+            "simulated files write failure",
+        )))
+    }
+
+    fn image_png(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+        self.0.image_png()
+    }
+
+    fn image_tiff(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+        self.0.image_tiff()
+    }
+
+    fn write_image_png(&self, png: &[u8]) -> Result<(), PasteboardError> {
+        self.0.write_image_png(png)
+    }
+
+    fn snapshot_flavors(&self) -> Result<PasteboardSnapshot, PasteboardError> {
+        self.0.snapshot_flavors()
+    }
+
+    fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
+        self.0.restore_flavors(flavors)
+    }
+
+    fn visit_flavors(
+        &self,
+        visit: &mut dyn FnMut(usize, &str, &[u8]) -> bool,
+    ) -> Result<usize, PasteboardError> {
+        self.0.visit_flavors(visit)
+    }
+
+    fn restore_flavors_from(
+        &self,
+        next: &mut dyn FnMut() -> Option<SnapshotFlavor>,
+    ) -> Result<(), PasteboardError> {
+        self.0.restore_flavors_from(next)
+    }
+
+    fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
+        self.0.frontmost_bundle_id()
+    }
+
+    fn finder_frontmost_folder(&self) -> Result<Option<PathBuf>, PasteboardError> {
+        self.0.finder_frontmost_folder()
+    }
+}
+
 /// A pasteboard whose writes LAND and then report failure — the
 /// timeout-after-write shape (shell rc 124 after the write already
 /// happened): only the probe-verify may count it applied.
@@ -1650,6 +1727,97 @@ async fn h2g_files_deliver_to_desktop_when_finder_has_no_window() {
 }
 
 #[tokio::test]
+async fn h2g_drag_drop_keeps_the_pasteboard_for_the_restored_pre_click() {
+    // Regression: a host drop onto the DESKTOP must not be consumed by
+    // the Finder-folder delivery. The host's restored pre-click focuses
+    // the exact drop point (the Desktop, or a Finder window) right
+    // before Cmd+V, so a `drag` payload has to stay on the pasteboard;
+    // delivering into the front window folder first cleared it and made
+    // desktop drops land in whichever window happened to be open.
+    let fixture = fixture().await;
+    let name = "desktop-drop.txt";
+    host_post_files_with_method(&fixture, &[(name, b"drop-bytes")], Some("drag")).await;
+
+    let home = fixture_home(&fixture);
+    let finder_folder = home.join("FinderTarget");
+    std::fs::create_dir_all(&finder_folder).expect("finder folder");
+    // The Desktop exists too: the old delivery still preferred the
+    // front Finder window, so this is the failing shape.
+    std::fs::create_dir_all(home.join("Desktop")).expect("desktop dir");
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
+    fake.set_finder_folder(Some(finder_folder.clone()));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    let staged = home.join("ReimsClipboard-1").join(name);
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged.to_string_lossy().into_owned()],
+        "a drag stays on the pasteboard for the pre-click + Cmd+V"
+    );
+    assert_eq!(
+        std::fs::read_dir(&finder_folder).expect("folder").count(),
+        0,
+        "nothing is delivered into the front Finder window behind the drop point"
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+}
+
+#[tokio::test]
+async fn h2g_copy_files_deliver_to_desktop_when_finder_is_not_frontmost() {
+    let fixture = fixture().await;
+    let bytes = docx_fixture_bytes();
+    let name = "picked.docx";
+    host_post_files_with_method(&fixture, &[(name, &bytes)], Some("copy")).await;
+
+    let desktop = fixture_home(&fixture).join("Desktop");
+    std::fs::create_dir_all(&desktop).expect("desktop dir");
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        std::fs::read(desktop.join(name)).expect("delivered onto the Desktop"),
+        bytes,
+        "a launcher send lands on the guest Desktop whatever app is frontmost"
+    );
+    assert!(
+        fake.probe().expect("probe").file_paths().is_empty(),
+        "pasteboard cleared so the follow-up Cmd+V cannot duplicate it"
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+}
+
+#[tokio::test]
+async fn h2g_copy_files_fall_back_to_the_share_without_a_desktop_session() {
+    let fixture = fixture().await;
+    let bytes = docx_fixture_bytes();
+    let name = "headless.docx";
+    host_post_files_with_method(&fixture, &[(name, &bytes)], Some("copy")).await;
+
+    // No Desktop folder and no working pasteboard (no desktop
+    // session); the mounted share is the fallback so the payload is
+    // never lost.
+    let share = fixture_home(&fixture).join("ReimsShare");
+    std::fs::create_dir_all(&share).expect("share dir");
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
+    let mut agent = agent_boxed(&fixture, Box::new(UnusablePasteboard(Arc::clone(&fake))));
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        std::fs::read(share.join(name)).expect("delivered into the share"),
+        bytes
+    );
+    assert_eq!(agent.counter_sum("typed_files_applied"), 1);
+}
+
+#[tokio::test]
 async fn h2g_docx_to_textedit_keeps_the_pasteboard_delivery() {
     let fixture = fixture().await;
     let bytes = docx_fixture_bytes();
@@ -1657,7 +1825,8 @@ async fn h2g_docx_to_textedit_keeps_the_pasteboard_delivery() {
     host_post_files(&fixture, &[(name, &bytes)]).await;
 
     // A resolvable Finder folder must be ignored when Finder is not
-    // frontmost: TextEdit receives the pasteboard file references
+    // frontmost, and with no Desktop folder (no desktop session) and no
+    // mounted share, TextEdit receives the pasteboard file references
     // exactly as before.
     let folder = fixture_home(&fixture).join("FinderTarget");
     std::fs::create_dir_all(&folder).expect("target folder");
@@ -1677,7 +1846,7 @@ async fn h2g_docx_to_textedit_keeps_the_pasteboard_delivery() {
     assert_eq!(
         fake.probe().expect("probe").file_paths(),
         [staged.to_string_lossy().into_owned()],
-        "non-Finder frontmost keeps the pasteboard delivery"
+        "with no Desktop and no share the pasteboard stays the delivery"
     );
     assert_eq!(
         std::fs::read_dir(&folder).expect("folder").count(),

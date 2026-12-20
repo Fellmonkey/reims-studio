@@ -94,8 +94,6 @@ pub(crate) enum Message {
     ToggleSmbForward(bool),
     /// Forward the guest's Screen Sharing on every host interface.
     ToggleScreenSharingForward(bool),
-    /// Type the guest-tools bootstrap automatically at the first start.
-    ToggleAutoGuestSetup(bool),
     /// Enable or disable the recovery-only unattended install (wizard
     /// toggle and dashboard panel switch; persisted at once when a VM
     /// already exists, form-only in the wizard).
@@ -153,8 +151,9 @@ pub(crate) enum Message {
     /// Enable extended L2 entries on the next compaction (dashboard
     /// snapshots card toggle; a per-operation choice, not a save).
     ToggleExtendedL2(bool),
-    /// Pass a raw host disk through as the wizard VM's system disk
-    /// instead of importing an image file (ExistingDisk branch).
+    /// Pass a raw host disk through as the VM's system disk
+    /// instead of importing an image file (the wizard's ExistingDisk
+    /// branch toggle, reused by the Settings VM card).
     ToggleRawDiskPassthrough(bool),
     /// Probe the host for raw-disk passthrough candidates.
     ProbeRawDisks,
@@ -162,6 +161,10 @@ pub(crate) enum Message {
     RawDisksProbed(Result<Vec<reims_platform::RawDiskCandidate>, String>),
     /// Pick one probed raw disk by its device path.
     SelectRawDisk(String),
+    /// Save the raw-disk toggle and device path of the Settings VM card
+    /// into the saved config (the contract validates the pair without
+    /// writing on a refusal).
+    SaveRawDisk,
     /// Choose the guest resolution (`WIDTHxHEIGHT`); persisted at once
     /// when a VM already exists.
     SetVmResolution(String),
@@ -200,6 +203,7 @@ pub(crate) enum Message {
     ToggleBorderless(bool),
     /// Forward files dropped onto the engine window into the guest.
     ToggleDropToGuest(bool),
+    /// Forward files dropped onto the engine window into the guest.
     /// Bridge Windows IME text into the guest (Windows only). On a
     /// running VM this starts/stops the hook at once.
     ToggleImeBridge(bool),
@@ -488,19 +492,11 @@ pub(crate) enum Message {
     GuestPasteSent(crate::bridge::PasteSendResult),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
-    /// Ask to type the guest bootstrap command into the guest via QMP.
-    TypeGuestSetup,
-    /// Result of typing the bootstrap command into the guest.
-    GuestSetupTyped(Result<(), String>),
     /// Reinstall the guest agent for an outdated/legacy install: refresh
     /// the embedded binaries in `share/`, copy the bootstrap command to
     /// the host clipboard and tell the user to paste it into the guest
     /// Terminal by hand (no blind auto-typing — focus is not guaranteed).
     ReinstallGuestAgent,
-    /// A file was dropped onto the launcher window.
-    FileDropped(PathBuf),
-    /// Result of copying a dropped file into the shared folder.
-    FilesDropped(Result<String, String>),
     /// Send everything in `<share>/incoming` to the guest frontmost app:
     /// put the files on the host clipboard, let the capture contour
     /// publish them to the guest, then press Cmd+V in the guest.

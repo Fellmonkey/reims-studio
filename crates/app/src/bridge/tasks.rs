@@ -139,10 +139,12 @@ pub(crate) fn guest_typed_clipboard_task(
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
+                let delivery = || Some(super::file_delivery::host_files_delivery_target(&root));
                 guest_typed_clipboard(
                     port,
                     &token,
                     &root,
+                    &delivery,
                     &posted_fingerprint,
                     applied_id,
                     &policy,

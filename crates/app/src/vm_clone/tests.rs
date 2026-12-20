@@ -214,7 +214,6 @@ fn base_info() -> Qcow2Info {
 fn fixture(root: &Path) -> VmConfig {
     let mut config = VmConfig::new("srcvm");
     config.installer_attached = false;
-    config.auto_guest_setup = true;
     config.mac = String::from("52:54:00:11:22:33");
     config.ram_mib = 8192;
     config.vcpus = 4;
@@ -337,7 +336,6 @@ fn clone_happy_path_writes_a_fresh_identity_and_keeps_the_source() {
     assert_eq!(cloned.scan_policy, source_config.scan_policy);
     assert!(cloned.usb_devices.is_empty(), "usb devices cleared");
     assert!(cloned.shared_folders.is_empty(), "shared folders cleared");
-    assert!(!cloned.auto_guest_setup, "guest setup cleared");
     assert!(!cloned.installer_attached, "installer detached");
     assert_eq!(cloned.forwards.len(), 2);
     assert_eq!(cloned.forwards[0].host_port, 2223);

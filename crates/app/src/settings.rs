@@ -253,7 +253,7 @@ impl Ports {
 /// file the form seeds its bridge-port field from and
 /// [`save_settings`] writes back. An unreadable settings file falls
 /// back to the host default port. Used where no form is in reach
-/// (the `reims-ctl start` host-drop env in `actions::ctl`).
+/// (headless creation and the guest CLI).
 pub(crate) fn bridge_port_in(root: &std::path::Path) -> u16 {
     reims_core::contracts::load_toml::<StudioSettings>(&root.join("settings.toml")).map_or_else(
         |_| StudioSettings::for_host(HostOs::current()).bridge_port,

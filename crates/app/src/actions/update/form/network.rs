@@ -88,6 +88,21 @@ pub(super) fn on_network(studio: &mut Studio, message: Message) -> Task<Message>
             studio.form.raw_disk_path_draft = device;
             Task::none()
         }
+        Message::SaveRawDisk => {
+            let passthrough = studio.form.raw_disk_passthrough;
+            let path = studio.form.raw_disk_path_draft.trim();
+            let path = (!path.is_empty()).then(|| path.to_owned());
+            let result = crate::set_vm_raw_disk(studio, passthrough, path);
+            announce_vm_save(
+                studio,
+                result,
+                "act-applies-next-start",
+                "act-applies-next-start",
+                "act-settings-not-saved-status",
+                SaveTiming::NextStart,
+            );
+            Task::none()
+        }
         Message::SetDnsMode(mode) => {
             // Switching modes preserves the endpoint: into DoH the
             // drafted (or saved) endpoint rides along, and the draft

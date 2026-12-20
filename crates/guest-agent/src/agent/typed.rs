@@ -385,11 +385,15 @@ impl Agent {
     /// cancel polling, is renamed into place only at the
     /// meta-advertised size (unknown/0 from an older bridge: curl
     /// success is enough), and only then published to the
-    /// pasteboard as file URLs — unless Finder is frontmost, where
-    /// the batch is delivered straight into its front window's
-    /// folder (see [`finder`]) and the pasteboard is cleared so the
-    /// host's follow-up Cmd+V cannot duplicate the delivery. A size
-    /// mismatch or a failed download refuses the whole payload
+    /// pasteboard as file URLs. Clipboard sends (any method but
+    /// `drag`) are instead delivered straight into a folder when one
+    /// resolves (Finder's front window or the Desktop; see [`finder`])
+    /// and the pasteboard is cleared so the host's follow-up Cmd+V
+    /// cannot duplicate the delivery. Host drops keep the pasteboard so
+    /// the host's restored pre-click can target the exact drop point;
+    /// with no usable pasteboard at all the shared folder receives the
+    /// payload instead of losing it. A
+    /// size mismatch or a failed download refuses the whole payload
     /// before any write, and never acks.
     pub(super) async fn apply_typed_files_from_host(
         &mut self,
@@ -558,16 +562,23 @@ impl Agent {
             // timeout-after-write can be probed instead of counted
             // as a failure.
             let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
-            // Finder-targeted delivery first: with Finder frontmost
-            // the files land in its front window's folder (or the
-            // Desktop) directly; the cleared pasteboard keeps the
-            // host's follow-up Cmd+V from pasting a second copy
-            // from staging. Any failure rolls back to the
-            // pasteboard delivery below.
+            // Direct folder delivery for clipboard sends: Finder's
+            // front window folder when it is frontmost, else the
+            // Desktop. Host drops (`drag`) deliberately keep the
+            // pasteboard: the host's pre-click focuses the exact drop
+            // point (a Finder window or the Desktop itself) right
+            // before the paste chord, and delivering into the front
+            // window here would consume the pasteboard first and put a
+            // Desktop drop into whichever window happened to be open.
             let mut typed_applied = false;
             let mut finder_delivered = false;
             let mut delivery_dest = String::new();
-            if let Some(folder) = finder::finder_target_folder(&*self.pasteboard)
+            let direct_folder = if method == "drag" {
+                None
+            } else {
+                finder::delivery_target_folder(&*self.pasteboard, self.config.home_dir())
+            };
+            if let Some(folder) = direct_folder
                 && finder::deliver_files_to_folder(&downloaded_paths, &folder)
             {
                 let _ = self.pasteboard.restore_flavors(&[]);
@@ -589,6 +600,19 @@ impl Agent {
                 let write_result = self.pasteboard.write_files(&downloaded_paths);
                 typed_applied = write_result.is_ok();
                 if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
+                    typed_applied = true;
+                }
+                // No usable pasteboard (no desktop session): the
+                // mounted share is the last-resort delivery so the
+                // payload still reaches the host instead of being lost.
+                if !typed_applied
+                    && self.pasteboard.probe().is_err()
+                    && let Some(share) = finder::share_folder(self.config.home_dir())
+                    && finder::deliver_files_to_folder(&downloaded_paths, &share)
+                {
+                    let _ = fs::remove_dir_all(&download_dir);
+                    delivery_dest = share.to_string_lossy().into_owned();
+                    finder_delivered = true;
                     typed_applied = true;
                 }
             }

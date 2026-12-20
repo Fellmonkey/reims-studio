@@ -86,8 +86,7 @@ pub(crate) use bridge::{
     frontmost_paste_press_task, guest_agent_state, guest_clipboard_stats_task, guest_dns_state,
     guest_network_task, guest_paste_pending_task, guest_paste_send_task,
     guest_typed_clipboard_task, host_drop_token, host_typed_capture_task, method_for_capture,
-    post_clipboard, reset_bridge_session, start_bridge, stop_bridge, type_bootstrap_into_guest,
-    typed_clipboard_post_task,
+    post_clipboard, reset_bridge_session, start_bridge, stop_bridge, typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,
@@ -125,9 +124,9 @@ pub(crate) use vm::{
     adopted_vm_started_at_with, apply_host_settings_sync, count_windowed_vms, create_vm,
     engine_ready, engine_supports_host_drop, engine_supports_suspend, load_vm_config, provision_vm,
     read_vm_config, render_command, restart_vm_sync, resume_vm_sync, set_vm_audio,
-    set_vm_auto_guest_setup, set_vm_autoinstall, set_vm_clipboard_policy, set_vm_disk_bus,
-    set_vm_disk_cache, set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings,
-    set_vm_dns_config, set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac, set_vm_network,
+    set_vm_autoinstall, set_vm_clipboard_policy, set_vm_disk_bus, set_vm_disk_cache,
+    set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings, set_vm_dns_config,
+    set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac, set_vm_network, set_vm_raw_disk,
     set_vm_resolution, set_vm_settings, set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices,
     set_vm_verbose, start_disk_import_task, start_vm_sync, start_vm_task, suspend_expectation,
     tool_version, vm_create_job, vm_is_running, vm_qmp_socket, vm_start_job_for_entry,

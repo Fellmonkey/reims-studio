@@ -1,5 +1,5 @@
 //! Key spelling for QMP: the one character/chord table behind the CLI
-//! `key` command and the guest-bootstrap typer, plus the `send-key`
+//! `key` command and the autoinstall runner's typing, plus the `send-key`
 //! command shape and the reply framing they share with the session code.
 //! Moved verbatim out of `qmp.rs`; the `crate::qmp::...` paths callers
 //! already use are preserved by re-exports there.
@@ -12,7 +12,7 @@ use super::QmpStream;
 /// The QKeyCode(s) for one character on a US layout: lowercase and digits
 /// plain, uppercase and shifted punctuation as shift+key. `None` when the
 /// character has no key. The one table behind both the CLI typer and the
-/// guest-bootstrap typer, so they cannot drift apart.
+/// autoinstall/guest-paste typing, so they cannot drift apart.
 pub(crate) fn char_qcodes(character: char) -> Option<Vec<&'static str>> {
     const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
     const DIGITS: &str = "0123456789";
@@ -279,8 +279,8 @@ fn join_canonical(mods: [bool; 4], base: &[String]) -> String {
 /// Parses one key chord (`ctrl+c`, `cmd+space`) into QEMU qcode names,
 /// applying only the VM's per-modifier
 /// [`KeymapConfig`](reims_core::prelude::KeymapConfig) mapping — never the
-/// whole-chord bindings. The guest-setup typer uses this, so bindings
-/// cannot leak into setup typing.
+/// whole-chord bindings. The guest paste chord and the autoinstall typing
+/// use this, so bindings cannot leak into them.
 ///
 /// Order: each `+`-separated part is trimmed and lowercased, friendly
 /// aliases resolve to their modifier *group* (`control` joins `ctrl`,

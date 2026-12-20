@@ -317,7 +317,6 @@ fn form_with_disk(disk_size_gib: &str) -> VmForm<'_> {
         resolution: "1920x1080",
         forwards: &[],
         network: reims_core::contracts::NetworkConfig::nat(),
-        auto_guest_setup: false,
         autoinstall: None,
         provision: None,
         lock_aspect_ratio: false,

@@ -65,6 +65,11 @@ pub(crate) struct BridgeUiState {
     pub(crate) healthy: bool,
     /// One health probe at a time.
     pub(crate) health_pending: bool,
+    /// Consecutive failed loopback probes: a single lost connect under the
+    /// guest agent's connection storm is a Windows ephemeral-port
+    /// collision, not an outage, so `healthy` clears only once the
+    /// threshold is reached (a success resets the count).
+    pub(crate) health_failures: u32,
     /// Last host clipboard text pushed to the bridge.
     pub(crate) clipboard_local: String,
     /// Last bridge clipboard text pulled to the host.
@@ -189,8 +194,6 @@ pub(crate) struct BridgeUiState {
     /// Monotonic host-drop staging counter: names each staged drop's
     /// directory under `share/.host-drop/<id>/`.
     pub(crate) host_drop_counter: u64,
-    /// The automatic guest setup was already typed at this boot.
-    pub(crate) auto_setup_tried: bool,
     /// The custom-forward form's host port, as typed.
     pub(crate) forward_draft_host: String,
     /// The custom-forward form's guest port, as typed.

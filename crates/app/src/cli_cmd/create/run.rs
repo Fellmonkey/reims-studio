@@ -43,7 +43,6 @@ pub(super) fn build_create_job(
         forwards: crate::vm::preset_forwards(forwards.0, forwards.1, forwards.2),
         // Headless creation never asks for bridge networking.
         network: reims_core::contracts::NetworkConfig::nat(),
-        auto_guest_setup: true,
         // Headless creation never asks for the unattended install.
         autoinstall: None,
         // ...nor for offline provisioning (the dedicated

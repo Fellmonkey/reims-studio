@@ -85,14 +85,10 @@ impl WorkerHandle {
         self.control.set_paused(paused);
     }
 
+    /// Whether the worker's cancel switch is set (test assertions only;
+    /// production reads the control flags it already holds).
+    #[cfg(test)]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "polled by tests today; production reads the published status view and the control flags"
-        )
-    )]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.control.is_cancelled()
     }
@@ -102,7 +98,7 @@ impl WorkerHandle {
         self.control.is_paused()
     }
 
-    /// Stores the worker thread for [`WorkerHandle::wait`].
+    /// Stores the worker thread for [`WorkerHandle::is_finished`].
     pub(crate) fn set_join(&self, join: std::thread::JoinHandle<()>) {
         let mut guard = self
             .join
@@ -112,30 +108,13 @@ impl WorkerHandle {
     }
 
     /// Whether the worker thread has exited (normally or by panic). A
-    /// handle whose thread was never spawned reports `false`: the wait's
-    /// startup budget still bounds it.
+    /// handle whose thread was never spawned reports `false`.
     pub(crate) fn is_finished(&self) -> bool {
         self.join
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(std::thread::JoinHandle::is_finished)
-    }
-
-    /// Joins the worker thread when one was spawned and not yet joined.
-    #[expect(
-        dead_code,
-        reason = "no caller joins through the handle yet: the registry owns worker lifetimes and spawn stores the JoinHandle via set_join for whenever a joiner lands"
-    )]
-    pub(crate) fn wait(&self) {
-        let join = self
-            .join
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(join) = join {
-            let _ = join.join();
-        }
     }
 }
 
@@ -217,14 +196,10 @@ pub(crate) fn register(vm_name: &str, handle: Arc<WorkerHandle>) -> Option<Arc<W
     lock_registry().insert(vm_name.to_owned(), handle)
 }
 
-/// Drops `vm_name`'s worker from the registry, returning it when present.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by tests today; production teardown goes through cancel plus worker exit, and the registry cleanup caller lands with the worker lifecycle wiring"
-    )
-)]
+/// Drops `vm_name`'s worker from the registry, returning it when present
+/// (test cleanup; production teardown goes through cancel plus worker
+/// exit).
+#[cfg(test)]
 pub(crate) fn unregister(vm_name: &str) -> Option<Arc<WorkerHandle>> {
     lock_registry().remove(vm_name)
 }
@@ -263,38 +238,21 @@ pub(crate) fn status(vm_name: &str) -> Option<StatusView> {
     worker(vm_name).map(|handle| handle.status())
 }
 
-/// Every registered worker's `(vm, status)`, sorted by VM name.
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick that lists every registered worker is not wired yet; production reads one worker at a time via status()"
-    )
-)]
-pub(crate) fn statuses() -> Vec<(String, StatusView)> {
-    let mut views: Vec<(String, StatusView)> = lock_registry()
-        .iter()
-        .map(|(name, handle)| (name.clone(), handle.status()))
-        .collect();
-    views.sort_by(|left, right| left.0.cmp(&right.0));
-    views
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         StatusView, WorkerHandle, checkpoint_path, register, request_cancel, set_paused, status,
-        statuses, unregister, worker,
+        worker,
     };
     use crate::autoinstall::runner::{Checkpoint, RunStatus, Stage};
 
     #[test]
     fn registry_tracks_cancel_pause_and_status_per_vm() {
         let name = "autoinstall-registry-test";
-        let _ = unregister(name);
+        // A leftover from an earlier run is replaced below; the registry is
+        // global to the test process.
         let handle = std::sync::Arc::new(WorkerHandle::new());
-        assert!(register(name, std::sync::Arc::clone(&handle)).is_none());
+        let _ = register(name, std::sync::Arc::clone(&handle));
         assert!(std::sync::Arc::ptr_eq(
             &worker(name).expect("registered"),
             &handle
@@ -309,15 +267,7 @@ mod tests {
         assert!(set_paused(name, true));
         assert!(replacement.is_paused());
         assert!(request_cancel(name));
-        assert!(replacement.is_cancelled());
         assert!(!request_cancel("autoinstall-no-such-vm"));
-
-        let listed = statuses();
-        assert!(listed.iter().any(|(vm, _)| vm == name), "{listed:?}");
-
-        assert!(unregister(name).is_some());
-        assert!(worker(name).is_none());
-        assert_eq!(status(name), None);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 mod clipboard_meta;
 mod dav;
 mod dav_propfind;
+mod host_drop;
 mod http;
 mod server;
 
@@ -35,6 +36,7 @@ mod tests;
 
 pub use clipboard_meta::{ClipboardFileMeta, ClipboardMeta};
 pub use dav::percent_encode_segment;
+pub use host_drop::{DropEvent, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_PATHS, MAX_HOST_DROP_QUEUE};
 pub use http::base64_encode;
 pub use reims_core::contracts::SLIRP_GATEWAY;
 pub use reims_core::contracts::is_valid_clipboard_name;
@@ -119,14 +121,6 @@ pub const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_INPUT_QUEUE: usize = 64;
 /// Maximum accepted active-window report (one JSON line from the guest).
 pub const MAX_ACTIVE_WINDOW_BYTES: usize = 16 * 1024;
-/// Maximum accepted `POST /host-drop` body (one engine drop report).
-pub const MAX_HOST_DROP_BYTES: usize = 256 * 1024;
-/// Maximum drop reports buffered for the host tick to drain. Older
-/// reports are dropped past the cap: the poll is frequent, so a full
-/// queue means the host stopped draining, not a burst worth keeping.
-pub const MAX_HOST_DROP_QUEUE: usize = 32;
-/// Maximum file paths in one host-drop report.
-pub const MAX_HOST_DROP_PATHS: usize = 64;
 /// How long a staged-paste request waits for the host to press the paste
 /// chord before the guest agent gives up and restores its clipboard.
 pub(crate) const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -359,16 +353,6 @@ impl BridgeConfig {
         self
     }
 
-    /// Installs the `POST /host-drop` bearer token (see
-    /// [`BridgeConfig::drop_token`]). `Some("")` is treated as no token
-    /// by the route handler comparison — callers pass a generated
-    /// secret, never an empty string.
-    #[must_use]
-    pub fn with_drop_token(mut self, drop_token: Option<String>) -> Self {
-        self.drop_token = drop_token;
-        self
-    }
-
     /// The shared-folder mounts served over WebDAV, in registration order
     /// (the seeded `share` mount first).
     pub fn folders(&self) -> &[SharedFolderMount] {
@@ -417,6 +401,16 @@ impl BridgeConfig {
             return self;
         }
         self.folders.push(mount);
+        self
+    }
+
+    /// Installs the `POST /host-drop` bearer token (see
+    /// [`BridgeConfig::drop_token`]). `Some("")` is treated as no token
+    /// by the route handler comparison — callers pass a generated
+    /// secret, never an empty string.
+    #[must_use]
+    pub fn with_drop_token(mut self, drop_token: Option<String>) -> Self {
+        self.drop_token = drop_token;
         self
     }
 }
@@ -494,17 +488,19 @@ impl std::fmt::Display for ClipboardKind {
 /// How a typed clipboard payload reached the bridge, as named on the
 /// wire (`method=` line of `GET /clipboard/meta`, `"method"` field of
 /// `GET`/`POST /clipboard.json`). Pure display metadata for the guest
-/// overlay journal: `"drag"` for host drops onto the engine window,
-/// `"copy"` for clipboard captures in either direction, `"typing"`
-/// for queued guest typing. The field is additive and optional
-/// everywhere: payloads posted without it (older peers) carry
-/// `None` and render without a method chip, and unknown spellings are
-/// ignored rather than failing the payload — but the legacy studio
-/// spelling `"drop"` normalizes to [`ClipboardMethod::Drag`], so a
-/// producer that names the host-drop kick "drop" still reads as a drag.
+/// overlay journal: `"copy"` for clipboard captures in either
+/// direction, `"typing"` for queued guest typing, and `"drag"` for
+/// files dragged onto the guest window (older launcher builds; the
+/// spelling stays on the wire for compatibility). The field is
+/// additive and optional everywhere: payloads posted without it
+/// (older peers) carry `None` and render without a method chip, and
+/// unknown spellings are ignored rather than failing the payload —
+/// but the legacy studio spelling `"drop"` normalizes to
+/// [`ClipboardMethod::Drag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClipboardMethod {
-    /// The user dragged files onto the guest window (host drop).
+    /// The user dragged files onto the guest window (kept for the wire
+    /// vocabulary older launcher builds used).
     #[serde(rename = "drag", alias = "drop")]
     Drag,
     /// The payload was captured from a clipboard (either direction).
@@ -731,45 +727,6 @@ impl ClipboardPayload {
                 method: *method,
             },
         }
-    }
-}
-
-/// One engine host-drop report (`POST /host-drop`): files the user
-/// dropped onto the engine window, with the normalized position inside
-/// the display image and which display it landed on. The launcher
-/// stages copies of `paths` (absolute host paths) and pastes them into
-/// the guest; `GET /host-drop-events` drains the buffered reports.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DropEvent {
-    /// Index of the display the drop landed on.
-    pub display_index: u32,
-    /// Drop x position inside the display image, `0.0..=1.0`.
-    pub norm_x: f64,
-    /// Drop y position inside the display image, `0.0..=1.0`.
-    pub norm_y: f64,
-    /// Whether the drop point is inside the guest display image.
-    pub in_image: bool,
-    /// Absolute host paths of the dropped files, 1 to
-    /// [`MAX_HOST_DROP_PATHS`] non-empty entries.
-    pub paths: Vec<String>,
-}
-
-impl DropEvent {
-    /// Validates the report semantics serde cannot express: normalized
-    /// coordinates finite and in `0.0..=1.0` (an overflowing JSON number
-    /// such as `1e999` parses to an infinite `f64`), and 1 to
-    /// [`MAX_HOST_DROP_PATHS`] non-empty paths.
-    #[must_use]
-    pub fn is_valid(&self) -> bool {
-        fn unit(value: f64) -> bool {
-            value.is_finite() && (0.0..=1.0).contains(&value)
-        }
-        unit(self.norm_x)
-            && unit(self.norm_y)
-            && !self.paths.is_empty()
-            && self.paths.len() <= MAX_HOST_DROP_PATHS
-            && self.paths.iter().all(|path| !path.is_empty())
     }
 }
 

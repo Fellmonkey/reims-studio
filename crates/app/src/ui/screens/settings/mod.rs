@@ -242,8 +242,7 @@ fn ime_bridge_note(studio: &Studio) -> String {
 }
 
 /// Whether the active engine bundle advertises Windows native-AIO
-/// support (the capability `host_drop_supported` mirrors for
-/// host-drop): without it, a non-default disk cache on Windows has
+/// support: without it, a non-default disk cache on Windows has
 /// no engine path to honor it.
 fn win32_native_aio_supported(studio: &Studio) -> bool {
     studio.engine_id().is_some_and(|engine_id| {

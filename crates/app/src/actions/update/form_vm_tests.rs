@@ -7,7 +7,7 @@
 use crate::test_support::boot_with_root;
 use crate::ui::theme::Tone;
 use crate::{Field, Message, Studio, fsutil, update};
-use reims_core::prelude::{SharedFolder, VmConfig, load_toml};
+use reims_core::prelude::{DiskKind, SharedFolder, VmConfig, load_toml};
 
 /// A booted studio whose saved VM contract exists on disk and in
 /// memory, the shape every Settings-saver form test needs.
@@ -464,4 +464,43 @@ fn dns_lookup_finished_maps_to_a_toast_and_clears_pending() {
         "a failed lookup toasts the localized failure: {:?}",
         studio.toasts.items()
     );
+}
+
+#[test]
+fn raw_disk_round_trips_and_an_invalid_device_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = studio_with_saved_vm(directory.path());
+    studio.vm.launched = true;
+
+    // The toggle plus a device path saves the raw kind and the path.
+    let _ = update(&mut studio, Message::ToggleRawDiskPassthrough(true));
+    let _ = update(
+        &mut studio,
+        Message::Edit(Field::RawDiskPath, String::from(r"\\.\PhysicalDrive2")),
+    );
+    let _ = update(&mut studio, Message::SaveRawDisk);
+    assert_eq!(studio.status.tone, Tone::Success);
+    let saved = saved_config(&studio);
+    assert_eq!(saved.disk_kind, DiskKind::Raw);
+    assert_eq!(saved.raw_disk_path.as_deref(), Some(r"\\.\PhysicalDrive2"));
+
+    // A path that spells no device is refused by the contract: the file
+    // keeps the old, valid raw device.
+    let _ = update(
+        &mut studio,
+        Message::Edit(Field::RawDiskPath, String::from("not a device")),
+    );
+    let _ = update(&mut studio, Message::SaveRawDisk);
+    assert_eq!(studio.status.tone, Tone::Error);
+    let saved = saved_config(&studio);
+    assert_eq!(saved.disk_kind, DiskKind::Raw);
+    assert_eq!(saved.raw_disk_path.as_deref(), Some(r"\\.\PhysicalDrive2"));
+
+    // Turning passthrough off writes the image kind and drops the path.
+    let _ = update(&mut studio, Message::ToggleRawDiskPassthrough(false));
+    let _ = update(&mut studio, Message::SaveRawDisk);
+    assert_eq!(studio.status.tone, Tone::Success);
+    let saved = saved_config(&studio);
+    assert_eq!(saved.disk_kind, DiskKind::Image);
+    assert_eq!(saved.raw_disk_path, None);
 }

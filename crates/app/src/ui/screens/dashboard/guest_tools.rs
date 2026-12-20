@@ -192,16 +192,10 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .then(|| t::code(theme, bootstrap.clone())),
         ),
         format::maybe((!studio.bridge.agent_active && policy.enabled).then(|| {
-            row![
-                t::secondary(
-                    tr.tr("dash-copy-command"),
-                    Message::CopyText(bootstrap.clone())
-                ),
-                t::secondary_enabled(
-                    tr.tr("dash-type-into-guest"),
-                    studio.vm.launched.then_some(Message::TypeGuestSetup),
-                ),
-            ]
+            row![t::secondary(
+                tr.tr("dash-copy-command"),
+                Message::CopyText(bootstrap.clone())
+            )]
             .spacing(tokens::GAP_SM)
             .wrap()
             ._boxed()

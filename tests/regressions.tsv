@@ -154,3 +154,11 @@ local/153	The ARM host fetched the shared engines-<channel> index or cached it u
 local/154	The ARM master fallback pointed at the x86_64 master index	arm_master_fallback_never_points_at_the_x64_master
 local/155	A missing ARM master index was a catalog error instead of an empty catalog	arm_master_404_yields_an_empty_catalog
 local/156	A failed clipboard post left the Windows capture probe advanced, so the same clipboard content was never retried	a_failed_clipboard_post_forgets_the_probed_sequence
+local/157	Files dropped onto the engine window stopped reaching the guest when the launcher-window transfer was removed	host_drop_events_stage_then_send_with_the_click_armed
+local/158	The guest-to-host clipboard contour had no end-to-end guard across the bridge	guest_clipboard_round_trips_to_the_host
+local/159	One lost loopback health probe under the guest agent's connection storm stopped every bridge poll and read as a flapping bridge	a_single_failed_probe_keeps_the_bridge_session
+local/160	Guest files landed in share/incoming or were seeded as a second clipboard copy to paste, instead of landing once in the frontmost Explorer folder or Desktop	guest_files_round_trip_to_the_host
+local/161	An acked echo payload was re-read by the next longpoll, spinning acks until Windows ephemeral ports ran out and the bridge looked intermittently unreachable	an_echoed_payload_advances_the_longpoll_past_itself
+local/162	Guest files and images over ureq's 10 MiB default body limit uploaded to the bridge but their host reads failed on that default every poll, leaving an empty staging dir and no delivery	guest_files_over_the_ureq_default_limit_round_trip_to_the_host
+local/163	Re-copying the same guest file minted name-copy and name-copy-2 duplicates on the Desktop instead of reusing the byte-identical landed file	delivery_reuses_an_existing_identical_destination
+local/164	A second different guest file whose GUID name already exists at the destination must land under a collision name, never over the first	delivery_keeps_both_files_when_a_second_same_named_file_differs

@@ -483,8 +483,8 @@ pub enum KeymapPreset {
 /// (by canonical spelling, see the chord parser) is sent, `guest` is sent
 /// instead — through the per-modifier mapping, never re-matched against
 /// the binding list. First match in stored order wins. Bindings apply to
-/// the CLI `key` command only; the guest-setup typer always uses the
-/// modifier mapping alone.
+/// the CLI `key` command only; the guest paste chord and autoinstall
+/// typing always use the modifier mapping alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct KeyBinding {
@@ -516,7 +516,7 @@ const fn default_shift_target() -> ModTarget {
 
 /// Per-modifier mapping plus whole-chord bindings for host key chords
 /// sent to the guest (the CLI `key` command; bindings do not affect the
-/// guest-setup typer).
+/// guest paste chord or autoinstall typing).
 ///
 /// Preset semantics: choosing a preset in the UI sets only the four
 /// modifier rows and preserves `bindings`; a preset *label* (Raw/Mac,
@@ -1636,10 +1636,11 @@ pub struct VmConfig {
     /// existed reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<GuestForward>,
-    /// Type the guest-tools bootstrap into the guest at its first start of the
-    /// installed system (over QMP, once per boot, until the agent answers), instead
-    /// of leaving it to a manual copy-paste. Off by default: typing drives the
-    /// guest's keyboard, so it is never done unasked.
+    /// Legacy switch from when the guest agent was an opt-in extra and the
+    /// guest-setup command could be typed automatically. The REIMSPROV
+    /// provisioning image now installs the agent whenever its payload is
+    /// available, so the launcher ignores this value; it is kept readable
+    /// so `vm.toml` files that stored it still load.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_guest_setup: bool,
     /// Unattended install intent ([`AutoInstallConfig`]). Absent — including

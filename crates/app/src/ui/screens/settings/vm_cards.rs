@@ -3,7 +3,7 @@
 //! the shared list editors in `super::vm_editors`.
 
 use iced::advanced::Widget as _;
-use iced::widget::{column, row, text};
+use iced::widget::{checkbox, column, row, text};
 use iced::{Length, Theme};
 
 use crate::ui::element::Ui;
@@ -12,7 +12,7 @@ use crate::ui::theme as t;
 use crate::ui::tokens;
 use crate::ui::widgets::{enum_tabs, field};
 use crate::{Field, Message, Studio};
-use reims_core::prelude::{DiskBus, DiskCache, GraphicsMode};
+use reims_core::prelude::{DiskBus, DiskCache, DiskKind, GraphicsMode};
 
 use super::vm_editors;
 use super::{
@@ -366,6 +366,26 @@ pub(super) fn graphics_selector_value(current: GraphicsMode) -> GraphicsMode {
     current
 }
 
+/// Whether the raw-disk editor holds an unsaved, valid change to write:
+/// a different backing kind or device path than `vm.toml` holds, with a
+/// raw device path present whenever passthrough is on (the contract
+/// refuses a raw kind without one, so Save stays disabled instead of
+/// offering a write that cannot land).
+fn raw_disk_save_pending(studio: &Studio) -> bool {
+    let Some(config) = &studio.vm_config else {
+        return false;
+    };
+    let passthrough = studio.form.raw_disk_passthrough;
+    let path = studio.form.raw_disk_path_draft.trim();
+    if passthrough {
+        reims_core::contracts::is_raw_device_path(path)
+            && (config.disk_kind != DiskKind::Raw
+                || config.raw_disk_path.as_deref().map(str::trim) != Some(path))
+    } else {
+        config.disk_kind != DiskKind::Image
+    }
+}
+
 /// The VM's sizing and devices: RAM/vCPUs, disk controller, graphics,
 /// resolution, audio, automatic guest setup, verbose boot, MAC
 /// address and USB passthrough. Every control saves
@@ -468,6 +488,32 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_XS)
             ._boxed(),
+            t::divider(),
+            // The same raw-disk fields the wizard's ExistingDisk branch
+            // offers, saved into vm.toml here: re-pick a moved host device
+            // or switch the system disk between the launcher image and raw
+            // passthrough. The contract validates the kind/path pair.
+            column![
+                checkbox(studio.form.raw_disk_passthrough)
+                    .label(tr.tr("cfg-raw-disk-toggle"))
+                    .on_toggle(Message::ToggleRawDiskPassthrough),
+                t::muted(theme, tr.tr("cfg-raw-disk-tip")),
+                format::maybe(studio.form.raw_disk_passthrough.then(|| {
+                    crate::ui::screens::setup::configure::raw_disk_fields(studio, theme)
+                })),
+                row![
+                    t::secondary_enabled(
+                        tr.tr("set-save-settings"),
+                        raw_disk_save_pending(studio).then_some(Message::SaveRawDisk),
+                    ),
+                    t::muted_inline(theme, tr.tr("settings-vm-next-start")),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                .wrap(),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
             column![
                 t::muted(theme, tr.tr("settings-vm-graphics")),
                 graphics_selector,
@@ -483,14 +529,6 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 studio.form.audio,
                 Message::ToggleVmAudio,
                 "settings-vm-audio-note",
-            ),
-            toggle_row(
-                studio,
-                theme,
-                "cfg-auto-tools",
-                studio.form.auto_guest_setup,
-                Message::ToggleAutoGuestSetup,
-                "settings-vm-auto-setup-note",
             ),
             toggle_row(
                 studio,

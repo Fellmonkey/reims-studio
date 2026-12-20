@@ -111,6 +111,255 @@ fn clipboard_sync_tracks_both_directions_without_echo() {
     assert_eq!(studio.bridge.clipboard_remote, "fresh");
 }
 
+/// A payload that is the host's own echo is acked by the longpoll worker
+/// and answered as `Unchanged { id }`. The handler must move the longpoll
+/// `since` past it: restarting at the same id re-reads the same payload,
+/// acks it again and spins (live: hundreds of acks per second until the
+/// Windows ephemeral ports ran out and the bridge looked intermittently
+/// unreachable from both sides).
+#[test]
+fn an_echoed_payload_advances_the_longpoll_past_itself() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge.clipboard_guest_since = 4;
+    let _ = update(
+        &mut studio,
+        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged { id: 15 })),
+    );
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 15,
+        "an acked echo must not be read again by the next longpoll"
+    );
+    assert_eq!(
+        studio.bridge.clipboard_applied_id, 0,
+        "an echo is consumed for polling, not marked applied"
+    );
+}
+
+/// The guest-to-host round trip through the real bridge and the host's
+/// typed longpoll: the guest agent posts copied text (no host-origin
+/// marker), the host worker longpolls it back as the guest clipboard
+/// payload, and the handler stamps the applied id and hands the text to
+/// the host clipboard writer. Guards the whole g2h contour: bridge
+/// endpoint, payload read, and message handling.
+#[tokio::test]
+async fn guest_clipboard_round_trips_to_the_host() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("address").port();
+    let config = reims_guest_bridge::BridgeConfig::new(port, "token", directory.path());
+    let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
+
+    // The guest agent copies text: a plain post with the bearer token and
+    // no `X-Reims-Clip-Origin`, which the bridge classifies as guest.
+    tokio::task::spawn_blocking(move || {
+        crate::http::loopback_agent(std::time::Duration::from_secs(2))
+            .post(&format!("http://127.0.0.1:{port}/clipboard"))
+            .header("Authorization", "Bearer token")
+            .send("copied in the guest")
+            .expect("guest clipboard post");
+    })
+    .await
+    .expect("guest post task");
+
+    // The host longpoll reads exactly that payload back (text carries
+    // no folder delivery).
+    let root = directory.path().to_path_buf();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::bridge::guest_typed_clipboard(
+            port,
+            "token",
+            &root,
+            &|| None,
+            "",
+            0,
+            &reims_core::prelude::ClipboardPolicy::default(),
+        )
+    })
+    .await
+    .expect("host read task")
+    .expect("host typed clipboard");
+    let crate::bridge::GuestTypedClipboard::Text { id, text } = outcome.clone() else {
+        panic!("expected a text payload, got {outcome:?}");
+    };
+    assert_eq!(id, 1);
+    assert_eq!(text, "copied in the guest");
+
+    // The handler is the host-apply step (its OS clipboard write is a
+    // task, dropped unrun in tests).
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge.clipboard_guest_pending = true;
+    let _ = update(&mut studio, Message::GuestTypedClipboard(Ok(outcome)));
+    assert_eq!(studio.bridge.clipboard_applied_id, id);
+    assert_eq!(studio.bridge.clipboard_guest_since, id);
+    assert_eq!(studio.bridge.clipboard_remote, "copied in the guest");
+    server.abort();
+}
+
+/// The guest-to-host file round trip: the agent uploads through the
+/// portal (batch-isolated), registers the batch, and the host's typed
+/// longpoll downloads it into the staging folder. A direct folder
+/// delivery lands the files in a real folder the user is looking at —
+/// that landing IS the delivery, so the host clipboard is left
+/// untouched: seeding the delivered path would turn the user's next
+/// paste into a second copy of a file that already landed (Explorer's
+/// Replace/Skip or self-copy dialog when the paste target already
+/// holds the same-named file).
+#[tokio::test]
+async fn guest_files_round_trip_to_the_host() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("address").port();
+    let share = directory.path().join("share");
+    std::fs::create_dir_all(&share).expect("share");
+    let config = reims_guest_bridge::BridgeConfig::new(port, "token", &share);
+    let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
+
+    let payload = b"guest file bytes".to_vec();
+    let upload = payload.clone();
+    tokio::task::spawn_blocking(move || {
+        let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
+        agent
+            .post(&format!("http://127.0.0.1:{port}/files/g2h.txt"))
+            .header("Authorization", "Bearer token")
+            .header(reims_guest_bridge::PORTAL_UPLOAD_ID_HEADER, "3")
+            .send(&upload[..])
+            .expect("guest upload");
+        agent
+            .post(&format!("http://127.0.0.1:{port}/clipboard/from-files"))
+            .header("Authorization", "Bearer token")
+            .send("id=3\nname=g2h.txt")
+            .expect("guest register");
+    })
+    .await
+    .expect("guest task");
+
+    let root = directory.path().join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    // The direct destination stands in for the frontmost Explorer folder:
+    // the payload is delivered there, not parked on the clipboard.
+    let target = directory.path().join("delivered");
+    let delivery_target = target.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::bridge::guest_typed_clipboard(
+            port,
+            "token",
+            &root,
+            &|| Some(delivery_target.clone()),
+            "",
+            0,
+            &reims_core::prelude::ClipboardPolicy {
+                sync_files: true,
+                ..reims_core::prelude::ClipboardPolicy::default()
+            },
+        )
+    })
+    .await
+    .expect("host task")
+    .expect("host typed clipboard");
+    match outcome {
+        crate::bridge::GuestTypedClipboard::Files { dir, delivery, .. } => {
+            assert_eq!(dir, target, "the outcome names the delivery folder");
+            assert_eq!(
+                delivery,
+                crate::bridge::FilesDelivery::Folder(vec![target.join("g2h.txt")])
+            );
+            assert_eq!(
+                std::fs::read(target.join("g2h.txt")).expect("delivered file"),
+                payload
+            );
+            // No clipboard assertion is possible after the signature
+            // change (there is no seed seam left to record): folder
+            // delivery lands once and the worker has no way to touch
+            // the OS clipboard on this path at all.
+        }
+        other => panic!("expected files, got {other:?}"),
+    }
+    server.abort();
+}
+
+/// A guest file larger than ureq's built-in 10 MiB body limit must still
+/// land on the host: the longpoll worker reads file and image bodies
+/// under explicit policy-sized caps instead of the client default.
+/// Live, a 13.5 MB guest video copy uploaded to the bridge fine but the
+/// host read died on the default limit, leaving an empty staging dir and
+/// no delivery (small files and text were unaffected).
+#[tokio::test]
+async fn guest_files_over_the_ureq_default_limit_round_trip_to_the_host() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("address").port();
+    let share = directory.path().join("share");
+    std::fs::create_dir_all(&share).expect("share");
+    let config = reims_guest_bridge::BridgeConfig::new(port, "token", &share);
+    let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
+
+    // Just over ureq's 10 MiB default body limit, with a byte pattern so
+    // a truncated or padded read cannot pass unnoticed.
+    let payload: Vec<u8> = (0..11 * 1024 * 1024)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte"))
+        .collect();
+    let upload = payload.clone();
+    tokio::task::spawn_blocking(move || {
+        let agent = crate::http::loopback_agent(std::time::Duration::from_secs(10));
+        agent
+            .post(&format!("http://127.0.0.1:{port}/files/big.bin"))
+            .header("Authorization", "Bearer token")
+            .header(reims_guest_bridge::PORTAL_UPLOAD_ID_HEADER, "9")
+            .send(&upload[..])
+            .expect("guest upload");
+        agent
+            .post(&format!("http://127.0.0.1:{port}/clipboard/from-files"))
+            .header("Authorization", "Bearer token")
+            .send("id=9\nname=big.bin")
+            .expect("guest register");
+    })
+    .await
+    .expect("guest task");
+
+    let root = directory.path().join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let target = directory.path().join("delivered");
+    let delivery_target = target.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::bridge::guest_typed_clipboard(
+            port,
+            "token",
+            &root,
+            &|| Some(delivery_target.clone()),
+            "",
+            0,
+            &reims_core::prelude::ClipboardPolicy {
+                sync_files: true,
+                ..reims_core::prelude::ClipboardPolicy::default()
+            },
+        )
+    })
+    .await
+    .expect("host task")
+    .expect("host typed clipboard");
+    match outcome {
+        crate::bridge::GuestTypedClipboard::Files { delivery, .. } => {
+            assert_eq!(
+                delivery,
+                crate::bridge::FilesDelivery::Folder(vec![target.join("big.bin")])
+            );
+            assert_eq!(
+                std::fs::read(target.join("big.bin")).expect("delivered file"),
+                payload
+            );
+        }
+        other => panic!("expected files, got {other:?}"),
+    }
+    server.abort();
+}
+
 #[test]
 fn clipboard_policy_messages_write_vm_toml_and_bridge_handle() {
     use reims_core::prelude::{ClipboardDirection, ClipboardPolicy};

@@ -40,9 +40,6 @@ pub(crate) struct VmCreateJob {
     /// The guest-networking intent chosen in the wizard (`[network]`
     /// in `vm.toml`); the NAT default writes no section at all.
     pub(crate) network: reims_core::contracts::NetworkConfig,
-    /// Type the guest-tools bootstrap automatically at the installed
-    /// system's first start.
-    pub(crate) auto_guest_setup: bool,
     /// The unattended-install intent chosen in the wizard
     /// (`[autoinstall]` in `vm.toml`); `None` — the default and every
     /// CLI-created VM — leaves the feature off and writes nothing.
@@ -109,7 +106,6 @@ impl std::fmt::Debug for VmCreateJob {
             .field("bridge_port", &self.bridge_port)
             .field("forwards", &self.forwards)
             .field("network", &self.network)
-            .field("auto_guest_setup", &self.auto_guest_setup)
             .field("autoinstall", &self.autoinstall)
             .field("provision", &self.provision)
             .field(

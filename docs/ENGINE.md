@@ -45,11 +45,12 @@ this list):
 | `development` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` | — (not emitted) |
 | `patched` | `host-drop` | `host-drop` | — (not emitted) |
 
-- `host-drop` is the drop-report handler in the engine window: at start a
-  capable bundle receives `REIMS_HOST_DROP_URL`/`REIMS_HOST_DROP_TOKEN`
-  and POSTs files dropped onto its window to the launcher bridge. Every
-  build on both platforms ships that handler, so every channel advertises
-  it.
+- `host-drop` is the drop-report handler in the engine window: a capable
+  bundle can receive `REIMS_HOST_DROP_URL`/`REIMS_HOST_DROP_TOKEN` at
+  start and POST files dropped onto its window to a bridge. Every build on
+  both platforms ships that handler, so every channel advertises it; the
+  launcher sets the report env at start when the VM's `drop_to_guest` toggle
+  is on, and the bridge stages and pastes the dropped files into the guest.
 - `vm-suspend` is advertised only where the device-snapshot support
   actually ships — the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel

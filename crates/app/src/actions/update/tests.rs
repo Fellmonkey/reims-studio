@@ -531,7 +531,6 @@ fn wizard_forward_toggles_reach_the_vm_config() {
     let mut studio = boot_with_root(directory.path());
     let _ = update(&mut studio, Message::ToggleSshForward(true));
     let _ = update(&mut studio, Message::ToggleSmbForward(true));
-    let _ = update(&mut studio, Message::ToggleAutoGuestSetup(true));
 
     let _ = update(
         &mut studio,
@@ -546,7 +545,6 @@ fn wizard_forward_toggles_reach_the_vm_config() {
             reims_core::prelude::GuestForward::smb_lan(),
         ]
     );
-    assert!(config.auto_guest_setup);
     assert!(config.keymap.is_macos());
 }
 
@@ -917,28 +915,6 @@ fn dashboard_forward_edits_save_vm_toml() {
     let saved: VmConfig = load_toml(&path).expect("rewritten vm.toml");
     assert_eq!(saved.forwards.len(), 1);
     assert_eq!(saved.forwards[0].host_port, 8080);
-}
-
-#[test]
-fn automatic_guest_setup_tries_once_when_opted_in() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let mut studio = boot_with_root(directory.path());
-    let mut config = VmConfig::new(studio.vm.name.clone());
-    config.auto_guest_setup = true;
-    studio.vm_config = Some(config);
-    studio.vm.launched = true;
-    studio.vm.liveness_override = Some(true);
-    studio.vm.started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(30));
-    studio.bridge.healthy = true;
-    assert!(!studio.bridge.auto_setup_tried);
-
-    let _ = update(&mut studio, Message::Tick);
-    assert!(
-        studio.bridge.auto_setup_tried,
-        "the opt-in automatic setup runs once after the grace"
-    );
-    let _ = update(&mut studio, Message::Tick);
-    assert!(studio.bridge.auto_setup_tried);
 }
 
 #[test]

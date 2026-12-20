@@ -83,8 +83,8 @@ pub(crate) fn qmp_outcome(root: &Path, vm: &str, args: &[String]) -> CmdOutcome 
 
 /// Builds the QMP `send-key` command for one chord under `keymap`
 /// (see [`crate::qmp::parse_key_chord`] for the pipeline). The hold
-/// time matches the guest-setup typer's, so a fast Cmd chord is not
-/// released before the guest polls the keyboard.
+/// time matches the shared typing primitives', so a fast Cmd chord is
+/// not released before the guest polls the keyboard.
 pub(crate) fn key_chord_command(chord: &str, keymap: &KeymapConfig) -> Result<Value, String> {
     let keys = crate::qmp::parse_key_chord(chord, keymap)?;
     let refs: Vec<&str> = keys.iter().map(String::as_str).collect();

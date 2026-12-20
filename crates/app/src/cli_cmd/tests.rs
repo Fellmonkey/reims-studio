@@ -854,7 +854,7 @@ fn key_chord_parses_aliases_and_rejects_empty_parts() {
         let command = key_chord_command(chord, keymap).expect("chord");
         assert_eq!(
             command["arguments"]["hold-time"], 40,
-            "key chords hold like the guest-setup typer's"
+            "key chords hold like the shared typing primitives"
         );
         command["arguments"]["keys"]
             .as_array()

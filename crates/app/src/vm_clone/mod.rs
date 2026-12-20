@@ -600,17 +600,16 @@ fn clone_vm_sync_impl(
         .map_err(VmCloneError::Refused)?;
 
     // The clone config is the source's with a new identity: name, MAC and
-    // renumbered forwards change; USB devices, shared folders, the one-shot
-    // guest setup and the installer attachment are cleared. Everything else
-    // (sizing, graphics, audio, displays, disk bus, hidpi, keymap, clipboard,
-    // verbose, borderless, drop/IME, scan policy, …) rides along unchanged.
+    // renumbered forwards change; USB devices, shared folders and the
+    // installer attachment are cleared. Everything else (sizing, graphics,
+    // audio, displays, disk bus, hidpi, keymap, clipboard, verbose,
+    // borderless, IME, scan policy, …) rides along unchanged.
     let mut clone_config = source_config.clone();
     clone_config.name.clone_from(&name);
     clone_config.mac.clone_from(&mac);
     clone_config.forwards = forwards;
     clone_config.usb_devices = Vec::new();
     clone_config.shared_folders = Vec::new();
-    clone_config.auto_guest_setup = false;
     clone_config.installer_attached = false;
     clone_config
         .validate()

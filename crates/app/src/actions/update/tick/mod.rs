@@ -66,7 +66,6 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     hotkey::sync_fullscreen_hotkey(studio, &mut tasks);
     clipboard::tick_bridge_polls(studio, &mut tasks);
     clipboard::tick_frontmost_paste(studio, &mut tasks);
-    clipboard::tick_auto_guest_setup(studio, &mut tasks);
     jobs::tick_liveness_and_preview(studio, &mut tasks, periodic);
     jobs::tick_vm_metrics(studio, &mut tasks, periodic);
     jobs::tick_tray(studio, &mut tasks);

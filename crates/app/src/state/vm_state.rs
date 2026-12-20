@@ -41,9 +41,6 @@ pub(crate) struct VmFormState {
     /// the pickers can show the choice even when the adapter list no
     /// longer contains it.
     pub(crate) network_uplink_name: Option<String>,
-    /// Type the guest-tools bootstrap automatically at the first start of the
-    /// installed system, instead of leaving it to a manual copy-paste.
-    pub(crate) auto_guest_setup: bool,
     /// Run the recovery-only unattended install (`[autoinstall]` in
     /// `vm.toml`): erase the disk in Recovery and start `startosinstall`,
     /// then hand over at Setup Assistant. Off by default.
@@ -134,12 +131,14 @@ pub(crate) struct VmFormState {
     /// Settings card chooses it, the wizard keeps the default).
     pub(crate) disk_cache: DiskCache,
     /// Pass a raw host disk through instead of importing an image file
-    /// (the wizard's ExistingDisk branch toggle).
+    /// (the wizard's ExistingDisk branch toggle; the Settings VM card
+    /// edits the saved backing with the same switch).
     pub(crate) raw_disk_passthrough: bool,
-    /// Raw device path as typed or picked in the wizard (the manual
-    /// fallback beside the probed candidate list).
+    /// Raw device path as typed or picked (the manual fallback beside
+    /// the probed candidate list); seeded from the saved config and
+    /// saved by the Settings card's Save action.
     pub(crate) raw_disk_path_draft: String,
-    /// Candidates from the last raw-disk probe, for the wizard select.
+    /// Candidates from the last raw-disk probe, for the select.
     pub(crate) raw_disk_candidates: Vec<reims_platform::RawDiskCandidate>,
     /// A raw-disk probe is running on a worker thread.
     pub(crate) raw_disks_probing: bool,

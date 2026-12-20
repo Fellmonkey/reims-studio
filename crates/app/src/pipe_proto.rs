@@ -33,7 +33,7 @@ pub(crate) const MIN_PROTOCOL_VERSION: u32 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 /// Total grace for reaching a live instance that is still starting up
 /// (binding its endpoint) or whose handler thread is slow to answer (a
-/// bootstrap typing run takes seconds). The server is thread-per-connection
+/// suspended-VM migration takes seconds). The server is thread-per-connection
 /// now, so a busy handler no longer serializes later clients; this grace
 /// covers startup and slow handlers alike. Without it a just-launching or
 /// busy GUI looks absent and the caller falls back to dialing QMP
@@ -390,7 +390,7 @@ impl PipeAttempt {
 }
 
 /// How long the client waits for the instance's reply for most commands.
-/// Generous: a long-running command (bootstrap typing) can take minutes.
+/// Generous: a long-running command (an unattended install) can take minutes.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long the client waits for a long-running command's reply: a

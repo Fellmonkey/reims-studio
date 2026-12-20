@@ -149,7 +149,7 @@ pub(crate) fn copy_dropped_file(
     }
     // Reserve the destination by renaming the finished staging tree into
     // place, under the source's original name. A concurrent drop (or an
-    // earlier drop in the same multi-path host drop) may have landed on
+    // earlier pick in the same multi-path batch) may have landed on
     // that name meanwhile, so pick the next macOS collision name
     // (`name copy.ext`, `name copy 2.ext`, …) and retry, bounded.
     // Occupancy is tested with `symlink_metadata`, so even a dangling

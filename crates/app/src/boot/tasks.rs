@@ -140,10 +140,8 @@ pub(crate) fn subscription(studio: &Studio) -> Subscription<Message> {
     // fast while anything is live, relaxed while idle (see needs_fast_tick).
     let interval = tick_interval(studio);
     let tick = iced::time::every(interval).map(|_| Message::Tick);
-    // Files dropped on the window land in the guest's shared folder; resizes
-    // feed the responsive wide/narrow layout choice.
+    // Window resizes feed the responsive wide/narrow layout choice.
     let window_events = iced::window::events().filter_map(|(_id, event)| match event {
-        iced::window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
         iced::window::Event::Resized(size) => Some(Message::WindowResized(size)),
         _ => None,
     });

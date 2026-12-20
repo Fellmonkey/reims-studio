@@ -15,6 +15,7 @@ fn bridge_messages_route_to_their_group() {
             Message::HostDropEvents(Ok(Vec::new())),
             BridgeGroup::HostDrop,
         ),
+        (Message::SendIncomingToGuest, BridgeGroup::Frontmost),
         (
             Message::FrontmostPastePressed(Ok(())),
             BridgeGroup::Frontmost,

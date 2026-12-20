@@ -22,11 +22,8 @@ use super::announce_applies_next_start;
 ///   is spelled from (`ctl_resolution_stale` over
 ///   `resolution_setting`), display count (`ctl_displays_stale`),
 ///   auto-resolution (re-resolved per start in `resolved_for_start`,
-///   `hidpi` included), host-drop (the engine's report env is set at
-///   start), audio (`ctl_audio_stale`), forwards
-///   (`ctl_forwards_match`), automatic guest setup (the tick reads it
-///   once per boot, so a change after that one shot — agent answered
-///   or already tried — waits for the next boot), verbose boot, the
+///   `hidpi` included), audio (`ctl_audio_stale`), forwards
+///   (`ctl_forwards_match`), verbose boot, the
 ///   MAC address, USB passthrough and additional shared folders
 ///   (registration/start facts), and the installer
 ///   attachment/`scan_policy` from `set_vm_settings` (stale on an
@@ -58,7 +55,7 @@ pub(super) enum SaveTiming {
 /// exists (the Settings page), writes it into `vm.toml` at once — the
 /// CLI `key` command reads the saved keymap per invocation. In the
 /// wizard there is no contract yet, so the form value alone rides the
-/// creation job, exactly like `auto_guest_setup`. `announce` is false
+/// creation job. `announce` is false
 /// for per-keystroke binding edits, where a success line per character
 /// would bury the log; write failures always surface.
 pub(super) fn apply_keymap(studio: &mut Studio, keymap: KeymapConfig, announce: bool) {

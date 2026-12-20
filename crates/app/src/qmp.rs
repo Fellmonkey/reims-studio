@@ -7,7 +7,7 @@
 //! they send (`screendump`, migration, `quit`, …) over one connection.
 //!
 //! It also owns the one spelling table for key chords: both the CLI `key`
-//! command and the guest-bootstrap typer spell chords through
+//! command and the guest paste chord spell chords through
 //! [`parse_key_chord`], so `cmd+c` means Cmd+C everywhere.
 
 use std::io::{BufReader, Read, Write};

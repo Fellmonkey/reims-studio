@@ -220,8 +220,8 @@ const ALL_TARGETS: [(ModTarget, &str); 5] = [
 ];
 
 /// Keyboard shortcuts: the VM's per-modifier keymap for chords sent to
-/// the guest (CLI `key` and the guest-setup typer). A preset sets every
-/// row; touching one row flips the preset label to Custom.
+/// the guest (CLI `key`, guest paste and autoinstall typing). A preset
+/// sets every row; touching one row flips the preset label to Custom.
 pub(crate) fn keymap_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
     let keymap = shown_keymap(studio);

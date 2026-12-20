@@ -41,7 +41,7 @@ Our goal is a **predictable, cross-platform macOS VM manager** without runtime b
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the Studio window into share/incoming or engine host-drop straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing); three network modes per VM — NAT, a true bridge to a wired uplink (TAP-Windows or Npcap on Windows, kernel TAP on Linux) and network-off with a management link; key remapping, an off-by-default IME bridge (Windows), CLI guest input and an MCP server (27 tools) for agent clients" width="100%">
+  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the engine window straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing); three network modes per VM — NAT, a true bridge to a wired uplink (TAP-Windows or Npcap on Windows, kernel TAP on Linux) and network-off with a management link; key remapping, an off-by-default IME bridge (Windows), CLI guest input and an MCP server (27 tools) for agent clients" width="100%">
 </p>
 
 <p align="center">

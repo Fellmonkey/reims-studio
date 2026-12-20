@@ -11,7 +11,7 @@
 //! at protocol v1 (no `vm` field) still decode and target the default VM.
 //!
 //! Each connection is handled on its own thread: a long-running request
-//! (suspend, bootstrap typing) must never make the instance look absent
+//! (suspend, unattended install) must never make the instance look absent
 //! to the next client, which would fall back to dialing QMP directly and
 //! collide with the GUI's own QMP session.
 //!

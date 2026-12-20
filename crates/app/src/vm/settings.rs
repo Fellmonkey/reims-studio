@@ -13,8 +13,8 @@ use crate::constants;
 use crate::fsutil;
 use reims_core::contracts::Resolution;
 use reims_core::prelude::{
-    DiskBus, DiskCache, GraphicsMode, GuestForward, KeymapConfig, NetworkMode, Validate, VmConfig,
-    effective_network_config,
+    DiskBus, DiskCache, DiskKind, GraphicsMode, GuestForward, KeymapConfig, NetworkMode, Validate,
+    VmConfig, effective_network_config,
 };
 use std::path::Path;
 
@@ -260,6 +260,28 @@ pub(crate) fn set_vm_disk_cache(studio: &mut Studio, cache: DiskCache) -> AppRes
     })
 }
 
+/// Replaces what backs the VM's system disk and saves it: the
+/// launcher-owned image, or a raw host device with its path (the
+/// Settings card's raw-disk editor; `raw_disk_path` is kept only for a
+/// raw kind). Validated with the whole config, so a raw kind without a
+/// device path (or a stray path on an image disk) is refused without
+/// writing anything. Applies at the next start, where the registration
+/// names the new disk and the stale check re-registers it.
+pub(crate) fn set_vm_raw_disk(
+    studio: &mut Studio,
+    passthrough: bool,
+    raw_disk_path: Option<String>,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.disk_kind = if passthrough {
+            DiskKind::Raw
+        } else {
+            DiskKind::Image
+        };
+        config.raw_disk_path = if passthrough { raw_disk_path } else { None };
+    })
+}
+
 /// Persists the extended-L2 preference a successful compaction just
 /// applied, so the next creation/compaction starts from it. Applies to
 /// future rewrites; the running disk image already carries the result.
@@ -283,15 +305,6 @@ pub(crate) fn set_vm_graphics(studio: &mut Studio, graphics: GraphicsMode) -> Ap
 pub(crate) fn set_vm_audio(studio: &mut Studio, audio: bool) -> AppResult<()> {
     update_saved_config(studio, |config| {
         config.audio = audio;
-    })
-}
-
-/// Persists the automatic guest-setup choice into the saved VM config.
-/// It is read from `vm.toml` at the installed system's first start, so
-/// no restart is needed for it to take effect there.
-pub(crate) fn set_vm_auto_guest_setup(studio: &mut Studio, on: bool) -> AppResult<()> {
-    update_saved_config(studio, |config| {
-        config.auto_guest_setup = on;
     })
 }
 
