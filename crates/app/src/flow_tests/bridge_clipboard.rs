@@ -176,6 +176,7 @@ async fn guest_clipboard_round_trips_to_the_host() {
             "",
             0,
             &reims_core::prelude::ClipboardPolicy::default(),
+            &crate::bridge::PlatformHostClipboard,
         )
     })
     .await
@@ -256,6 +257,7 @@ async fn guest_files_round_trip_to_the_host() {
                 sync_files: true,
                 ..reims_core::prelude::ClipboardPolicy::default()
             },
+            &crate::bridge::PlatformHostClipboard,
         )
     })
     .await
@@ -339,6 +341,7 @@ async fn guest_files_over_the_ureq_default_limit_round_trip_to_the_host() {
                 sync_files: true,
                 ..reims_core::prelude::ClipboardPolicy::default()
             },
+            &crate::bridge::PlatformHostClipboard,
         )
     })
     .await

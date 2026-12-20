@@ -169,6 +169,39 @@ unsafe fn delegate(instance: VkInstance, name: &[u8]) -> Option<PfnVoid> {
     unsafe { next(instance, name.as_ptr().cast::<c_char>()) }
 }
 
+/// Moves the device matching `target` to index 0, reading each device's
+/// vendor/device ids through `get_properties`: the whole point of the layer
+/// is that the guest sees the chosen GPU first. No match leaves the order
+/// exactly as the lower layer reported it.
+fn prefer_device(
+    handles: &mut [VkPhysicalDevice],
+    target: (u32, u32),
+    get_properties: PfnGetPhysicalDeviceProperties,
+) {
+    let mut chosen = None;
+    for (index, handle) in handles.iter().enumerate() {
+        let mut buffer = PropertiesBuffer([0_u8; VK_PROPERTIES_MAX_BYTES]);
+        // SAFETY: the buffer is 16-byte aligned and large enough for any
+        // VkPhysicalDeviceProperties returned by a conforming driver.
+        unsafe { get_properties(*handle, buffer.0.as_mut_ptr().cast::<c_void>()) };
+        // SAFETY: the prefix matches the Vulkan structure layout, the driver
+        // wrote the full structure into `buffer`, and the buffer's 16-byte
+        // alignment covers the prefix's 4-byte one.
+        let properties = unsafe {
+            (&raw const buffer)
+                .cast::<VkPhysicalDevicePropertiesPrefix>()
+                .read()
+        };
+        if properties.vendor_id == target.0 && properties.device_id == target.1 {
+            chosen = Some(index);
+            break;
+        }
+    }
+    if let Some(index) = chosen {
+        handles.swap(0, index);
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(
     interface: *mut VkNegotiateLayerInterface,
@@ -315,37 +348,20 @@ unsafe extern "system" fn vkEnumeratePhysicalDevices(
     };
     // SAFETY: the lower layer wrote `*count` device handles into `devices`.
     let handles = unsafe { std::slice::from_raw_parts_mut(devices, *count as usize) };
-    let mut chosen = None;
-    for (index, handle) in handles.iter().enumerate() {
-        let mut buffer = PropertiesBuffer([0_u8; VK_PROPERTIES_MAX_BYTES]);
-        // SAFETY: the buffer is 16-byte aligned and large enough for any
-        // VkPhysicalDeviceProperties returned by a conforming driver.
-        unsafe { get_properties(*handle, buffer.0.as_mut_ptr().cast::<c_void>()) };
-        // SAFETY: the prefix matches the Vulkan structure layout, the driver
-        // wrote the full structure into `buffer`, and the buffer's 16-byte
-        // alignment covers the prefix's 4-byte one.
-        let properties = unsafe {
-            (&raw const buffer)
-                .cast::<VkPhysicalDevicePropertiesPrefix>()
-                .read()
-        };
-        if properties.vendor_id == target.0 && properties.device_id == target.1 {
-            chosen = Some(index);
-            break;
-        }
-    }
-    if let Some(index) = chosen {
-        handles.swap(0, index);
-    }
+    prefer_device(handles, target, get_properties);
     result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{c_char, c_void};
+
     use crate::{
-        DEVICE_SELECT_VARIABLE, LOADER_LAYER_INTERFACE_VERSION, VK_ERROR_INITIALIZATION_FAILED,
-        VK_SUCCESS, VkNegotiateLayerInterface, parse_device_select, selected_ids_from,
-        selected_index, vkGetInstanceProcAddr, vkNegotiateLoaderLayerInterfaceVersion,
+        DEVICE_SELECT_VARIABLE, LOADER_LAYER_INTERFACE_VERSION, PfnVoid,
+        VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, VkInstance, VkNegotiateLayerInterface,
+        VkPhysicalDevice, VkPhysicalDevicePropertiesPrefix, parse_device_select, prefer_device,
+        selected_ids_from, selected_index, store_next_proc_addr, vkGetInstanceProcAddr,
+        vkNegotiateLoaderLayerInterfaceVersion,
     };
 
     #[test]
@@ -425,5 +441,71 @@ mod tests {
             let returned = unsafe { vkGetInstanceProcAddr(std::ptr::null_mut(), name.as_ptr()) };
             assert!(returned.is_some(), "{name:?}");
         }
+    }
+
+    /// A fake `vkGetPhysicalDeviceProperties`: the handle address encodes
+    /// the ids, so no shared mutable table is needed.
+    unsafe extern "system" fn fake_get_properties(device: VkPhysicalDevice, data: *mut c_void) {
+        let (vendor_id, device_id) = match device as usize {
+            0x100 => (0x8086, 0x9bc5),
+            0x200 => (0x10de, 0x2484),
+            0x300 => (0x1002, 0x73bf),
+            _ => (0, 0),
+        };
+        let prefix = VkPhysicalDevicePropertiesPrefix {
+            api_version: 0,
+            driver_version: 0,
+            vendor_id,
+            device_id,
+        };
+        // SAFETY: the layer passes its 16-byte-aligned properties buffer,
+        // which is large enough for the prefix.
+        unsafe {
+            data.cast::<VkPhysicalDevicePropertiesPrefix>()
+                .write(prefix)
+        };
+    }
+
+    fn device_handles(values: &[usize]) -> Vec<VkPhysicalDevice> {
+        values
+            .iter()
+            .map(|value| *value as VkPhysicalDevice)
+            .collect()
+    }
+
+    #[test]
+    fn the_selected_device_is_moved_to_index_zero() {
+        // The chosen device sits last: it must end up first, with the
+        // others keeping their relative order.
+        let mut devices = device_handles(&[0x100, 0x300, 0x200]);
+        prefer_device(&mut devices, (0x10de, 0x2484), fake_get_properties);
+        assert_eq!(devices, device_handles(&[0x200, 0x300, 0x100]));
+
+        // A shared vendor id alone never matches: the device id must agree.
+        let mut devices = device_handles(&[0x100, 0x300, 0x200]);
+        prefer_device(&mut devices, (0x10de, 0x9999), fake_get_properties);
+        assert_eq!(devices, device_handles(&[0x100, 0x300, 0x200]));
+    }
+
+    unsafe extern "system" fn fake_void_entry() {}
+
+    unsafe extern "system" fn fake_proc_addr(
+        _instance: VkInstance,
+        name: *const c_char,
+    ) -> Option<PfnVoid> {
+        (!name.is_null()).then_some(fake_void_entry as PfnVoid)
+    }
+
+    #[test]
+    fn an_unknown_function_is_forwarded_to_the_lower_layer() {
+        // The layer implements three entry points; every other function
+        // must be the lower layer's answer, or the guest's Vulkan chain
+        // breaks at the first function the layer does not know.
+        store_next_proc_addr(fake_proc_addr);
+        // SAFETY: the name is a static null-terminated literal and the store
+        // above installed a fake GetInstanceProcAddr with that signature.
+        let returned =
+            unsafe { vkGetInstanceProcAddr(std::ptr::null_mut(), c"vkSomethingElse".as_ptr()) };
+        assert!(returned.is_some(), "the lower layer's answer is returned");
     }
 }

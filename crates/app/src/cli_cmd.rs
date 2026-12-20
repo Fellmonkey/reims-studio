@@ -802,4 +802,6 @@ pub(super) fn vm_config_for(root: &Path, name: &str) -> Result<VmConfig, String>
 }
 
 #[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
 mod tests;

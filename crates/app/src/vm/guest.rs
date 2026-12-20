@@ -73,12 +73,15 @@ pub(crate) const GUEST_WINGEOM_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR
 pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlayd"));
 
 /// Version the guest agent is expected to report when it runs the binary
-/// embedded in this build: the app crate's own version. Release builds bump
-/// the app and `guest-agent` crates together, so a report naming any other
-/// version (`agent_version=<crate version>`, emitted unconditionally by the
-/// Rust agent) means the guest still runs an older install — autoupdate of
-/// the guest agent does not exist, only a bootstrap reinstall.
-pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// embedded in this build: the `guest-agent` crate's own version, stamped
+/// into the launcher by `build.rs` from `crates/guest-agent/Cargo.toml`.
+/// The agent is embedded as a prebuilt binary, not linked in, so the
+/// launcher's `CARGO_PKG_VERSION` is not its version. A report naming any
+/// other version (`agent_version=<crate version>`, emitted unconditionally
+/// by the Rust agent) means the guest still runs an older install —
+/// autoupdate of the guest agent does not exist, only a bootstrap
+/// reinstall.
+pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("GUEST_AGENT_VERSION");
 
 /// Names of the embedded guest binaries that are empty in this build.
 fn missing_guest_binaries() -> Vec<&'static str> {
@@ -490,6 +493,13 @@ pub(crate) fn prepare_guest_agent(
     Ok(())
 }
 
+/// The build script's manifest parser and its fixture tests, included only
+/// under test: a build script has no test target of its own, so this is
+/// where `GUEST_AGENT_VERSION`'s hand parser is actually exercised.
+#[cfg(test)]
+#[path = "../../build.rs"]
+mod build_script;
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -513,6 +523,64 @@ mod tests {
                 .windows(needle.len())
                 .any(|window| window == needle.as_bytes()),
             "assets-prebuilt/guest-agent is stale: it does not report {needle}"
+        );
+    }
+
+    /// The panel compares the running agent's `agent_version=` report line
+    /// against [`GUEST_AGENT_EXPECTED_VERSION`], and the agent reports its
+    /// own crate's version: the expectation must come from the
+    /// `guest-agent` manifest, never from the launcher's
+    /// `CARGO_PKG_VERSION` (the two version independently).
+    #[test]
+    fn expected_guest_agent_version_matches_the_agent_crate() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest_path = workspace_root.join("guest-agent/Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            // Not a full workspace checkout (a packaged launcher): the
+            // build script stamps the launcher version as its fallback,
+            // so there is no agent crate to cross-check.
+            return;
+        };
+        // The real TOML parser, not build.rs's line scan: a stamp that
+        // misread the manifest fails here instead of shipping.
+        let manifest: toml::Value = toml::from_str(&text)
+            .unwrap_or_else(|error| panic!("cannot parse {}: {error}", manifest_path.display()));
+        let declared = manifest
+            .get("package")
+            .and_then(|package| package.get("version"))
+            .unwrap_or_else(|| panic!("{} has no [package] version", manifest_path.display()));
+        // `version.workspace = true` and `version = { workspace = true }`
+        // both parse to a table inheriting [workspace.package].
+        let agent_version = match declared {
+            toml::Value::String(version) => version.clone(),
+            toml::Value::Table(table)
+                if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+            {
+                let workspace_path = workspace_root.join("Cargo.toml");
+                let text = std::fs::read_to_string(&workspace_path).unwrap_or_else(|error| {
+                    panic!("cannot read {}: {error}", workspace_path.display())
+                });
+                let workspace: toml::Value = toml::from_str(&text).unwrap_or_else(|error| {
+                    panic!("cannot parse {}: {error}", workspace_path.display())
+                });
+                workspace
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("package"))
+                    .and_then(|package| package.get("version"))
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} has no [workspace.package] version",
+                            workspace_path.display()
+                        )
+                    })
+                    .to_owned()
+            }
+            other => panic!("unexpected [package] version form: {other:?}"),
+        };
+        assert_eq!(
+            GUEST_AGENT_EXPECTED_VERSION, agent_version,
+            "the panel expects the guest-agent crate's version"
         );
     }
 

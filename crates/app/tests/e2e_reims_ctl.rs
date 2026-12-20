@@ -14,7 +14,10 @@
 //!   accepts the advertised macOS range and refuses versions below it before
 //!   creating anything;
 //! * the bundled QEMU advertises the SVGA and stream-netdev building blocks,
-//!   and the bundled `qemu-img` round-trips a small qcow2 image.
+//!   and the bundled `qemu-img` round-trips a small qcow2 image;
+//! * the adapter's rendered start argv initializes in the bundled QEMU with
+//!   the accelerator swapped for TCG and `-S` appended (no guest runs), and
+//!   the machine answers QMP before quitting cleanly.
 //!
 //! No guest is booted, no installer is downloaded and no network is touched:
 //! the staged catalog points at an `example.invalid` URL so any fetch would
@@ -34,14 +37,19 @@
 )]
 mod argv;
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Write as _};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use reims_core::contracts::{
-    Channel, EngineIndex, EngineRelease, HostOs, INDEX_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION,
-    Settings, Validate,
+    Channel, EngineIndex, EngineManifest, EngineRelease, GraphicsMode, HostArch, HostOs,
+    INDEX_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, Settings, Validate, VmConfig,
 };
+use reims_platform::adapter::{EngineAdapter, VmSpec};
 
 // ---------------------------------------------------------------------
 // Bundle discovery
@@ -1104,5 +1112,384 @@ fn launcher_reims_ctl_end_to_end() {
         "e2e_reims_ctl: engine {} (macOS {}): help contract, QEMU capabilities, \
          qemu-img round-trip, reims-ctl lifecycle and launcher create passed",
         bundle.engine_id, bundle.supported_macos_range
+    );
+}
+
+// ---------------------------------------------------------------------
+// Rendered start argv under TCG
+// ---------------------------------------------------------------------
+
+/// One free loopback TCP port for QEMU's QMP listener: bind `:0`, read the
+/// assigned port, drop the listener. QEMU binds it moments later; losing the
+/// race surfaces as QEMU's own bind error, never a silent skip.
+fn free_tcp_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    listener.local_addr().expect("loopback address").port()
+}
+
+fn read_log(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| format!("<cannot read {}: {error}>", path.display()))
+}
+
+/// Reads one QMP line as JSON.
+fn qmp_line(reader: &mut BufReader<TcpStream>) -> serde_json::Value {
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).expect("read a QMP line");
+    assert!(read > 0, "QEMU closed the QMP connection");
+    serde_json::from_str(line.trim()).expect("QMP emits one JSON object per line")
+}
+
+/// Sends one QMP command and returns its reply (`return` or `error`),
+/// skipping asynchronous events.
+fn qmp_command(
+    writer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    command: &str,
+) -> serde_json::Value {
+    writeln!(writer, "{}", serde_json::json!({ "execute": command })).expect("send a QMP command");
+    writer.flush().expect("flush the QMP command");
+    loop {
+        let reply = qmp_line(reader);
+        if reply.get("return").is_some() || reply.get("error").is_some() {
+            return reply;
+        }
+    }
+}
+
+/// Dials QEMU's QMP port until it answers, failing with QEMU's own stderr
+/// when the process exits first or the deadline passes.
+fn connect_qmp(port: u16, child: &mut Child, stderr_log: &Path) -> TcpStream {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match TcpStream::connect_timeout(&address, Duration::from_millis(500)) {
+            Ok(stream) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .expect("set the QMP read timeout");
+                return stream;
+            }
+            Err(error) => {
+                if let Some(status) = child.try_wait().expect("poll QEMU") {
+                    panic!(
+                        "QEMU exited ({status}) before answering QMP on 127.0.0.1:{port}: \
+                         {error}\nstderr:\n{}",
+                        read_log(stderr_log)
+                    );
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "QMP on 127.0.0.1:{port} did not answer within 60s: {error}\nstderr:\n{}",
+                    read_log(stderr_log)
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Waits for the child up to `timeout`, killing it (and failing) on a hang.
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll QEMU") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("QEMU did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Owns a QEMU child so a panicking smoke (QMP read timeout, failed
+/// assertion) still kills and reaps it: [`Drop`] runs on the panic path too,
+/// so no live QEMU keeps the temp root locked or survives the test.
+struct QemuChild {
+    pid: u32,
+    child: Option<Child>,
+}
+
+impl QemuChild {
+    /// Spawns QEMU with the rendered argv/env in the VM folder, stderr to
+    /// `stderr_log` (a file, so a chatty failure never deadlocks on a full
+    /// pipe and the log survives the panic).
+    fn spawn(
+        vm_dir: &Path,
+        program: &Path,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        stderr_log: &Path,
+    ) -> Self {
+        let stderr = std::fs::File::create(stderr_log).expect("create the QEMU stderr log");
+        let child = Command::new(program)
+            .args(args)
+            .current_dir(vm_dir)
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
+        Self {
+            pid: child.id(),
+            child: Some(child),
+        }
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("the QEMU child is owned until it exits")
+    }
+
+    /// Waits up to `timeout` for exit, reaps the child, and asserts its pid is
+    /// no longer a live QEMU: nothing is left running after the smoke.
+    fn wait(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let status = wait_for_exit(self.child(), timeout);
+        drop(self.child.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reims_platform::qemu_process_is_alive(self.pid) {
+            assert!(
+                Instant::now() < deadline,
+                "QEMU pid {} is still alive after the smoke reaped it",
+                self.pid
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        status
+    }
+}
+
+impl Drop for QemuChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The rendered argv with one device property corrupted: the `usb-tablet`
+/// device is pointed at a bus that does not exist. QEMU must refuse it with a
+/// nonzero exit, so the smoke cannot pass on an argv QEMU would reject
+/// anyway somewhere the adapter's string assertions do not look.
+fn corrupted_device_argv(args: &[String]) -> Vec<String> {
+    let mut corrupted = args.to_vec();
+    // Drop the QMP endpoint: the negative run expects QEMU to die at device
+    // init, and a stale-port bind failure must never be the nonzero exit it
+    // asserts.
+    if let Some(qmp) = corrupted.iter().position(|arg| arg == "-qmp") {
+        corrupted.drain(qmp..=qmp + 1);
+    }
+    let index = corrupted
+        .iter()
+        .position(|arg| arg.starts_with("usb-tablet,"))
+        .expect("the adapter renders the usb-tablet device; update the negative control");
+    let original = corrupted[index].clone();
+    let bus = original
+        .split(',')
+        .find_map(|property| property.strip_prefix("bus="))
+        .expect("usb-tablet names its bus");
+    corrupted[index] = original.replace(&format!("bus={bus}"), "bus=missing-bus");
+    assert_ne!(
+        corrupted[index], original,
+        "the negative control corrupted nothing"
+    );
+    corrupted
+}
+
+/// Starts QEMU, drives one QMP session through the greeting,
+/// `qmp_capabilities` and `quit`, and returns the exit status. The child is
+/// owned by [`QemuChild`], so any panic along the way still kills it.
+fn run_qemu_to_qmp(
+    vm_dir: &Path,
+    program: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    qmp_port: u16,
+    stderr_log: &Path,
+) -> std::process::ExitStatus {
+    let mut child = QemuChild::spawn(vm_dir, program, args, env, stderr_log);
+    let mut stream = connect_qmp(qmp_port, child.child(), stderr_log);
+    let mut reader = BufReader::new(stream.try_clone().expect("clone the QMP stream"));
+    let greeting = qmp_line(&mut reader);
+    assert!(
+        greeting.get("QMP").is_some(),
+        "unexpected QMP greeting: {greeting}"
+    );
+    let reply = qmp_command(&mut stream, &mut reader, "qmp_capabilities");
+    assert!(
+        reply.get("return").is_some(),
+        "QMP refused qmp_capabilities: {reply}"
+    );
+    // `quit` can emit its SHUTDOWN event before the command reply, so the
+    // clean process exit is the acknowledgement; reading a reply could race
+    // the exit and hit a closed connection.
+    writeln!(stream, "{}", serde_json::json!({ "execute": "quit" })).expect("send quit");
+    stream.flush().expect("flush quit");
+    drop(reader);
+    drop(stream);
+    child.wait(Duration::from_secs(30))
+}
+
+/// The adapter's rendered start argv is accepted by the bundled QEMU on a
+/// host without hardware virtualisation: the engine bundle's manifest drives
+/// [`EngineAdapter::build`] for a temp VM (OVMF variables, blank OpenCore and
+/// system disk), the `whpx`/`kvm` accelerator is swapped for `tcg`, and `-S`
+/// keeps the guest CPU stopped so QEMU only initializes the machine. QMP must
+/// then answer `qmp_capabilities` and `quit`, and QEMU must exit cleanly.
+///
+/// The argv comes from the adapter, not from `reims-ctl`, so this proves the
+/// launcher's rendered start command is a QEMU command line this engine
+/// accepts; the string assertions in the adapter unit tests cannot see a
+/// device that parses but fails to realize.
+#[test]
+#[ignore = "needs a real engine bundle (REIMS_TEST_CTL or engines/<id>/bin); runs in nightly's engines-master job"]
+fn rendered_start_argv_initializes_under_tcg() {
+    let Some(bundle) = discover_bundle() else {
+        // An ignored nightly test may skip on a machine with no engine, but
+        // an explicit request that cannot be honored is a broken fixture,
+        // not a skip: fail loudly instead of passing silently.
+        assert!(
+            std::env::var_os("REIMS_TEST_CTL").is_none()
+                && std::env::var_os("REIMS_PORTABLE_DIR").is_none(),
+            "an engine bundle was requested through REIMS_TEST_CTL or REIMS_PORTABLE_DIR \
+             but none is usable (see the skip reason above)"
+        );
+        eprintln!("e2e_reims_ctl: skipped TCG smoke: no engine bundle installed");
+        return;
+    };
+    let raw = std::fs::read(bundle.engine_dir.join("manifest.json"))
+        .expect("read the bundle manifest.json");
+    let manifest: EngineManifest =
+        serde_json::from_slice(&raw).expect("parse the bundle manifest.json");
+    if !manifest.runs_on(HostOs::current(), HostArch::current()) {
+        eprintln!(
+            "e2e_reims_ctl: skipped TCG smoke: bundle {} targets {} {:?}, not this host",
+            manifest.engine_id, manifest.os, manifest.arch
+        );
+        return;
+    }
+
+    let scratch = reims_testkit::temp_root();
+    let root = scratch.path();
+    let name = "tcg-smoke";
+    let vm_dir = root.join("vms").join(name);
+    std::fs::create_dir_all(&vm_dir).expect("create the smoke VM directory");
+    // The adapter renders engine paths relative to the VM folder
+    // (`../../engines/<id>/...`), so the temp root mirrors the portable
+    // layout with a link to the real bundle (a junction on Windows).
+    let engine_link = root.join("engines").join(&bundle.engine_id);
+    std::fs::create_dir_all(engine_link.parent().expect("engines directory"))
+        .expect("create the engines directory");
+    assert!(
+        reims_testkit::make_symlink(&bundle.engine_dir, &engine_link),
+        "cannot link {} into the smoke root",
+        bundle.engine_dir.display()
+    );
+    // The VM files the rendered argv references by relative path. OVMF
+    // variables take their size from the bundle manifest (a pflash-aligned
+    // size the engine publishes); contents do not matter because `-S` never
+    // executes firmware.
+    let vars_size =
+        usize::try_from(manifest.ovmf_code_size).expect("the manifest's OVMF size fits in memory");
+    std::fs::write(vm_dir.join("OVMF_VARS.fd"), dummy(vars_size)).expect("seed OVMF_VARS.fd");
+    make_blank_qcow2(&bundle.qemu_img, &vm_dir.join("OpenCore.qcow2"));
+    make_blank_qcow2(&bundle.qemu_img, &vm_dir.join("disk.qcow2"));
+
+    let qmp_port = free_tcp_port();
+    let mut vm = VmConfig::new(name);
+    // Safe Mode's VMware SVGA device needs no host GPU or Vulkan; the
+    // accelerated device is a hardware-virtualisation concern this TCG
+    // smoke does not prove.
+    vm.graphics = GraphicsMode::SvgaSafe;
+    vm.ram_mib = 2048;
+    vm.vcpus = 2;
+    vm.audio = false;
+    vm.installer_attached = false;
+    let spec = VmSpec {
+        os: HostOs::current(),
+        arch: HostArch::current(),
+        engine_id: bundle.engine_id.clone(),
+        manifest,
+        vm,
+        installer_image: None,
+        qmp_port,
+        bridge_port: 8080,
+        shader_cache_dir: String::from("shaders"),
+        disable_video_decode: false,
+        gpu_select: String::new(),
+        gpu_ids: None,
+        gpu_driver_file: None,
+        bridge_socket: None,
+        tap_ifname: None,
+        mgmt_out_socket: None,
+        mgmt_in_socket: None,
+        provision_image: None,
+    };
+    let adapter = EngineAdapter::for_manifest(&spec.manifest).expect("the bundle ABI is supported");
+    let command = adapter
+        .build(&spec)
+        .expect("render the bundle's QEMU command");
+
+    let mut args = command.args.clone();
+    let accel = args
+        .iter()
+        .position(|arg| arg == "-accel")
+        .expect("argv renders -accel");
+    let backend = args.get(accel + 1).cloned().expect("-accel has a value");
+    assert!(
+        backend == "whpx" || backend == "kvm",
+        "unexpected accelerated backend `{backend}`"
+    );
+    args[accel + 1] = String::from("tcg");
+    // reims-ctl always passes `-L <bundle>/share/qemu` through extra args;
+    // the bundled QEMU does not relocate its data directory on its own.
+    if bundle.share_qemu.is_dir() {
+        args.push(String::from("-L"));
+        args.push(bundle.share_qemu.to_string_lossy().into_owned());
+    }
+    // Headless: Safe Mode leaves the display to QEMU, and CI has no desktop.
+    if !args.iter().any(|arg| arg == "-display") {
+        args.push(String::from("-display"));
+        args.push(String::from("none"));
+    }
+    // Keep the guest CPU stopped: this smoke proves machine and device
+    // initialization plus QMP, not a firmware boot.
+    args.push(String::from("-S"));
+
+    let program = vm_dir.join(&command.program);
+    let stderr_log = vm_dir.join("qemu-stderr.log");
+    let status = run_qemu_to_qmp(
+        &vm_dir,
+        &program,
+        &args,
+        &command.env,
+        qmp_port,
+        &stderr_log,
+    );
+    assert!(
+        status.success(),
+        "QEMU exited {status} after quit\nstderr:\n{}",
+        read_log(&stderr_log)
+    );
+
+    // Negative control: the same argv with one device property corrupted
+    // must be refused. Without it, an argv QEMU rejects for an unrelated
+    // reason (or ignores) could still make the positive run pass by luck.
+    let refused_args = corrupted_device_argv(&args);
+    let refused_log = vm_dir.join("qemu-stderr-negative.log");
+    let mut refused =
+        QemuChild::spawn(&vm_dir, &program, &refused_args, &command.env, &refused_log);
+    let status = refused.wait(Duration::from_secs(30));
+    assert!(
+        !status.success(),
+        "QEMU accepted a corrupted device property ({status})\nargv:\n{refused_args:#?}\n\
+         stderr:\n{}",
+        read_log(&refused_log)
     );
 }

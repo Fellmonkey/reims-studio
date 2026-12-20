@@ -214,6 +214,26 @@ proptest! {
         prop_assert_eq!(frame_sum(&data), 0);
     }
 
+    /// `Sum16`'s documented contract: summing slices one at a time equals
+    /// summing their concatenation, including an odd tail carried across
+    /// slice boundaries and empty slices in between.
+    #[test]
+    fn sum16_streaming_slices_matches_the_concatenated_buffer(
+        data in prop::collection::vec(any::<u8>(), 0..=512),
+        cut1 in 0..=512usize,
+        cut2 in 0..=512usize,
+    ) {
+        let a = cut1.min(data.len());
+        let b = cut2.min(data.len());
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        let mut sum = crate::frame::Sum16::new();
+        sum.update(&data[..first]);
+        sum.update(&data[first..second]);
+        sum.update(&[]);
+        sum.update(&data[second..]);
+        prop_assert_eq!(sum.finish(), frame_sum(&data));
+    }
+
     // -- validators / parsers: never panic -----------------------------------
 
     #[test]

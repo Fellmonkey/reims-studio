@@ -271,6 +271,131 @@ fn mac_routes_age_out_and_relearn() {
     assert_eq!(hub.lookup_mac(&mac), Some(8), "relearn refreshes");
 }
 
+/// Past `MAC_TABLE_PRUNE_AT` entries, a learn sweeps expired routes so the
+/// table cannot grow without bound; live routes survive the sweep.
+#[test]
+fn mac_table_prunes_expired_entries_past_capacity() {
+    let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+    let (hub, _fake) = test_hub(host_mac);
+    let fresh = [0x52, 0x54, 0, 0, 0, 0xf1];
+    let expired = Instant::now()
+        .checked_sub(MAC_ENTRY_TTL + Duration::from_secs(1))
+        .unwrap_or_else(|| panic!("instant underflow"));
+    {
+        let mut table = hub.mac_table.write().unwrap_or_else(|e| e.into_inner());
+        for i in 0..MAC_TABLE_PRUNE_AT {
+            let mut mac = [0x52, 0x54, 0, 0xff, 0, 0];
+            let key = u16::try_from(i).unwrap_or(u16::MAX);
+            mac[4..6].copy_from_slice(&key.to_be_bytes());
+            table.insert(
+                mac,
+                MacEntry {
+                    bridge_id: 99,
+                    learned_at: expired,
+                },
+            );
+        }
+        table.insert(
+            fresh,
+            MacEntry {
+                bridge_id: 1,
+                learned_at: Instant::now(),
+            },
+        );
+        assert!(table.len() > MAC_TABLE_PRUNE_AT);
+    }
+    let newest = [0x52, 0x54, 0, 0, 0, 0x42];
+    hub.learn_mac(newest, 2);
+    let table = hub.mac_table.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        table.len(),
+        2,
+        "expired routes must be swept, live ones kept"
+    );
+    assert!(table.contains_key(&fresh));
+    assert!(table.contains_key(&newest));
+}
+
+/// A unicast whose MAC route expired still reaches the owning guest:
+/// `forward_local` falls back to scanning the attached guest MACs.
+#[test]
+fn forward_local_falls_back_to_guest_mac_scan_when_route_is_stale() {
+    let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+    let guest_a = [0x52, 0x54, 0, 0, 0, 1];
+    let guest_b = [0x52, 0x54, 0, 0, 0, 2];
+    let (hub, _fake) = test_hub(host_mac);
+    let (a, _rx_a) = BridgeCore::new_for_test(1, guest_a, Arc::clone(&hub), 4);
+    let (b, rx_b) = BridgeCore::new_for_test(2, guest_b, Arc::clone(&hub), 4);
+    hub.attach(&a);
+    hub.attach(&b);
+    hub.learn_mac(guest_b, 2);
+    if let Ok(mut table) = hub.mac_table.write()
+        && let Some(entry) = table.get_mut(&guest_b)
+    {
+        entry.learned_at = Instant::now()
+            .checked_sub(MAC_ENTRY_TTL + Duration::from_secs(1))
+            .unwrap_or_else(|| panic!("instant underflow"));
+    }
+    assert_eq!(hub.lookup_mac(&guest_b), None, "precondition: stale route");
+
+    let frame = guest_ipv4_frame(guest_b, guest_a);
+    a.handle_guest_frame(&frame);
+    let got = rx_b
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|e| panic!("stale route must fall back to the MAC scan: {e}"));
+    assert_eq!(&got[4..], frame.as_slice());
+}
+
+/// One multicast frame fans out to every other guest as clones of a single
+/// `Arc` allocation, never one copy per guest, and never back to the sender.
+#[test]
+fn forward_local_multicast_shares_one_buffer_with_every_other_guest() {
+    let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+    let (hub, _fake) = test_hub(host_mac);
+    let guests = [
+        [0x52, 0x54, 0, 0, 0, 1],
+        [0x52, 0x54, 0, 0, 0, 2],
+        [0x52, 0x54, 0, 0, 0, 3],
+        [0x52, 0x54, 0, 0, 0, 4],
+    ];
+    let mut receivers = Vec::new();
+    let mut bridges = Vec::new();
+    for (index, mac) in guests.iter().enumerate() {
+        let id = u64::try_from(index).unwrap_or(0) + 1;
+        let (bridge, rx) = BridgeCore::new_for_test(id, *mac, Arc::clone(&hub), 4);
+        hub.attach(&bridge);
+        bridges.push(bridge);
+        receivers.push(rx);
+    }
+    let sender_mac = [0x52, 0x54, 0, 0, 0, 9];
+    let (sender, sender_rx) = BridgeCore::new_for_test(9, sender_mac, Arc::clone(&hub), 4);
+    hub.attach(&sender);
+
+    let frame = guest_ipv4_frame([0xff; 6], sender_mac);
+    assert!(
+        !hub.forward_local(&sender, &frame),
+        "multicast is not consumed locally"
+    );
+    let mut first: Option<Arc<[u8]>> = None;
+    for rx in &receivers {
+        let packet = rx
+            .try_recv()
+            .unwrap_or_else(|e| panic!("every guest must receive: {e}"));
+        assert_eq!(&packet[4..], frame.as_slice(), "length prefix + payload");
+        match &first {
+            Some(shared) => assert!(
+                Arc::ptr_eq(shared, &packet),
+                "multicast must fan out as Arc clones, not copies"
+            ),
+            None => first = Some(packet),
+        }
+    }
+    assert!(
+        sender_rx.try_recv().is_err(),
+        "the sender must not receive its own multicast"
+    );
+}
+
 #[test]
 fn dispatch_host_frame_reaches_guest() {
     let host_mac = [0x02, 0, 0, 0, 0, 0xf0];

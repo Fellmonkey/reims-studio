@@ -39,6 +39,63 @@ pub(crate) fn host_drop_pre_click(event: &reims_guest_bridge::DropEvent) -> Opti
     Some((to_units(event.norm_x), to_units(event.norm_y)))
 }
 
+/// Stages one host-drop report's files under `stage_dir` (see
+/// [`kick_host_drop`]): wipes this drop's stage dir and the sibling stage
+/// dirs of earlier drops, copies every path with the drop budget, and
+/// answers the tablet click the report armed plus the staged files and
+/// per-path failures. Blocking.
+fn stage_host_drop_event(
+    event: reims_guest_bridge::DropEvent,
+    stage_dir: std::path::PathBuf,
+    locale: crate::i18n::Locale,
+) -> (
+    Option<(u32, u32)>,
+    Result<crate::bridge::StagedDrop, String>,
+) {
+    let pre_click = host_drop_pre_click(&event);
+    let tr = crate::i18n::Translator::new(locale);
+    // Payload isolation: the stage dir name derives from the in-memory
+    // drop counter, which restarts at 1 on every app launch - without the
+    // wipe, the first drop of a new session would re-scan the previous
+    // session's staged files and re-send them with this drop. Sibling
+    // stage dirs from earlier completed drops go too (this kick only runs
+    // with the send slot free, so no in-flight send still reads them):
+    // the files this drop stages are exactly the files its payload
+    // carries, never a listing of leftovers.
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    if let Some(parent) = stage_dir.parent()
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path != stage_dir
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+                && path
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    // Per-file staging: one failed path must neither strand the rest of
+    // the batch nor vanish - the outcome carries both halves back to the
+    // handler.
+    let outcome = crate::bridge::stage_dropped_files(&event.paths, &stage_dir, &tr);
+    // Proceed on any staged file; only a fully empty stage with failures
+    // is an error (the first copy failure, as before: the handler's error
+    // notice is the whole report for a total failure, so no
+    // partial-failure toast is owed there).
+    if outcome.files.is_empty()
+        && let Some(first) = outcome.failures.first()
+    {
+        return (pre_click, Err(first.error.clone()));
+    }
+    (pre_click, Ok(outcome))
+}
+
 /// Stages the next queued host drop when the frontmost-send slot is
 /// free: pops one report, copies its files into
 /// `share/.host-drop/<drop_id>/` on a worker (the existing dropped-file
@@ -61,67 +118,21 @@ pub(crate) fn kick_host_drop(studio: &mut Studio) -> Task<Message> {
     studio.bridge.host_drop_staging = true;
     studio.bridge.host_drop_counter = studio.bridge.host_drop_counter.saturating_add(1);
     let drop_id = studio.bridge.host_drop_counter;
-    let pre_click = host_drop_pre_click(&event);
     let stage_dir = studio
         .portable_root
         .join("share")
         .join(".host-drop")
         .join(drop_id.to_string());
     let locale = studio.locale.active;
-    let paths = event.paths;
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                let tr = crate::i18n::Translator::new(locale);
-                // Payload isolation: the stage dir name derives
-                // from the in-memory drop counter, which restarts
-                // at 1 on every app launch — without the wipe, the
-                // first drop of a new session would re-scan the
-                // previous session's staged files and re-send them
-                // with this drop. Sibling stage dirs from earlier
-                // completed drops go too (this kick only runs with
-                // the send slot free, so no in-flight send still
-                // reads them): the files this drop stages are
-                // exactly the files its payload carries, never a
-                // listing of leftovers.
-                let _ = std::fs::remove_dir_all(&stage_dir);
-                if let Some(parent) = stage_dir.parent()
-                    && let Ok(entries) = std::fs::read_dir(parent)
-                {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path != stage_dir
-                            && path
-                                .file_name()
-                                .is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
-                            && path
-                                .symlink_metadata()
-                                .is_ok_and(|metadata| metadata.is_dir())
-                        {
-                            let _ = std::fs::remove_dir_all(&path);
-                        }
-                    }
-                }
-                // Per-file staging: one failed path must neither
-                // strand the rest of the batch nor vanish — the
-                // outcome carries both halves back to the handler.
-                let outcome = crate::bridge::stage_dropped_files(&paths, &stage_dir, &tr);
-                // Proceed on any staged file; only a fully empty
-                // stage with failures is an error (the first copy
-                // failure, as before: the handler's error notice is
-                // the whole report for a total failure, so no
-                // partial-failure toast is owed there).
-                if outcome.files.is_empty()
-                    && let Some(first) = outcome.failures.first()
-                {
-                    return Err(first.error.clone());
-                }
-                Ok(outcome)
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("host drop stage task failed: {error}")))
+            tokio::task::spawn_blocking(move || stage_host_drop_event(event, stage_dir, locale))
+                .await
+                .unwrap_or_else(|error| {
+                    (None, Err(format!("host drop stage task failed: {error}")))
+                })
         },
-        move |result| Message::HostDropStaged { pre_click, result },
+        move |(pre_click, result)| Message::HostDropStaged { pre_click, result },
     )
 }
 
@@ -201,5 +212,25 @@ pub(super) fn on_host_drop(studio: &mut Studio, message: Message) -> Task<Messag
             }
         }
         _ => Task::none(),
+    }
+}
+
+#[cfg(test)]
+impl crate::Studio {
+    /// Cross-module test seam: `host_drop` is a private module, so the
+    /// host-drop pipeline test in `actions::update::tests` stages through
+    /// this method instead of naming [`stage_host_drop_event`].
+    pub(crate) async fn stage_host_drop_event_for_test(
+        &self,
+        event: reims_guest_bridge::DropEvent,
+        stage_dir: std::path::PathBuf,
+    ) -> (
+        Option<(u32, u32)>,
+        Result<crate::bridge::StagedDrop, String>,
+    ) {
+        let locale = self.locale.active;
+        tokio::task::spawn_blocking(move || stage_host_drop_event(event, stage_dir, locale))
+            .await
+            .unwrap_or_else(|error| (None, Err(format!("host drop stage task failed: {error}"))))
     }
 }

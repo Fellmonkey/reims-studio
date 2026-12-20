@@ -617,4 +617,74 @@ pub(crate) mod tests {
         );
         assert_eq!(ndp_target_address(&na), Some(secured));
     }
+
+    /// Exact minimum lengths, the version nibbles and the ARP operation
+    /// field are all load-bearing: one byte short or one wrong nibble and
+    /// the frame parsers would read fields past the Ethernet header.
+    #[test]
+    fn valid_frame_type_and_arp_pin_boundaries_versions_and_vlan() {
+        let mut ipv4 = vec![0u8; 34];
+        ipv4[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        ipv4[14] = 0x45;
+        assert!(valid_frame_type(&ipv4));
+        assert!(!valid_frame_type(&ipv4[..33]), "IPv4 needs 34 bytes");
+        let mut wrong_version = ipv4.clone();
+        wrong_version[14] = 0x65;
+        assert!(
+            !valid_frame_type(&wrong_version),
+            "IPv4 version nibble must be 4"
+        );
+
+        let mut ipv6 = vec![0u8; 54];
+        ipv6[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        ipv6[14] = 0x60;
+        assert!(valid_frame_type(&ipv6));
+        assert!(!valid_frame_type(&ipv6[..53]), "IPv6 needs 54 bytes");
+        let mut wrong_version6 = ipv6.clone();
+        wrong_version6[14] = 0x40;
+        assert!(!valid_frame_type(&wrong_version6));
+
+        let arp = build_arp_frame(
+            [0xff; 6],
+            [1; 6],
+            [1; 6],
+            [10, 0, 0, 1],
+            [0; 6],
+            [10, 0, 0, 2],
+            1,
+        );
+        assert!(valid_frame_type(&arp));
+        assert!(!valid_frame_type(&arp[..41]), "ARP needs 42 bytes");
+        let mut bad_hlen = arp.clone();
+        bad_hlen[18] = 8;
+        assert!(!valid_frame_type(&bad_hlen));
+        let mut bad_plen = arp.clone();
+        bad_plen[19] = 6;
+        assert!(!valid_frame_type(&bad_plen));
+
+        assert!(valid_arp(&arp));
+        let mut op3 = arp.clone();
+        op3[21] = 3;
+        assert!(!valid_arp(&op3), "only ARP request/reply are accepted");
+        let mut htype = arp.clone();
+        htype[15] = 0;
+        assert!(!valid_arp(&htype), "hardware type must be Ethernet");
+        let mut ptype = arp.clone();
+        ptype[16] = 0x86;
+        assert!(!valid_arp(&ptype), "protocol type must be IPv4");
+
+        // A VLAN tag shifts every following field by four bytes. It is not
+        // supported, so accepting it here would let `frame_addresses` read
+        // the TCI and inner header as IP and mis-attribute the source.
+        let mut vlan = vec![0u8; 38];
+        vlan[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        vlan[14..16].copy_from_slice(&1u16.to_be_bytes());
+        vlan[16..18].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        vlan[18] = 0x45;
+        assert!(
+            !valid_frame_type(&vlan),
+            "VLAN-tagged frames are unsupported"
+        );
+        assert!(!valid_frame_type(&[0u8; 13]), "short frames are rejected");
+    }
 }

@@ -581,4 +581,67 @@ pub(crate) mod tests {
         let back = read_stream_frame(&pipe).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(back.as_deref(), Some(payload.as_slice()));
     }
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Frames buffered for an input peer that has not connected yet are
+    /// bounded: a guest flooding the relay before QEMU attaches must not
+    /// grow the buffer past `MAX_EARLY_FRAMES`.
+    #[test]
+    fn relay_early_frame_buffer_is_capped() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out_sock = dir.path().join("o.sock");
+        let in_sock = dir.path().join("i.sock");
+        let mut relay = ManagementRelay::open(&out_sock, &in_sock)
+            .unwrap_or_else(|e| panic!("relay open: {e}"));
+        let out_conn = UnixStream::connect(&out_sock).unwrap_or_else(|e| panic!("{e}"));
+        let frame = build_dhcp_frame(&[53, 1, 2, 255]);
+        for _ in 0..(MAX_EARLY_FRAMES + 8) {
+            write_stream_frame(&out_conn, &frame).unwrap_or_else(|e| panic!("{e}"));
+        }
+        wait_until("the early buffer to fill", || {
+            relay
+                .core
+                .early_frames
+                .lock()
+                .is_ok_and(|early| early.len() >= MAX_EARLY_FRAMES)
+        });
+        // Give the forward loop time to consume the remaining frames: with
+        // no cap the buffer would now hold all of them.
+        std::thread::sleep(Duration::from_millis(100));
+        let len = relay
+            .core
+            .early_frames
+            .lock()
+            .map(|early| early.len())
+            .unwrap_or(0);
+        assert_eq!(len, MAX_EARLY_FRAMES, "early frames stay capped");
+        relay.close();
+    }
+
+    /// A DHCP option whose length runs past the payload aborts the rewrite:
+    /// no strip, no checksum zeroing, and no out-of-bounds fill.
+    #[test]
+    fn strip_management_routes_stops_at_a_malformed_option_length() {
+        // Router (3) claims 250 bytes but the option area ends right after.
+        let mut frame = build_dhcp_frame(&[3, 250, 10, 0, 2, 2]);
+        let checksum_at = 14 + 20 + 6;
+        let before = u16::from_be_bytes([frame[checksum_at], frame[checksum_at + 1]]);
+        assert_ne!(before, 0);
+        strip_management_routes(&mut frame);
+        let after = u16::from_be_bytes([frame[checksum_at], frame[checksum_at + 1]]);
+        assert_eq!(
+            after, before,
+            "a malformed option must not count as a rewrite"
+        );
+    }
 }
