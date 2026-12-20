@@ -5,6 +5,7 @@
 
 mod boot_prefs;
 mod bridge_clipboard;
+mod bridge_clipboard_loop;
 mod delete;
 mod engine;
 mod setup;

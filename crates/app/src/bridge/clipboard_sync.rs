@@ -775,6 +775,10 @@ fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
 /// kind answers [`GuestTypedClipboard::Forbidden`] untouched. `host` is
 /// the OS clipboard seam: its answer decides the [`ClipboardWrite`]
 /// outcome, and only an applied write is acked to the bridge.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the endpoint, staging root, delivery and clipboard seams, echo guards and policy travel together; a struct would only rename the same fields"
+)]
 pub(crate) fn guest_typed_clipboard(
     port: u16,
     token: &str,

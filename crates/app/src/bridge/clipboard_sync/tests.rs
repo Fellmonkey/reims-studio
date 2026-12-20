@@ -1,8 +1,8 @@
 use super::{
-    ClipboardWrite, GuestTypedClipboard, HostClipboard, HostTypedCapture, absolutize_paths,
-    capture_files_with_cap, cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs,
-    expected_files_fingerprint, guest_typed_clipboard, method_for_capture, post_typed_clipboard,
-    typed_payload_json,
+    ClipboardWrite, FilesDelivery, GuestTypedClipboard, HostClipboard, HostTypedCapture,
+    absolutize_paths, capture_files_with_cap, cleanup_clipboard_guest_at_start,
+    cleanup_stale_payload_dirs, expected_files_fingerprint, guest_typed_clipboard,
+    method_for_capture, post_typed_clipboard, typed_payload_json,
 };
 use reims_core::prelude::ClipboardPolicy;
 use reims_guest_bridge::ClipboardMethod;
@@ -511,6 +511,7 @@ async fn poll_guest(
             port,
             BRIDGE_TOKEN,
             &root,
+            &|| None,
             "",
             since,
             &files_policy(),
@@ -546,10 +547,13 @@ async fn guest_files_apply_outcome_table() {
         let GuestTypedClipboard::Files {
             id: polled,
             dir,
-            write,
+            delivery,
         } = outcome
         else {
             panic!("a files payload must come back as files: {outcome:?}");
+        };
+        let FilesDelivery::Clipboard(write) = delivery else {
+            panic!("no folder target: the delivery is the clipboard write");
         };
         assert_eq!(polled, id);
         assert_eq!(write, expected, "supported={supported} applied={applied}");
@@ -609,8 +613,11 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
     studio.form.clipboard = files_policy();
 
     let first = poll_guest(directory.path(), port, 0, host.clone()).await;
-    let GuestTypedClipboard::Files { dir, write, .. } = first.clone() else {
+    let GuestTypedClipboard::Files { dir, delivery, .. } = first.clone() else {
         panic!("a files payload must come back as files: {first:?}");
+    };
+    let FilesDelivery::Clipboard(write) = delivery else {
+        panic!("no folder target: the delivery is the clipboard write");
     };
     assert_eq!(write, ClipboardWrite::Failed);
     assert!(!write.is_settled(), "a failed write is not settled");
@@ -651,8 +658,11 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
     // The backend recovers: the write lands, acks and advances.
     host.set_applied(true);
     let third = poll_guest(directory.path(), port, 0, host.clone()).await;
-    let GuestTypedClipboard::Files { write, .. } = third.clone() else {
+    let GuestTypedClipboard::Files { delivery, .. } = third.clone() else {
         panic!("the third poll must offer the files payload: {third:?}");
+    };
+    let FilesDelivery::Clipboard(write) = delivery else {
+        panic!("no folder target: the delivery is the clipboard write");
     };
     assert_eq!(write, ClipboardWrite::Applied);
     assert_eq!(bridge_ack(port).await, id, "the applied write acks");
