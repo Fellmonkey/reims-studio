@@ -156,4 +156,53 @@ mod tests {
         let bad = pipe_with(vec![0, 0, 0, 3, 9, 9, 9]);
         assert!(read_stream_frame(&bad).is_err());
     }
+
+    /// The reused-buffer reader is the one the bridge and relay actually
+    /// call, and it enforces the same length window and truncation rules
+    /// as `read_stream_frame` (the property tests only drive the latter).
+    #[test]
+    fn read_stream_frame_into_enforces_length_bounds_and_truncation() {
+        let mut buf = Vec::new();
+
+        // Below MIN_FRAME_SIZE: rejected from the header alone.
+        let short = pipe_with(vec![0, 0, 0, 3, 9, 9, 9]);
+        assert!(
+            read_stream_frame_into(&short, &mut buf).is_err(),
+            "a 3-byte frame is below the minimum"
+        );
+
+        // The cap is inclusive at MAX_FRAME_SIZE and rejects one byte more
+        // before resizing `buf`: without the check the oversized frame
+        // would be read back as valid.
+        for (len, expected) in [
+            (crate::MAX_FRAME_SIZE, true),
+            (crate::MAX_FRAME_SIZE + 1, false),
+        ] {
+            let mut framed = Vec::with_capacity(4 + len);
+            framed.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
+            framed.extend_from_slice(&vec![0x5a; len]);
+            let got = read_stream_frame_into(&pipe_with(framed), &mut buf);
+            assert_eq!(got.is_ok(), expected, "length {len}");
+            if expected {
+                assert_eq!(buf.len(), 4 + len);
+                assert!(buf[4..].iter().all(|&byte| byte == 0x5a));
+            }
+        }
+
+        // A valid header with a truncated payload is an error, never a
+        // short frame: the length prefix promises bytes that are not there.
+        let mut truncated = 42u32.to_be_bytes().to_vec();
+        truncated.extend_from_slice(&[0x11; 20]);
+        assert!(
+            read_stream_frame_into(&pipe_with(truncated), &mut buf).is_err(),
+            "short payload must not read as a whole frame"
+        );
+
+        // Clean EOF at a frame boundary is `Ok(false)`, not an error.
+        assert!(
+            !read_stream_frame_into(&pipe_with(Vec::new()), &mut buf)
+                .unwrap_or_else(|e| panic!("{e}")),
+            "empty stream is a clean EOF"
+        );
+    }
 }
