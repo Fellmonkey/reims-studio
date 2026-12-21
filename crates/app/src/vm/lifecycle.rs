@@ -3,7 +3,9 @@
 //! restart. Split out of `vm.rs` (now `vm/mod.rs`) by concern.
 
 use super::create::{read_extra_args, read_vm_config, with_share_path};
-use super::network::{close_network_session_if, ensure_network_mgmt_mac, open_network_session};
+use super::network::{
+    NetworkSessionToken, close_network_session_if, ensure_network_mgmt_mac, open_network_session,
+};
 use crate::CtlClient;
 use crate::InstallerKind;
 use crate::Message;
@@ -550,6 +552,26 @@ pub(crate) fn stop_failed_incoming(
     }
 }
 
+/// Cleanup after a failed incoming start: stop QEMU (best effort), then
+/// close this resume's own network session by token.
+///
+/// [`stop_failed_incoming`] returns early when the QMP quit works, so
+/// `client.stop` (and the session close it performs) may never run: the
+/// token close is the backstop that keeps a failed resume's listeners
+/// from outliving its QEMU. The stop detail, if any, is passed through for
+/// the caller to append to the primary error.
+fn finish_failed_incoming(
+    name: &str,
+    token: Option<NetworkSessionToken>,
+    stop: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let detail = stop();
+    if let Some(token) = token {
+        close_network_session_if(name, token);
+    }
+    detail
+}
+
 /// Restores a suspended VM: validates the sealed pair, starts QEMU paused
 /// with `-incoming defer`, restores the original extra arguments, migrates
 /// the saved state in over QMP and continues the guest, off the UI thread.
@@ -640,16 +662,17 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     // A failed cleanup never replaces the primary resume error; when both
     // the QMP quit and the `reims-ctl stop` fallback fail, its detail is
     // appended so the still-running QEMU is visible in the reported error.
+    // The token close inside also covers the case where the quit succeeds
+    // and `client.stop` never runs.
     let with_cleanup = |primary: String| -> String {
-        match stop_failed_incoming(&client, &job.name, &socket) {
+        match finish_failed_incoming(&job.name, network_token, || {
+            stop_failed_incoming(&client, &job.name, &socket)
+        }) {
             Some(detail) => format!("{primary} ({detail})"),
             None => primary,
         }
     };
     if let Err(error) = start_result {
-        if let Some(token) = network_token {
-            close_network_session_if(&job.name, token);
-        }
         return Err(with_cleanup(tr.format_error("vm-start-incoming", error)));
     }
     if let Err(error) = restore_result {
@@ -767,4 +790,71 @@ pub(crate) fn restart_vm_sync(job: &VmRestartJob) -> Result<VmRestartOutcome, Vm
         was_running,
         stopped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish_failed_incoming;
+    use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig};
+    use std::path::Path;
+
+    fn off_mode_config(name: &str) -> VmConfig {
+        let mut config = VmConfig::new(name);
+        config.set_network_config(NetworkConfig {
+            mode: NetworkMode::Off,
+            uplink_guid: None,
+            uplink_name: None,
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        config
+    }
+
+    fn listener_accepts(path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::net::UnixStream::connect(path).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            uds_windows::UnixStream::connect(path).is_ok()
+        }
+    }
+
+    /// A failed incoming start whose QMP quit succeeds gets no
+    /// `client.stop` (and thus no session close from it): the token close
+    /// inside the cleanup must still release the listeners.
+    #[test]
+    fn a_failed_incoming_start_closes_its_network_session_when_the_quit_succeeds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "failed-incoming-session";
+        let config = off_mode_config(name);
+        let sockets = crate::actions::ctl::network_socket_paths(root, name);
+        let token = crate::vm::network::open_network_session(root, name, &config).expect("session");
+        assert!(
+            listener_accepts(&sockets.mgmt_out),
+            "the session is bound before the failure"
+        );
+
+        // `|| None` is the quit-succeeded path: `stop_failed_incoming`
+        // returns without running `client.stop`.
+        let detail = finish_failed_incoming(name, Some(token), || None);
+
+        assert_eq!(detail, None);
+        assert!(
+            !listener_accepts(&sockets.mgmt_out),
+            "the token close released the output listener"
+        );
+        assert!(
+            !listener_accepts(&sockets.mgmt_in),
+            "the token close released the input listener"
+        );
+    }
+
+    /// The stop detail still reaches the caller's error.
+    #[test]
+    fn a_failed_incoming_start_keeps_the_stop_detail() {
+        let detail = finish_failed_incoming("no-session", None, || Some(String::from("boom")));
+        assert_eq!(detail.as_deref(), Some("boom"));
+    }
 }

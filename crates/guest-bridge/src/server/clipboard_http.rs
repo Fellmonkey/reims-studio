@@ -946,9 +946,11 @@ pub(super) async fn handle_clipboard_from_files(
             }
             None => flat_path,
         };
-        // The name is plain but the share can hold a link: never read
-        // through one out of the share root.
-        if crate::dav::ensure_share_containment(&state.share_dir, &path, false).is_err() {
+        // A plain name can still be a link in the share: never read out of the root.
+        if crate::dav::ensure_share_containment(&state.share_dir, &path, false)
+            .await
+            .is_err()
+        {
             return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
         }
         let metadata = match tokio::fs::metadata(&path).await {
@@ -1010,4 +1012,54 @@ pub(super) async fn handle_clipboard_from_files(
         assigned_id.to_string().as_bytes(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::{fixture, http_request, request};
+
+    /// The name is plain but the share can hold a link: a linked name that
+    /// resolves outside the share is refused with `400 unsafe name` before
+    /// any metadata/read touches the target, while a normal share file still
+    /// registers.
+    #[tokio::test]
+    async fn clipboard_from_files_refuses_a_share_link_that_escapes() {
+        let fixture = fixture().await;
+        tokio::fs::create_dir_all(&fixture.share)
+            .await
+            .expect("share dir");
+        tokio::fs::write(fixture.share.join("plain.txt"), b"plain")
+            .await
+            .expect("plain file");
+        let outside = fixture
+            .share
+            .parent()
+            .expect("share parent")
+            .join("outside");
+        tokio::fs::create_dir_all(&outside)
+            .await
+            .expect("outside dir");
+        tokio::fs::write(outside.join("secret.txt"), b"secret")
+            .await
+            .expect("secret");
+        let link = fixture.share.join("link");
+        if !reims_testkit::make_symlink(&outside, &link) {
+            return;
+        }
+
+        let response = request(
+            fixture.address,
+            &http_request("POST", "/clipboard/from-files", b"name=link\n"),
+        )
+        .await;
+        assert!(response.contains("400 Bad Request"), "got: {response}");
+        assert!(response.contains("unsafe name"), "got: {response}");
+
+        let response = request(
+            fixture.address,
+            &http_request("POST", "/clipboard/from-files", b"name=plain.txt\n"),
+        )
+        .await;
+        assert!(response.contains("200 OK"), "got: {response}");
+    }
 }

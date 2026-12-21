@@ -805,6 +805,21 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         active_on: &[Os::Linux, Os::Macos],
         ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
     },
+    OsScopedGuard {
+        test: "a_hung_registration_cleanup_is_reported_not_swallowed",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+    },
+    OsScopedGuard {
+        test: "a_start_timeout_stops_the_qemu_the_killed_tool_left_behind",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+    },
+    OsScopedGuard {
+        test: "the_check_shares_the_convert_deadline",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+    },
 ];
 
 /// A mapped test whose `cfg` limits it to some architectures.

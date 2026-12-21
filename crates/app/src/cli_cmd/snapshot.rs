@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 use reims_engine_mgr::{Tool, tool, vm_dir};
 use serde_json::{Value, json};
 
-use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm, vm_config};
+use super::{CmdOutcome, Flags, resolve_engine, settings, target_vm};
 
 /// Resolves one engine tool inside its bundle: `(portable root, engine
 /// id, tool) -> path`. The production resolver is the bundle layout
@@ -257,14 +257,12 @@ pub(super) fn resize_outcome_inner(
     match crate::disk::resize_disk(&img, &disk, spec, crate::i18n::Locale::ENGLISH) {
         Ok(result) => {
             const GIB: u64 = 1024 * 1024 * 1024;
-            if result.new_virtual_bytes % GIB == 0
-                && let Ok(mut config) = vm_config(root)
-            {
-                config.disk_size_gib = result.new_virtual_bytes / GIB;
-                let _ = crate::fsutil::write_toml(
-                    &vm_dir(root, reims_engine_mgr::DEFAULT_VM).join("vm.toml"),
-                    &config,
-                );
+            if result.new_virtual_bytes % GIB == 0 {
+                // Locked read-modify-write: only the size field changes, so
+                // a concurrent settings save keeps its fields.
+                let _ = crate::vm::apply_vm_update(root, reims_engine_mgr::DEFAULT_VM, |config| {
+                    config.disk_size_gib = result.new_virtual_bytes / GIB;
+                });
             }
             CmdOutcome::ok(
                 json!({
@@ -328,13 +326,16 @@ pub(super) fn compact_outcome_with_l2(
     ) {
         Ok(result) => {
             // The rewritten image's extended-L2 state becomes the saved
-            // preference, as the GUI's compact handler persists it.
-            if let Ok(mut config) = crate::vm::read_vm_config(root, name)
-                && config.disk_extended_l2 != result.extended_l2_enabled
-            {
+            // preference, as the GUI's compact handler persists it. The
+            // write is a locked read-modify-write: only this field changes,
+            // and an already-equal value writes nothing.
+            let _ = crate::vm::update_vm_config(root, name, |config| {
+                if config.disk_extended_l2 == result.extended_l2_enabled {
+                    return Ok(None);
+                }
                 config.disk_extended_l2 = result.extended_l2_enabled;
-                let _ = crate::fsutil::write_toml(&vm_dir(root, name).join("vm.toml"), &config);
-            }
+                Ok(Some(()))
+            });
             CmdOutcome::ok(
                 json!({
                     "before_bytes": result.before_bytes,

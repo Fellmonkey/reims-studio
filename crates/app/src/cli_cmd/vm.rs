@@ -872,12 +872,11 @@ pub(super) fn installer_set_outcome(root: &Path, name: &str, attached: bool) -> 
     if attached && !vm_dir.join("installer.img").is_file() {
         return CmdOutcome::fail("no installer image prepared (installer.img missing)");
     }
-    let mut config = match vm_config_for(root, name) {
-        Ok(config) => config,
-        Err(error) => return CmdOutcome::fail(error),
-    };
-    config.installer_attached = attached;
-    if let Err(error) = crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &config) {
+    // Locked read-modify-write: a concurrent settings save must not lose
+    // this flag (or have its fields lost by this writer's stale read).
+    if let Err(error) = crate::vm::apply_vm_update(root, name, |config| {
+        config.installer_attached = attached;
+    }) {
         return CmdOutcome::fail(format!("cannot write vm.toml: {error}"));
     }
     CmdOutcome::ok(

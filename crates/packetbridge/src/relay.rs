@@ -30,9 +30,10 @@ const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// not reliably woken by `shutdown`), and a mid-frame timeout keeps its
 /// bytes because `forward` reassembles frames itself.
 const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(250);
-/// How long `close` waits for a serve thread before detaching it. The
-/// thread holds its own connection handle and exits as soon as the peer
-/// closes; a stuck Winsock read must not hang VM shutdown.
+/// How long `close` waits for the serve threads before detaching them. One
+/// deadline covers the whole drain, not each thread: the threads hold their
+/// own connection handles and exit as soon as the peer closes, and a stuck
+/// Winsock read must not hang VM shutdown.
 const SERVE_JOIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// Decides whether a just-accepted peer may use the relay.
@@ -181,13 +182,16 @@ impl ManagementRelay {
         self.out_listener.take();
         self.in_listener.take();
         // Join accept loops first: afterwards no new serve threads can be
-        // pushed, so draining the serve list terminates.
+        // pushed, so draining the serve list terminates. One deadline for
+        // the whole drain: the budget bounds close, not each thread (16
+        // stuck threads must not cost 16 budgets).
+        let deadline = std::time::Instant::now() + SERVE_JOIN_BUDGET;
         for handle in self.accept_handles.drain(..) {
-            let _ = handle.join();
+            join_bounded(handle, deadline);
         }
         if let Ok(mut threads) = self.core.threads.lock() {
             for handle in threads.drain(..) {
-                join_bounded(handle, SERVE_JOIN_BUDGET);
+                join_bounded(handle, deadline);
             }
         }
         if let Ok(mut early) = self.core.early_frames.lock() {
@@ -226,12 +230,15 @@ fn claim(
     match stream.try_clone() {
         Ok(clone) => {
             // The stall budget belongs to the connection: one setsockopt
-            // here instead of one per forwarded packet. The receive timeout
-            // bounds every blocking read so the serve loops can observe
-            // `close` (Winsock does not reliably wake a pending recv with
-            // shutdown); `forward` reassembles frames across timeouts.
+            // here instead of one per forwarded packet. The clone is the
+            // write handle, so the send timeout goes on it.
             let _ = clone.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
-            let _ = clone.set_read_timeout(Some(RELAY_READ_TIMEOUT));
+            // The receive timeout goes on `stream`, the handle the serve
+            // loops actually read: it bounds every blocking read so they
+            // can observe `close` (Winsock does not reliably wake a pending
+            // recv with shutdown); `forward` reassembles frames across
+            // timeouts.
+            let _ = stream.set_read_timeout(Some(RELAY_READ_TIMEOUT));
             *guard = Some(Arc::new(clone));
             true
         }
@@ -300,11 +307,10 @@ fn clear_slot(slot: &Mutex<Option<Arc<UnixStream>>>) {
     }
 }
 
-/// Joins `handle` unless it has not finished within `budget`. A detached
+/// Joins `handle` unless it has not finished by `deadline`. A detached
 /// serve thread is preferable to an unbounded close: it owns its connection
 /// handle and exits as soon as the peer closes it.
-fn join_bounded(handle: JoinHandle<()>, budget: Duration) {
-    let deadline = std::time::Instant::now() + budget;
+fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) {
     while !handle.is_finished() {
         if std::time::Instant::now() >= deadline {
             return;
@@ -707,6 +713,133 @@ pub(crate) mod tests {
         assert_eq!(
             after, before,
             "a malformed option must not count as a rewrite"
+        );
+    }
+
+    /// A frame split by the reader's receive timeout is reassembled, not
+    /// truncated: the second half arrives after more than two 250 ms
+    /// timeouts and the forwarded frame is still intact.
+    #[test]
+    fn relay_reassembles_a_frame_split_across_read_timeouts() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out_sock = dir.path().join("o.sock");
+        let in_sock = dir.path().join("i.sock");
+        let mut relay = ManagementRelay::open(&out_sock, &in_sock)
+            .unwrap_or_else(|e| panic!("relay open: {e}"));
+        let out_conn = UnixStream::connect(&out_sock).unwrap_or_else(|e| panic!("{e}"));
+        let in_conn = UnixStream::connect(&in_sock).unwrap_or_else(|e| panic!("{e}"));
+        in_conn
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let payload = build_dhcp_frame(&[53, 1, 2, 255]);
+        let header = u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes();
+        let split = payload.len() / 2;
+        out_conn
+            .write_all(&header)
+            .unwrap_or_else(|e| panic!("{e}"));
+        out_conn
+            .write_all(&payload[..split])
+            .unwrap_or_else(|e| panic!("{e}"));
+        // Longer than two receive timeouts: the reader must keep the bytes
+        // already received instead of dropping the partial frame.
+        std::thread::sleep(Duration::from_millis(650));
+        out_conn
+            .write_all(&payload[split..])
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let got = read_stream_frame(&in_conn)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("the frame arrives intact"));
+        let mut expected = payload;
+        strip_management_routes(&mut expected);
+        assert_eq!(got, expected, "the frame crosses timeouts intact");
+        drop(in_conn);
+        drop(out_conn);
+        relay.close();
+    }
+
+    /// A peer that never reads stalls the relay's forwarding writes; close
+    /// must still return within its bounded budget instead of waiting
+    /// indefinitely for the peer.
+    #[test]
+    fn relay_close_is_bounded_with_a_peer_that_never_reads() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out_sock = dir.path().join("o.sock");
+        let in_sock = dir.path().join("i.sock");
+        let mut relay = ManagementRelay::open(&out_sock, &in_sock)
+            .unwrap_or_else(|e| panic!("relay open: {e}"));
+        let out_conn = UnixStream::connect(&out_sock).unwrap_or_else(|e| panic!("{e}"));
+        // Never read from this end: the relay's writes toward it fill the
+        // kernel buffers and block.
+        let in_conn = UnixStream::connect(&in_sock).unwrap_or_else(|e| panic!("{e}"));
+        out_conn
+            .set_write_timeout(Some(Duration::from_millis(200)))
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let framed = crate::stream::stream_packet(&vec![0x5a; 32 * 1024]);
+        let mut written = 0usize;
+        while written < 16 * 1024 * 1024 {
+            match out_conn.write_some(&framed) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(_) => break,
+            }
+        }
+
+        let started = std::time::Instant::now();
+        relay.close();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SERVE_JOIN_BUDGET + Duration::from_secs(1),
+            "close must stay bounded with a silent peer, took {elapsed:?} after {written} framed bytes"
+        );
+        drop(in_conn);
+        drop(out_conn);
+    }
+
+    /// The join budget is one deadline for the whole drain: two stuck serve
+    /// threads cost one budget, not two.
+    #[test]
+    fn relay_close_joins_stuck_serve_threads_under_one_deadline() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out_sock = dir.path().join("o.sock");
+        let in_sock = dir.path().join("i.sock");
+        let mut relay = ManagementRelay::open(&out_sock, &in_sock)
+            .unwrap_or_else(|e| panic!("relay open: {e}"));
+        // Parked threads that ignore shutdown, like a serve thread stuck in
+        // an unwakeable Winsock call: they leave only when the gate opens.
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        for _ in 0..2 {
+            let gate = Arc::clone(&gate);
+            let handle = std::thread::spawn(move || {
+                let (lock, cond) = &*gate;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cond.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+            });
+            relay
+                .core
+                .threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle);
+        }
+
+        let started = std::time::Instant::now();
+        relay.close();
+        let elapsed = started.elapsed();
+        {
+            let (lock, cond) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cond.notify_all();
+        }
+        assert!(
+            elapsed < SERVE_JOIN_BUDGET + Duration::from_secs(1),
+            "two stuck threads must share one deadline, close took {elapsed:?}"
         );
     }
 }

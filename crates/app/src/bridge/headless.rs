@@ -7,9 +7,10 @@
 //! small tokio runtime, and stops it by dropping the returned handle.
 //!
 //! Only the routes the Recovery-phase worker needs are exercised there
-//! (`/reims-install` is public, like `/bootstrap`); the full policy wiring
-//! of the GUI bridge (clipboard/DNS handles, shared folders) stays with
-//! [`super::start_bridge`].
+//! (`/reims-install` is public; `/bootstrap` carries the bridge token in
+//! `install.sh`, so it is gated behind an unprinted per-process secret);
+//! the full policy wiring of the GUI bridge (clipboard/DNS handles,
+//! shared folders) stays with [`super::start_bridge`].
 
 use std::path::Path;
 
@@ -84,7 +85,13 @@ pub(crate) fn start_headless(
 ) -> Result<HeadlessBridge, String> {
     let vm_dir = root.join("vms").join(vm_name);
     let token = persistent_bridge_token(&vm_dir);
-    let config = reims_guest_bridge::BridgeConfig::new(port, token, root.join("share"));
+    // `/bootstrap` serves install.sh with the persistent bridge token in it.
+    // Nothing in a headless run renders that command, so the secret is a
+    // fresh unguessable value that is never printed: the route stays closed
+    // to every caller (including the guest) while `/reims-install`, which
+    // carries no secrets, stays public for Recovery.
+    let config = reims_guest_bridge::BridgeConfig::new(port, token, root.join("share"))
+        .with_install_secret(Some(crate::vm::new_bridge_token()));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (ready, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
     let join = std::thread::Builder::new()
@@ -159,6 +166,18 @@ mod tests {
     use super::start_headless;
     use std::io::{Read, Write};
 
+    /// One raw loopback GET against `port`; the server answers and closes.
+    fn get(port: u16, target: &str) -> String {
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to the bridge");
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
     /// The headless bridge really serves the worker's install script over
     /// loopback, and dropping its handle closes the listener.
     #[test]
@@ -202,6 +221,41 @@ mod tests {
             std::fs::read_to_string(&token_path).expect("token"),
             token,
             "the token survives the process's bridge"
+        );
+        drop(bridge);
+    }
+
+    /// `/bootstrap` serves `install.sh` with the persistent bridge token, so
+    /// the headless bridge must keep it closed: its install secret is a
+    /// per-process unguessable value that is never rendered anywhere. The
+    /// Recovery script (`/reims-install`) carries no secrets and stays
+    /// public for the worker's single typed curl line.
+    #[test]
+    fn headless_bridge_keeps_bootstrap_closed_but_serves_reims_install() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let share = root.join("share");
+        std::fs::create_dir_all(&share).expect("share dir");
+        std::fs::write(share.join("install.sh"), b"echo bootstrap-token\n").expect("install.sh");
+        std::fs::write(share.join("reims-install.sh"), b"echo recovery\n").expect("reims-install");
+
+        let bridge = start_headless(root, "some-vm", 0).expect("headless bridge starts");
+        let port = bridge.port();
+
+        let response = get(port, "/bootstrap");
+        assert!(
+            response.contains("401 Unauthorized"),
+            "bootstrap must be closed without the secret: {response}"
+        );
+        let response = get(port, "/bootstrap?secret=00000000000000000000000000000000");
+        assert!(
+            response.contains("401 Unauthorized"),
+            "a guessed secret must be refused: {response}"
+        );
+        let response = get(port, "/reims-install");
+        assert!(
+            response.contains("echo recovery"),
+            "the Recovery script stays public: {response}"
         );
         drop(bridge);
     }

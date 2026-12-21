@@ -116,6 +116,9 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.network_report = None;
             studio.bridge.guest_activity = None;
             studio.bridge.agent_active = false;
+            // The install command is rendered from this pair: a bridge that
+            // exited must not leave it on screen for a session that is gone.
+            studio.bridge.install_secret = None;
             crate::reset_bridge_session(studio);
             studio.push_log(studio.locale.tr("act-bridge-stopped-log"));
             Task::none()
@@ -126,6 +129,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             studio.bridge.network_report = None;
             studio.bridge.guest_activity = None;
             studio.bridge.agent_active = false;
+            studio.bridge.install_secret = None;
             crate::reset_bridge_session(studio);
             studio.status = Notice::warning(
                 studio

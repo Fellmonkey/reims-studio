@@ -17,12 +17,12 @@
 /// This is a check-then-use guard: a link created between the check and the
 /// operation is not caught. The share is only mutated by this server, so the
 /// remaining window is documented rather than eliminated here.
-pub(crate) fn ensure_share_containment(
+pub(crate) async fn ensure_share_containment(
     root: &std::path::Path,
     path: &std::path::Path,
     for_write: bool,
 ) -> Result<(), String> {
-    let canonical_root = match std::fs::canonicalize(root) {
+    let canonical_root = match tokio::fs::canonicalize(root).await {
         Ok(root) => root,
         // Nothing exists below a missing root yet, and the root itself is
         // host configuration, not guest input: there is no link to escape.
@@ -31,7 +31,7 @@ pub(crate) fn ensure_share_containment(
     };
     let mut existing = path;
     loop {
-        match std::fs::symlink_metadata(existing) {
+        match tokio::fs::symlink_metadata(existing).await {
             Ok(_) => break,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 existing = existing
@@ -41,7 +41,9 @@ pub(crate) fn ensure_share_containment(
             Err(_) => return Err(String::from("unsafe path")),
         }
     }
-    let canonical = std::fs::canonicalize(existing).map_err(|_| String::from("unsafe path"))?;
+    let canonical = tokio::fs::canonicalize(existing)
+        .await
+        .map_err(|_| String::from("unsafe path"))?;
     if !canonical.starts_with(&canonical_root) {
         return Err(String::from("unsafe path"));
     }
@@ -52,7 +54,7 @@ pub(crate) fn ensure_share_containment(
         let mut current = root.to_path_buf();
         for component in relative.components() {
             current.push(component);
-            match std::fs::symlink_metadata(&current) {
+            match tokio::fs::symlink_metadata(&current).await {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(String::from("unsafe path"));
                 }
@@ -67,8 +69,8 @@ pub(crate) fn ensure_share_containment(
 mod tests {
     use super::ensure_share_containment;
 
-    #[test]
-    fn share_containment_refuses_links_that_escape_the_root() {
+    #[tokio::test]
+    async fn share_containment_refuses_links_that_escape_the_root() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("share");
         let outside = temp.path().join("outside");
@@ -80,17 +82,21 @@ mod tests {
             return;
         }
         assert!(
-            ensure_share_containment(&root, &link.join("secret.txt"), false).is_err(),
+            ensure_share_containment(&root, &link.join("secret.txt"), false)
+                .await
+                .is_err(),
             "reading through an escaping link must be refused"
         );
         assert!(
-            ensure_share_containment(&root, &link.join("new.txt"), true).is_err(),
+            ensure_share_containment(&root, &link.join("new.txt"), true)
+                .await
+                .is_err(),
             "writing through an escaping link must be refused"
         );
     }
 
-    #[test]
-    fn share_containment_allows_reads_through_inside_links_but_never_writes() {
+    #[tokio::test]
+    async fn share_containment_allows_reads_through_inside_links_but_never_writes() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("share");
         let inner = root.join("inner");
@@ -101,28 +107,36 @@ mod tests {
             return;
         }
         assert!(
-            ensure_share_containment(&root, &link.join("file.txt"), false).is_ok(),
+            ensure_share_containment(&root, &link.join("file.txt"), false)
+                .await
+                .is_ok(),
             "a link that stays inside may be read"
         );
         assert!(
-            ensure_share_containment(&root, &link.join("file.txt"), true).is_err(),
+            ensure_share_containment(&root, &link.join("file.txt"), true)
+                .await
+                .is_err(),
             "a write must never go through a link"
         );
     }
 
-    #[test]
-    fn share_containment_accepts_missing_targets_and_refuses_dangling_links() {
+    #[tokio::test]
+    async fn share_containment_accepts_missing_targets_and_refuses_dangling_links() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("share");
         std::fs::create_dir_all(&root).expect("root");
         assert!(
-            ensure_share_containment(&root, &root.join("a").join("b.txt"), true).is_ok(),
+            ensure_share_containment(&root, &root.join("a").join("b.txt"), true)
+                .await
+                .is_ok(),
             "a missing path under the root is a valid PUT/MKCOL target"
         );
         let link = root.join("dangling");
         if reims_testkit::make_symlink(&root.join("missing"), &link) {
             assert!(
-                ensure_share_containment(&root, &link.join("x"), false).is_err(),
+                ensure_share_containment(&root, &link.join("x"), false)
+                    .await
+                    .is_err(),
                 "a dangling link fails closed"
             );
         }
@@ -131,12 +145,16 @@ mod tests {
     /// The lexical resolver and the on-disk guard are separate layers: a
     /// plain relative path is the only thing the resolver lets through,
     /// and the guard then accepts it when no link is involved.
-    #[test]
-    fn share_containment_accepts_a_plain_existing_path() {
+    #[tokio::test]
+    async fn share_containment_accepts_a_plain_existing_path() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("share");
         std::fs::create_dir_all(root.join("sub")).expect("sub");
         std::fs::write(root.join("sub").join("ok.txt"), b"ok").expect("file");
-        assert!(ensure_share_containment(&root, &root.join("sub").join("ok.txt"), true).is_ok());
+        assert!(
+            ensure_share_containment(&root, &root.join("sub").join("ok.txt"), true)
+                .await
+                .is_ok()
+        );
     }
 }

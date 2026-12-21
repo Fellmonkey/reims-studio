@@ -561,7 +561,10 @@ pub(crate) async fn dispatch_dav(
     // Lexical resolution cannot see links: refuse a target whose on-disk
     // spelling escapes the share root (writes through any link at all).
     let for_write = matches!(method, "MKCOL" | "DELETE" | "LOCK");
-    if ensure_share_containment(&root, &resolved, for_write).is_err() {
+    if ensure_share_containment(&root, &resolved, for_write)
+        .await
+        .is_err()
+    {
         return respond(stream, "400 Bad Request", "text/plain", b"unsafe path").await;
     }
 
@@ -974,7 +977,10 @@ pub(crate) async fn handle_dav_put(
     if !writable {
         return respond(stream, "403 Forbidden", "text/plain", b"read-only folder").await;
     }
-    if ensure_share_containment(&root, &resolved, true).is_err() {
+    if ensure_share_containment(&root, &resolved, true)
+        .await
+        .is_err()
+    {
         return respond(stream, "400 Bad Request", "text/plain", b"unsafe path").await;
     }
     // Capture the token this write must present *now*; it is re-verified

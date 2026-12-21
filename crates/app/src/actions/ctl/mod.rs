@@ -60,11 +60,12 @@ use socket::{OWN_QMP_SOCKET, hashed_socket_name, qmp_socket_made};
 use socket::{parse_user_id, qmp_runtime_dir_in, qmp_socket_made_at};
 
 pub(crate) use launch::ctl_vm_dir;
+#[cfg(test)]
+use launch::delete_help_supports_keep_files;
+use launch::write_vm_launch_log;
 pub(crate) use launch::{
     check_forward_port_free, delete_args, prepare_ctl_command, wait_qemu_dead,
 };
-#[cfg(test)]
-use launch::{delete_help_supports_keep_files, write_vm_launch_log};
 use probe::flag_support;
 #[cfg(test)]
 use probe::stream_netdev_supported;
@@ -84,16 +85,12 @@ const CTL_ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 /// a full installer before it returns.
 const CTL_ARM_CREATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Maps a bounded-runner failure onto the control-plane error: a timeout is
-/// the typed message naming the deadline, anything else keeps the runner's
-/// own text (spawn failures stay the plain I/O reason).
-fn bounded_output_error(error: reims_platform::BoundedToolError, timeout: Duration) -> AppError {
-    match error {
-        reims_platform::BoundedToolError::Timeout { .. } => {
-            AppError::Ctl(format!("timed out after {timeout:?}"))
-        }
-        other => AppError::Ctl(other.to_string()),
-    }
+/// Maps a bounded-runner failure onto the control-plane error.
+///
+/// The runner's own text already names the tool and, for a timeout, the
+/// deadline it overran; a spawn failure stays the plain I/O reason.
+fn bounded_output_error(error: reims_platform::BoundedToolError) -> AppError {
+    AppError::Ctl(error.to_string())
 }
 
 /// `path` as a plain absolute argument: drops a Windows verbatim
@@ -544,8 +541,66 @@ impl CtlClient {
     /// runner: on expiry the child is killed and reaped and the failure is
     /// the typed [`AppError::Ctl`] naming the deadline.
     fn bounded_output(command: &mut Command, timeout: Duration) -> AppResult<Output> {
+        Self::bounded_output_typed(command, timeout).map_err(bounded_output_error)
+    }
+
+    /// [`Self::bounded_output`] keeping the typed failure (timeout versus
+    /// spawn) apart, for callers that must reconcile what a timed-out tool
+    /// left behind.
+    fn bounded_output_typed(
+        command: &mut Command,
+        timeout: Duration,
+    ) -> Result<Output, reims_platform::BoundedToolError> {
         reims_platform::run_bounded_output_command(command, timeout)
-            .map_err(|error| bounded_output_error(error, timeout))
+    }
+
+    /// Handles one bounded `reims-ctl` failure.
+    ///
+    /// A timeout is the dangerous case: the runner kills only the direct
+    /// tool child, while `reims-ctl start` launches QEMU as a detached
+    /// grandchild that survives on Unix. The VM's pidfile is re-read, a
+    /// live QEMU is stopped through the normal force-stop path, and the
+    /// returned error states what was actually proven - never a clean
+    /// success. `drop_registration` additionally removes the half-written
+    /// `reims-ctl` registration after a failed `create`, and the attempt is
+    /// written to the VM's launch log. Spawn failures map like
+    /// [`bounded_output_error`] and touch nothing.
+    fn reconcile_failed_ctl(
+        &self,
+        error: reims_platform::BoundedToolError,
+        name: &str,
+        drop_registration: bool,
+    ) -> AppError {
+        match error {
+            reims_platform::BoundedToolError::Timeout { tool, timeout } => {
+                let outcome = self.reconcile_after_timeout(name);
+                let mut text = format!(
+                    "{} timed out after {timeout:?}; {}",
+                    tool.display(),
+                    outcome.describe()
+                );
+                if drop_registration {
+                    let ctl_dir = ctl_vm_dir(&self.root, name);
+                    match std::fs::remove_dir_all(&ctl_dir) {
+                        Ok(()) => text.push_str("; the partial registration was removed"),
+                        Err(remove_error)
+                            if remove_error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            text.push_str("; no partial registration was left");
+                        }
+                        Err(remove_error) => text.push_str(&format!(
+                            "; the partial registration could not be removed: {remove_error}"
+                        )),
+                    }
+                }
+                write_vm_launch_log(
+                    &self.root.join("vms").join(name).join("vm-launch.log"),
+                    &text,
+                );
+                AppError::Ctl(text)
+            }
+            other => bounded_output_error(other),
+        }
     }
 
     /// Runs `reims-ctl` with `args` and returns its trimmed output.
@@ -639,6 +694,38 @@ impl CtlClient {
         plan_registration(
             &self.root, config, mac, offline, gpu_select, flags, &context,
         )
+    }
+
+    /// Drops the previous `reims-ctl` registration before re-registering.
+    ///
+    /// Runs under the action budget: `delete` may wait out the tool's own
+    /// 90 s stop wait, far past the probe budget. A non-zero exit carries no
+    /// information ("not found" is the normal first-registration answer),
+    /// but a timeout or spawn failure does - the tool may still be running
+    /// or the registry locked - so it is returned instead of being
+    /// discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Ctl`] when the cleanup could not be run to
+    /// completion.
+    fn drop_registration(&self, name: &str) -> AppResult<()> {
+        self.drop_registration_bounded(name, CTL_ACTION_TIMEOUT)
+    }
+
+    /// [`Self::drop_registration`] under an explicit deadline (a parameter
+    /// so tests can prove the failure is propagated without waiting the
+    /// action budget).
+    fn drop_registration_bounded(&self, name: &str, timeout: Duration) -> AppResult<()> {
+        let mut cleanup = self.command();
+        cleanup.args(argv::delete_cleanup_args(name));
+        reims_platform::run_bounded_output_command(&mut cleanup, timeout)
+            .map(|_output| ())
+            .map_err(|error| {
+                AppError::Ctl(format!(
+                    "cannot drop the previous reims-ctl registration: {error}"
+                ))
+            })
     }
 
     /// Registers the launcher's already-provisioned disk, OpenCore image and
@@ -745,9 +832,13 @@ impl CtlClient {
             .ok()
             .or_else(|| std::fs::read(vm_dir.join("OVMF_VARS.fd")).ok());
         // Removing the directory is not enough: reims-ctl keeps a registry
-        // entry. Drop it first; "not found" is the normal first-registration
-        // answer, so the exit code carries no information here.
-        let _ = self.output(argv::delete_cleanup_args(&config.name));
+        // entry, so drop it first - before anything below deletes the ctl
+        // dir - and let a timeout or spawn failure propagate (see
+        // `drop_registration`): re-registering over a still-running or
+        // locked tool would race, and the existing registration stays
+        // intact on that refusal. "Not found" is the normal
+        // first-registration answer, so the exit status alone is ignored.
+        self.drop_registration(&config.name)?;
         if ctl_dir.exists() {
             std::fs::remove_dir_all(&ctl_dir).map_err(AppError::io)?;
         }
@@ -763,8 +854,10 @@ impl CtlClient {
         {
             std::fs::copy(&bundle_code, &code).map_err(AppError::io)?;
         }
-        let output = Self::bounded_output(&mut command, CTL_ACTION_TIMEOUT)
-            .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl create: {error}")))?;
+        let output = match Self::bounded_output_typed(&mut command, CTL_ACTION_TIMEOUT) {
+            Ok(output) => output,
+            Err(error) => return Err(self.reconcile_failed_ctl(error, &config.name, true)),
+        };
         if !output.status.success() {
             return Err(AppError::Ctl(format!(
                 "reims-ctl create failed: {}",
@@ -884,24 +977,24 @@ impl CtlClient {
 #[cfg(test)]
 mod bounded_tests {
     use super::{
-        CTL_ACTION_TIMEOUT, CTL_ARM_CREATE_TIMEOUT, CTL_PROBE_TIMEOUT, bounded_output_error,
+        CTL_ACTION_TIMEOUT, CTL_ARM_CREATE_TIMEOUT, CTL_PROBE_TIMEOUT, CtlClient,
+        bounded_output_error, ctl_vm_dir,
     };
     use crate::AppError;
     use std::time::Duration;
 
-    /// A timeout is the typed control-plane error naming the deadline, not
-    /// the runner's debug output and not an empty message.
+    /// A timeout is the typed control-plane error naming the tool and the
+    /// deadline carried by the error itself, not the runner's debug output
+    /// and not an empty message.
     #[test]
     fn a_ctl_timeout_maps_to_a_typed_deadline_message() {
-        let error = bounded_output_error(
-            reims_platform::BoundedToolError::Timeout {
-                tool: std::path::PathBuf::from("reims-ctl"),
-                timeout: CTL_PROBE_TIMEOUT,
-            },
-            CTL_PROBE_TIMEOUT,
-        );
+        let error = bounded_output_error(reims_platform::BoundedToolError::Timeout {
+            tool: std::path::PathBuf::from("reims-ctl"),
+            timeout: CTL_PROBE_TIMEOUT,
+        });
         match error {
             AppError::Ctl(text) => {
+                assert!(text.contains("reims-ctl"), "the tool is named: {text}");
                 assert!(text.contains("timed out"), "{text}");
                 assert!(text.contains("60s"), "{text}");
             }
@@ -909,13 +1002,81 @@ mod bounded_tests {
         }
     }
 
+    /// A timed-out `create` is reconciled, not left half-registered: with no
+    /// QEMU pidfile the report says so honestly, the partial ctl dir is
+    /// removed and the same text lands in the VM's launch log. Runs without a
+    /// stub tool because no QEMU process is recorded.
+    #[test]
+    fn a_ctl_create_timeout_removes_the_partial_registration_and_reports_it() {
+        let root = reims_testkit::temp_root();
+        let client = CtlClient::at(root.path(), "test-engine");
+        let ctl_dir = ctl_vm_dir(root.path(), "vm1");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::create_dir_all(root.path().join("vms").join("vm1")).expect("vm dir");
+        std::fs::write(ctl_dir.join("vm.toml"), "disk = 'x'\n").expect("vm.toml");
+        let error = client.reconcile_failed_ctl(
+            reims_platform::BoundedToolError::Timeout {
+                tool: std::path::PathBuf::from("reims-ctl"),
+                timeout: CTL_ACTION_TIMEOUT,
+            },
+            "vm1",
+            true,
+        );
+        assert!(
+            !ctl_dir.exists(),
+            "the half-written registration must not survive the timeout"
+        );
+        let text = match error {
+            AppError::Ctl(text) => text,
+            other => panic!("expected AppError::Ctl, got {other:?}"),
+        };
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("no QEMU process was recorded"), "{text}");
+        let log = root.path().join("vms").join("vm1").join("vm-launch.log");
+        assert_eq!(
+            std::fs::read_to_string(&log).expect("the launch log is written"),
+            text,
+            "the launch log carries the same honest report"
+        );
+    }
+
+    /// A spawn failure never touched the registration, so it keeps it and
+    /// surfaces the plain I/O reason instead of the reconciliation text.
+    #[test]
+    fn a_ctl_spawn_failure_keeps_the_registration() {
+        let root = reims_testkit::temp_root();
+        let client = CtlClient::at(root.path(), "test-engine");
+        let ctl_dir = ctl_vm_dir(root.path(), "vm1");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        let error = client.reconcile_failed_ctl(
+            reims_platform::BoundedToolError::Spawn {
+                tool: std::path::PathBuf::from("reims-ctl"),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such tool"),
+            },
+            "vm1",
+            true,
+        );
+        assert!(ctl_dir.exists(), "a spawn failure must not clean anything");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.contains("no such tool")),
+            "{error:?}"
+        );
+    }
+
     /// The budgets are policy numbers: a slow create or the tool's own
     /// 90 s shutdown wait fits the action budget, while a help probe stays
     /// short enough that a wedged tool cannot stall registration for long.
+    /// This cannot be a behavior test - the constants *are* the policy; the
+    /// behavior they bound (a hung tool is killed at the deadline) is pinned
+    /// by `a_hung_reims_ctl_is_killed_at_the_deadline`.
     #[test]
     fn ctl_budgets_stay_generous_for_actions_and_short_for_probes() {
         assert_eq!(CTL_PROBE_TIMEOUT, Duration::from_secs(60));
         assert_eq!(CTL_ACTION_TIMEOUT, Duration::from_secs(600));
+        assert!(
+            CTL_ACTION_TIMEOUT > Duration::from_secs(90),
+            "the action budget must cover the tool's own 90 s stop wait"
+        );
         assert!(CTL_ARM_CREATE_TIMEOUT >= Duration::from_secs(30 * 60));
         assert!(CTL_PROBE_TIMEOUT < CTL_ACTION_TIMEOUT);
     }
@@ -927,7 +1088,6 @@ mod bounded_tests {
     #[cfg(unix)]
     #[test]
     fn a_hung_reims_ctl_is_killed_at_the_deadline() {
-        use super::CtlClient;
         use reims_engine_mgr::{Tool, tool};
 
         let root = reims_testkit::temp_root();
@@ -952,6 +1112,42 @@ mod bounded_tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A hung registry cleanup is reported, not discarded: the timeout is
+    /// propagated before the caller can delete or re-register the ctl dir.
+    /// Unix-only for the same `reims-ctl.exe` stub limit as above.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_registration_cleanup_is_reported_not_swallowed() {
+        use reims_engine_mgr::{Tool, tool};
+
+        let root = reims_testkit::temp_root();
+        let bin = tool(root.path(), "test-engine", Tool::ReimsCtl);
+        let bin_dir = bin.parent().expect("bin dir");
+        std::fs::create_dir_all(bin_dir).expect("bin dir");
+        reims_testkit::write_executable(
+            bin_dir,
+            "reims-ctl",
+            "",
+            "#!/bin/sh\nwhile :; do :; done\n",
+        );
+        let client = CtlClient::at(root.path(), "test-engine");
+        let started = std::time::Instant::now();
+        let error = client
+            .drop_registration_bounded("vm1", Duration::from_millis(200))
+            .expect_err("a hung cleanup must not be swallowed");
+        assert!(
+            matches!(&error, AppError::Ctl(text)
+                if text.contains("cannot drop the previous reims-ctl registration")
+                    && text.contains("timed out")),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the cleanup, took {:?}",
             started.elapsed()
         );
     }

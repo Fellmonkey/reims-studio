@@ -16,6 +16,32 @@ use super::{
     qmp_socket_path, resume_resolution_update, wait_qemu_dead,
 };
 
+/// What the post-timeout reconciliation proved about the VM's QEMU process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TimeoutReconciliation {
+    /// No pidfile, or the recorded process was already gone.
+    NotRunning,
+    /// The recorded process was running and the stop path took it down.
+    Stopped,
+    /// The recorded process is still alive after the stop path, with the
+    /// stop reply or error that explains why.
+    StillRunning(String),
+}
+
+impl TimeoutReconciliation {
+    /// Honest clause for the timeout error and the launch log: never claims
+    /// a clean VM state it did not observe.
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Self::NotRunning => String::from("no QEMU process was recorded for the VM"),
+            Self::Stopped => String::from("the QEMU process was stopped"),
+            Self::StillRunning(detail) => {
+                format!("the VM may still be running and its state is inconsistent ({detail})")
+            }
+        }
+    }
+}
+
 /// Kills `child` and reaps it without draining its pipes.
 ///
 /// `wait_with_output` reads both pipes to EOF, which a grandchild that
@@ -55,6 +81,17 @@ impl CtlClient {
     /// Returns the tool's failure text and writes the same text to
     /// `vms/<name>/vm-launch.log`.
     pub(crate) fn start(&self, name: &str, set_legacy_aspect_lock_env: bool) -> AppResult<()> {
+        self.start_bounded(name, set_legacy_aspect_lock_env, super::CTL_ACTION_TIMEOUT)
+    }
+
+    /// [`Self::start`] under an explicit deadline (a parameter so tests can
+    /// prove the timeout reconciliation without waiting the action budget).
+    fn start_bounded(
+        &self,
+        name: &str,
+        set_legacy_aspect_lock_env: bool,
+        timeout: Duration,
+    ) -> AppResult<()> {
         self.ensure_bin()?;
         if !ctl_vm_dir(&self.root, name).join("vm.toml").is_file() {
             return Err(AppError::Ctl(String::from(
@@ -88,8 +125,10 @@ impl CtlClient {
                 crate::host_drop_token(&self.root.join("vms").join(name)),
             );
         }
-        let output = Self::bounded_output(&mut command, super::CTL_ACTION_TIMEOUT)
-            .map_err(|error| AppError::Ctl(format!("cannot start VM with reims-ctl: {error}")))?;
+        let output = match Self::bounded_output_typed(&mut command, timeout) {
+            Ok(output) => output,
+            Err(error) => return Err(self.reconcile_failed_ctl(error, name, false)),
+        };
         let text = combined(&output);
         let log = self.root.join("vms").join(name).join("vm-launch.log");
         write_vm_launch_log(&log, &text);
@@ -312,6 +351,30 @@ impl CtlClient {
             .ok()
     }
 
+    /// Reconciles a timed-out `reims-ctl`: the bounded runner killed only
+    /// the direct tool child, so a QEMU the tool launched (daemonized on
+    /// Unix) can outlive it. Re-reads the pidfile, stops a live QEMU through
+    /// the normal force-stop path (QMP quit included) and reports only what
+    /// was proven - a pid that is still alive after the stop is named as
+    /// such, never folded into a clean answer.
+    pub(super) fn reconcile_after_timeout(&self, name: &str) -> TimeoutReconciliation {
+        let Some(pid) = self.qemu_pid(name) else {
+            return TimeoutReconciliation::NotRunning;
+        };
+        if !reims_platform::qemu_process_is_alive(pid) {
+            return TimeoutReconciliation::NotRunning;
+        }
+        let stop = self.stop_force(name);
+        if !reims_platform::qemu_process_is_alive(pid) {
+            return TimeoutReconciliation::Stopped;
+        }
+        let detail = match stop {
+            Ok(reply) => reply,
+            Err(error) => error.to_string(),
+        };
+        TimeoutReconciliation::StillRunning(format!("QEMU pid {pid}: {detail}"))
+    }
+
     /// Asks QEMU to exit over its QMP socket; failures are ignored because
     /// the caller re-checks liveness through the pidfile.
     fn qmp_quit(&self, name: &str) {
@@ -463,8 +526,9 @@ mod bounded_tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    /// A running stop child is killed and reaped within the bound, and its
-    /// (non-success) exit status is still reported.
+    /// A running stop child is killed and reaped within the bound: the call
+    /// returns its (non-success) status, a second wait answers that same
+    /// collected status instead of blocking, and no process survives it.
     #[test]
     fn reap_killed_kills_and_reaps_a_running_child() {
         #[cfg(windows)]
@@ -478,6 +542,8 @@ mod bounded_tests {
             .arg("60")
             .spawn()
             .expect("spawn sleep");
+        #[cfg(unix)]
+        let pid = child.id();
         let started = Instant::now();
         let output = reap_killed(&mut child).expect("the killed child is reaped");
         assert!(
@@ -486,6 +552,89 @@ mod bounded_tests {
             started.elapsed()
         );
         assert!(!output.status.success(), "{:?}", output.status);
+        // Reaped, not merely signalled: the status is already collected, so
+        // this second wait answers instead of blocking on a live child.
+        assert_eq!(
+            child.try_wait().expect("the reaped child still answers"),
+            Some(output.status),
+            "the child's exit status was collected by the reap"
+        );
+        // And nothing survives under its pid.
+        #[cfg(unix)]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the child pid {pid} survived the reap"
+        );
+    }
+
+    /// A `reims-ctl start` that launched QEMU and then hangs must not leave
+    /// that QEMU running: the deadline kills only the tool child, so the
+    /// start path re-reads `qemu.pid`, stops QEMU through the stop path, and
+    /// reports that it did. Unix-only because on Windows the tool path is
+    /// `reims-ctl.exe`, where no script stub can stand (the same limit the
+    /// registration tests document).
+    #[cfg(unix)]
+    #[test]
+    fn a_start_timeout_stops_the_qemu_the_killed_tool_left_behind() {
+        use reims_engine_mgr::{Tool, tool};
+
+        let root = reims_testkit::temp_root();
+        let name = "vm1";
+        let ctl_dir = super::ctl_vm_dir(root.path(), name);
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::write(ctl_dir.join("vm.toml"), "disk = 'x'\n").expect("vm.toml");
+        std::fs::create_dir_all(root.path().join("vms").join(name)).expect("vm dir");
+
+        // A process the platform liveness check recognizes as QEMU (its
+        // comm name contains "qemu"), standing in for the daemonized
+        // grandchild `reims-ctl start` leaves behind on Unix.
+        let sleep = reims_platform::find_executable(&["sleep"]).expect("sleep on PATH");
+        let qemu_dir = root.path().join("fake-qemu");
+        std::fs::create_dir_all(&qemu_dir).expect("qemu dir");
+        let qemu_bin = qemu_dir.join("qemu-system-x86_64");
+        std::fs::copy(&sleep, &qemu_bin).expect("copy sleep as qemu");
+        let mut qemu = Command::new(&qemu_bin)
+            .arg("30")
+            .spawn()
+            .expect("spawn fake QEMU");
+        let pid = qemu.id();
+        let pidfile = ctl_dir.join("qemu.pid");
+        std::fs::write(&pidfile, pid.to_string()).expect("qemu.pid");
+        // The fake QEMU is this test's child: reap it so the stop path's
+        // liveness poll sees it gone instead of a zombie.
+        let reaper = std::thread::spawn(move || {
+            let _ = qemu.wait();
+        });
+
+        // `start` hangs; `stop` kills the fake QEMU, as the real tool would.
+        let bin = tool(root.path(), "test-engine", Tool::ReimsCtl);
+        let bin_dir = bin.parent().expect("bin dir");
+        std::fs::create_dir_all(bin_dir).expect("bin dir");
+        reims_testkit::write_executable(
+            bin_dir,
+            "reims-ctl",
+            "",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  start) while :; do :; done ;;\n  stop) kill \"$(cat '{}')\" 2>/dev/null; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
+                pidfile.display()
+            ),
+        );
+
+        let client = super::CtlClient::at(root.path(), "test-engine");
+        let error = client
+            .start_bounded(name, false, Duration::from_millis(300))
+            .expect_err("a wedged start must time out");
+        let text = error.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("the QEMU process was stopped"), "{text}");
+        reaper.join().expect("the fake QEMU is reaped");
+        assert!(
+            !reims_platform::qemu_process_is_alive(pid),
+            "the QEMU left by the timed-out tool must not survive"
+        );
+        let log = std::fs::read_to_string(root.path().join("vms").join(name).join("vm-launch.log"))
+            .expect("launch log");
+        assert_eq!(log, text, "the launch log carries the honest report");
     }
 
     /// A grandchild that inherited the child's stdout must not keep the reap

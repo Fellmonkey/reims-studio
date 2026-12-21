@@ -4,10 +4,10 @@
 //! (now `vm/mod.rs`) by concern; the TAP counters and session
 //! handling here are byte-for-byte the pre-split code.
 
-use super::create::{load_vm_config, vm_toml};
+use super::create::load_vm_config;
 #[cfg(any(target_os = "linux", test))]
 use crate::host_setup;
-use reims_core::prelude::{NetworkMode, Validate, VmConfig, effective_network_config};
+use reims_core::prelude::{NetworkMode, VmConfig, effective_network_config};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,15 +156,6 @@ fn acquire_op_lock(root: &Path, name: &str) -> Result<crate::fsutil::FileLock, S
         .ok_or_else(|| format!("another lifecycle operation for {name} is still running"))
 }
 
-/// Takes the lifecycle lock only when it is free: a stop must not wait
-/// behind a start that may sit in an elevation prompt, and the
-/// generation watermark already keeps a close during an open safe.
-fn try_op_lock(root: &Path, name: &str) -> Option<crate::fsutil::FileLock> {
-    crate::fsutil::FileLock::try_acquire(&op_lock_path(root, name))
-        .ok()
-        .flatten()
-}
-
 /// Live packetbridge counters for `name` — `(sent, received,
 /// dropped, is_tap)` — when a bridge session is open for it (bridge
 /// mode, VM started). On the Windows capture path the counters are
@@ -250,7 +241,12 @@ pub(crate) fn close_network_session(name: &str) {
     let Some(root) = lock_sessions().get(name).map(|state| state.root.clone()) else {
         return;
     };
-    let _op_lock = try_op_lock(&root, name);
+    // Bounded wait, not a try: a close that skipped the lock could run
+    // while another process's open sits between its generation claim and
+    // its install, and that opener would then install listeners after the
+    // stop. An open that outlives the wait is still superseded by the
+    // watermark below.
+    let _op_lock = acquire_op_lock(&root, name);
     let session = {
         let mut sessions = lock_sessions();
         let Some(state) = sessions.get_mut(name) else {
@@ -268,32 +264,26 @@ pub(crate) fn close_network_session(name: &str) {
     }
 }
 
-/// Closes `name`'s session only when `token` still names the current one.
+/// Closes `name`'s session only when `token` still names the installed one.
 /// The start/resume failure paths call this: an older start's failure
 /// must never tear down a newer start's listeners.
+///
+/// The decision is the session's own generation, not the newest claimed
+/// one: a later open that merely claimed a generation and then failed
+/// must not keep this token's still-installed session open forever.
 pub(crate) fn close_network_session_if(name: &str, token: NetworkSessionToken) {
-    let Some(root) = lock_sessions()
-        .get(name)
-        .filter(|state| {
-            state.latest_generation == token.0
-                && state
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.generation == token.0)
-        })
-        .map(|state| state.root.clone())
-    else {
+    let Some(root) = lock_sessions().get(name).map(|state| state.root.clone()) else {
         return;
     };
-    let _op_lock = try_op_lock(&root, name);
+    // Same bounded wait as `close_network_session`: the opener must not be
+    // able to install between this close's decision and its take.
+    let _op_lock = acquire_op_lock(&root, name);
     let session = {
         let mut sessions = lock_sessions();
         let Some(state) = sessions.get_mut(name) else {
             return;
         };
-        if state.latest_generation != token.0
-            || state.session.as_ref().map(|session| session.generation) != Some(token.0)
-        {
+        if state.session.as_ref().map(|session| session.generation) != Some(token.0) {
             return;
         }
         // Only this generation is consumed: a newer open that has claimed
@@ -301,6 +291,8 @@ pub(crate) fn close_network_session_if(name: &str, token: NetworkSessionToken) {
         state.closed_through = state.closed_through.max(token.0);
         state.session.take()
     };
+    // Close outside the registry lock: joining bridge threads must not
+    // block other VMs' starts.
     if let Some(mut session) = session {
         session.close();
     }
@@ -501,7 +493,28 @@ pub(super) fn open_network_session(
         }
     }
     install_session(name, session)?;
+    // A close can take the just-installed session before this open returns
+    // its token: re-check under the registry lock, so a caller never gets a
+    // token for a session that is already gone.
+    if !installed_session_is_current(name, generation) {
+        return Err(format!(
+            "network session for {name} was closed by a concurrent operation"
+        ));
+    }
     Ok(token)
+}
+
+/// Whether `generation` is still the installed session and no close has
+/// superseded it. Read under the registry lock, so a close that took the
+/// session is always seen.
+fn installed_session_is_current(name: &str, generation: u64) -> bool {
+    lock_sessions().get(name).is_some_and(|state| {
+        state.closed_through < generation
+            && state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.generation == generation)
+    })
 }
 
 /// Whether `generation` was overtaken: a newer open claimed the VM, or a
@@ -916,21 +929,12 @@ pub(crate) fn enable_bridge_mac(config: &mut VmConfig, taken: &[String]) {
     config.set_network_config(network);
 }
 
-/// Ensures `config` (one VM under `root`) carries a management MAC when
-/// its mode needs one, minting and persisting it on first use. The
-/// taken-list is every sibling VM's main and management MAC, read
-/// best-effort from `vms/*/vm.toml`. Nothing is written when the mode
-/// is NAT or a MAC already exists.
-pub(super) fn ensure_network_mgmt_mac(
-    root: &Path,
-    name: &str,
-    config: &mut VmConfig,
-) -> Result<(), String> {
-    let network = effective_network_config(config);
-    if matches!(network.mode, NetworkMode::Nat) || network.mgmt_mac.is_some() {
-        return Ok(());
-    }
-    let mut taken = vec![config.mac.clone()];
+/// Every saved MAC a freshly minted management MAC must avoid: each
+/// sibling VM's main and management address, read best-effort from
+/// `vms/*/vm.toml` (the list [`enable_bridge_mac`] takes on the settings
+/// save and the start path).
+pub(crate) fn sibling_macs(root: &Path) -> Vec<String> {
+    let mut taken = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root.join("vms")) {
         for entry in entries.flatten() {
             let Some(sibling) = load_vm_config(root, &entry.file_name().to_string_lossy()) else {
@@ -943,9 +947,39 @@ pub(super) fn ensure_network_mgmt_mac(
             }
         }
     }
-    enable_bridge_mac(config, &taken);
-    config.validate().map_err(|error| error.to_string())?;
-    crate::fsutil::write_toml(&vm_toml(root, name), config).map_err(|error| error.to_string())
+    taken
+}
+
+/// Ensures `config` (one VM under `root`) carries a management MAC when
+/// its mode needs one, minting and persisting it on first use. The
+/// taken-list is every sibling VM's main and management MAC, read
+/// best-effort from `vms/*/vm.toml` inside the config lock. Nothing is
+/// written when the mode is NAT or a MAC already exists.
+pub(super) fn ensure_network_mgmt_mac(
+    root: &Path,
+    name: &str,
+    config: &mut VmConfig,
+) -> Result<(), String> {
+    let network = effective_network_config(config);
+    if matches!(network.mode, NetworkMode::Nat) || network.mgmt_mac.is_some() {
+        return Ok(());
+    }
+    // The mode/MAC decision and the taken-list run on the locked fresh
+    // read: a concurrent save may have minted the MAC or switched the mode
+    // since the caller's read.
+    let (saved, _) = super::settings::update_vm_config(root, name, |saved| {
+        let network = effective_network_config(saved);
+        if matches!(network.mode, NetworkMode::Nat) || network.mgmt_mac.is_some() {
+            return Ok(None);
+        }
+        let mut taken = sibling_macs(root);
+        taken.push(saved.mac.clone());
+        enable_bridge_mac(saved, &taken);
+        Ok(Some(()))
+    })
+    .map_err(|error| error.to_string())?;
+    *config = saved;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1268,8 +1302,8 @@ mod tests {
     }
 
     /// A close that runs while an open is still waiting for the
-    /// lifecycle lock supersedes that open: it must not install a
-    /// listener after the close (the insert-after-close leak).
+    /// lifecycle lock supersedes that open: whatever wins the lock,
+    /// nothing stays bound afterwards (the insert-after-close leak).
     #[test]
     fn a_close_during_open_does_not_let_the_session_install_afterwards() {
         use super::{close_network_session, op_lock_path, open_network_session};
@@ -1308,21 +1342,170 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // A stop closes while the open is blocked: the open must refuse.
-        close_network_session(name);
+        // A stop closes while the open is blocked: the close now waits for
+        // the same lifecycle lock instead of taking the session behind the
+        // opener's back.
+        let close_name = name.to_owned();
+        let closer = std::thread::spawn(move || close_network_session(&close_name));
         drop(held);
 
-        let result = worker.join().expect("open thread");
-        assert!(result.is_err(), "a superseded open must refuse to install");
+        // Either the open was superseded (Err) or it installed and the
+        // close took its session; the final state is the same.
+        let _ = worker.join().expect("open thread");
+        closer.join().expect("close thread");
         assert!(
             !listener_accepts(&sockets.mgmt_out),
-            "no output listener after the superseded open"
+            "no output listener after the close"
         );
         assert!(
             !listener_accepts(&sockets.mgmt_in),
-            "no input listener after the superseded open"
+            "no input listener after the close"
         );
         assert_eq!(current_generation(name), None);
+    }
+
+    /// A close by token must not be scared off by a newer open that only
+    /// claimed a generation and then failed: the token's installed
+    /// session would stay open forever. Only the token's own generation
+    /// is consumed, so the newer claim still survives.
+    #[test]
+    fn a_close_by_token_closes_its_session_after_a_newer_claim() {
+        use super::{
+            NetworkSessionToken, PacketBridgeSession, VmNetworkState, close_network_session_if,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "token-close-after-newer-claim";
+        {
+            let mut sessions = super::lock_sessions();
+            sessions.insert(
+                name.to_owned(),
+                VmNetworkState {
+                    root: root.to_path_buf(),
+                    // A newer open claimed generation 9 but never installed.
+                    latest_generation: 9,
+                    closed_through: 0,
+                    session: Some(PacketBridgeSession {
+                        generation: 5,
+                        bridge: None,
+                        relay: None,
+                        windows_tap: None,
+                        linux_tap: None,
+                        linux_tap_created: false,
+                    }),
+                },
+            );
+        }
+
+        close_network_session_if(name, NetworkSessionToken(5));
+
+        let sessions = super::lock_sessions();
+        let state = sessions.get(name).expect("the slot survives");
+        assert!(state.session.is_none(), "the token's session is closed");
+        assert_eq!(
+            state.closed_through, 5,
+            "only the token's generation is consumed"
+        );
+        assert_eq!(state.latest_generation, 9, "the newer claim survives");
+    }
+
+    /// A close is a lifecycle operation too: it waits (bounded) for an
+    /// in-flight open's `op.lock` instead of taking the session while the
+    /// opener in another process is still building it.
+    #[test]
+    fn a_close_waits_for_the_lifecycle_lock_before_taking_the_session() {
+        use super::{close_network_session, op_lock_path, open_network_session};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "close-waits-for-op-lock";
+        let config = off_mode_config(name);
+        let token = open_network_session(root, name, &config).expect("session");
+        let held = crate::fsutil::FileLock::try_acquire(&op_lock_path(root, name))
+            .expect("lock file opens")
+            .expect("the lifecycle lock is free");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let name_owned = name.to_owned();
+        let closer = std::thread::spawn(move || {
+            started_tx.send(()).expect("started");
+            close_network_session(&name_owned);
+        });
+        started_rx.recv().expect("closer started");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            current_generation(name),
+            Some(token.0),
+            "the close must wait for the lifecycle lock, not take the session behind it"
+        );
+        drop(held);
+        closer.join().expect("closer");
+        assert_eq!(
+            current_generation(name),
+            None,
+            "the close takes the session once the lock is free"
+        );
+    }
+
+    /// The post-install re-check: once a close has taken the session, the
+    /// generation is no longer current, so an open cannot return its
+    /// token as if the session were still installed.
+    #[test]
+    fn a_session_taken_by_a_close_is_not_current() {
+        use super::{close_network_session, installed_session_is_current, open_network_session};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "post-install-recheck";
+        let config = off_mode_config(name);
+        let token = open_network_session(root, name, &config).expect("session");
+        assert!(installed_session_is_current(name, token.0));
+        close_network_session(name);
+        assert!(
+            !installed_session_is_current(name, token.0),
+            "a session taken by a close is not current"
+        );
+    }
+
+    /// The management-MAC mint is a locked read-modify-write: a caller's
+    /// stale config must not overwrite fields another writer saved after
+    /// the caller's read.
+    #[test]
+    fn ensure_network_mgmt_mac_writes_only_its_own_field() {
+        use super::ensure_network_mgmt_mac;
+        use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig, effective_network_config};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "mgmt-mac-locked";
+        let vm_dir = root.join("vms").join(name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let mut saved = VmConfig::new(name);
+        saved.set_network_config(NetworkConfig {
+            mode: NetworkMode::Off,
+            uplink_guid: None,
+            uplink_name: None,
+            mgmt_mac: None,
+        });
+        saved.installer_attached = true;
+        crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &saved).expect("saved vm");
+
+        // The caller's copy predates the installer flag: the old unlocked
+        // whole-config write would have persisted this stale copy.
+        let mut stale = saved.clone();
+        stale.installer_attached = false;
+        ensure_network_mgmt_mac(root, name, &mut stale).expect("mint");
+
+        let on_disk = crate::vm::read_vm_config(root, name).expect("read back");
+        assert!(on_disk.installer_attached, "the concurrent field survives");
+        let minted = effective_network_config(&on_disk)
+            .mgmt_mac
+            .expect("management MAC minted");
+        assert_eq!(
+            effective_network_config(&stale).mgmt_mac.as_deref(),
+            Some(minted.as_str()),
+            "the caller gets the persisted config back"
+        );
     }
 
     /// Opens and closes race for one VM; whatever the interleaving, the

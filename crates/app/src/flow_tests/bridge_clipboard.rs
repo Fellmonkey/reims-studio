@@ -704,6 +704,24 @@ fn guest_bridge_runs_in_process_and_reports_health() {
         .expect("the running bridge exposes its install secret");
     assert_eq!(secret_vm, studio.vm.name);
     assert!(crate::bridge::bridge_install_secret(&studio).is_some());
+
+    // A bridge that exits on its own (failed bind, server error) runs the
+    // same session reset as a stop: the stamped install pair must not
+    // outlive it and keep rendering a command for a dead bridge.
+    let _ = update(
+        &mut studio,
+        Message::BridgeExited(Err(String::from("bridge bind failed"))),
+    );
+    assert!(
+        studio.bridge.install_secret.is_none(),
+        "an exited bridge must not leave a rendered install secret"
+    );
+    assert!(studio.bridge.stop.is_none());
+    assert!(!studio.bridge.healthy);
+
+    // Restart so the explicit stop path below runs against a live session.
+    let _task = start_bridge(&mut studio);
+    assert!(studio.bridge.install_secret.is_some());
     stop_bridge(&mut studio);
     assert!(studio.bridge.stop.is_none());
     assert!(!studio.bridge.healthy);

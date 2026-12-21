@@ -395,29 +395,69 @@ fn kill_and_reap(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Why a convert child produced no exit status; each class keeps its own
+/// caller error instead of collapsing into "timed out".
+#[derive(Debug)]
+enum WaitFailure {
+    /// The caller cancelled; the child was killed and reaped.
+    Cancelled,
+    /// The deadline expired; the child was killed and reaped.
+    TimedOut,
+    /// `try_wait` itself failed; the child was killed and reaped.
+    Wait(std::io::Error),
+}
+
+impl WaitFailure {
+    /// The caller's error for this outcome: cancel and timeout keep their
+    /// own messages (a cancel raised by the deadline still reads as
+    /// cancelled), and a wait error is reported as the wait failure it was.
+    fn into_error(
+        self,
+        cancel: Option<&AtomicBool>,
+        tr: &Translator,
+        timeout_error: AppError,
+        cancelled_error: AppError,
+    ) -> AppError {
+        match self {
+            Self::Cancelled => cancelled_error,
+            Self::TimedOut => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    cancelled_error
+                } else {
+                    timeout_error
+                }
+            }
+            Self::Wait(error) => tr.task_error("disk-convert-wait", error.to_string()),
+        }
+    }
+}
+
 /// Waits for `child` until `deadline`, polling so a child that never exits
-/// cannot block the caller. On expiry (or a wait error) the child is killed
-/// and reaped and `None` is returned.
+/// cannot block the caller. On expiry, cancel or a wait error the child is
+/// killed and reaped and the matching [`WaitFailure`] is returned - a wait
+/// error stays its own outcome, never a timeout.
 fn wait_child_until(
     child: &mut std::process::Child,
     deadline: Instant,
     cancel: Option<&AtomicBool>,
-) -> Option<std::process::ExitStatus> {
+) -> Result<std::process::ExitStatus, WaitFailure> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || Instant::now() >= deadline
-                {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     kill_and_reap(child);
-                    return None;
+                    return Err(WaitFailure::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    kill_and_reap(child);
+                    return Err(WaitFailure::TimedOut);
                 }
                 std::thread::sleep(CONVERT_POLL);
             }
-            Err(_) => {
+            Err(error) => {
                 kill_and_reap(child);
-                return None;
+                return Err(WaitFailure::Wait(error));
             }
         }
     }
@@ -580,12 +620,12 @@ fn convert_checked_bounded(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let Some(status) = wait_child_until(&mut child, deadline, cancel) else {
-        let _ = std::fs::remove_file(part);
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(cancelled(tr));
+    let status = match wait_child_until(&mut child, deadline, cancel) {
+        Ok(status) => status,
+        Err(failure) => {
+            let _ = std::fs::remove_file(part);
+            return Err(failure.into_error(cancel, tr, timeout_error(), cancelled(tr)));
         }
-        return Err(timeout_error());
     };
     let stderr_text = stderr_rx
         .recv_timeout(
@@ -611,14 +651,40 @@ fn convert_checked_bounded(
     }
     progress.store(1000, Ordering::Relaxed);
 
+    // The verifying scan shares what the convert left of the deadline,
+    // capped by its own bound: it must never restart a fresh 30 min (nor
+    // the full convert hour) after the convert already ran long. The scan
+    // is one blocking child and cannot be interrupted mid-run, so cancel is
+    // polled before it starts and right after it returns, and the
+    // remaining deadline is what bounds it until then.
+    let check_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(CHECK_TIMEOUT);
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_file(part);
+        return Err(cancelled(tr));
+    }
+    if check_budget.is_zero() {
+        let _ = std::fs::remove_file(part);
+        return Err(timeout_error());
+    }
     let mut check = Command::new(img);
     output::no_console_window(&mut check);
     check.args(["check", "-q"]).arg(part);
-    // The verifying scan is a separate child with its own bound; the
-    // injected (test) deadline caps it too, production keeps CHECK_TIMEOUT.
-    let checked =
-        reims_platform::run_bounded_output_command(&mut check, timeout.min(CHECK_TIMEOUT))
-            .map_err(|error| tr.task_error("disk-check-run", error.to_string()))?;
+    let checked = match reims_platform::run_bounded_output_command(&mut check, check_budget) {
+        Ok(checked) => checked,
+        Err(error) => {
+            let _ = std::fs::remove_file(part);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(cancelled(tr));
+            }
+            return Err(tr.task_error("disk-check-run", error.to_string()));
+        }
+    };
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_file(part);
+        return Err(cancelled(tr));
+    }
     if !checked.status.success() {
         let _ = std::fs::remove_file(part);
         let combined_text = output::combined(&checked);
@@ -1107,6 +1173,165 @@ mod tests {
                 "the cancelled child must be reaped, pid {pid} survived"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `try_wait` failure is its own outcome: it must surface the wait
+    /// error, never the timeout message the collapsed `None` used to produce,
+    /// and a cancel raised by the deadline still reads as cancelled.
+    #[test]
+    fn a_wait_error_is_classified_as_a_wait_failure_not_a_timeout() {
+        use crate::error::AppError;
+        use std::sync::atomic::AtomicBool;
+
+        let tr = english();
+        let error = super::WaitFailure::Wait(std::io::Error::other("waitpid exploded")).into_error(
+            None,
+            &tr,
+            AppError::Task(String::from("timed out")),
+            AppError::Task(String::from("cancelled")),
+        );
+        let text = error.to_string();
+        assert!(text.contains("waitpid exploded"), "{text}");
+        assert!(!text.contains("timed out"), "{text}");
+
+        let cancel = AtomicBool::new(true);
+        let error = super::WaitFailure::TimedOut.into_error(
+            Some(&cancel),
+            &tr,
+            AppError::Task(String::from("timed out")),
+            AppError::Task(String::from("cancelled")),
+        );
+        assert_eq!(error.to_string(), "cancelled");
+    }
+
+    /// A failing verifying check removes the staging image before its error
+    /// returns (the old `?` left the `.part` behind).
+    #[test]
+    fn convert_checked_removes_the_part_when_the_check_fails() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = stub_dir("check-fail");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "@echo off\r\nif \"%~1\"==\"check\" (\r\n  echo corrupt 1>&2\r\n  exit /b 1\r\n)\r\nexit /b 0\r\n",
+            "#!/bin/sh\nif [ \"$1\" = check ]; then echo corrupt >&2; exit 1; fi\nexit 0\n",
+        );
+        let part = dir.join("disk.qcow2.part");
+        std::fs::write(&part, b"staging").expect("part");
+        let progress = AtomicU64::new(0);
+        let error = super::convert_checked_bounded(
+            &shim,
+            &["convert"],
+            &part,
+            &progress,
+            None,
+            &english(),
+            "disk-convert-failed",
+            "disk-check-failed",
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .expect_err("a failed check must fail the convert");
+        assert!(error.to_string().contains("integrity check"), "{error}");
+        assert!(!part.exists(), "a failed check removes the staging image");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel raised while the verifying check runs is honored once it
+    /// returns: the check is never silently reported as success.
+    #[test]
+    fn convert_checked_observes_cancel_around_the_check() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = stub_dir("check-cancel");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "@echo off\r\nif \"%~1\"==\"check\" ping -n 3 127.0.0.1 >nul\r\nexit /b 0\r\n",
+            "#!/bin/sh\nif [ \"$1\" = check ]; then sleep 1; fi\nexit 0\n",
+        );
+        let part = dir.join("disk.qcow2.part");
+        std::fs::write(&part, b"staging").expect("part");
+        let progress = AtomicU64::new(0);
+        let cancel = AtomicBool::new(false);
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            super::convert_checked_bounded(
+                &shim,
+                &["convert"],
+                &part,
+                &progress,
+                Some(&cancel),
+                &english(),
+                "disk-convert-failed",
+                "disk-check-failed",
+                Some("disk-import-cancelled"),
+                std::time::Duration::from_secs(30),
+            )
+            .expect_err("cancel must be observed after the check")
+        });
+        assert!(
+            error.to_string().contains("disk import cancelled"),
+            "{error}"
+        );
+        assert!(
+            !part.exists(),
+            "a cancelled convert removes the staging image"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The verifying check shares the convert's deadline: a convert that
+    /// used most of its budget leaves the check only the remainder, so a
+    /// check that would finish under a fresh budget is killed before it can
+    /// write its marker. Unix-only: a Windows batch shim cannot sleep
+    /// precisely enough to pin the boundary.
+    #[cfg(unix)]
+    #[test]
+    fn the_check_shares_the_convert_deadline() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = stub_dir("check-deadline");
+        let marker = dir.join("check-ran");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = convert ]; then sleep 1.5; exit 0; fi\nif [ \"$1\" = check ]; then sleep 1; echo ran > '{}'; exit 0; fi\nexit 0\n",
+                marker.display()
+            ),
+        );
+        let part = dir.join("disk.qcow2.part");
+        std::fs::write(&part, b"staging").expect("part");
+        let progress = AtomicU64::new(0);
+        let error = super::convert_checked_bounded(
+            &shim,
+            &["convert"],
+            &part,
+            &progress,
+            None,
+            &english(),
+            "disk-convert-failed",
+            "disk-check-failed",
+            None,
+            std::time::Duration::from_secs(2),
+        )
+        .expect_err("the check must be killed by the convert's expired budget");
+        assert!(
+            !marker.exists(),
+            "the check must not get a fresh budget after the convert"
+        );
+        assert!(
+            !part.exists(),
+            "a timed-out check removes the staging image"
+        );
+        assert!(error.to_string().contains("timed out"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

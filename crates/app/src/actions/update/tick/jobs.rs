@@ -809,7 +809,7 @@ mod tests {
 
         // While a private connection lives, the guard covers it even
         // without the UI flag (a synchronous discard never sets it).
-        let owner = crate::qmp::QmpSocketOwner::acquire();
+        let owner = crate::qmp::QmpSocketOwner::try_acquire().expect("socket is free here");
         assert!(!preview_capture_due(&studio, Instant::now()));
         drop(owner);
         assert!(preview_capture_due(&studio, Instant::now()));

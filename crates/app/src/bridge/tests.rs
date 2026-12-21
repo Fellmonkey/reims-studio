@@ -939,7 +939,10 @@ fn dropped_symlinks_are_skipped_not_followed() {
 
 /// The `/bootstrap` secret is a pure function of the bridge token: the
 /// same token must render the same command on every screen, and a
-/// different token must never unlock another VM's install script.
+/// different token must never unlock another VM's install script. The
+/// pair stamped by a real start must be derived from the token the
+/// bridge actually serves (the VM's `bridge.token`), and starting must
+/// leave the boot-minted shared token untouched: VM creation reads it.
 #[test]
 fn install_secret_is_derived_from_the_bridge_token() {
     let first = install_secret("token-a");
@@ -947,4 +950,29 @@ fn install_secret_is_derived_from_the_bridge_token() {
     assert_ne!(first, install_secret("token-b"));
     assert_eq!(first.len(), 32);
     assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    // Adopt a VM whose bridge.token differs from the boot token.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let mut studio = crate::test_support::boot_with_root(root);
+    studio.form.bridge_port = String::from("18084");
+    let boot_token = studio.bridge.token.clone();
+    let vm_dir = root.join("vms").join(&studio.vm.name);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(vm_dir.join("bridge.token"), "served-vm-token\n").expect("bridge token");
+    assert_ne!(
+        boot_token, "served-vm-token",
+        "the boot token is a different mint"
+    );
+
+    let _task = super::start_bridge(&mut studio);
+    assert_eq!(
+        studio.bridge.install_secret,
+        Some((studio.vm.name.clone(), install_secret("served-vm-token"))),
+        "the rendered secret matches the token the bridge serves"
+    );
+    assert_eq!(
+        studio.bridge.token, boot_token,
+        "start_bridge must not overwrite the boot token"
+    );
 }

@@ -18,6 +18,7 @@ use reims_core::prelude::EngineRelease;
 use reims_engine_mgr::Tool;
 use reims_engine_mgr::tool;
 use std::io::BufRead;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,6 +52,11 @@ const INSTALLER_POLL: Duration = Duration::from_millis(250);
 
 /// How often the post-EOF wait polls the child before the deadline kills it.
 const INSTALLER_WAIT_POLL: Duration = Duration::from_millis(20);
+
+/// Bound for one JSON event line: a real `reims-util --json` event is a few
+/// hundred bytes, so 64 KiB only fires on a tool (or a descendant) writing a
+/// malformed separator-free run, which must not grow the reader's buffer.
+const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
 
 /// Kills and reaps `child`; the wait is mandatory so a killed installer can
 /// never linger as a zombie or keep writing into the image folder.
@@ -368,14 +374,25 @@ fn run_with_progress_bounded(
     };
     // The reader owns the pipe: lines travel to the polling loop below, and
     // a read error is delivered as the last message instead of unwinding
-    // past a still-running child.
+    // past a still-running child. The thread is deliberately detached - it
+    // can only be joined after EOF, and a descendant may hold the pipe open
+    // past the deadline - so it exits on EOF, on a read error, or when the
+    // receiver is dropped (the send fails); killing and reaping the child
+    // closes the tool's end, and the thread holds nothing but the pipe.
     let (lines_tx, lines_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(stdout);
         let mut line = String::new();
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            // One line at a time, capped: a separator-free run is split into
+            // bounded chunks (each malformed JSON, skipped by the caller)
+            // instead of growing `line` until memory runs out.
+            match reader
+                .by_ref()
+                .take(MAX_EVENT_LINE_BYTES as u64)
+                .read_line(&mut line)
+            {
                 Ok(0) => break,
                 Ok(_) => {
                     if lines_tx.send(Ok(std::mem::take(&mut line))).is_err() {
@@ -390,7 +407,6 @@ fn run_with_progress_bounded(
         }
     });
     let mut image = None;
-    let mut failure = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -423,10 +439,19 @@ fn run_with_progress_bounded(
                             .map(PathBuf::from);
                     }
                     Some("error") => {
-                        failure = value
+                        // The tool reported failure and may keep its stdout
+                        // open (or sit on it) before exiting: waiting for EOF
+                        // or the deadline would only delay the answer. Kill
+                        // and reap now, then report the tool's own message.
+                        let message = value
                             .get("message")
                             .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned);
+                            .map_or_else(
+                                || String::from("reims-util reported an error"),
+                                str::to_owned,
+                            );
+                        kill_and_reap(&mut child);
+                        return Err(message);
                     }
                     _ => {}
                 }
@@ -460,9 +485,6 @@ fn run_with_progress_bounded(
             }
         }
     };
-    if let Some(message) = failure {
-        return Err(message);
-    }
     if !status.success() {
         return Err(tr.format_args(
             "inst-exited",
@@ -719,5 +741,44 @@ mod tests {
                 assert!(leading.is_empty(), "{program}");
             }
         }
+    }
+
+    /// An `error` event ends the run at once: the tool may keep stdout open
+    /// after reporting it, so waiting for EOF would block until it exits (or
+    /// the deadline fires) before the known failure is returned.
+    #[test]
+    fn installer_prepare_stops_at_an_error_event_instead_of_waiting_for_eof() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir =
+            std::env::temp_dir().join(format!("reims-installer-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "reims-util",
+            "@echo off\r\necho {\"event\":\"error\",\"message\":\"boom\"}\r\nping -n 6 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho '{\"event\":\"error\",\"message\":\"boom\"}'\nsleep 5\n",
+        );
+        let done = AtomicU64::new(0);
+        let total = AtomicU64::new(0);
+        let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let started = Instant::now();
+        let mut command = std::process::Command::new(&shim);
+        let error = super::run_with_progress_bounded(
+            &mut command,
+            &done,
+            &total,
+            Duration::from_secs(10),
+            &english,
+        )
+        .expect_err("the error event must fail the run");
+        assert_eq!(error, "boom");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the error event must not wait for EOF, took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

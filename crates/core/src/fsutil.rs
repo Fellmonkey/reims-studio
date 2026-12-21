@@ -5,9 +5,11 @@
 //! standalone to the macOS guest without a prod `reims-core`
 //! dependency and keeps its shell-parity publish shapes.
 
+use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 /// Largest target whose bytes are compared before skipping a rewrite.
 ///
@@ -20,38 +22,111 @@ const SKIP_COMPARE_BYTES: u64 = 64 * 1024;
 /// temporary name; the process id separates processes.
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Attempts at a fresh temporary name before a stale-entry sweep.
+const TEMPORARY_ATTEMPTS: usize = 8;
+
+/// Temporaries this process created and has not yet renamed or removed.
+/// The sweep may only reclaim same-pid entries absent here: the name alone
+/// cannot tell a crashed predecessor's leftover from a live concurrent
+/// writer, because a reused pid produces the same prefix.
+static LIVE_TEMPORARIES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
 /// The unique sibling temporary of one publish attempt:
 /// `.{name}.{pid}.{sequence}.tmp`.
 fn temporary_path(path: &Path, name: &str, sequence: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{sequence}.tmp", std::process::id()))
 }
 
+/// The registry spelling of a temporary: absolute, so a relative target
+/// (`foo`) and its `read_dir(".")` entry (`./foo`) compare equal.
+fn registered(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Opens `candidate` and registers it as live in the same critical
+/// section: a sweep sees the entry either registered (in use) or absent
+/// (stale), never a just-created file it could delete underneath its owner.
+fn try_create(options: &std::fs::OpenOptions, candidate: &Path) -> std::io::Result<std::fs::File> {
+    let mut live = LIVE_TEMPORARIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file = options.open(candidate)?;
+    live.insert(registered(candidate));
+    Ok(file)
+}
+
+/// Forgets a temporary this process published or removed.
+fn release_temporary(temporary: &Path) {
+    LIVE_TEMPORARIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&registered(temporary));
+}
+
+/// Reclaims `.{name}.{pid}.*.tmp` leftovers of a crashed predecessor whose
+/// pid this process now reuses. Only entries with this process's own pid
+/// prefix are considered, and a registered (live) temporary is spared, so
+/// concurrent writers of the same target are never touched. Best effort:
+/// losing a race against another remover is harmless.
+fn sweep_stale_temporaries(path: &Path, name: &str) {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!(".{name}.{}.", std::process::id());
+    let live = LIVE_TEMPORARIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) || !file_name.ends_with(".tmp") {
+            continue;
+        }
+        let candidate = entry.path();
+        if live.contains(&registered(&candidate)) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&candidate);
+    }
+}
+
 /// Opens a fresh temporary next to `path` with `create_new`, which never
 /// truncates an existing file and never follows a symlink. A collision (a
 /// stale temporary from a crashed process whose id was reused, or a wrapped
-/// sequence) is retried once under a new name; a second collision is
-/// returned as the error.
+/// sequence) is retried under a new name; after [`TEMPORARY_ATTEMPTS`]
+/// collisions the stale same-pid leftovers are swept and one final attempt
+/// decides between success and the error.
 fn create_temporary(
     path: &Path,
     name: &str,
     options: &std::fs::OpenOptions,
 ) -> std::io::Result<(std::fs::File, PathBuf)> {
-    let first = temporary_path(
-        path,
-        name,
-        TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-    );
-    match options.open(&first) {
-        Ok(file) => return Ok((file, first)),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+    for _ in 0..TEMPORARY_ATTEMPTS {
+        let candidate = temporary_path(
+            path,
+            name,
+            TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        );
+        match try_create(options, &candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
-    let second = temporary_path(
+    sweep_stale_temporaries(path, name);
+    let candidate = temporary_path(
         path,
         name,
         TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed),
     );
-    options.open(&second).map(|file| (file, second))
+    try_create(options, &candidate).map(|file| (file, candidate))
 }
 
 /// On Unix a rename is durable only once the parent directory entry is
@@ -87,6 +162,15 @@ fn sync_parent_directory(path: &Path) {
 ///
 /// Invalid path (no file name), or the create/write/sync/rename
 /// failure itself.
+///
+/// # Durability
+///
+/// On Unix the parent directory is synced after the rename, so the new
+/// directory entry survives a power loss. On Windows the rename is not
+/// write-through (std's rename does not pass `MOVEFILE_WRITE_THROUGH`), so
+/// only the file contents are guaranteed synced: a crash can still lose
+/// the rename itself. Callers that need the entry durable on Windows must
+/// sync it themselves.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     // Reading the target first turns an idempotent rewrite (runtime state,
     // markers, cache files) into one read instead of a temp write + fsync +
@@ -113,12 +197,15 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         // Best effort: this call's temporary must not outlive its failure,
         // and the removal must not mask the original error.
         let _ = std::fs::remove_file(&temporary);
+        release_temporary(&temporary);
         return Err(error);
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
+        release_temporary(&temporary);
         return Err(error);
     }
+    release_temporary(&temporary);
     #[cfg(unix)]
     sync_parent_directory(path);
     Ok(())
@@ -134,6 +221,8 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// Unlike [`write_atomic`] this always replaces the file (an unchanged
 /// rewrite must still restore the owner-only mode) and keeps the full
 /// `sync_all`: credentials are written rarely and must survive a crash.
+/// The Windows rename-durability caveat documented on [`write_atomic`]
+/// applies here too.
 ///
 /// # Errors
 ///
@@ -158,12 +247,15 @@ pub fn write_atomic_private(path: &Path, contents: &[u8]) -> std::io::Result<()>
         // Best effort: this call's temporary must not outlive its failure,
         // and the removal must not mask the original error.
         let _ = std::fs::remove_file(&temporary);
+        release_temporary(&temporary);
         return Err(error);
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
+        release_temporary(&temporary);
         return Err(error);
     }
+    release_temporary(&temporary);
     #[cfg(unix)]
     sync_parent_directory(path);
     Ok(())
@@ -376,6 +468,48 @@ mod tests {
             contents,
             "an oversized target is rewritten, not compared byte for byte"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Repeated collisions (a reused pid) sweep only same-pid, same-target
+    /// leftovers this process does not own: a live concurrent temporary,
+    /// another process's and another target's files all survive.
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
+    #[test]
+    fn stale_temporaries_of_a_reused_pid_are_swept_but_live_ones_survive() {
+        let dir = temp_dir("sweep");
+        let target = dir.join("settings.toml");
+        let pid = std::process::id();
+        let stale = dir.join(format!(".settings.toml.{pid}.7.tmp"));
+        let live = dir.join(format!(".settings.toml.{pid}.8.tmp"));
+        let foreign = dir.join(format!(".settings.toml.{}.9.tmp", pid.wrapping_add(1)));
+        let other_target = dir.join(format!(".other.toml.{pid}.10.tmp"));
+        for path in [&stale, &live, &foreign, &other_target] {
+            std::fs::write(path, b"planted").expect("plant");
+        }
+        // A concurrent writer's temporary is registered exactly like
+        // `create_temporary` registers it.
+        super::LIVE_TEMPORARIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(super::registered(&live));
+
+        super::sweep_stale_temporaries(&target, "settings.toml");
+
+        assert!(!stale.exists(), "a stale same-pid temporary is reclaimed");
+        assert!(live.exists(), "a live temporary is never swept");
+        assert!(
+            foreign.exists(),
+            "another process's temporary is out of scope"
+        );
+        assert!(
+            other_target.exists(),
+            "another target's temporary is out of scope"
+        );
+        super::release_temporary(&live);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

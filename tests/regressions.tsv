@@ -190,3 +190,30 @@ local/189	Probe and action ctl budgets drifted from their intent	ctl_budgets_sta
 local/190	A hung reims-ctl was not killed at its deadline	a_hung_reims_ctl_is_killed_at_the_deadline
 local/191	Killing a child did not reap it	reap_killed_kills_and_reaps_a_running_child
 local/192	Waiting after kill drained a grandchild-held pipe past the bound	reap_killed_does_not_drain_a_grandchild_held_pipe
+local/193	Headless bridge still served the bootstrap script with the persistent bridge token	headless_bridge_keeps_bootstrap_closed_but_serves_reims_install
+local/194	A frame split across two receive timeouts was lost by the relay	relay_reassembles_a_frame_split_across_read_timeouts
+local/195	Relay close blocked on a peer that never reads	relay_close_is_bounded_with_a_peer_that_never_reads
+local/196	Relay close cost one join budget per stuck serve thread	relay_close_joins_stuck_serve_threads_under_one_deadline
+local/197	/clipboard/from-files read through a share link that escaped the root	clipboard_from_files_refuses_a_share_link_that_escapes
+local/198	Stale atomic temporaries of a reused pid were never reclaimed	stale_temporaries_of_a_reused_pid_are_swept_but_live_ones_survive
+local/199	The vm.toml file lock did not exclude another process	vm_toml_file_lock_excludes_another_process
+local/200	set_vm_network reverted a concurrently saved management MAC	set_vm_network_keeps_a_concurrently_saved_mgmt_mac
+local/201	set_vm_disk_bus checked installer attachment outside the lock	set_vm_disk_bus_refuses_from_the_locked_read
+local/202	A close by token refused when a newer generation was merely claimed	a_close_by_token_closes_its_session_after_a_newer_claim
+local/203	A network close did not wait for the lifecycle lock	a_close_waits_for_the_lifecycle_lock_before_taking_the_session
+local/204	A session taken by a close was still returned as current	a_session_taken_by_a_close_is_not_current
+local/205	ensure_network_mgmt_mac rewrote fields it did not own	ensure_network_mgmt_mac_writes_only_its_own_field
+local/206	A failed incoming start left its network session when the quit succeeded	a_failed_incoming_start_closes_its_network_session_when_the_quit_succeeds
+local/207	A failed incoming start lost the stop detail	a_failed_incoming_start_keeps_the_stop_detail
+local/208	A socket owner wait was unbounded and a private owner was not skipped	socket_ownership_waits_are_bounded_and_skip_a_private_owner
+local/209	A busy QMP socket was surfaced as a preview error	a_busy_qmp_socket_is_a_silent_preview_skip
+local/210	A real capture error was hidden by the busy skip	a_real_capture_error_is_kept
+local/211	A ctl create timeout left a half registration behind	a_ctl_create_timeout_removes_the_partial_registration_and_reports_it
+local/212	A ctl spawn failure still removed the registration	a_ctl_spawn_failure_keeps_the_registration
+local/213	A hung registration cleanup was swallowed	a_hung_registration_cleanup_is_reported_not_swallowed
+local/214	A start timeout left the QEMU the killed tool spawned running	a_start_timeout_stops_the_qemu_the_killed_tool_left_behind
+local/215	A wait error was reported as a convert timeout	a_wait_error_is_classified_as_a_wait_failure_not_a_timeout
+local/216	The convert .part stayed when the verifying check failed	convert_checked_removes_the_part_when_the_check_fails
+local/217	Cancel was not observed around the verifying check	convert_checked_observes_cancel_around_the_check
+local/218	The verifying check started a fresh deadline instead of sharing the convert one	the_check_shares_the_convert_deadline
+local/219	The installer kept waiting for EOF after a reader error event	installer_prepare_stops_at_an_error_event_instead_of_waiting_for_eof

@@ -226,7 +226,9 @@ pub(super) async fn dispatch(
             // stay inside the share root (component-wise, so a Windows
             // drive-relative name could never pass).
             if !file.starts_with(&state.share_dir)
-                || ensure_share_containment(&state.share_dir, &file, false).is_err()
+                || ensure_share_containment(&state.share_dir, &file, false)
+                    .await
+                    .is_err()
             {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
@@ -257,14 +259,19 @@ pub(super) async fn dispatch(
             // Same defense as the GET arm: whatever the staging dir, the
             // final path must stay inside the share root.
             if !file.starts_with(&state.share_dir)
-                || ensure_share_containment(&state.share_dir, &file, true).is_err()
+                || ensure_share_containment(&state.share_dir, &file, true)
+                    .await
+                    .is_err()
             {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
             tokio::fs::create_dir_all(&target_dir).await?;
             // The parents may have been created between the check and the
             // write; re-check the final path before touching it.
-            if ensure_share_containment(&state.share_dir, &file, true).is_err() {
+            if ensure_share_containment(&state.share_dir, &file, true)
+                .await
+                .is_err()
+            {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
             tokio::fs::write(&file, &body).await?;

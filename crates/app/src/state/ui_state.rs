@@ -56,8 +56,11 @@ pub(crate) struct PendingFrontmostPaste {
 
 /// In-process guest bridge and clipboard sync.
 pub(crate) struct BridgeUiState {
-    /// Shared secret the in-process guest bridge authenticates with
-    /// (minted at boot, handed to the guest agent on start).
+    /// Boot-minted bridge token for VMs that have no `bridge.token` file
+    /// yet (new VMs) and the fallback when that file cannot be read. The
+    /// running bridge authenticates with the VM's `bridge.token` instead,
+    /// and `install_secret` identifies the token it actually serves. A
+    /// bridge start never overwrites this (VM creation reads it).
     pub(crate) token: String,
     /// `(VM name, /bootstrap secret)` for the running bridge, stamped at
     /// start and cleared at stop: the UI renders the install command from
