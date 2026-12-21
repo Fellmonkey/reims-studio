@@ -185,8 +185,9 @@ Doctor probes the kernel release on Linux and blocks kernels older than 7.2: bef
 
 - Users never compile. Engine bundles are verified before use.
 - The UI is always software-rendered (`vello-cpu`): it consumes no GPU
-  time and idles at ~64 MB working set (~67 MB private) on the dashboard
-  and ~44 MB on the setup wizard (Windows 11, release build); visible
+  time and uses ~33 MB working set when idle with no VM, ~64 MB with a VM
+  running on the dashboard, and ~44 MB on the setup wizard (Windows 11,
+  release build); visible
   idle CPU is ~1.5% of one core and the hidden-to-tray window does no
   measurable work.
 - A portable folder survives moves between hosts and filesystems except `FAT32`.

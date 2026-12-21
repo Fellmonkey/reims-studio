@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1120" height="350"
+     viewBox="0 0 1120 350"
+     role="img"
+     aria-labelledby="title desc">
+
+  <title id="title">From download to a running macOS VM</title>
+  <desc id="desc">
+    Five stages: launch the portable application, run Doctor,
+    install a prebuilt engine, download macOS from Apple,
+    configure and boot the virtual machine.
+  </desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#11182D"/>
+      <stop offset="1" stop-color="#0B1020"/>
+    </linearGradient>
+
+    <linearGradient id="progress" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#818CF8"/>
+      <stop offset=".5" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#34D399"/>
+    </linearGradient>
+
+    <style>
+      text {
+        font-family: -apple-system, BlinkMacSystemFont,
+                     "Segoe UI", Arial, sans-serif;
+      }
+      .title {
+        font-size: 25px;
+        font-weight: 700;
+        fill: #F1F5F9;
+      }
+      .subtitle {
+        font-size: 15px;
+        fill: #94A3B8;
+      }
+      .step {
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 1.5px;
+      }
+      .name {
+        font-size: 19px;
+        font-weight: 700;
+        fill: #F1F5F9;
+      }
+      .detail {
+        font-size: 15px;
+        fill: #A7B6CD;
+      }
+      .icon {
+        fill: none;
+        stroke-width: 2.4;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="348" rx="22"
+        fill="url(#bg)" stroke="#293650"/>
+
+  <text x="36" y="49" class="title">
+    From download to desktop
+  </text>
+
+  <text x="36" y="76" class="subtitle">
+    Guided setup with automatic checks and prebuilt components.
+  </text>
+
+  <rect x="891" y="29" width="193" height="34" rx="17"
+        fill="#103B35" stroke="#185447"/>
+
+  <circle cx="913" cy="46" r="4" fill="#34D399"/>
+
+  <text x="928" y="51" font-size="13"
+        font-weight="600" fill="#6EE7B7">
+    GUIDED SETUP
+  </text>
+
+  <!-- Progress rail -->
+  <path d="M120 167H1000"
+        stroke="#243450" stroke-width="5"
+        stroke-linecap="round"/>
+
+  <path d="M120 167H1000"
+        stroke="url(#progress)" stroke-width="2"
+        stroke-linecap="round"/>
+
+  <g fill="none" stroke-width="2.5"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M224 160L232 167L224 174" stroke="#818CF8"/>
+    <path d="M444 160L452 167L444 174" stroke="#60A5FA"/>
+    <path d="M664 160L672 167L664 174" stroke="#38BDF8"/>
+    <path d="M884 160L892 167L884 174" stroke="#34D399"/>
+  </g>
+
+  <!-- Step 01 -->
+  <g transform="translate(120 167)" text-anchor="middle">
+    <text y="-57" class="step" fill="#A5B4FC">01</text>
+
+    <circle r="42" fill="#10172B"/>
+    <circle r="36" fill="#252D57" stroke="#818CF8"
+            stroke-width="1.5"/>
+
+    <g class="icon" stroke="#A5B4FC">
+      <rect x="-16" y="-13" width="32" height="23" rx="4"/>
+      <path d="M-7 16H7M0 10V16"/>
+      <path d="M-4 -7L6 -1L-4 5Z"/>
+    </g>
+
+    <text y="72" class="name">Launch</text>
+    <text y="100" class="detail">Run the portable</text>
+    <text y="122" class="detail">application</text>
+  </g>
+
+  <!-- Step 02 -->
+  <g transform="translate(340 167)" text-anchor="middle">
+    <text y="-57" class="step" fill="#93C5FD">02</text>
+
+    <circle r="42" fill="#10172B"/>
+    <circle r="36" fill="#192F50" stroke="#60A5FA"
+            stroke-width="1.5"/>
+
+    <g class="icon" stroke="#93C5FD">
+      <path d="M0 -17L14 -11V0C14 9 7 15 0 18C-7 15 -14 9 -14 0V-11Z"/>
+      <path d="M-7 0L-2 5L8 -6"/>
+    </g>
+
+    <text y="72" class="name">Doctor</text>
+    <text y="100" class="detail">Check hardware</text>
+    <text y="122" class="detail">and dependencies</text>
+  </g>
+
+  <!-- Step 03 -->
+  <g transform="translate(560 167)" text-anchor="middle">
+    <text y="-57" class="step" fill="#7DD3FC">03</text>
+
+    <circle r="42" fill="#10172B"/>
+    <circle r="36" fill="#12354B" stroke="#38BDF8"
+            stroke-width="1.5"/>
+
+    <g class="icon" stroke="#7DD3FC">
+      <path d="M0 -17L16 -8V9L0 18L-16 9V-8Z"/>
+      <path d="M-16 -8L0 1L16 -8M0 1V18"/>
+      <path d="M-8 -12L8 -3"/>
+    </g>
+
+    <text y="72" class="name">Engine</text>
+    <text y="100" class="detail">Download and verify</text>
+    <text y="122" class="detail">a prebuilt bundle</text>
+  </g>
+
+  <!-- Step 04 -->
+  <g transform="translate(780 167)" text-anchor="middle">
+    <text y="-57" class="step" fill="#67E8F9">04</text>
+
+    <circle r="42" fill="#10172B"/>
+    <circle r="36" fill="#103746" stroke="#22D3EE"
+            stroke-width="1.5"/>
+
+    <g class="icon" stroke="#67E8F9">
+      <path d="M-9 8H-12A8 8 0 0 1 -13 -8A13 13 0 0 1 12 -10A9 9 0 0 1 13 8H9"/>
+      <path d="M0 -5V17M-7 10L0 17L7 10"/>
+    </g>
+
+    <text y="72" class="name">macOS</text>
+    <text y="100" class="detail">Download directly</text>
+    <text y="122" class="detail">from Apple</text>
+  </g>
+
+  <!-- Step 05 -->
+  <g transform="translate(1000 167)" text-anchor="middle">
+    <text y="-57" class="step" fill="#6EE7B7">05</text>
+
+    <circle r="42" fill="#10172B"/>
+    <circle r="36" fill="#103B35" stroke="#34D399"
+            stroke-width="1.5"/>
+
+    <g class="icon" stroke="#6EE7B7">
+      <circle r="17"/>
+      <path d="M-5 -8L9 0L-5 8Z"/>
+    </g>
+
+    <text y="72" class="name">Boot VM</text>
+    <text y="100" class="detail">Configure resources</text>
+    <text y="122" class="detail">and finish setup</text>
+  </g>
+
+  <rect x="36" y="317" width="1048" height="3" rx="1.5"
+        fill="url(#progress)" opacity=".65"/>
+
+</svg>

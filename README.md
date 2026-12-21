@@ -1,136 +1,954 @@
-# <img width="32" height="32" align="absmiddle" alt="Reims Studio logo" src="https://github.com/user-attachments/assets/e91d7958-9525-4c4a-8185-01efdebfce9c" /> Reims Studio
+<p align="center">
+  <img src="crates/app/assets/reims-banner.svg" alt="Reims Studio" width="100%">
+</p>
+
+<h1 align="center"><img width="32" height="32" align="absmiddle" alt="Reims Studio logo" src="https://github.com/user-attachments/assets/e91d7958-9525-4c4a-8185-01efdebfce9c" /> Reims Studio</h1>
 
 <p align="center">
-  <img src="crates/app/assets/reims-banner.svg" alt="Reims Studio banner" width="100%">
+  <strong>GPU-accelerated macOS virtual machines on Windows and Linux.</strong>
+  <br>
+  Portable. Prebuilt. Native. No compilation required.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Fellmonkey/reims-studio/releases/latest"><img src="https://img.shields.io/github/v/release/Fellmonkey/reims-studio?style=flat-square" alt="Latest Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20x86__64-0078D6?style=flat-square" alt="Platforms">
-  <a href="https://github.com/steelbrain/reims-vgpu"><img src="https://img.shields.io/badge/vGPU-reims--vgpu-orange?style=flat-square" alt="Powered by reims-vgpu"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square" alt="License"></a>
-</p>
-
-**Run GPU-accelerated macOS Tahoe on Windows and Linux — portable and prebuilt, with a lightweight native UI that needs no GPU at all.**
-
-Reims Studio is a portable Rust launcher for GPU-accelerated macOS Tahoe on Windows and Linux, built on [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu), [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) and QEMU. Prebuilt, verified engines — no compilation, no browser runtime — and macOS graphics translated from Metal to Vulkan on your real GPU instead of being emulated on the CPU. The launcher itself is a ~16 MB native binary that renders on the CPU and idles at ~64 MB working set (~44 MB on the setup wizard), so your GPU stays reserved for the guest.
-
-**Download the latest ([release](https://github.com/Fellmonkey/reims-studio/releases/latest)):**
-- **Windows (x64):** [`reims-studio-windows-x64.exe`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe) (~13 MB)
-- **Linux (x86-64):** [`reims-studio-linux-x64.tar.gz`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.tar.gz) (~8 MB)
-<p align="center">
-  <img width="2196" height="1212" alt="Reims Studio UI (Dark and Light themes)" src="https://github.com/user-attachments/assets/59c0d5d5-b0a0-44ac-b5d5-5a559bf69bc9" />
+  <a href="https://github.com/Fellmonkey/reims-studio/releases/latest"><img src="https://img.shields.io/github/v/release/Fellmonkey/reims-studio?style=flat-square&label=release&color=6366f1" alt="Latest release"></a>
+  <a href="https://github.com/Fellmonkey/reims-studio/releases"><img src="https://img.shields.io/github/downloads/Fellmonkey/reims-studio/total?style=flat-square&color=0ea5e9" alt="Total downloads"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x86-64">
+  <img src="https://img.shields.io/badge/Rust-Native-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Built with Rust">
+  <a href="https://github.com/steelbrain/reims-vgpu"><img src="https://img.shields.io/badge/vGPU-reims--vgpu-8B5CF6?style=flat-square" alt="Powered by reims-vgpu"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22C55E?style=flat-square" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center">
-  <a href="https://youtu.be/kT5OvJIgq9Y"><img width="640" alt="Watch: Run GPU-Accelerated macOS on Windows & Linux — uncut 6-minute setup" src="https://img.youtube.com/vi/kT5OvJIgq9Y/maxresdefault.jpg" /></a>
+  <a href="#download">Download</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#how-it-works">Architecture</a> ·
+  <a href="#automation">CLI &amp; MCP</a> ·
+  <a href="docs/README.md">Documentation</a>
 </p>
 
-<p align="center"><b>▶ <a href="https://youtu.be/kT5OvJIgq9Y">Watch the uncut 6-minute setup on YouTube</a></b> — download to a running macOS Tahoe VM, no cuts.</p>
-
-## Why Reims Studio?
-
-Our goal is a **predictable, cross-platform macOS VM manager** without runtime bloat — in four pictures:
+<br>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-architecture.svg" alt="Overview 1 of 4 — how it works: the Studio launcher (native UI, Doctor checks and guided wizard, checked engines, QEMU + reims-vgpu translating macOS Metal to Vulkan on the real GPU with an SVGA fallback, headless CLI) talks to a token-authenticated guest bridge (policy-gated clipboard channel, host-drop endpoint, WebDAV shared folder, port forwards); inside macOS an embedded Rust guest-agent applies the clipboard (pasteboard or straight into the front Finder folder / Desktop), shows an overlay transfer journal, queues input and supervises the share mount" width="100%">
-</p>
-
-<p align="center">
-  <img src="crates/app/assets/reims-overview-vm.svg" alt="Overview 2 of 4 — the VM, managed end to end: Doctor checks virtualization, RAM, GPU and Vulkan up front (naming missing Linux packages) with one-click fixes for the fixable findings and an automatic SVGA fallback; prebuilt SHA-256-verified engine bundles with resumable downloads and dashboard update offers; a Machines page for every VM folder with snapshots, suspend/resume and copy-on-write clones; disk resize and compaction, raw host-disk passthrough, a live dashboard and redacted diagnostics export" width="100%">
+  <a href="https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe"><img src="https://img.shields.io/badge/Download_for_Windows-x64-2563EB?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows x64"></a>
+  <a href="https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.tar.gz"><img src="https://img.shields.io/badge/Download_for_Linux-x64-334155?style=for-the-badge&logo=linux&logoColor=white" alt="Download for Linux x64"></a>
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-guest.svg" alt="Overview 3 of 4 — wired into your desktop: clipboard sync with per-VM policies (text by default, files and PNG opt-in, original names preserved, Finder-style copy suffixes on collisions); drag and drop onto the engine window straight into the front Finder folder, Desktop or app, confirmed in the overlay journal; a WebDAV share at ~/ReimsShare plus port-forward presets (SSH 127.0.0.1:2222, SMB, Screen Sharing); three network modes per VM — NAT, a true bridge to a wired uplink (TAP-Windows or Npcap on Windows, kernel TAP on Linux) and network-off with a management link; key remapping, an off-by-default IME bridge (Windows), CLI guest input and an MCP server (27 tools) for agent clients" width="100%">
+  No installer. No Electron. No browser runtime.
+</p>
+
+---
+
+**Reims Studio** is a portable, open-source virtual machine manager for running
+macOS Tahoe on Windows and Linux.
+
+It combines [QEMU](https://www.qemu.org/),
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu) and
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan) with a native Rust
+interface, guided installation, prebuilt engines and integrated guest tools.
+
+Instead of configuring QEMU manually, compiling dependencies or maintaining
+launch scripts, you manage virtual machines from a single portable application.
+
+On supported hardware, macOS Metal graphics are translated to Vulkan and
+executed on your physical GPU. The launcher itself renders entirely on the CPU.
+
+<p align="center">
+  <img
+    src="docs/assets/Reims Studio dashboard.png"
+    alt="Reims Studio dashboard in dark and light themes"
+    width="100%">
 </p>
 
 <p align="center">
-  <img src="crates/app/assets/reims-overview-portable.svg" alt="Overview 4 of 4 — portable, lightweight, yours: one folder moves between Windows (WHPX) and Linux (KVM) with no installer, registry edits or background services, and the macOS installer comes from Apple; a folder move is healed by boot auto-repair or `data migrate`, which copies the whole data folder to a new home and rewrites the generated paths; a Rust/iced CPU-rendered UI at ~16 MB with ~64 MB idle working set and no Electron/WebView runtime; seven interface languages including right-to-left Arabic; tray controls with close-to-tray where the desktop provides a tray host, verified autoupdate with a kill-switch, and a headless CLI in the same binary" width="100%">
+  <sub>One native interface for installation, virtual machines, hardware, networking and diagnostics.</sub>
 </p>
+
+## At a glance
+
+<p align="center">
+  <img
+    src="docs/assets/reims-footprint.svg"
+    alt="Reims Studio launcher: approximately 17 MB native binary, 33 MB idle working set (64 MB with a VM running), CPU-rendered interface and no browser runtime."
+    width="100%">
+</p>
+
+| | |
+|---|---|
+| **Graphics** | Metal → Vulkan hardware acceleration with an SVGA fallback |
+| **Installation** | Guided setup, automatic host checks and prebuilt engines |
+| **Portability** | Move your VM data between compatible Windows and Linux hosts |
+| **VM management** | Snapshots, suspend, resume, cloning and disk management |
+| **Guest integration** | Clipboard, shared folders, file transfers and input |
+| **Networking** | NAT, wired bridge and network-off modes |
+| **Automation** | Native CLI, JSON output and an MCP server with 27 tools |
+| **Interface** | Light and dark themes, seven languages and RTL support |
+
+## See it in action
+
+<p align="center">
+  <a href="https://youtu.be/kT5OvJIgq9Y">
+    <img
+      src="https://img.youtube.com/vi/kT5OvJIgq9Y/maxresdefault.jpg"
+      alt="Watch the complete Reims Studio setup on YouTube"
+      width="800">
+  </a>
+</p>
+
+<p align="center">
+  <strong><a href="https://youtu.be/kT5OvJIgq9Y">▶ Watch the uncut 6-minute setup</a></strong>
+  <br>
+  <sub>From downloading the launcher to a running macOS Tahoe VM. No cuts.</sub>
+</p>
+
+---
+
+## Download
+
+Download the latest portable build for your platform.
+
+| Platform | Download | Package size |
+|---|---|---:|
+| Windows 10 / 11 · x64 | [**reims-studio-windows-x64.exe**](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe) | ~17 MB |
+| Linux · x86-64 | [**reims-studio-linux-x64.tar.gz**](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.tar.gz) | ~10 MB |
+
+[All releases](https://github.com/Fellmonkey/reims-studio/releases) ·
+[Changelog](CHANGELOG.md) ·
+[ARM64 beta](#arm64-beta)
+
+> **Note:** These downloads contain the launcher, not a macOS installation.
+> Engine bundles and the macOS installer are downloaded separately during setup.
+
+> **Important:** Reims Studio does not distribute macOS or Apple installation
+> files. macOS installers are downloaded directly from Apple. Apple's macOS
+> software license restricts virtualization to Apple-branded hardware. Make
+> sure your use complies with the applicable license terms.
 
 ## Quick Start
 
-1. **Download and run** [`reims-studio-windows-x64.exe`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe) in any folder on Windows, or extract [`reims-studio-linux-x64.tar.gz`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.tar.gz) on Linux (`chmod +x reims-studio && ./reims-studio`). The [6-minute uncut setup video](https://youtu.be/kT5OvJIgq9Y) walks through the whole flow.
-2. **Run Doctor:** On launch, built-in probes check virtualization, memory, GPU, and Vulkan 1.3 support (on Linux, a missing `libxkbcommon-x11` is named with its package), offering one-click host fixes for the fixable findings.
-3. **Follow the 5-step wizard:** Pick a prebuilt engine bundle, download macOS directly from Apple, and use guided VM sizing (or adjust resources manually).
-4. **Boot & finish Recovery:** OpenCore, disk, firmware, and the Recovery checklist are handled for you, with dashboard telemetry and Guest Tools available once booted.
+<p align="center">
+  <img
+    src="docs/assets/reims-workflow.svg"
+    alt="Setup workflow: launch Reims Studio, check the host with Doctor, install a verified engine, download macOS from Apple, configure and boot the virtual machine."
+    width="100%">
+</p>
 
-## CLI
+### 1. Launch Reims Studio
 
-Everything the GUI does is available headlessly from the same binary (`--cli`, plus `--json` and `--portable=<folder>` flags) — with one caveat: `vm autoinstall start|resume` spawn their worker inside the running GUI process, so they require a launched GUI (a direct headless invocation refuses; `status`/`stop`/`pause`/`preflight` work without one, reading the checkpoint):
+**Windows**
 
-```console
+Download the executable, place it in a writable folder and run it.
+
+No installation is required.
+
+**Linux**
+
+Extract the archive and run the launcher:
+
+```bash
+tar -xzf reims-studio-linux-x64.tar.gz
+chmod +x reims-studio
+./reims-studio
+```
+
+On Debian or Ubuntu, install the following dependency if it is missing:
+
+```bash
+sudo apt install libxkbcommon-x11-0
+```
+
+### 2. Check your host
+
+The built-in **Doctor** checks virtualization, memory, GPU and Vulkan
+support, system libraries and optional networking before you create a VM,
+and offers guided one-click fixes for the findings it can repair.
+
+See [Built-in Doctor](#built-in-doctor) for the full check list.
+
+### 3. Install an engine
+
+Choose a compatible prebuilt engine bundle.
+
+Reims Studio downloads it, verifies its SHA-256 checksum and prepares
+the required runtime files automatically. Interrupted downloads can resume.
+
+### 4. Configure macOS
+
+Select a macOS version and download its installer directly from Apple.
+
+The setup wizard recommends CPU, memory and disk settings based on your
+host hardware. You can adjust them before creating the VM.
+
+### 5. Boot your VM
+
+Reims Studio prepares OpenCore, firmware and virtual disks, then guides you
+through macOS Recovery and installation.
+
+Once macOS is running, enable Guest Tools for clipboard synchronization,
+shared folders and desktop integration.
+
+> **Tip:** You do not need a dedicated graphics card. A compatible integrated
+> GPU with Vulkan 1.3 support can also provide guest graphics acceleration.
+
+---
+
+## How it works
+
+Reims Studio separates the launcher, virtualization engine and guest
+integration into independent layers.
+
+<p align="center">
+  <img
+    src="docs/assets/reims-architecture.svg"
+    alt="Architecture: Reims Studio controls QEMU through reims-ctl. Guest CPUs use WHPX or KVM. Metal graphics pass through reims-vgpu and metal2vulkan to the host Vulkan GPU. The guest agent connects to the host bridge for desktop integration."
+    width="100%">
+</p>
+
+### Native launcher
+
+The interface is built with **Rust**, **iced** and **vello-cpu** - no
+embedded Chromium, Electron or WebView.
+
+### Hardware virtualization
+
+QEMU runs the virtual machine on the host's virtualization backend - the
+Windows Hypervisor Platform (WHPX) on Windows, Kernel-based Virtual Machine
+(KVM) on Linux - and Reims Studio manages the engine configuration and VM
+lifecycle through `reims-ctl`.
+
+### GPU acceleration
+
+On supported systems, macOS Metal graphics pass through `reims-vgpu` and
+`metal2vulkan` to the host Vulkan driver and your physical GPU - graphics
+translation rather than exclusive ownership of a graphics card.
+
+If acceleration is unavailable, the VM can use VMware SVGA fallback mode.
+
+[Explore the architecture →](docs/ARCHITECTURE.md)
+
+---
+
+## Features
+
+### Virtual machine management
+
+Manage your virtual machines from the **Machines** page.
+
+| Feature | Description |
+|---|---|
+| Create & import | Create a new VM or import an existing disk image |
+| Snapshots | Save and restore qcow2 disk snapshots |
+| Cloning | Create copy-on-write clones without immediately duplicating the entire disk |
+| Suspend & resume | Save a running VM's state and continue later on compatible hardware |
+| Disk management | Resize and compact virtual disks |
+| Device passthrough | Connect supported USB devices and raw host disks |
+| Resource controls | Configure CPU, memory, disk controllers and caching |
+| Live dashboard | Monitor VM status and resource usage |
+| Session recovery | Reconnect to an existing VM after restarting the launcher |
+
+### Graphics & display
+
+- Metal-to-Vulkan GPU acceleration
+- Integrated and discrete GPU support
+- Explicit GPU selection on multi-GPU hosts
+- VMware SVGA fallback and graphics Safe Mode
+- Software Vulkan diagnostics with `lavapipe`
+- Automatic resolution adjustment
+- Aspect ratio locking
+- Borderless and fullscreen modes
+- Custom keyboard mappings and modifier remapping
+- Optional Windows IME integration
+
+### Guest integration
+
+macOS does not have to feel disconnected from your host desktop.
+
+<p align="center">
+  <img
+    src="docs/assets/reims-integration.svg"
+    alt="Desktop integration between Windows or Linux and macOS: clipboard sync, file transfers, WebDAV shared folders, keyboard and mouse input, and guest services through an authenticated bridge."
+    width="100%">
+</p>
+
+| Integration | Behavior |
+|---|---|
+| Clipboard | Synchronize text between host and guest |
+| File clipboard | Copy files while preserving their names |
+| Image clipboard | Transfer PNG images between desktops |
+| Shared folders | Access host files through `~/ReimsShare` |
+| Additional shares | Mount extra folders through WebDAV |
+| Drag & drop | Drop files onto supported VM windows |
+| Transfer journal | View file transfer activity inside macOS |
+| Guest input | Send text, keyboard and mouse events |
+| Mount supervision | Automatically supervise the guest share mount |
+
+Clipboard access is configurable per VM.
+
+Text synchronization is enabled by default. File and image synchronization
+are opt-in.
+
+The embedded Rust guest agent handles macOS pasteboard integration, transfer
+notifications, shared-folder mounting and input delivery.
+
+### Networking
+
+Choose a network mode independently for each virtual machine.
+
+| Mode | External network | LAN presence | Extra bridge setup |
+|---|---|---|---|
+| **NAT** | Through the host | Via port forwarding | No |
+| **Bridge** | Direct LAN access | Separate network identity | Yes |
+| **Off** | Disabled | None | No |
+
+A separate management link supports guest integration in bridge and
+network-off modes.
+
+Additional networking features:
+
+- SSH, SMB and Screen Sharing port-forwarding presets
+- Custom port-forwarding rules
+- System DNS or DNS-over-HTTPS
+- Configurable guest DNS proxy
+- Windows TAP-Windows and Npcap support
+- Linux kernel TAP support
+
+> **Note:** Bridge mode requires a wired Ethernet uplink. Wi-Fi bridging is
+> not supported. NAT does not require bridge drivers.
+
+[Networking and bridge configuration →](docs/BRIDGE.md)
+
+### Guided installation
+
+Reims Studio manages the components normally required to prepare a
+macOS virtual machine.
+
+- Version selection by name or version number
+- OpenCore and OVMF preparation
+- Installer image creation
+- Recovery installation checklist
+- Optional unattended Recovery installation
+- Pause, resume and installation status monitoring
+- Offline first-boot account provisioning
+
+### Built-in Doctor
+
+Instead of leaving you to interpret a failed QEMU startup, Reims Studio
+checks the host and reports actionable findings.
+
+| Check | Examples |
+|---|---|
+| Virtualization | WHPX, Hyper-V, KVM and CPU virtualization |
+| Graphics | GPU detection, Vulkan support and driver availability |
+| Memory | Available RAM and host memory configuration |
+| Storage | Free space, permissions and disk access |
+| Linux | Missing packages, KVM permissions and kernel settings |
+| Network | TAP devices, capture drivers and bridge configuration |
+
+Doctor runs in the background at launch. Its latest report is available
+in Settings.
+
+Supported host changes require explicit approval.
+
+### Portable by design
+
+Reims Studio keeps its application data in a portable directory structure.
+
+```text
+Reims Studio/
+├── reims-studio             Native launcher
+├── engines/                 Installed engine bundles
+├── reims-ctl/               VM management runtime
+├── vms/                     Virtual machines
+├── cache/                   Downloaded resources
+└── reports/                 Exported diagnostics
+```
+
+Move your portable data to another drive or a compatible host.
+
+Generated paths can be repaired automatically during startup. For a
+controlled migration, use `data migrate` to copy the data directory and
+rewrite generated paths.
+
+Use the matching launcher and engine for the destination platform.
+Suspended VM state may not be portable across different hardware.
+
+- Portable data migration
+- Automatic path repair
+- System tray controls where supported
+
+### Engine management & updates
+
+Engine bundles are distributed through GitHub Releases on `master`,
+`development` and `patched` channels, plus an experimental ARM64 channel.
+Reims Studio supports resumable downloads, SHA-256 verification,
+manifest-based compatibility checks and engine capability detection.
+
+Engine updates are applied after the VM stops.
+
+Launcher updates also support checksum verification, channel selection and
+an update kill-switch.
+
+[Engine bundles and compatibility →](docs/ENGINE.md)
+
+---
+
+## Lightweight by design
+
+The launcher is deliberately independent of the guest graphics pipeline:
+its interface is rendered on the CPU, which leaves GPU resources for the
+guest and other host applications.
+
+At ~17 MB the native binary uses ~33 MB working set when idle with no VM,
+~64 MB with a VM running and ~44 MB on the setup wizard.
+
+These measurements describe the launcher itself, not QEMU, the running
+macOS guest, engine bundles or downloaded installation media. Actual
+memory usage varies with the platform and workload.
+
+---
+
+## System requirements
+
+### Supported platforms
+
+| Platform | Launcher | VM engine | Virtualization |
+|---|:---:|:---:|---|
+| Windows 10 x64 | ✅ | ✅ | WHPX |
+| Windows 11 x64 | ✅ | ✅ | WHPX |
+| Linux x86-64 | ✅ | ✅ | KVM |
+| Linux ARM64 | 🧪 Beta | 🧪 Beta | KVM |
+| Windows ARM64 | 🧪 Beta | ❌ | — |
+
+### Hardware
+
+| Component | Minimum / required | Recommended |
+|---|---|---|
+| CPU | Hardware virtualization enabled | Modern multi-core processor |
+| VM memory | 2 GB | 8–16 GB for multitasking |
+| Storage | Depends on the selected VM configuration | 60+ GB free |
+| Guest graphics | SVGA fallback | Vulkan 1.3-capable GPU |
+| Host display | CPU-rendered launcher | No dedicated GPU required |
+
+The sizing presets are recommendations, not fixed limits.
+
+The host also needs enough memory for its operating system and other
+running applications.
+
+### Platform dependencies
+
+<details>
+<summary><strong>Windows</strong></summary>
+
+- Windows 10 or Windows 11, x64
+- Hardware virtualization enabled in BIOS/UEFI
+- Windows Hypervisor Platform (WHPX)
+- Vulkan 1.3 graphics driver for guest GPU acceleration
+
+Optional wired bridge networking requires one of:
+
+- TAP-Windows for the direct TAP path
+- Npcap 1.83 or newer for physical adapter capture
+
+Doctor can install the bundled TAP-Windows adapter after administrator
+approval.
+
+</details>
+
+<details>
+<summary><strong>Linux</strong></summary>
+
+- x86-64 Linux with glibc 2.35 or newer
+- Ubuntu 22.04 or a compatible distribution
+- KVM access
+- `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`)
+- Vulkan 1.3 graphics driver for guest GPU acceleration
+
+Optional wired bridge networking requires:
+
+- `iproute2`
+- `/dev/net/tun`
+- Permission to prepare a TAP device and bridge
+
+A bridge-mode cold start may request authorization through `pkexec`.
+
+Raw disk passthrough requires access to the corresponding disk devices.
+
+> **Warning:** Membership in the Linux `disk` group can grant broad access to
+> physical storage. Enable raw disk access only when necessary.
+
+</details>
+
+<details>
+<summary><strong>Tested hardware</strong></summary>
+
+| Host | Processor | Graphics |
+|---|---|---|
+| Windows 10 | Intel Pentium Gold 7505 | Integrated Intel UHD Graphics |
+| Windows 11 | AMD Ryzen 7 5800X | — |
+
+The minimum 2 GB memory configuration was tested on the Intel system.
+
+This is a list of tested configurations, not an exhaustive compatibility
+list or performance guarantee.
+
+</details>
+
+### ARM64 beta
+
+Experimental launcher builds are available:
+
+| Platform | Download |
+|---|---|
+| Windows ARM64 | [reims-studio-windows-arm64-beta.exe](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-arm64-beta.exe) |
+| Linux ARM64 | [reims-studio-linux-arm64-beta.tar.gz](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-arm64-beta.tar.gz) |
+
+**Linux ARM64:** ARM engine bundles are available through a separate
+`engines-arm-<channel>` catalog. ARM64 macOS VMs can be created and
+started through `reims-ctl` with KVM.
+
+**Windows ARM64:** The launcher is available, but no compatible VM engine
+is currently provided by upstream `reims-vgpu`.
+
+The embedded macOS guest helpers are currently x86-64 builds and do not
+run inside an ARM64 guest.
+
+ARM64 builds are experimental and have not been validated on real hardware.
+
+[Read the ARM64 engine documentation →](docs/ENGINE.md#arm-channel-beta)
+
+---
+
+## Automation
+
+Reims Studio is not limited to its graphical interface.
+
+The same executable provides a command-line interface, structured JSON
+output and a Model Context Protocol server.
+
+### Command-line interface
+
+```bash
 reims-studio --cli doctor
 reims-studio --cli vm status --json
 reims-studio --cli vm start
-reims-studio --cli vm create my-vm --cpus 4 --memory 8G --start
-reims-studio --cli vm import <name> --disk ~/old.qcow2
-reims-studio --cli vm set --cpus 8                 # edits vm.toml (--vm picks the VM)
-reims-studio --cli vm clone                        # copy-on-write overlay clone
-reims-studio --cli vm provision --full-name "Ada Lovelace" --account ada \
-    --password-stdin --agree-sla                   # offline first-boot image
-reims-studio --cli vm autoinstall status           # start/resume need the running GUI
-reims-studio --cli host raw-disks                  # raw devices available for passthrough
-reims-studio --cli data migrate <DST> --check      # copy/plan a portable-folder move
-reims-studio --cli key-down shift                  # held keys/buttons (TTL-released)
-reims-studio --cli button-down left 100 200
-reims-studio --cli release
-reims-studio --cli snapshot list
-reims-studio --cli shot ~/screen.png
-reims-studio --cli diagnostics export    # redacted zip into reports/
-reims-studio --check                     # verify engine + rendered QEMU command, no display
-reims-studio --mcp                       # MCP server over stdio (27 tools, see docs/MCP.md)
 ```
 
-Per-VM commands take `--vm=<name>`; held input (`key-down`/`key-up`, `button-down`/`button-up`, `release`) mirrors the MCP held-key ledger with a 120 s TTL.
+When the GUI is running, commands are forwarded to the existing instance.
+Otherwise, supported commands execute directly in the CLI process.
 
-## Requirements
+#### Create a virtual machine
 
-The launcher's sizing presets are **recommendations**, not hard limits—you can tune VM resources freely down to the minimum:
+```bash
+reims-studio --cli vm create my-vm --cpus 4 --memory 8G --start
+```
 
-- **OS:** Windows 10/11 (x64) or Linux x86-64 (`glibc 2.35+` / Ubuntu 22.04+)
-- **Linux GUI library:** `libxkbcommon-x11` is needed for the window to open (`libxkbcommon-x11-0` on Debian/Ubuntu); Doctor names the package when it is missing
-- **CPU:** Hardware virtualization enabled in BIOS (`WHPX` on Windows, `KVM` on Linux)
-- **RAM:** **2 GB minimum** (8–16 GB recommended for smoother macOS multitasking)
-- **Storage:** 60+ GB of free disk space recommended for the VM disk and Apple installer
-- **GPU (for the guest):** Vulkan 1.3-capable GPU (discrete or integrated) for hardware acceleration; otherwise falls back to `VMware SVGA`. The launcher's own UI is software-rendered and needs no GPU.
-- **Bridge mode only:** Windows needs a capture driver — the bundled **TAP-Windows** adapter (installed silently by the Doctor fix, one UAC prompt) for the direct-TAP path, or **Npcap ≥ 1.83** when bridging a physical adapter through the capture hub; Linux needs `iproute2` (the `ip` command) and `/dev/net/tun`, and a bridge-mode cold start raises a `pkexec` prompt to prepare the TAP device (see [docs/BRIDGE.md](docs/BRIDGE.md)). NAT and network-off modes need neither. Wi-Fi uplinks are refused — bridge mode is wired-only.
-- **Raw disk passthrough on Linux:** the account needs access to disk devices (the Doctor `raw-disks` fix adds it to the `disk` group via a udev rule; log in again afterwards).
+#### Manage an existing VM
 
-*Verified hosts: **Windows 10** on an **Intel Pentium Gold 7505** (using its **integrated UHD graphics**, 2 GB RAM minimum tested) and **Windows 11** on an **AMD Ryzen 7 5800X**.*
+```bash
+reims-studio --cli vm status --vm=my-vm --json
+reims-studio --cli vm set --vm=my-vm --cpus 8
+reims-studio --cli snapshot list
+```
 
-**ARM64 (beta):** ARM64 launcher builds are published as beta assets: [`reims-studio-windows-arm64-beta.exe`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-arm64-beta.exe) and [`reims-studio-linux-arm64-beta.tar.gz`](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-arm64-beta.tar.gz). Beta means untested on real hardware, not a stripped-down build: Linux ARM is the usable beta platform end to end — install the ARM engine from the separate `engines-arm-<channel>` engine channel and create/start an arm64 macOS VM through `reims-ctl` (KVM on ARM Linux). Windows ARM64 has the launcher but no engine: upstream `reims-vgpu` has no Windows ARM64 support, so its catalog stays empty. The embedded macOS guest helpers are x86_64 builds and do not run inside an arm64 guest. See [docs/ENGINE.md](docs/ENGINE.md#arm-channel-beta).
+#### Capture diagnostics
+
+```bash
+reims-studio --cli diagnostics export
+```
+
+<details>
+<summary><strong>More CLI examples</strong></summary>
+
+**Virtual machines**
+
+```bash
+reims-studio --cli vm import my-vm --disk ~/old.qcow2
+reims-studio --cli vm clone
+reims-studio --cli vm autoinstall status
+reims-studio --cli host raw-disks
+```
+
+**Guest interaction**
+
+```bash
+reims-studio --cli shot ~/screen.png
+reims-studio --cli key-down shift
+reims-studio --cli button-down left 100 200
+reims-studio --cli release
+```
+
+Held keys and mouse buttons are automatically released after a
+120-second timeout.
+
+**Offline first-boot provisioning**
+
+```bash
+reims-studio --cli vm provision \
+  --full-name "Ada Lovelace" \
+  --account ada \
+  --password-stdin \
+  --agree-sla
+```
+
+**Portable data migration**
+
+```bash
+reims-studio --cli data migrate /path/to/destination --check
+```
+
+**Headless configuration validation**
+
+```bash
+reims-studio --check
+```
+
+Validates the engine and generated QEMU command without opening a display.
+
+**Global options**
+
+| Option | Description |
+|---|---|
+| `--cli` | Run a CLI command |
+| `--json` | Request structured JSON output |
+| `--vm=<name>` | Select a virtual machine |
+| `--portable=<folder>` | Select a portable data directory |
+| `--check` | Validate engine and QEMU configuration |
+| `--mcp` | Start the MCP server over stdio |
+
+</details>
+
+> **Note:** `vm autoinstall start` and `vm autoinstall resume` require an open
+> GUI instance because the installation worker runs inside that process.
+> `status`, `stop`, `pause` and `preflight` can run without it.
+
+### MCP server
+
+Connect compatible AI agent clients to a macOS virtual machine using the
+built-in **Model Context Protocol** server.
+
+```bash
+reims-studio --mcp
+```
+
+The server exposes **27 tools** over stdio.
+
+| Category | Capabilities |
+|---|---|
+| VM lifecycle | Inspect and control virtual machines |
+| Observation | Capture guest screenshots |
+| Input | Send keyboard, mouse and text input |
+| Snapshots | Manage virtual machine snapshots |
+| Sessions | Create isolated session clones |
+| Advanced control | Access QEMU machine commands |
+
+This makes Reims Studio suitable for automated UI testing, reproducible
+desktop workflows and agent-controlled development environments.
+
+> **Warning:** MCP tools can control virtual machines and interact with their
+> contents. Only connect trusted clients. Use disposable VM clones when
+> working with untrusted workloads.
+
+[MCP configuration and tool reference →](docs/MCP.md)
+
+---
+
+## Diagnostics & troubleshooting
+
+Reims Studio includes built-in diagnostics for both the launcher and
+virtualization engine.
+
+- Live log viewer with filtering
+- Host compatibility reports
+- Known crash signature detection
+- QMP debugging panel
+- Graphics Safe Mode
+- Redacted diagnostic archive export
+
+For common problems and their fixes, see
+[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+To generate a diagnostic report:
+
+```bash
+reims-studio --cli diagnostics export
+```
+
+The exported ZIP is saved under `reports/` and contains a diagnostic
+summary, Doctor findings, configuration details, crash signatures and
+recent log excerpts.
+
+Review the archive before sharing it publicly.
+
+[Open an issue](https://github.com/Fellmonkey/reims-studio/issues) ·
+[Browse documentation](docs/README.md)
+
+---
+
+## Security & privacy
+
+Reims Studio is designed to keep host integration explicit and configurable.
+
+| Area | Behavior |
+|---|---|
+| Application | Portable executable without a mandatory installer |
+| Engine downloads | SHA-256 checksum verification |
+| Launcher updates | Verified downloads with configurable update behavior |
+| macOS installer | Downloaded directly from Apple |
+| Guest bridge | Token-authenticated communication |
+| Clipboard | Per-VM policies with opt-in files and images |
+| Networking | Configurable independently for each VM |
+| Privileged changes | Explicit approval for supported host fixes |
+| Diagnostics | Redacted diagnostic export |
+
+Optional components such as virtualization features, network drivers,
+TAP devices and raw disk permissions may require system changes.
+
+A virtual machine is not a complete security boundary. Shared folders,
+clipboard synchronization, device passthrough and management interfaces
+should be enabled according to your trust model.
+
+Found a security issue? Please follow the [Security Policy](SECURITY.md).
+
+---
 
 ## FAQ
 
-**Does it touch my system?**
-No. Reims Studio runs from a portable folder with no installation, background services, or registry changes. Administrator privileges are requested only for optional host fixes you explicitly approve — and, on Linux, for the `pkexec` prompt when a bridge-mode VM cold-starts and its TAP device/bridge plan is not yet in place (dismissing it refuses that start and prints the manual commands).
+<details>
+<summary><strong>Do I need to compile anything?</strong></summary>
 
-**What do I need for GPU acceleration?**
-For the guest: a Vulkan 1.3-capable GPU (most modern discrete GPUs and newer integrated graphics). metal2vulkan translates macOS graphics to Vulkan on it, so acceleration depends on that GPU — older or unsupported GPUs still boot via the built-in `VMware SVGA` safe mode. The launcher's own interface needs no GPU at all: it is software-rendered on the CPU (~16 MB idle), which leaves the GPU free for the guest and any host workload.
+No. Reims Studio downloads prebuilt engine bundles and prepares the
+required runtime files automatically.
 
-**Can I script it?**
-Yes — see [CLI](#cli) above. Commands run against the running GUI instance when one is open, or in-process when it isn't.
+</details>
 
-**What about macOS licensing?**
-Reims Studio does not distribute any Apple files; installers are downloaded directly from Apple by your machine. Apple's macOS EULA permits virtualization only on Apple-branded hardware—please ensure your usage complies with applicable terms.
+<details>
+<summary><strong>Do I need a dedicated GPU?</strong></summary>
+
+No. Compatible integrated graphics can also provide GPU acceleration.
+
+The guest requires Vulkan 1.3 support for the accelerated graphics path.
+Unsupported hardware can use VMware SVGA fallback mode.
+
+</details>
+
+<details>
+<summary><strong>Is this GPU passthrough?</strong></summary>
+
+No. Reims Studio uses a virtual GPU and Metal-to-Vulkan translation.
+
+The host GPU remains available to the host operating system and other
+applications. An exclusively assigned physical GPU is not required.
+
+</details>
+
+<details>
+<summary><strong>Does Reims Studio include macOS?</strong></summary>
+
+No. Reims Studio does not bundle macOS installation media.
+
+The installer is downloaded directly from Apple's servers during setup.
+
+</details>
+
+<details>
+<summary><strong>Does it modify my system?</strong></summary>
+
+The launcher itself is portable and does not require installation,
+registry changes or a mandatory background service.
+
+Optional host fixes can modify system settings, install drivers or update
+permissions after approval.
+
+Linux bridge-mode startup can also request authorization to prepare
+network devices.
+
+</details>
+
+<details>
+<summary><strong>Can I run it from an external SSD?</strong></summary>
+
+Yes. Reims Studio supports portable data directories.
+
+A fast external SSD is recommended for virtual machine disks.
+Make sure the destination filesystem supports the required file sizes
+and permissions.
+
+</details>
+
+<details>
+<summary><strong>Can I move a VM between Windows and Linux?</strong></summary>
+
+Portable VM data can be moved between compatible hosts.
+
+Use the appropriate launcher and engine for the destination platform.
+Automatic path repair and the data migration command help update generated
+paths.
+
+Shut down the VM before moving it. Suspended state can depend on the
+original hardware configuration.
+
+</details>
+
+<details>
+<summary><strong>Can I use Reims Studio without the GUI?</strong></summary>
+
+Most operations are available through the native CLI.
+
+The unattended installation worker currently requires a running GUI
+instance to start or resume. Other supported operations can execute
+headlessly.
+
+</details>
+
+<details>
+<summary><strong>Does it work on ARM64?</strong></summary>
+
+ARM64 launcher builds are experimental.
+
+Linux ARM64 has an experimental engine channel. Windows ARM64 currently
+has a launcher but no compatible upstream VM engine.
+
+See [ARM64 beta](#arm64-beta) for details.
+
+</details>
+
+<details>
+<summary><strong>What about macOS licensing?</strong></summary>
+
+Apple's macOS software license restricts virtualization to Apple-branded
+hardware.
+
+Reims Studio does not grant any additional rights to use macOS.
+Review and comply with the applicable Apple software license agreement.
+
+</details>
+
+---
 
 ## Documentation
 
-Technical architecture, engine builds, and troubleshooting live in [docs](docs/README.md). Changes are tracked in the [Changelog](CHANGELOG.md).
+| Document | Description |
+|---|---|
+| [Documentation index](docs/README.md) | Guides and technical references |
+| [Architecture](docs/ARCHITECTURE.md) | Application design and runtime architecture |
+| [Engine bundles](docs/ENGINE.md) | Engine channels, manifests and compatibility |
+| [Networking](docs/BRIDGE.md) | Bridge configuration and platform requirements |
+| [MCP](docs/MCP.md) | Agent integration and tool reference |
+| [Internationalization](docs/I18N.md) | Translation and RTL support |
+| [Changelog](CHANGELOG.md) | Release history and changes |
 
-## Spread the word
+## For developers
 
-If Reims Studio proved useful, the most helpful thing you can do is tell someone: post about it, recommend it to a friend wrestling with a macOS VM, or star the repo so others stumble onto it. There is no marketing budget here — word of mouth is the whole thing. Thank you!
+Reims Studio is a Rust 2024 workspace organized into 11 crates.
 
-## Acknowledgments
+<details>
+<summary><strong>Workspace structure</strong></summary>
 
-Built on top of [**reims-vgpu**](https://github.com/steelbrain/reims-vgpu) and [**metal2vulkan**](https://github.com/steelbrain/metal2vulkan) by steelbrain, alongside **QEMU** and **OpenCore**.
+| Crate | Responsibility |
+|---|---|
+| `app` | GUI, application state, CLI, MCP and VM lifecycle |
+| `platform` | Host APIs, hardware probing and platform adapters |
+| `core` | Shared contracts, configuration, errors and utilities |
+| `engine-mgr` | Engine downloads, verification and installation |
+| `guest-bridge` | Host-side clipboard, WebDAV and guest services |
+| `guest-agent` | macOS guest integration |
+| `packetbridge` | Ethernet bridging and management relay |
+| `clip-tool` | Linux X11 and Wayland clipboard helpers |
+| `vk-gpu-select` | Vulkan GPU selection layer |
+| `testkit` | Test fixtures and platform parity checks |
+| `xtask` | Release reports and development tooling |
 
-## Contributing
+</details>
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Contributor License Agreement](CLA.md)
+<details>
+<summary><strong>Where to start reading the code</strong></summary>
+
+| Area | Entry point |
+|---|---|
+| Application entry | [`main.rs`](crates/app/src/main.rs) |
+| Boot sequence | [`boot/`](crates/app/src/boot/) |
+| User interface | [`ui/`](crates/app/src/ui/) |
+| Application state | [`state/`](crates/app/src/state/) |
+| Message routing | [`actions/update.rs`](crates/app/src/actions/update.rs) |
+| VM lifecycle | [`vm/`](crates/app/src/vm/) |
+| Engine management | [`engine-mgr/`](crates/engine-mgr/) |
+| Host diagnostics | [`diagnose/`](crates/app/src/diagnose/) |
+| Platform integration | [`platform/`](crates/platform/) |
+| Guest communication | [`guest-bridge/`](crates/guest-bridge/) |
+| Guest agent | [`guest-agent/`](crates/guest-agent/) |
+| MCP server | [`mcp/`](crates/app/src/mcp/) |
+
+The workspace includes strict Clippy checks, architecture boundary tests,
+platform parity checks and generated release build reports.
+
+</details>
+
+Contributions are welcome.
+
+[Contributing guidelines](CONTRIBUTING.md) ·
+[Code of Conduct](CODE_OF_CONDUCT.md) ·
+[Contributor License Agreement](CLA.md) ·
+[Security Policy](SECURITY.md)
+
+---
+
+## Built on open source
+
+Reims Studio is made possible by the work of the following projects
+and their contributors.
+
+| Project | Role |
+|---|---|
+| [reims-vgpu](https://github.com/steelbrain/reims-vgpu) | Virtual GPU implementation |
+| [metal2vulkan](https://github.com/steelbrain/metal2vulkan) | Metal-to-Vulkan translation |
+| [QEMU](https://www.qemu.org/) | Machine virtualization |
+| [OpenCore](https://github.com/acidanthera/OpenCorePkg) | macOS boot environment |
+| [Rust](https://www.rust-lang.org/) | Native application development |
+| [iced](https://github.com/iced-rs/iced) | Cross-platform user interface |
+
+Special thanks to [steelbrain](https://github.com/steelbrain) for
+`reims-vgpu` and `metal2vulkan`.
+
+## Support the project
+
+If Reims Studio makes your workflow easier, you can help it grow.
+
+- ⭐ Star the repository to help others discover it.
+- 🐛 Report bugs with diagnostic information.
+- 💡 Suggest improvements and new features.
+- 🌍 Contribute translations.
+- 📣 Share the project with other developers.
+
+Every contribution helps, including a simple recommendation.
 
 ## License
 
-Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
+Reims Studio is licensed under the [Apache License 2.0](LICENSE).
+
+See [NOTICE](NOTICE) for additional attribution and licensing information.
+
+Third-party software and Apple software remain subject to their respective
+licenses.
+
+---
+
+<p align="center">
+  <img
+    src="https://github.com/user-attachments/assets/e91d7958-9525-4c4a-8185-01efdebfce9c"
+    width="48"
+    height="48"
+    alt="Reims Studio logo">
+</p>
+
+<p align="center">
+  <strong>Reims Studio</strong>
+  <br>
+  <sub>Native tools. Accelerated graphics. Portable virtual machines.</sub>
+</p>
+
+<p align="center">
+  <a href="#reims-studio">Back to top ↑</a>
+</p>

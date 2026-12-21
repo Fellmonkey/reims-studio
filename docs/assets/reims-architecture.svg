@@ -1,0 +1,349 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1120" height="756"
+     viewBox="0 0 1120 756"
+     role="img"
+     aria-labelledby="title desc">
+
+  <title id="title">Reims Studio virtualization architecture</title>
+  <desc id="desc">
+    The native Rust launcher controls QEMU through reims-ctl.
+    Guest CPU execution uses WHPX or KVM. Metal graphics use
+    reims-vgpu and metal2vulkan to reach the host GPU through Vulkan.
+    Guest Tools use an authenticated bridge for desktop integration.
+  </desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#11182D"/>
+      <stop offset="1" stop-color="#0B1020"/>
+    </linearGradient>
+
+    <linearGradient id="studio" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#222B51"/>
+      <stop offset="1" stop-color="#171F3A"/>
+    </linearGradient>
+
+    <linearGradient id="guest" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#281E40"/>
+      <stop offset="1" stop-color="#1D1B35"/>
+    </linearGradient>
+
+    <linearGradient id="gpu" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#123C36"/>
+      <stop offset="1" stop-color="#102D2C"/>
+    </linearGradient>
+
+    <pattern id="grid" width="28" height="28"
+             patternUnits="userSpaceOnUse">
+      <path d="M28 0H0V28" fill="none"
+            stroke="#334155" stroke-opacity=".14"/>
+    </pattern>
+
+    <marker id="arrow"
+            markerWidth="8" markerHeight="8"
+            refX="6" refY="4"
+            orient="auto-start-reverse">
+      <path d="M0 0L7 4L0 8Z" fill="#64748B"/>
+    </marker>
+
+    <marker id="greenArrow"
+            markerWidth="8" markerHeight="8"
+            refX="6" refY="4"
+            orient="auto-start-reverse">
+      <path d="M0 0L7 4L0 8Z" fill="#34D399"/>
+    </marker>
+
+    <marker id="blueArrow"
+            markerWidth="8" markerHeight="8"
+            refX="6" refY="4"
+            orient="auto-start-reverse">
+      <path d="M0 0L7 4L0 8Z" fill="#38BDF8"/>
+    </marker>
+
+    <style>
+      text {
+        font-family: -apple-system, BlinkMacSystemFont,
+                     "Segoe UI", Arial, sans-serif;
+      }
+      .title {
+        font-size: 25px;
+        font-weight: 700;
+        fill: #F1F5F9;
+      }
+      .subtitle {
+        font-size: 15px;
+        fill: #94A3B8;
+      }
+      .section {
+        font-size: 20px;
+        font-weight: 700;
+        fill: #F1F5F9;
+      }
+      .name {
+        font-size: 18px;
+        font-weight: 600;
+        fill: #F1F5F9;
+      }
+      .detail {
+        font-size: 15px;
+        fill: #A7B6CD;
+      }
+      .tag {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 1.3px;
+      }
+      .mono {
+        font-family: Consolas, "Liberation Mono", monospace;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .icon {
+        fill: none;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect x="1" y="1" width="1118" height="754" rx="22"
+        fill="url(#bg)" stroke="#293650"/>
+
+  <rect x="1" y="1" width="1118" height="754" rx="22"
+        fill="url(#grid)"/>
+
+  <text x="36" y="47" class="title">
+    How Reims Studio works
+  </text>
+
+  <text x="36" y="73" class="subtitle">
+    One native launcher. Three independent paths for compute, graphics and desktop integration.
+  </text>
+
+  <!-- Launcher -->
+  <rect x="36" y="97" width="1048" height="109" rx="17"
+        fill="url(#studio)" stroke="#4C559D"/>
+
+  <rect x="56" y="116" width="52" height="52" rx="14"
+        fill="#343D76"/>
+
+  <g transform="translate(69 129)"
+     class="icon" stroke="#C7D2FE">
+    <rect x="0" y="0" width="26" height="21" rx="4"/>
+    <path d="M0 7H26M5 3.5H5.1M10 3.5H10.1"/>
+    <path d="M6 13H12M6 17H19"/>
+  </g>
+
+  <text x="124" y="138" class="section">
+    Reims Studio
+  </text>
+
+  <text x="124" y="163" class="detail">
+    Rust · iced · CPU-rendered UI
+  </text>
+
+  <text x="57" y="191" class="tag" fill="#A5B4FC">
+    HOST APPLICATION
+  </text>
+
+  <g text-anchor="middle">
+    <rect x="464" y="125" width="130" height="47" rx="11"
+          fill="#141C35" stroke="#394574"/>
+    <text x="529" y="154" class="name">Doctor</text>
+
+    <rect x="606" y="125" width="157" height="47" rx="11"
+          fill="#141C35" stroke="#394574"/>
+    <text x="684.5" y="154" class="name">VM Manager</text>
+
+    <rect x="775" y="125" width="124" height="47" rx="11"
+          fill="#141C35" stroke="#394574"/>
+    <text x="837" y="154" class="name">CLI</text>
+
+    <rect x="911" y="125" width="148" height="47" rx="11"
+          fill="#141C35" stroke="#394574"/>
+    <text x="985" y="154" class="name">MCP</text>
+  </g>
+
+  <!-- Control path -->
+  <path d="M560 206V267"
+        fill="none" stroke="#64748B" stroke-width="2"
+        marker-end="url(#arrow)"/>
+
+  <rect x="493" y="220" width="134" height="30" rx="9"
+        fill="#151E33" stroke="#34435C"/>
+
+  <text x="560" y="240"
+        text-anchor="middle"
+        class="mono" fill="#CBD5E1">
+    reims-ctl
+  </text>
+
+  <!-- Guest -->
+  <rect x="36" y="271" width="1048" height="157" rx="17"
+        fill="url(#guest)" stroke="#67458F"/>
+
+  <circle cx="62" cy="297" r="4" fill="#C084FC"/>
+
+  <text x="76" y="303" class="section">
+    macOS Tahoe
+  </text>
+
+  <text x="1058" y="301" text-anchor="end"
+        class="tag" fill="#D8B4FE">
+    QEMU VIRTUAL MACHINE
+  </text>
+
+  <!-- Guest components -->
+  <g text-anchor="middle">
+    <rect x="56" y="322" width="317" height="84" rx="12"
+          fill="#171A30" stroke="#3B3C5E"/>
+
+    <text x="214.5" y="356" class="name">Virtual CPU</text>
+    <text x="214.5" y="382" class="detail">
+      Guest instructions
+    </text>
+
+    <rect x="401" y="322" width="318" height="84" rx="12"
+          fill="#192A31" stroke="#28664F"/>
+
+    <text x="560" y="356" class="name">Metal graphics</text>
+    <text x="560" y="382" class="detail">
+      Guest rendering commands
+    </text>
+
+    <rect x="747" y="322" width="317" height="84" rx="12"
+          fill="#171A30" stroke="#3B3C5E"/>
+
+    <text x="905.5" y="356" class="name">Guest Agent</text>
+    <text x="905.5" y="382" class="detail">
+      macOS desktop services
+    </text>
+  </g>
+
+  <!-- Guest to runtime -->
+  <path d="M214.5 406V464"
+        fill="none" stroke="#64748B" stroke-width="2"
+        marker-end="url(#arrow)"/>
+
+  <path d="M560 406V464"
+        fill="none" stroke="#34D399" stroke-width="2"
+        marker-end="url(#greenArrow)"/>
+
+  <path d="M905.5 410V464"
+        fill="none" stroke="#38BDF8" stroke-width="2"
+        marker-start="url(#blueArrow)"
+        marker-end="url(#blueArrow)"/>
+
+  <!-- Runtime -->
+  <g text-anchor="middle">
+    <rect x="56" y="469" width="317" height="90" rx="13"
+          fill="#151E33" stroke="#34435C"/>
+
+    <text x="214.5" y="494" class="tag" fill="#A5B4FC">
+      VIRTUALIZATION
+    </text>
+
+    <text x="214.5" y="520" class="name">
+      WHPX / KVM
+    </text>
+
+    <text x="214.5" y="543" class="detail">
+      Hardware-assisted execution
+    </text>
+
+    <rect x="401" y="469" width="318" height="90" rx="13"
+          fill="url(#gpu)" stroke="#26866A"/>
+
+    <text x="560" y="494" class="tag" fill="#6EE7B7">
+      GPU TRANSLATION
+    </text>
+
+    <text x="560" y="520" class="name">
+      reims-vgpu
+    </text>
+
+    <text x="560" y="543" class="mono" fill="#6EE7B7">
+      metal2vulkan
+    </text>
+
+    <rect x="747" y="469" width="317" height="90" rx="13"
+          fill="#122A3F" stroke="#245574"/>
+
+    <text x="905.5" y="494" class="tag" fill="#7DD3FC">
+      COMMUNICATION
+    </text>
+
+    <text x="905.5" y="520" class="name">
+      Guest Bridge
+    </text>
+
+    <text x="905.5" y="543" class="detail">
+      Token-authenticated channel
+    </text>
+  </g>
+
+  <!-- Runtime to host -->
+  <path d="M214.5 559V597"
+        fill="none" stroke="#64748B" stroke-width="2"
+        marker-end="url(#arrow)"/>
+
+  <path d="M560 559V597"
+        fill="none" stroke="#34D399" stroke-width="2"
+        marker-end="url(#greenArrow)"/>
+
+  <path d="M905.5 563V597"
+        fill="none" stroke="#38BDF8" stroke-width="2"
+        marker-start="url(#blueArrow)"
+        marker-end="url(#blueArrow)"/>
+
+  <!-- Host hardware -->
+  <g text-anchor="middle">
+    <rect x="56" y="602" width="317" height="68" rx="13"
+          fill="#151E33" stroke="#34435C"/>
+
+    <text x="214.5" y="630" class="name">Host CPU</text>
+    <text x="214.5" y="653" class="detail">
+      Windows or Linux
+    </text>
+
+    <rect x="401" y="602" width="318" height="68" rx="13"
+          fill="#103B35" stroke="#26866A"/>
+
+    <text x="560" y="630" class="name">
+      Physical GPU
+    </text>
+
+    <text x="560" y="653" font-size="15" fill="#6EE7B7">
+      Vulkan 1.3 driver
+    </text>
+
+    <rect x="747" y="602" width="317" height="68" rx="13"
+          fill="#151E33" stroke="#34435C"/>
+
+    <text x="905.5" y="630" class="name">
+      Host desktop
+    </text>
+
+    <text x="905.5" y="653" class="detail">
+      Clipboard · Files · Input
+    </text>
+  </g>
+
+  <!-- Fallback -->
+  <rect x="36" y="694" width="1048" height="39" rx="10"
+        fill="#2C271F" stroke="#52412A"/>
+
+  <circle cx="58" cy="713.5" r="4" fill="#FBBF24"/>
+
+  <text x="72" y="719"
+        font-size="15" font-weight="600" fill="#FCD34D">
+    Graphics fallback
+  </text>
+
+  <text x="222" y="719" class="detail">
+    VMware SVGA is available when the accelerated graphics path cannot be used.
+  </text>
+
+</svg>
