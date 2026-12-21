@@ -126,6 +126,10 @@ pub fn is_executable_file(path: &Path) -> bool {
 mod tests {
     use super::{is_executable_file, write_atomic, write_atomic_private};
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn write_atomic_private_replaces_and_is_owner_only() {
         let dir = std::env::temp_dir().join(format!(
@@ -149,6 +153,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn write_atomic_replaces_and_leaves_no_temporary() {
         let dir =
@@ -171,6 +179,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn write_atomic_skips_an_unchanged_rewrite() {
         let dir =
@@ -191,6 +203,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
+    #[test]
+    fn write_atomic_skips_an_unchanged_target_at_the_compare_limit() {
+        assert_eq!(super::SKIP_COMPARE_BYTES, 64 * 1024);
+        let dir =
+            std::env::temp_dir().join(format!("reims-core-fsutil-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("state.json");
+        let contents = vec![7_u8; 64 * 1024];
+        write_atomic(&path, &contents).expect("first write");
+        // Exactly at the limit the unchanged target is still compared and
+        // skipped: a directory squatting on the temporary name makes any
+        // real write fail, so success proves there was no rewrite.
+        std::fs::create_dir(dir.join(".state.json.tmp")).expect("block the temporary");
+        write_atomic(&path, &contents).expect("unchanged content at the limit needs no write");
+        assert_eq!(std::fs::read(&path).expect("read back"), contents);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn write_atomic_rewrites_an_oversized_target_instead_of_reading_it_back() {
         let dir =
@@ -212,6 +251,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn is_executable_file_reads_the_execute_bit() {
         let dir =

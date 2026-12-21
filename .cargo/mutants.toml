@@ -1,0 +1,59 @@
+# cargo-mutants configuration, read by the nightly "Mutation testing
+# (reims-core)" job (and by a local `cargo mutants -p reims-core`).
+#
+# Only mutants that no test can distinguish from the original are
+# excluded below - each entry names one mutant (file, line, column)
+# and says why. Every other mutant in
+# reims-core must be caught by a test; a survivor that is merely
+# untested gets an assertion, not an entry here.
+#
+# Line numbers are load-bearing on purpose: when production code moves,
+# a stale pattern stops matching and the mutant surfaces again instead
+# of being silently skipped forever.
+
+exclude_re = [
+    # LogBuffer::push `len > max_bytes` -> `>=`: at len == max_bytes the
+    # truncation branch ends at the line's own end (always a char
+    # boundary), so the merged text, the stored text and the byte charge
+    # are identical either way.
+    "log.rs:81:36: replace > with >= in LogBuffer::push",
+    # base64_encode: the three bytes are shifted into disjoint bit
+    # fields (16..24, 8..16, 0..8), so `|` and `^` build the same triple
+    # for every input.
+    "units.rs:159:33: replace | with ^ in base64_encode",
+    "units.rs:159:45: replace | with ^ in base64_encode",
+    # parse_http_date `day == 0 || day > 31` -> `&&`: the two halves can
+    # never hold together, and either one alone is still refused by the
+    # calendar round-trip below (day 0 is the previous month's last day,
+    # day 32+ is next month's first days - never the written date).
+    "units.rs:391:43: replace || with && in parse_http_date",
+    # HostArch::current -> Default::default(): identical on x86_64
+    # (Default is X86_64), which is the only arch CI and the local host
+    # run; the cfg-pinned assertion in engine.rs tests covers aarch64.
+    "engine.rs:75:9: replace HostArch::current",
+    # parse_dotted_version `is_empty || !all-digits` -> `&&`: an empty or
+    # non-digit component still fails the u32 parse immediately after,
+    # so validation answers are unchanged.
+    "engine.rs:410:33: replace || with && in parse_dotted_version",
+    # default_displays -> 1: DEFAULT_DISPLAYS is 1, so the literal and
+    # the constant it returns are the same value.
+    "vm.rs:1290:5: replace default_displays",
+    # shape_step `2 / gcd(b, 2)` -> `*`: the reduced ratio is coprime,
+    # so an even b forces an odd a (for_width 16) and an odd b gives
+    # gcd 1 - the lcm with for_width is 16 or 2 either way.
+    "vm.rs:2090:24: replace / with *",
+    # nearest_shape `width == 0 || height == 0` -> `&&`: with exactly
+    # one side zero the log target is infinite, every candidate is
+    # infinitely far, and the tie-break keeps the first candidate
+    # (1,1) - the same answer as the early return.
+    "vm.rs:2102:19: replace || with && in nearest_shape",
+    # nearest_shape `step_w > MAX` -> `>=`: no coprime shape up to 64
+    # has a step width of exactly 256, so nothing extra is excluded.
+    "vm.rs:2110:41: replace > with >= in nearest_shape",
+    # nearest_shape log-distance tie-breaks: a tie at the optimum would
+    # need the target to be the geometric mean of two distinct coprime
+    # shapes with nothing nearer between them - enumerating the shape
+    # pairs shows the target's own reduced shape always wins or sits
+    # strictly between, so the tie branch never decides the result.
+    "vm.rs:2114:",
+]

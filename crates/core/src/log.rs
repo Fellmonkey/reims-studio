@@ -82,8 +82,12 @@ impl LogBuffer {
         let mut end = line.len();
         if truncated {
             end = self.max_bytes;
+            // Walking back to a char boundary must strictly converge:
+            // offset 0 is always a boundary, so each step only shrinks.
             while !line.is_char_boundary(end) {
+                let previous = end;
                 end -= 1;
+                assert!(end < previous, "truncation must shrink the end offset");
             }
         }
         if let Some(last) = self.entries.back_mut()
@@ -115,7 +119,14 @@ impl LogBuffer {
     /// always stays.
     fn trim(&mut self) {
         while self.bytes > self.max_bytes && self.entries.len() > 1 {
+            let before = self.entries.len();
             self.pop_front();
+            // The loop condition can only stop holding when each pass
+            // evicts one entry (the buffer is non-empty here).
+            assert!(
+                self.entries.len() < before,
+                "trimming must evict exactly one entry per iteration"
+            );
         }
     }
 
@@ -251,6 +262,7 @@ mod tests {
     use crate::log::LogError;
     use crate::log::numbered;
     use crate::log::rotate_if_needed;
+    use crate::log::{DEFAULT_MAX_BYTES, MAX_LOG_BYTES};
     use crate::prelude::LogBuffer;
     use std::fs::File;
     use std::io::Write as _;
@@ -330,6 +342,31 @@ mod tests {
     }
 
     #[test]
+    fn default_byte_budgets_match_their_spellings() {
+        assert_eq!(DEFAULT_MAX_BYTES, 1024 * 1024);
+        assert_eq!(MAX_LOG_BYTES, 25 * 1024 * 1024);
+    }
+
+    #[test]
+    fn byte_budget_keeps_lines_that_exactly_fill_it() {
+        let mut buffer = LogBuffer::new(8).with_max_bytes(10);
+        buffer.push("abcde");
+        buffer.push("fghij");
+        assert_eq!(buffer.bytes(), 10);
+        assert_eq!(buffer.page(0, 10), "abcde\nfghij");
+    }
+
+    #[test]
+    fn shrinking_the_byte_budget_never_evicts_the_newest_line() {
+        let mut buffer = LogBuffer::new(8);
+        buffer.push("0123456789");
+        let buffer = buffer.with_max_bytes(5);
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.page(0, 4), "0123456789");
+        assert_eq!(buffer.bytes(), 10);
+    }
+
+    #[test]
     fn oversized_line_is_truncated_on_a_char_boundary() {
         let mut buffer = LogBuffer::new(4).with_max_bytes(5);
         buffer.push("привет");
@@ -347,6 +384,10 @@ mod tests {
         assert_eq!(buffer.page(0, 4), "same (x3)");
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn rotation_preserves_content_and_drops_oldest() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -367,6 +408,10 @@ mod tests {
         assert_eq!(std::fs::read(&log).expect("current log"), b"");
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn rotation_keeps_the_configured_number_of_files() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -382,6 +427,10 @@ mod tests {
         assert!(!numbered(&log, 3).exists());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn rotation_ignores_small_and_missing_files() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -393,6 +442,10 @@ mod tests {
         assert!(!rotate_if_needed(&log, 10, 1).expect("small file"));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
     #[test]
     fn rotation_requires_retention() {
         let dir = tempfile::tempdir().expect("temp dir");

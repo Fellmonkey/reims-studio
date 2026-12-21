@@ -365,6 +365,20 @@ mod tests {
     }
 
     #[test]
+    fn scope_serializes_only_when_it_is_line_scope() {
+        // Body is the default scope and writes nothing; Line is stored.
+        let body = signature("body_scope", "ok");
+        let raw = serde_json::to_string(&body).expect("serialize body scope");
+        assert!(!raw.contains("\"scope\""), "{raw}");
+        let mut line_scope = signature("line_scope", "ok");
+        line_scope.scope = Scope::Line;
+        let raw = serde_json::to_string(&line_scope).expect("serialize line scope");
+        assert!(raw.contains("\"scope\":\"line\""), "{raw}");
+        let parsed: CrashSignature = serde_json::from_str(&raw).expect("parse line scope");
+        assert_eq!(parsed.scope, Scope::Line);
+    }
+
+    #[test]
     fn catalog_rejects_invalid_regex() {
         let catalog = SignatureCatalog {
             schema_version: SIGNATURES_SCHEMA_VERSION,

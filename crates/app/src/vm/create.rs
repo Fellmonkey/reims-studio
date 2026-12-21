@@ -342,15 +342,21 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         config.provision = Some(stored);
         fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
     }
-    prepare_guest_agent(
-        &job.root,
-        &job.token,
-        &job.bridge_port,
-        reims_core::contracts::effective_clipboard_policy(&config)
-            .limits
-            .max_text_bytes,
-        reims_core::contracts::effective_network_config(&config).mode,
-    )?;
+    // A build without the embedded macOS guest binaries still creates and
+    // runs the VM (they are placeholders in dev/CI builds): the agent can be
+    // installed later from a release build, so the share scripts are
+    // best-effort here while an explicit reinstall still refuses.
+    if super::guest::missing_guest_binaries().is_empty() {
+        prepare_guest_agent(
+            &job.root,
+            &job.token,
+            &job.bridge_port,
+            reims_core::contracts::effective_clipboard_policy(&config)
+                .limits
+                .max_text_bytes,
+            reims_core::contracts::effective_network_config(&config).mode,
+        )?;
+    }
     Ok(config)
 }
 

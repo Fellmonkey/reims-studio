@@ -606,6 +606,12 @@ mod tests {
                 .expect("current arch"),
             current
         );
+        // On this target `current` is the compiled-for architecture, not
+        // merely the enum default (the two coincide on x86_64).
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(current, HostArch::Aarch64);
+        #[cfg(not(target_arch = "aarch64"))]
+        assert_eq!(current, HostArch::X86_64);
         assert!(matches!(
             "macos".parse::<HostOs>(),
             Err(ContractError::UnknownVariant { field: "os", .. })

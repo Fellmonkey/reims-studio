@@ -422,8 +422,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        ContractError, MacAddressError, is_mac_address, is_safe_name, is_safe_relative_path,
-        is_sha256, parse_mac_address,
+        ContractError, MacAddressError, PNG_SIGNATURE, has_png_signature, is_mac_address,
+        is_safe_name, is_safe_relative_path, is_sha256, is_valid_clipboard_name, parse_mac_address,
     };
 
     fn sha(letter: char) -> String {
@@ -639,12 +639,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn png_signature_requires_the_full_eight_bytes() {
+        assert!(has_png_signature(&PNG_SIGNATURE));
+        let mut with_payload = PNG_SIGNATURE.to_vec();
+        with_payload.push(0);
+        assert!(
+            has_png_signature(&with_payload),
+            "a trailing payload is fine"
+        );
+        assert!(!has_png_signature(&[]));
+        assert!(!has_png_signature(&PNG_SIGNATURE[..7]));
+        let mut wrong_last = PNG_SIGNATURE;
+        wrong_last[7] = 0;
+        assert!(!has_png_signature(&wrong_last));
+        let mut wrong_first = PNG_SIGNATURE;
+        wrong_first[0] = 0;
+        assert!(!has_png_signature(&wrong_first));
+    }
+
+    #[test]
+    fn clipboard_names_accept_real_filenames_and_reject_each_bad_shape() {
+        let longest = "a".repeat(255);
+        for name in [
+            "a",
+            "file name.txt",
+            "ВМ-1 + notes [draft].txt",
+            ".hidden",
+            longest.as_str(),
+        ] {
+            assert!(is_valid_clipboard_name(name), "{name:?} should be valid");
+        }
+        let too_long = "a".repeat(256);
+        let mut invalid: Vec<String> = [
+            "",
+            ".",
+            "..",
+            " leading",
+            "trailing ",
+            "trailing.",
+            "a\u{7}b",
+            "a\nb",
+            too_long.as_str(),
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        for reserved in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+            invalid.push(format!("a{reserved}b"));
+        }
+        for name in &invalid {
+            assert!(!is_valid_clipboard_name(name), "{name:?} should be invalid");
+        }
+    }
+
     proptest! {
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn sha256_validator_accepts_hex_strings(value in "[0-9a-f]{64}") {
             prop_assert!(is_sha256(&value));
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn mac_addresses_round_trip(bytes in prop::array::uniform6(any::<u8>())) {
             let text = format!(
@@ -654,6 +710,7 @@ mod tests {
             prop_assert!(is_mac_address(&text));
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn safe_names_are_single_normal_components(value in "[A-Za-z0-9_-]{1,255}") {
             prop_assert!(is_safe_name(&value));
@@ -668,6 +725,7 @@ mod tests {
             prop_assert!(!Path::new(&value).is_absolute());
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn safe_names_never_pass_separators_or_hidden_prefixes(
             body in ".*",
@@ -679,6 +737,7 @@ mod tests {
             prop_assert!(!is_safe_name(&hidden));
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn safe_names_and_paths_property(body in ".*") {
             for value in ["", ".", "..", "./x", "a/../b", "a//b", "/x", "\\x", "C:\\x"] {

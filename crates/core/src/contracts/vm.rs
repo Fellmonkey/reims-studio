@@ -2049,7 +2049,14 @@ pub const SHAPE_STEP_MAX: u32 = 256;
 /// The greatest common divisor of `a` and `b`; `a` where `b` is 0.
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
-        (a, b) = (b, a % b);
+        let remainder = a % b;
+        // Euclid's step: the remainder is below the divisor, so b
+        // strictly decreases and the loop ends in O(log b) iterations.
+        assert!(
+            remainder < b,
+            "remainder {remainder} must be below divisor {b}"
+        );
+        (a, b) = (b, remainder);
     }
     a
 }

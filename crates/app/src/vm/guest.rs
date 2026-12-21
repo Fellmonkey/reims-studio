@@ -84,7 +84,7 @@ pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DI
 pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("GUEST_AGENT_VERSION");
 
 /// Names of the embedded guest binaries that are empty in this build.
-fn missing_guest_binaries() -> Vec<&'static str> {
+pub(super) fn missing_guest_binaries() -> Vec<&'static str> {
     let mut missing = Vec::new();
     if GUEST_AGENT_BIN.is_empty() {
         missing.push("guest-agent");

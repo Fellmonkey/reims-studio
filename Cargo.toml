@@ -37,6 +37,12 @@ x11rb = "0.14"
 unsafe_code = "warn"
 missing_docs = "warn"
 
+# Miri sets `--cfg miri`; the tests that cannot run under its isolation use
+# `cfg_attr(miri, ignore = ...)`, so the condition is expected.
+[workspace.lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(miri)']
+
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }
 suspicious = "warn"

@@ -66,6 +66,7 @@ struct Bundle {
     firmware: PathBuf,
     share_qemu: PathBuf,
     supported_macos_range: String,
+    ovmf_code_size: u64,
 }
 
 fn exe_name(name: &str) -> String {
@@ -120,6 +121,19 @@ fn advertised_macos_range(engine_dir: &Path) -> String {
         .to_owned()
 }
 
+/// The OVMF code size the bundle manifest advertises, used to synthesize a
+/// placeholder firmware image when a freshly unpacked bundle ships none.
+fn advertised_ovmf_code_size(engine_dir: &Path) -> u64 {
+    let raw =
+        std::fs::read(engine_dir.join("manifest.json")).expect("read the bundle manifest.json");
+    let value: serde_json::Value =
+        serde_json::from_slice(&raw).expect("parse the bundle manifest.json");
+    value
+        .get("ovmf_code_size")
+        .and_then(serde_json::Value::as_u64)
+        .expect("the bundle manifest publishes ovmf_code_size")
+}
+
 fn discover_bundle() -> Option<Bundle> {
     let Some(ctl) = ctl_candidates().pop() else {
         eprintln!(
@@ -157,6 +171,7 @@ fn discover_bundle() -> Option<Bundle> {
         .find(|path| path.is_file());
     let share_qemu = engine_dir.join("share").join("qemu");
     let supported_macos_range = advertised_macos_range(&engine_dir);
+    let ovmf_code_size = advertised_ovmf_code_size(&engine_dir);
     Some(Bundle {
         engine_id,
         engine_dir,
@@ -167,6 +182,7 @@ fn discover_bundle() -> Option<Bundle> {
         firmware,
         share_qemu,
         supported_macos_range,
+        ovmf_code_size,
     })
 }
 
@@ -536,11 +552,23 @@ fn seed_vm_dir(bundle: &Bundle, vm_dir: &Path) -> PathBuf {
     std::fs::create_dir_all(vm_dir).expect("create the VM directory");
     let opencore = vm_dir.join("OpenCore.qcow2");
     make_blank_qcow2(&bundle.qemu_img, &opencore);
-    std::fs::copy(
-        bundle.firmware.join("OVMF_CODE.fd"),
-        vm_dir.join("OVMF_CODE.fd"),
-    )
-    .expect("copy OVMF_CODE.fd beside OpenCore");
+    // A freshly unpacked engine bundle ships no OVMF_CODE.fd: `reims-util`
+    // generates it at provisioning and the launcher then caches it beside the
+    // engine. Nothing boots in this test, so when the bundle has none (both
+    // layouts are probed) a right-sized placeholder beside OpenCore is enough
+    // for `reims-ctl create`; assuming a developer machine's provisioned copy
+    // made this fail on a clean download.
+    let code = vm_dir.join("OVMF_CODE.fd");
+    match reims_engine_mgr::bundle_ovmf_code(&bundle.engine_dir) {
+        Some(source) => {
+            std::fs::copy(source, &code).expect("copy OVMF_CODE.fd beside OpenCore");
+        }
+        None => {
+            let size = usize::try_from(bundle.ovmf_code_size)
+                .expect("the bundle's OVMF code size fits in memory");
+            std::fs::write(&code, dummy(size)).expect("write a placeholder OVMF_CODE.fd");
+        }
+    }
     std::fs::write(vm_dir.join("OVMF_VARS.fd"), dummy(4096)).expect("write OVMF_VARS.fd");
     let disk = vm_dir.join("disk.qcow2");
     make_blank_qcow2(&bundle.qemu_img, &disk);
@@ -688,6 +716,29 @@ fn run_svga_lifecycle(bundle: &Bundle, ctl: &Ctl<'_>, help: &Help, base: &Path) 
     );
 }
 
+/// The accelerated device's display count as the engine renders it.
+///
+/// Older engines spell the count in `displays=`. Newer engines made
+/// `displays` the device's maximum (4) and added `connected=<bitmask>`,
+/// one bit per connected output (two displays are `connected=3`), so read
+/// the count out of whichever property the engine emits instead of pinning
+/// one engine's spelling.
+fn rendered_displays(command: &str) -> Option<u32> {
+    let device = command
+        .lines()
+        .find(|line| line.contains("reims-graphics-pci"))?;
+    let property = |key: &str| -> Option<&str> {
+        let prefix = format!("{key}=");
+        device
+            .split(',')
+            .find_map(|token| token.trim().strip_prefix(prefix.as_str()))
+    };
+    if let Some(mask) = property("connected") {
+        return mask.parse::<u32>().ok().map(|mask| mask.count_ones());
+    }
+    property("displays")?.parse().ok()
+}
+
 /// A second, tiny registration with the accelerated device and two displays
 /// so the `--displays` argv shape is exercised when the tool documents it.
 fn run_multi_display_lifecycle(bundle: &Bundle, ctl: &Ctl<'_>, help: &Help, base: &Path) {
@@ -728,9 +779,10 @@ fn run_multi_display_lifecycle(bundle: &Bundle, ctl: &Ctl<'_>, help: &Help, base
     assert_field(&show, "state", "stopped");
     assert_field(&show, "displays", "2");
     let command = ctl.ok(argv::command_args(name));
-    assert!(
-        command.contains("displays=2"),
-        "two-display command did not register displays=2:\n{command}"
+    assert_eq!(
+        rendered_displays(&command),
+        Some(2),
+        "two-display command did not register two displays:\n{command}"
     );
     let deleted = ctl.ok(argv::delete_args(name, false));
     assert!(
@@ -801,6 +853,16 @@ fn stage_portable_root(bundle: &Bundle, root: &Path, channel: Channel) -> String
         if path.is_file() && name != "OpenCore.qcow2" && name != "OVMF_VARS.fd" {
             link_or_copy(&path, &firmware.join(name));
         }
+    }
+    // A fresh bundle ships no OVMF_CODE.fd (`reims-util` generates it at
+    // provisioning) and this staged root deliberately has no reims-util:
+    // synthesize the file so `reims-ctl create --opencore` finds the code and
+    // variables pair beside OpenCore instead of refusing.
+    if reims_engine_mgr::bundle_ovmf_code(&engine).is_none() {
+        let size = usize::try_from(advertised_ovmf_code_size(&bundle.engine_dir))
+            .expect("the bundle's OVMF code size fits in memory");
+        std::fs::write(firmware.join("OVMF_CODE.fd"), dummy(size))
+            .expect("write a synthetic OVMF_CODE.fd");
     }
     make_blank_qcow2(&bundle.qemu_img, &firmware.join("OpenCore.qcow2"));
     std::fs::write(firmware.join("OVMF_VARS.fd"), dummy(4096))
@@ -931,19 +993,8 @@ fn range_minimum(range: &str) -> Option<String> {
     Some(format!("{major}.{minor}"))
 }
 
-fn version_below(minimum: &str) -> String {
-    let (major, minor) = minimum.split_once('.').expect("X.Y minimum");
-    let major: u32 = major.parse().expect("numeric major");
-    let minor: u32 = minor.parse().expect("numeric minor");
-    if minor > 0 {
-        format!("{major}.{}", minor - 1)
-    } else {
-        format!("{}.0", major - 1)
-    }
-}
-
 fn run_launcher_cli_create(bundle: &Bundle, help: &Help, root: &Path) {
-    let engine_id = stage_portable_root(bundle, root, Channel::Master);
+    stage_portable_root(bundle, root, Channel::Master);
     let Some(minimum) = range_minimum(&bundle.supported_macos_range) else {
         eprintln!(
             "e2e_reims_ctl: bundle advertises an exact macOS range `{}`; \
@@ -1037,8 +1088,13 @@ fn run_launcher_cli_create(bundle: &Bundle, help: &Help, root: &Path) {
         "the registered command does not use the bundled QEMU:\n{command}"
     );
     // Impossible macOS versions are refused as usage errors before any VM
-    // directory (launcher or ctl) exists.
-    for version in [String::from("10.15"), version_below(&minimum)] {
+    // directory (launcher or ctl) exists. The engine's `supported_macos_range`
+    // is advisory (a `26.4+` engine still installs 15.2), so these refusals
+    // come from the bundled installer's family list, not from the engine range.
+    for (version, expected) in [
+        ("10.15", "cannot be installed by the bundled installer"),
+        ("27.0", "runs only on Apple Silicon"),
+    ] {
         let bad = "e2e-bad-version";
         let args = [
             "--cli",
@@ -1053,7 +1109,7 @@ fn run_launcher_cli_create(bundle: &Bundle, help: &Help, root: &Path) {
             "32G",
             "--no-audio",
             "--macos-version",
-            &version,
+            version,
             "--skip-installer",
         ];
         let output = studio(root, &args);
@@ -1064,9 +1120,7 @@ fn run_launcher_cli_create(bundle: &Bundle, help: &Help, root: &Path) {
             "macOS {version} should be a usage refusal (exit 2): {text}"
         );
         assert!(
-            text.contains(&format!(
-                "macOS {version} is not supported by engine {engine_id}"
-            )),
+            text.contains(&format!("macOS {version}")) && text.contains(expected),
             "unexpected refusal for macOS {version}:\n{text}"
         );
         assert!(
@@ -1382,15 +1436,18 @@ fn rendered_start_argv_initializes_under_tcg() {
     std::fs::create_dir_all(&vm_dir).expect("create the smoke VM directory");
     // The adapter renders engine paths relative to the VM folder
     // (`../../engines/<id>/...`), so the temp root mirrors the portable
-    // layout with a link to the real bundle (a junction on Windows).
-    let engine_link = root.join("engines").join(&bundle.engine_id);
-    std::fs::create_dir_all(engine_link.parent().expect("engines directory"))
-        .expect("create the engines directory");
+    // layout. Only the binaries are linked from the real bundle: the
+    // firmware folder is local because a freshly unpacked bundle ships no
+    // OVMF_CODE.fd (`reims-util` generates it at provisioning).
+    let engine_root = root.join("engines").join(&bundle.engine_id);
+    std::fs::create_dir_all(&engine_root).expect("create the engines directory");
     assert!(
-        reims_testkit::make_symlink(&bundle.engine_dir, &engine_link),
+        reims_testkit::make_symlink(&bundle.engine_dir.join("bin"), &engine_root.join("bin")),
         "cannot link {} into the smoke root",
-        bundle.engine_dir.display()
+        bundle.engine_dir.join("bin").display()
     );
+    let firmware = engine_root.join("firmware");
+    std::fs::create_dir_all(&firmware).expect("create the smoke firmware directory");
     // The VM files the rendered argv references by relative path. OVMF
     // variables take their size from the bundle manifest (a pflash-aligned
     // size the engine publishes); contents do not matter because `-S` never
@@ -1398,6 +1455,8 @@ fn rendered_start_argv_initializes_under_tcg() {
     let vars_size =
         usize::try_from(manifest.ovmf_code_size).expect("the manifest's OVMF size fits in memory");
     std::fs::write(vm_dir.join("OVMF_VARS.fd"), dummy(vars_size)).expect("seed OVMF_VARS.fd");
+    std::fs::write(firmware.join("OVMF_CODE.fd"), dummy(vars_size))
+        .expect("seed OVMF_CODE.fd in the smoke root");
     make_blank_qcow2(&bundle.qemu_img, &vm_dir.join("OpenCore.qcow2"));
     make_blank_qcow2(&bundle.qemu_img, &vm_dir.join("disk.qcow2"));
 

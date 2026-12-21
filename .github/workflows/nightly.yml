@@ -285,7 +285,10 @@ jobs:
   # on nightly. Only reims-core's library unit tests run here - they are
   # deterministic and touch no host service - so the job stays fast and
   # hermetic; host-dependent crates would need isolation off and are left
-  # to the normal test legs.
+  # to the normal test legs. Individual tests that still need a real cwd,
+  # temp directory or process environment are marked with
+  # `cfg_attr(miri, ignore = ...)` and the reason beside them, so isolation
+  # stays strict instead of being disabled wholesale.
   miri:
     name: Miri (UB in unsafe code)
     runs-on: ubuntu-22.04
@@ -326,7 +329,10 @@ jobs:
   # the exclusions.
   mutants:
     name: Mutation testing (reims-core)
-    runs-on: ubuntu-22.04
+    # cargo-mutants' prebuilt Linux binary is built on Ubuntu 24.04 and needs
+    # GLIBC_2.39; ubuntu-22.04 (glibc 2.35) fails to even run `--version`.
+    # This job compiles nothing for release, so the newer glibc is harmless.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -148,6 +148,10 @@ fn vm_config_keymap_round_trips_and_defaults() {
         KeymapConfig::from_preset_name(" MAC ").expect("preset name"),
         KeymapConfig::macos()
     );
+    assert_eq!(
+        KeymapConfig::from_preset_name(" RAW ").expect("preset name"),
+        KeymapConfig::raw()
+    );
     assert!(KeymapConfig::from_preset_name("bogus").is_err());
 }
 
@@ -220,6 +224,16 @@ fn vm_config_display_and_share_fields_default_and_round_trip() {
         }
     );
     assert_eq!(effective_resolution(&config, None), config.resolution);
+    // A zero-sized enumerated display is no display: the stored
+    // resolution stands either way round.
+    assert_eq!(
+        effective_resolution(&config, Some((0, 2160))),
+        config.resolution
+    );
+    assert_eq!(
+        effective_resolution(&config, Some((3840, 0))),
+        config.resolution
+    );
     let mut safe = config.clone();
     safe.graphics = GraphicsMode::SvgaSafe;
     assert_eq!(
@@ -425,6 +439,16 @@ fn safe_mode_rejects_large_resolution() {
         height: 1440,
     };
     assert!(config.validate().is_err());
+    // The cap binds each side on its own: one oversized side is enough,
+    // even when the other side sits exactly at the cap.
+    for (width, height) in [(2560, 1080), (1920, 1440)] {
+        config.resolution = Resolution { width, height };
+        assert_invalid(
+            config.validate(),
+            "resolution",
+            "Safe Mode is capped at 1920x1080",
+        );
+    }
 }
 
 /// The named range constants must keep the wording users already saw.
@@ -484,6 +508,14 @@ fn shape_steps_and_nearest_shapes_match_upstream() {
     assert_eq!(nearest_shape(43, 18), (12, 5));
     assert_eq!(nearest_shape(683, 384), (16, 9));
     assert_eq!(nearest_shape(16, 9), (16, 9));
+    // A shape whose step sits exactly on the 256px bound is in bounds,
+    // and a shape one step past it (1:17 steps 16x272) is not: its
+    // nearest in-bounds shape is 1:16.
+    assert_eq!(nearest_shape(9, 16), (9, 16));
+    assert_eq!(nearest_shape(1, 17), (1, 16));
+    assert_eq!(nearest_shape(0, 1080), (1, 1));
+    assert_eq!(shape_step(0, 1080), (0, 0));
+    assert_eq!(shape_step(1920, 0), (0, 0));
 }
 
 /// The resolution setting is the reduced shape only when lock, mode
@@ -501,6 +533,9 @@ fn resolution_setting_shapes_only_locked_supported_fitting_sizes() {
         (at(1080, 1920), "9:16"),
         (at(3440, 1440), "3440x1440"),
         (at(1366, 768), "1366x768"),
+        // 9:32 steps 144x512: the height alone past the bound keeps the
+        // plain size, even though the width fits.
+        (at(9, 32), "9x32"),
     ] {
         assert_eq!(
             resolution_setting(resolution, true, true, true),
@@ -992,6 +1027,14 @@ fn vm_config_dns_defaults_round_trip_and_validate() {
         ("https://", "host must not be empty"),
         ("https://:8443/query", "host must not be empty"),
         ("https://[]/query", "host must not be empty"),
+        (
+            "https://dns.example.net/qu ery",
+            "must not contain whitespace or control characters",
+        ),
+        (
+            "https://dns.example.net/qu\u{7}ery",
+            "must not contain whitespace or control characters",
+        ),
     ] {
         let mut bad = VmConfig::new("macos-tahoe");
         bad.dns = Some(DnsConfig {
@@ -1122,6 +1165,7 @@ fn vm_config_disk_cache_kind_and_raw_path_round_trip_and_validate() {
         r"\\.\HarddiskPartition2",
         r"\\.\Harddisk0Partition",
         "/dev/",
+        "/dev/sdb\u{7}",
         "",
     ] {
         assert!(!is_raw_device_path(path), "{path}");
@@ -1278,8 +1322,349 @@ fn resolution_parses_formats_and_round_trips() {
     }
 }
 
+/// The wire spellings the ctl tool and the bridge understand are the
+/// stored words, pinned variant by variant.
+#[test]
+fn disk_bus_and_clip_kind_spell_their_wire_values() {
+    use crate::contracts::{ClipKind, DiskBus};
+
+    assert_eq!(DiskBus::Nvme.ctl_value(), "nvme");
+    assert_eq!(DiskBus::SataLegacy.ctl_value(), "ahci");
+    assert_eq!(ClipKind::Text.as_str(), "text");
+    assert_eq!(ClipKind::Files.as_str(), "files");
+    assert_eq!(ClipKind::Image.as_str(), "image");
+}
+
+/// Clipboard caps, their accepted ranges and the default test are the
+/// documented numbers, and each limit field skips only its own default.
+#[test]
+fn clipboard_limits_defaults_ranges_and_skips_are_exact() {
+    use crate::contracts::{
+        CLIPBOARD_FILES_BYTES_RANGE, CLIPBOARD_IMAGE_BYTES_RANGE, CLIPBOARD_TEXT_BYTES_RANGE,
+        ClipboardLimits, DEFAULT_CLIPBOARD_FILES_BYTES, DEFAULT_CLIPBOARD_IMAGE_BYTES,
+        DEFAULT_CLIPBOARD_TEXT_BYTES,
+    };
+
+    assert_eq!(DEFAULT_CLIPBOARD_TEXT_BYTES, 1024 * 1024);
+    assert_eq!(DEFAULT_CLIPBOARD_IMAGE_BYTES, 16 * 1024 * 1024);
+    assert_eq!(DEFAULT_CLIPBOARD_FILES_BYTES, 128 * 1024 * 1024);
+    assert_eq!(CLIPBOARD_TEXT_BYTES_RANGE, 1024..=16 * 1024 * 1024);
+    assert_eq!(CLIPBOARD_IMAGE_BYTES_RANGE, 1024 * 1024..=64 * 1024 * 1024);
+    assert_eq!(CLIPBOARD_FILES_BYTES_RANGE, 1024 * 1024..=512 * 1024 * 1024);
+    assert!(ClipboardLimits::default().is_default());
+    let custom = ClipboardLimits {
+        max_files_bytes: 1024,
+        ..ClipboardLimits::default()
+    };
+    assert!(!custom.is_default());
+
+    let raw = toml::to_string(&ClipboardLimits::default()).expect("serialize defaults");
+    for field in ["max_text_bytes", "max_image_bytes", "max_files_bytes"] {
+        assert!(!raw.contains(field), "{field} leaked into {raw}");
+    }
+    let limits = ClipboardLimits {
+        max_image_bytes: 2 * 1024 * 1024,
+        ..ClipboardLimits::default()
+    };
+    let raw = toml::to_string(&limits).expect("serialize image limit");
+    assert!(raw.contains("max_image_bytes = 2097152"), "{raw}");
+    assert!(!raw.contains("max_files_bytes"), "{raw}");
+    let limits = ClipboardLimits {
+        max_files_bytes: 3 * 1024 * 1024,
+        ..ClipboardLimits::default()
+    };
+    let raw = toml::to_string(&limits).expect("serialize files limit");
+    assert!(raw.contains("max_files_bytes = 3145728"), "{raw}");
+    assert!(!raw.contains("max_image_bytes"), "{raw}");
+}
+
+/// A USB device's canonical identity lowercases both ids, and validation
+/// refuses a short or non-hex vid or pid on either side.
+#[test]
+fn usb_device_identity_and_validation() {
+    use crate::contracts::{UsbDevice, Validate};
+
+    let device = UsbDevice {
+        vid: String::from("ABCD"),
+        pid: String::from("EF01"),
+    };
+    assert_eq!(device.canonical_id(), "abcd:ef01");
+    device.validate().expect("four hex digits validate");
+    for bad in [
+        UsbDevice {
+            vid: String::from("ABC"),
+            ..device.clone()
+        },
+        UsbDevice {
+            vid: String::from("12xz"),
+            ..device.clone()
+        },
+        UsbDevice {
+            pid: String::from("12345"),
+            ..device.clone()
+        },
+        UsbDevice {
+            pid: String::new(),
+            ..device
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+/// Any single kind switched on is enough for the any-direction answers,
+/// in each permitted direction and under no other.
+#[test]
+fn clipboard_policy_any_direction_follows_each_single_kind() {
+    use crate::contracts::{ClipKind, ClipboardDirection, ClipboardPolicy};
+
+    for kind in [ClipKind::Text, ClipKind::Files, ClipKind::Image] {
+        let policy = ClipboardPolicy {
+            sync_text: kind == ClipKind::Text,
+            sync_files: kind == ClipKind::Files,
+            sync_images: kind == ClipKind::Image,
+            ..ClipboardPolicy::default()
+        };
+        assert!(policy.allows_any_host_to_guest(), "{kind:?}");
+        assert!(policy.allows_any_guest_to_host(), "{kind:?}");
+    }
+    let mut policy = ClipboardPolicy::from_legacy_files_enabled(true);
+    policy.direction = ClipboardDirection::HostToGuest;
+    assert!(policy.allows_any_host_to_guest());
+    assert!(!policy.allows_any_guest_to_host());
+    policy.direction = ClipboardDirection::GuestToHost;
+    assert!(!policy.allows_any_host_to_guest());
+    assert!(policy.allows_any_guest_to_host());
+    policy.direction = ClipboardDirection::Bidirectional;
+    policy.enabled = false;
+    assert!(!policy.allows_any_host_to_guest());
+    assert!(!policy.allows_any_guest_to_host());
+    let policy = ClipboardPolicy {
+        sync_text: false,
+        ..ClipboardPolicy::default()
+    };
+    assert!(!policy.allows_any_host_to_guest());
+    assert!(!policy.allows_any_guest_to_host());
+}
+
+/// Bridge mode without a usable uplink GUID needs one; every other
+/// combination does not.
+#[test]
+fn network_needs_uplink_only_for_bridge_without_a_guid() {
+    let needs = |mode, guid: Option<&str>| {
+        NetworkConfig {
+            mode,
+            uplink_guid: guid.map(str::to_owned),
+            uplink_name: None,
+            mgmt_mac: None,
+        }
+        .needs_uplink()
+    };
+    assert!(!needs(NetworkMode::Nat, None));
+    assert!(!needs(NetworkMode::Nat, Some("{1234}")));
+    assert!(!needs(NetworkMode::Off, None));
+    assert!(!needs(NetworkMode::Bridge, Some("{1234}")));
+    assert!(needs(NetworkMode::Bridge, None));
+    assert!(needs(NetworkMode::Bridge, Some("")));
+    assert!(needs(NetworkMode::Bridge, Some("  ")));
+}
+
+/// The stored uplink guid and name are single-line texts of at most 255
+/// bytes: blank, overlong, spaced and control-carrying values are
+/// refused under either field name, and the 255-byte edge passes.
+#[test]
+fn network_validate_rejects_blank_long_and_whitespace_uplink_text() {
+    fn config(guid: Option<String>, name: Option<String>) -> NetworkConfig {
+        NetworkConfig {
+            mode: NetworkMode::Nat,
+            uplink_guid: guid,
+            uplink_name: name,
+            mgmt_mac: None,
+        }
+    }
+
+    let too_long = "a".repeat(256);
+    for bad in [
+        String::new(),
+        String::from("  "),
+        too_long.clone(),
+        String::from("Ether net"),
+        String::from("Ether\u{7}net"),
+    ] {
+        assert_invalid(
+            config(None, Some(bad.clone())).validate(),
+            "network.uplink_name",
+            "must be a single-line name or omitted",
+        );
+        assert_invalid(
+            config(Some(bad), None).validate(),
+            "network.uplink_guid",
+            "must be a single-line name or omitted",
+        );
+    }
+    config(
+        Some(String::from("{12345678-9abc-def0-1122-334455667788}")),
+        Some("a".repeat(255)),
+    )
+    .validate()
+    .expect("255-byte name and a guid validate");
+}
+
+/// A stored target display name is a single-line text of at most 255
+/// bytes and no control characters.
+#[test]
+fn vm_config_rejects_bad_target_display_names() {
+    let mut config = VmConfig::new("macos-tahoe");
+    for bad in [
+        String::new(),
+        String::from("   "),
+        "a".repeat(256),
+        String::from("disp\u{7}lay"),
+    ] {
+        config.target_display = Some(bad.clone());
+        assert_invalid(
+            config.validate(),
+            "target_display",
+            "must be a display name or omitted",
+        );
+    }
+    config.target_display = Some("a".repeat(255));
+    config.validate().expect("255-byte display name is valid");
+}
+
+/// Provision appearance names parse case-insensitively, padding aside.
+#[test]
+fn provision_appearance_names_parse() {
+    use crate::contracts::ProvisionAppearance;
+
+    for (spelling, expected) in [
+        ("auto", ProvisionAppearance::Auto),
+        ("Light", ProvisionAppearance::Light),
+        (" dark ", ProvisionAppearance::Dark),
+    ] {
+        assert_eq!(
+            ProvisionAppearance::from_name(spelling).expect("appearance name"),
+            expected,
+            "{spelling:?}"
+        );
+    }
+    assert!(matches!(
+        ProvisionAppearance::from_name("sepia"),
+        Err(ContractError::UnknownVariant {
+            field: "provision.appearance",
+            ..
+        })
+    ));
+}
+
+/// The dslocal account shape: a lowercase letter, then up to 31 more
+/// lowercase letters, digits, underscores or hyphens (32 bytes total).
+#[test]
+fn provision_account_names_follow_the_dslocal_shape() {
+    use crate::contracts::{ProvisionAppearance, ProvisionState, StoredProvision};
+
+    fn provision(account_name: &str) -> StoredProvision {
+        StoredProvision {
+            full_name: String::from("Reims Test User"),
+            account_name: account_name.to_owned(),
+            appearance: ProvisionAppearance::Auto,
+            sla_accepted: true,
+            state: ProvisionState::Staged,
+        }
+    }
+
+    for valid in [
+        "a",
+        "ab",
+        "a1",
+        "a_b",
+        "a-b",
+        "a_b-c9",
+        "a1234567890123456789012345678901",
+    ] {
+        provision(valid)
+            .validate()
+            .unwrap_or_else(|error| panic!("{valid:?} should validate: {error}"));
+    }
+    assert_eq!("a1234567890123456789012345678901".len(), 32);
+    for invalid in [
+        "",
+        "1abc",
+        "Abc",
+        "_abc",
+        "-abc",
+        "a12345678901234567890123456789012",
+        "aB",
+        "a b",
+        "a.b",
+        "a@b",
+        "a/b",
+    ] {
+        assert_invalid(
+            provision(invalid).validate(),
+            "provision.account_name",
+            "expected ^[a-z][a-z0-9_-]{0,31}$",
+        );
+    }
+}
+
+/// SMBIOS identity and the cached host profile refuse each missing or
+/// malformed required field on its own.
+#[test]
+fn smbios_and_host_profile_validate_each_required_field() {
+    use crate::contracts::{CpuVendor, HostOs, HostProfile, SmbiosConfig, VmBackend};
+
+    let smbios = SmbiosConfig {
+        serial: String::from("SERIAL"),
+        board_id: String::from("BOARD"),
+        ..SmbiosConfig::new()
+    };
+    smbios.validate().expect("complete smbios identity");
+    for empty in ["model", "serial", "board_id"] {
+        let mut bad = smbios.clone();
+        match empty {
+            "model" => bad.model = String::new(),
+            "serial" => bad.serial = String::new(),
+            _ => bad.board_id = String::new(),
+        }
+        assert_invalid(
+            bad.validate(),
+            "smbios",
+            "model, serial and board_id must not be empty",
+        );
+    }
+
+    let profile = HostProfile {
+        schema_version: crate::contracts::HOST_PROFILE_SCHEMA_VERSION,
+        fingerprint: String::from("host-1"),
+        os: HostOs::Linux,
+        cpu_vendor: CpuVendor::Intel,
+        backend: VmBackend::KVM,
+        gpu_vid: String::from("10de"),
+        gpu_did: String::from("1f95"),
+        decoder: String::from("nvdec"),
+        probe_done: true,
+    };
+    profile.validate().expect("complete host profile");
+    let mut bad = profile.clone();
+    bad.gpu_vid = String::from("10d");
+    assert_invalid(
+        bad.validate(),
+        "gpu_vid",
+        "GPU identifiers must be four hex digits",
+    );
+    let mut bad = profile;
+    bad.gpu_did = String::from("zzzz");
+    assert_invalid(
+        bad.validate(),
+        "gpu_vid",
+        "GPU identifiers must be four hex digits",
+    );
+}
+
 proptest! {
     /// Every non-zero `u32` pair round-trips through the `WxH` spelling.
+    #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
     #[test]
     fn resolution_text_round_trips_every_size(
         width in 1u32..=u32::MAX,

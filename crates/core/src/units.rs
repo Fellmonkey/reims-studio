@@ -491,6 +491,10 @@ mod tests {
     #[test]
     fn civil_from_days_matches_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+        // The first March after the epoch: 1970 is not a leap year, and
+        // this day sits past the Hinnant year-of-era correction terms.
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_days(60), (1970, 3, 2));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_589), (2026, 5, 16));
         assert_eq!(MONTH_ABBR[10], "Nov");
@@ -534,6 +538,28 @@ mod tests {
         assert_eq!(split_unix(1_700_000_000), (19_675, 80_000));
         let (days, _) = split_unix(1_700_000_000);
         assert_eq!(civil_from_days(days), (2023, 11, 14));
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no host clock, and this test reads it"
+    )]
+    #[test]
+    fn unix_now_reads_the_host_clock() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("host clock after epoch")
+            .as_secs();
+        let value = super::unix_now();
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("host clock after epoch")
+            .as_secs();
+        assert!(
+            before <= value && value <= after,
+            "{before} <= {value} <= {after}"
+        );
+        assert!(value > 1_000_000_000, "host clock reads past 2001: {value}");
     }
 
     #[test]
@@ -695,12 +721,36 @@ mod tests {
             parse_http_date("Mon, 06 Nov 1994 08:49:37 GMT"),
             Some(784_111_777)
         );
+        // The top of every field range is accepted: day 31 of a 31-day
+        // month, hour 23, minute 59, and the leap second :60, which
+        // folds into the next minute.
+        assert_eq!(
+            parse_http_date("Mon, 31 Jan 1994 08:49:37 GMT"),
+            Some(760_006_177)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 23:49:37 GMT"),
+            Some(784_165_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:59:37 GMT"),
+            Some(784_112_377)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:60 GMT"),
+            Some(784_111_800)
+        );
         for malformed in [
             "",
             "not a date",
             "Sun, 06 Nov 1994 08:49 GMT",
             "Sun, 06 Xxx 1994 08:49:37 GMT",
+            "Sun, 00 Nov 1994 08:49:37 GMT",
+            "Sun, 32 Nov 1994 08:49:37 GMT",
             "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:60:37 GMT",
+            "Sun, 06 Nov 1994 08:49:61 GMT",
+            "Sun, 06 Nov 1994 08:49:37:00 GMT",
             "Sun, 06 Nov 1994 08:49:37 GMT extra",
             "Sun, 31 Feb 1994 08:49:37 GMT",
             "Sun, 06 Nov 10000 08:49:37 GMT",
@@ -726,6 +776,7 @@ mod tests {
     }
 
     proptest! {
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn civil_dates_round_trip(days in -800_000i64..=800_000) {
             let (year, month, day) = civil_from_days(days);
@@ -734,24 +785,28 @@ mod tests {
             prop_assert_eq!(super::days_from_civil(year, month, day), days);
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn http_dates_round_trip(seconds in 0i64..=253_402_300_799) {
             let text = super::http_date(seconds);
             prop_assert_eq!(super::parse_http_date(&text), Some(seconds), "{}", text);
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn utc_stamps_round_trip(seconds in -1_000_000_000i64..=253_402_300_799) {
             let stamp = super::format_unix_utc(seconds, 'T');
             prop_assert_eq!(parse_utc_stamp(&stamp), Some(seconds), "{}", stamp);
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn base64_round_trips(bytes in prop::collection::vec(any::<u8>(), 0..=128)) {
             let encoded = super::base64_encode(&bytes);
             prop_assert_eq!(super::base64_decode_lenient(encoded.as_bytes()), Some(bytes));
         }
 
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
         fn utf16z_decodes_up_to_the_first_nul(
             prefix in prop::collection::vec(1u16..=u16::MAX, 0..64),

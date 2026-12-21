@@ -1206,7 +1206,10 @@ fn production_lines_stay_reviewable() {
         // bridge.rs 1658 -> 1686 (2026-12-19): the P0 memory fix caps the
         // upload-response accumulation and parses the body in place; the
         // growth is production code the ratchet cannot split into tests.
-        ("crates/core/src/contracts/vm.rs", 2253),
+        // vm.rs 2253 -> 2260 (2026-12-21): gcd's Euclid loop carries its
+        // remainder-shrinks invariant as an assertion, so a mutation that
+        // stops the decrease fails fast instead of hanging the suite.
+        ("crates/core/src/contracts/vm.rs", 2260),
         ("crates/guest-agent/src/agent/share.rs", 2041),
         ("crates/guest-agent/src/bridge.rs", 1686),
         ("crates/platform/src/preflight.rs", 1367),
@@ -1229,7 +1232,14 @@ fn production_lines_stay_reviewable() {
         ("crates/app/src/cli_cmd/tests.rs", 1583),
         ("crates/app/src/flow_tests/setup.rs", 1379),
         ("crates/app/src/http/tests.rs", 1328),
-        ("crates/core/src/contracts/vm/tests.rs", 1294),
+        // vm/tests.rs 1294 -> 1295 (2026-12-21): the resolution proptest is
+        // ignored under Miri (isolation has no cwd for proptest's failure
+        // persistence), which costs one attribute line.
+        // vm/tests.rs 1295 -> 1679 (2026-12-21): the nightly mutation run
+        // (50797041078) surfaced untested branches across the vm contracts;
+        // the survivor-killing tests land here because the structs live in
+        // vm.rs, whose own cap below is unchanged.
+        ("crates/core/src/contracts/vm/tests.rs", 1679),
         ("crates/app/src/vm/tests.rs", 1115),
         ("crates/platform/src/preflight/tests.rs", 1009),
         ("crates/app/src/suspend/tests.rs", 1108),
