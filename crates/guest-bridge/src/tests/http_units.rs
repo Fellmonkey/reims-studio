@@ -48,6 +48,42 @@ async fn bootstrap_script_is_public() {
 }
 
 #[tokio::test]
+async fn bootstrap_requires_the_install_secret_when_configured() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let share = directory.path().join("share");
+    tokio::fs::create_dir_all(&share).await.expect("share");
+    tokio::fs::write(share.join("install.sh"), b"echo gated")
+        .await
+        .expect("write script");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
+    let config = crate::BridgeConfig::new(0, "secret", share)
+        .with_install_secret(Some(String::from("abc123")));
+    let server = tokio::spawn(crate::serve_on(listener, config));
+    for target in [
+        "/bootstrap",
+        "/bootstrap?secret=",
+        "/bootstrap?secret=wrong",
+        "/bootstrap?other=abc123",
+    ] {
+        let response = request(address, &http_request("GET", target, b"")).await;
+        assert!(
+            response.contains("401 Unauthorized"),
+            "{target}: got: {response}"
+        );
+    }
+    let response = request(
+        address,
+        &http_request("GET", "/bootstrap?secret=abc123", b""),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert!(response.ends_with("echo gated"));
+    server.abort();
+}
+
+#[tokio::test]
 async fn reims_install_script_is_public_and_404s_when_absent() {
     let fixture = fixture().await;
     let missing = request(
@@ -406,6 +442,15 @@ fn request_lines_are_validated() {
             "{line:?} was accepted"
         );
     }
+}
+
+#[test]
+fn empty_expected_token_authorizes_nothing() {
+    // Basic `Og==` decodes to an empty user and password; an empty bearer
+    // value is the same non-credential. Neither may match an empty token.
+    assert!(!authorized("Authorization: Basic Og==", ""));
+    assert!(!authorized("Authorization: Bearer ", ""));
+    assert!(!authorized("Authorization: Bearer anything", ""));
 }
 
 #[test]

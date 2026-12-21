@@ -26,7 +26,10 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         crate::constants::bridge_host(studio.form.network_mode)
     );
     let dav_url = format!("{bridge_url}/dav");
-    let bootstrap = format!("curl -fsS {bridge_url}/bootstrap | sh");
+    let bootstrap = match crate::bridge::bridge_install_secret(studio) {
+        Some(secret) => format!("curl -fsS {bridge_url}/bootstrap?secret={secret} | sh"),
+        None => format!("curl -fsS {bridge_url}/bootstrap | sh"),
+    };
     let tr = &studio.locale;
     let (bridge_state, bridge_tone) = if studio.vm.launched && studio.bridge.healthy {
         (tr.tr("dash-bridge-running"), t::Tone::Success)

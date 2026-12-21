@@ -5,7 +5,7 @@ use reims_core::contracts::{has_windows_prefix, is_safe_name};
 use super::dns;
 use super::manifest;
 use super::{clipboard_bytes, clipboard_http};
-use crate::dav::{dispatch_dav, is_dav_path};
+use crate::dav::{dispatch_dav, ensure_share_containment, is_dav_path};
 use crate::http::{authorized, base64_encode, header_value, respond, respond_file};
 use crate::{
     BridgeError, DropEvent, MAX_ACTIVE_WINDOW_BYTES, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_QUEUE,
@@ -45,8 +45,8 @@ pub(super) async fn dispatch(
     // who can reach the bridge from inside the guest can refetch install.sh
     // (and the token embedded in it) for the VM's lifetime — accepted
     // under the SLIRP trust boundary.
-    if target == "/bootstrap" && method == "GET" {
-        return manifest::handle_bootstrap(stream, state).await;
+    if method == "GET" && (target == "/bootstrap" || target.starts_with("/bootstrap?")) {
+        return manifest::handle_bootstrap(stream, state, target).await;
     }
     // Recovery-phase autoinstall script: public for the same
     // SLIRP-boundary reason as `/bootstrap` above (the guest in
@@ -56,9 +56,14 @@ pub(super) async fn dispatch(
     }
     // Engine host-drop reports carry their own token (the guest never
     // learns it), so this route is authorized against the drop token
-    // before the guest bridge-token gate below.
+    // before the guest bridge-token gate below. The drain is host-only
+    // for the same reason: it returns host file paths and consumes the
+    // queue the host tick needs.
     if target == "/host-drop" && method == "POST" {
         return handle_host_drop(stream, state, &body, header).await;
+    }
+    if target == "/host-drop-events" && method == "GET" {
+        return handle_host_drop_events(stream, state, header).await;
     }
     if !authorized(header, &state.token) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
@@ -182,13 +187,6 @@ pub(super) async fn dispatch(
                 None => respond(stream, "404 Not Found", "text/plain", b"not reported").await,
             }
         }
-        ("GET", "/host-drop-events") => {
-            // The host tick polls this: drain the whole buffered queue
-            // as one JSON array (empty when nothing was dropped).
-            let events: Vec<DropEvent> = state.host_drop_queue.lock().await.drain(..).collect();
-            let body = serde_json::to_string(&events).unwrap_or_default();
-            respond(stream, "200 OK", "application/json", body.as_bytes()).await
-        }
         ("GET", "/clipboard/image") => {
             clipboard_http::handle_clipboard_image_get(stream, state).await
         }
@@ -227,7 +225,9 @@ pub(super) async fn dispatch(
             // Defense in depth behind `portal_name`: the joined path must
             // stay inside the share root (component-wise, so a Windows
             // drive-relative name could never pass).
-            if !file.starts_with(&state.share_dir) {
+            if !file.starts_with(&state.share_dir)
+                || ensure_share_containment(&state.share_dir, &file, false).is_err()
+            {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
             // Stream the file over the connection (it is the same
@@ -256,10 +256,17 @@ pub(super) async fn dispatch(
             let file = target_dir.join(&name);
             // Same defense as the GET arm: whatever the staging dir, the
             // final path must stay inside the share root.
-            if !file.starts_with(&state.share_dir) {
+            if !file.starts_with(&state.share_dir)
+                || ensure_share_containment(&state.share_dir, &file, true).is_err()
+            {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             }
             tokio::fs::create_dir_all(&target_dir).await?;
+            // The parents may have been created between the check and the
+            // write; re-check the final path before touching it.
+            if ensure_share_containment(&state.share_dir, &file, true).is_err() {
+                return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+            }
             tokio::fs::write(&file, &body).await?;
             respond(stream, "204 No Content", "text/plain", b"").await
         }
@@ -276,13 +283,23 @@ pub(super) async fn dispatch(
 /// ([`DropEvent::is_valid`]). Accepted reports queue for the host
 /// tick's `GET /host-drop-events` drain, capped at
 /// [`MAX_HOST_DROP_QUEUE`] with the oldest dropped past the cap.
+/// The configured host-drop token, `None` when the feature is off. An
+/// empty token is "off": `authorized` never accepts an empty expected
+/// credential (Basic `Og==` decodes to an empty user and password).
+fn drop_token(state: &State) -> Option<&str> {
+    state
+        .drop_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+}
+
 async fn handle_host_drop(
     stream: &mut TcpStream,
     state: &State,
     body: &[u8],
     header: &str,
 ) -> Result<(), BridgeError> {
-    let Some(token) = state.drop_token.as_deref() else {
+    let Some(token) = drop_token(state) else {
         return respond(
             stream,
             "503 Service Unavailable",
@@ -312,4 +329,30 @@ async fn handle_host_drop(
     }
     queue.push_back(event);
     respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+/// `GET /host-drop-events`: drains the engine drop queue as one JSON
+/// array for the host tick. Authorized by the drop token, never the
+/// guest bridge token: the queue carries host file paths and the guest
+/// must not consume what the host tick drains.
+async fn handle_host_drop_events(
+    stream: &mut TcpStream,
+    state: &State,
+    header: &str,
+) -> Result<(), BridgeError> {
+    let Some(token) = drop_token(state) else {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"host drop disabled",
+        )
+        .await;
+    };
+    if !authorized(header, token) {
+        return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
+    }
+    let events: Vec<DropEvent> = state.host_drop_queue.lock().await.drain(..).collect();
+    let body = serde_json::to_string(&events).unwrap_or_default();
+    respond(stream, "200 OK", "application/json", body.as_bytes()).await
 }

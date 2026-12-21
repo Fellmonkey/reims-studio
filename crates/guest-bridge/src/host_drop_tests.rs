@@ -40,6 +40,15 @@ fn host_drop_request(token: &str, body: &[u8]) -> Vec<u8> {
     raw
 }
 
+/// One `GET /host-drop-events` request authorized with `token` as a
+/// Bearer credential (the host drains with the drop token).
+fn host_drop_events_request(token: &str) -> Vec<u8> {
+    format!(
+        "GET /host-drop-events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
 /// One valid drop report body with the given per-field overrides baked
 /// into the JSON text by the caller.
 fn drop_body(display_index: u32, paths_json: &str) -> Vec<u8> {
@@ -95,6 +104,13 @@ async fn host_drop_wrong_token_is_401_including_the_guest_token() {
         &http_request("GET", "/host-drop-events", b""),
     )
     .await;
+    assert!(response.contains("401 Unauthorized"), "got: {response}");
+
+    // The drain is host-only: the guest bridge token is refused, the
+    // drop token drains (nothing queued yet).
+    let response = request(fixture.address, &host_drop_events_request("secret")).await;
+    assert!(response.contains("401 Unauthorized"), "got: {response}");
+    let response = request(fixture.address, &host_drop_events_request("drop-secret")).await;
     assert!(response.ends_with("[]"), "got: {response:?}");
 }
 
@@ -105,12 +121,8 @@ async fn host_drop_valid_post_queues_and_events_drain_once() {
     let response = request(fixture.address, &host_drop_request("drop-secret", &body)).await;
     assert!(response.contains("204 No Content"), "got: {response}");
 
-    // The drain rides the guest bridge token, like every other route.
-    let response = request(
-        fixture.address,
-        &http_request("GET", "/host-drop-events", b""),
-    )
-    .await;
+    // The drain is authorized by the drop token, like the post.
+    let response = request(fixture.address, &host_drop_events_request("drop-secret")).await;
     assert!(response.contains("200 OK"), "got: {response}");
     assert!(response.contains(r#""display_index":2"#), "got: {response}");
     assert!(response.contains(r#""norm_x":0.5"#), "got: {response}");
@@ -122,14 +134,12 @@ async fn host_drop_valid_post_queues_and_events_drain_once() {
     );
 
     // Drained: a second poll is empty.
-    let response = request(
-        fixture.address,
-        &http_request("GET", "/host-drop-events", b""),
-    )
-    .await;
+    let response = request(fixture.address, &host_drop_events_request("drop-secret")).await;
     assert!(response.ends_with("[]"), "got: {response:?}");
 
-    // The events drain itself needs the bridge token.
+    // The events drain never accepts the guest bridge token.
+    let response = request(fixture.address, &host_drop_events_request("secret")).await;
+    assert!(response.contains("401 Unauthorized"), "got: {response}");
     let response = request(
         fixture.address,
         b"GET /host-drop-events HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -193,11 +203,7 @@ async fn host_drop_validation_rejects_bad_bodies() {
     assert!(response.contains("204 No Content"), "got: {response}");
 
     // Only the valid boundary post queued; every rejection stored nothing.
-    let response = request(
-        fixture.address,
-        &http_request("GET", "/host-drop-events", b""),
-    )
-    .await;
+    let response = request(fixture.address, &host_drop_events_request("drop-secret")).await;
     let drained: Vec<crate::DropEvent> =
         serde_json::from_slice(response_body(response.as_bytes())).expect("drained events");
     assert_eq!(drained.len(), 1);
@@ -229,17 +235,47 @@ async fn host_drop_queue_caps_at_32_dropping_the_oldest() {
         .await;
         assert!(response.contains("204 No Content"), "got: {response}");
     }
-    let response = request(
-        fixture.address,
-        &http_request("GET", "/host-drop-events", b""),
-    )
-    .await;
+    let response = request(fixture.address, &host_drop_events_request("drop-secret")).await;
     let drained: Vec<crate::DropEvent> =
         serde_json::from_slice(response_body(response.as_bytes())).expect("drained events");
     assert_eq!(drained.len(), crate::MAX_HOST_DROP_QUEUE);
     // The oldest report (display_index 0) was dropped past the cap.
     assert_eq!(drained.first().expect("first").display_index, 1);
     assert_eq!(drained.last().expect("last").display_index, 32);
+}
+
+#[tokio::test]
+async fn host_drop_events_requires_the_drop_token() {
+    let fixture = fixture_with_drop_token().await;
+    // The guest bridge token and no credential at all are refused.
+    for raw in [
+        host_drop_events_request("secret"),
+        b"GET /host-drop-events HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+    ] {
+        let response = request(fixture.address, &raw).await;
+        assert!(response.contains("401 Unauthorized"), "got: {response}");
+    }
+    // The drop token drains (empty queue).
+    let response = request(fixture.address, &host_drop_events_request("drop-secret")).await;
+    assert!(response.contains("200 OK"), "got: {response}");
+    assert!(response.ends_with("[]"), "got: {response}");
+    // Without a configured drop token the route is disabled, whatever is
+    // presented (an empty configured token is treated the same way).
+    for token in [None, Some(String::new())] {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let share = directory.path().join("share");
+        let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+            .await
+            .expect("bind");
+        let config = BridgeConfig::new(0, "secret", share).with_drop_token(token.clone());
+        let server = tokio::spawn(serve_on(listener, config));
+        let response = request(address, &host_drop_events_request("drop-secret")).await;
+        assert!(
+            response.contains("503 Service Unavailable"),
+            "{token:?}: got: {response}"
+        );
+        server.abort();
+    }
 }
 
 #[test]

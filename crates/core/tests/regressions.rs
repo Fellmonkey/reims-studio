@@ -790,6 +790,11 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         active_on: &[Os::Windows],
         ci_legs: "Windows PR gates and nightly",
     },
+    OsScopedGuard {
+        test: "prepare_writes_token_bearing_share_files_owner_only",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+    },
 ];
 
 /// A mapped test whose `cfg` limits it to some architectures.

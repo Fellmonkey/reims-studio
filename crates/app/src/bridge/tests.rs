@@ -1,7 +1,7 @@
 use super::{
     DropBudget, DropRejection, GuestActivity, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES,
-    MAX_DROP_TOTAL_BYTES, collect_incoming_files, expected_files_fingerprint, new_incoming_files,
-    parse_guest_activity, safe_clipboard_name, typed_fingerprint,
+    MAX_DROP_TOTAL_BYTES, collect_incoming_files, expected_files_fingerprint, install_secret,
+    new_incoming_files, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
 };
 
 #[test]
@@ -935,4 +935,16 @@ fn dropped_symlinks_are_skipped_not_followed() {
         copied.iter().all(|entry| !entry.contains("link")),
         "symlink was not followed: {copied:?}"
     );
+}
+
+/// The `/bootstrap` secret is a pure function of the bridge token: the
+/// same token must render the same command on every screen, and a
+/// different token must never unlock another VM's install script.
+#[test]
+fn install_secret_is_derived_from_the_bridge_token() {
+    let first = install_secret("token-a");
+    assert_eq!(first, install_secret("token-a"));
+    assert_ne!(first, install_secret("token-b"));
+    assert_eq!(first.len(), 32);
+    assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
 }

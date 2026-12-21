@@ -492,6 +492,16 @@ pub(crate) fn prepare_guest_agent(
     }
     let share = root.join("share");
     std::fs::create_dir_all(&share).map_err(AppError::io)?;
+    // The share carries the bridge bearer token in the scripts and the
+    // plist: owner-only on Unix, both the directory and the files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Best effort: a filesystem that refuses chmod (CIFS, some mounts)
+        // must not abort VM creation or the bridge start. The token files
+        // themselves are created 0600 regardless.
+        let _ = std::fs::set_permissions(&share, std::fs::Permissions::from_mode(0o700));
+    }
     let plist = render_guest_plist(token, bridge_port, clipboard_text_max_bytes, mode);
     let install = guest_install_script(token, bridge_port, mode);
     let dns_apply = guest_dns_apply_script(token, bridge_port, mode);
@@ -504,7 +514,8 @@ pub(crate) fn prepare_guest_agent(
         ("disable-dns.sh", dns_disable.as_str()),
         ("reims-dns-proxy.plist", dns_plist.as_str()),
     ] {
-        std::fs::write(share.join(name), content).map_err(AppError::io)?;
+        crate::fsutil::write_atomic_private(&share.join(name), content.as_bytes())
+            .map_err(AppError::io)?;
     }
     for (name, bytes) in [
         ("guest-agent", GUEST_AGENT_BIN),
@@ -670,5 +681,53 @@ mod tests {
         // the placeholder form renders.
         let base = render_guest_plist("tok", 8080, 0, NetworkMode::Nat);
         assert_eq!(plist, base.replace("/usr/local/bin/guest-agent", &binary));
+    }
+
+    /// The share's scripts and plists carry the bridge bearer token: on
+    /// Unix both the share directory and those files must be owner-only,
+    /// otherwise any local user can read the token and drive the bridge.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_writes_token_bearing_share_files_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        if GUEST_AGENT_BIN.is_empty() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("temp dir");
+        super::prepare_guest_agent(
+            directory.path(),
+            "token",
+            "8080",
+            1_048_576,
+            NetworkMode::Nat,
+        )
+        .expect("prepare guest agent");
+        let share = directory.path().join("share");
+        assert_eq!(
+            std::fs::metadata(&share)
+                .expect("share dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the share directory is owner-only"
+        );
+        for name in [
+            "reims-clip-agent.plist",
+            "install.sh",
+            "apply-dns.sh",
+            "disable-dns.sh",
+            "reims-dns-proxy.plist",
+        ] {
+            assert_eq!(
+                std::fs::metadata(share.join(name))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "{name} carries the token and must be owner-only"
+            );
+        }
     }
 }

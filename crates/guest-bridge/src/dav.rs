@@ -16,6 +16,9 @@ use crate::dav_propfind::handle_propfind;
 use crate::http::{authorized, header_value, respond, respond_extra, respond_file};
 use crate::{BridgeError, MAX_DAV_BYTES, REQUEST_TIMEOUT, State};
 
+mod share_path;
+pub(crate) use share_path::ensure_share_containment;
+
 pub(crate) fn is_dav_path(target: &str) -> bool {
     let path = target.split('?').next().unwrap_or_default();
     path == "/dav" || path.starts_with("/dav/") || path == "/davf" || path.starts_with("/davf/")
@@ -108,6 +111,7 @@ fn resolve_share_path(share_dir: &std::path::Path, relative: &str) -> Result<Pat
     }
     Ok(resolved)
 }
+
 pub(crate) fn dav_href(href_prefix: &str, segments: &[String], is_dir: bool) -> String {
     let mut href = href_prefix.to_string();
     for segment in segments {
@@ -554,6 +558,12 @@ pub(crate) async fn dispatch_dav(
         Err(error) => return respond_target_error(stream, error).await,
     };
     tokio::fs::create_dir_all(&root).await?;
+    // Lexical resolution cannot see links: refuse a target whose on-disk
+    // spelling escapes the share root (writes through any link at all).
+    let for_write = matches!(method, "MKCOL" | "DELETE" | "LOCK");
+    if ensure_share_containment(&root, &resolved, for_write).is_err() {
+        return respond(stream, "400 Bad Request", "text/plain", b"unsafe path").await;
+    }
 
     match method {
         "OPTIONS" => {
@@ -963,6 +973,9 @@ pub(crate) async fn handle_dav_put(
     }
     if !writable {
         return respond(stream, "403 Forbidden", "text/plain", b"read-only folder").await;
+    }
+    if ensure_share_containment(&root, &resolved, true).is_err() {
+        return respond(stream, "400 Bad Request", "text/plain", b"unsafe path").await;
     }
     // Capture the token this write must present *now*; it is re-verified
     // immediately before the rename commits, so a lock expiring and

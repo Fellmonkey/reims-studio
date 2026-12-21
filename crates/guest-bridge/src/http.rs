@@ -219,7 +219,7 @@ pub(crate) fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
 /// leak how much of a guessed token was right. Length difference is
 /// folded in (lengths are not secret here — every legitimate token
 /// has the same minted length).
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let mut accumulator = left.len() ^ right.len();
     let longest = left.len().max(right.len());
     for index in 0..longest {
@@ -234,6 +234,11 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// password) of HTTP Basic credentials, which is how the guest's WebDAV
 /// client (`mount_webdav` / Finder) presents the shared-folder token.
 pub(crate) fn authorized(header: &str, token: &str) -> bool {
+    // An empty expected credential authenticates nothing: Basic `Og==`
+    // decodes to an empty user and password, which would otherwise match.
+    if token.is_empty() {
+        return false;
+    }
     if bearer(header).is_some_and(|value| constant_time_eq(value.as_bytes(), token.as_bytes())) {
         return true;
     }

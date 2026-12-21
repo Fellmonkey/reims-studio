@@ -59,6 +59,10 @@ pub(crate) struct BridgeUiState {
     /// Shared secret the in-process guest bridge authenticates with
     /// (minted at boot, handed to the guest agent on start).
     pub(crate) token: String,
+    /// `(VM name, /bootstrap secret)` for the running bridge, stamped at
+    /// start and cleared at stop: the UI renders the install command from
+    /// it instead of assuming the shared `token` field is the served one.
+    pub(crate) install_secret: Option<(String, String)>,
     /// Sender that stops the in-process guest bridge with the VM.
     pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// Whether the bridge answered its last loopback health probe.

@@ -220,6 +220,12 @@ pub struct BridgeConfig {
     /// never learn it. `None` (the default) disables the route with
     /// `503`; a present-but-unmatched credential answers `401`.
     pub drop_token: Option<String>,
+    /// Query secret required by `GET /bootstrap` when set. The install
+    /// script embeds the guest bridge bearer token, so a host-local peer
+    /// that cannot read the owner-only token file must not fetch it.
+    /// `None` (the default, and the standalone/headless bridge) keeps the
+    /// historical public route documented under the SLIRP boundary.
+    pub install_secret: Option<String>,
     /// Directory for the file portal.
     pub share_dir: PathBuf,
     /// Shared folders served over WebDAV. [`BridgeConfig::new`] seeds this
@@ -256,6 +262,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("port", &self.port)
             .field("token", &self.token)
             .field("drop_token", &self.drop_token)
+            .field("install_secret", &self.install_secret)
             .field("share_dir", &self.share_dir)
             .field("folders", &self.folders)
             .field("clipboard_policy", &self.clipboard_policy)
@@ -276,6 +283,7 @@ impl BridgeConfig {
             port,
             token: token.into(),
             drop_token: None,
+            install_secret: None,
             folders: vec![SharedFolderMount {
                 id: String::from("share"),
                 dir: share_dir.clone(),
@@ -413,6 +421,15 @@ impl BridgeConfig {
         self.drop_token = drop_token;
         self
     }
+
+    /// Requires `secret` as the `?secret=` query value on `GET /bootstrap`
+    /// (see [`BridgeConfig::install_secret`]). `Some("")` is treated as
+    /// unset: an empty secret can never be presented meaningfully.
+    #[must_use]
+    pub fn with_install_secret(mut self, install_secret: Option<String>) -> Self {
+        self.install_secret = install_secret.filter(|secret| !secret.is_empty());
+        self
+    }
 }
 
 // Manual equality: the shared policy handle has no `Eq` of its own, and
@@ -422,6 +439,7 @@ impl PartialEq for BridgeConfig {
         self.port == other.port
             && self.token == other.token
             && self.drop_token == other.drop_token
+            && self.install_secret == other.install_secret
             && self.share_dir == other.share_dir
             && self.folders == other.folders
             && *self
@@ -891,6 +909,9 @@ struct State {
     token: String,
     /// `POST /host-drop` credential; `None` disables the route (`503`).
     drop_token: Option<String>,
+    /// `?secret=` value required by `GET /bootstrap`; `None` keeps it
+    /// public (standalone and headless bridges).
+    install_secret: Option<String>,
     /// Engine drop reports buffered for the host tick's
     /// `GET /host-drop-events` drain, oldest first, capped at
     /// [`MAX_HOST_DROP_QUEUE`] (oldest dropped past the cap).

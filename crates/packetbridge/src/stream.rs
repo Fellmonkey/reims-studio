@@ -66,7 +66,7 @@ fn read_frame_header<R: StreamRead>(reader: &R) -> io::Result<Option<[u8; 4]>> {
     Ok(Some(header))
 }
 
-fn checked_frame_len(header: [u8; 4]) -> io::Result<usize> {
+pub(crate) fn checked_frame_len(header: [u8; 4]) -> io::Result<usize> {
     let len = u32::from_be_bytes(header) as usize;
     if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&len) {
         return Err(io::Error::new(

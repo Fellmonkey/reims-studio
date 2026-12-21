@@ -58,9 +58,7 @@ pub(super) fn whpx_fix(done: bool) -> HostFix {
     // Only this step is elevated; Windows asks for administrator rights and
     // the feature takes effect at the next restart.
     let inner = "try { Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }";
-    let command = format!(
-        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
-    );
+    let command = elevated_powershell(inner);
     HostFix {
         code: "whpx",
         title: String::from("Windows Hypervisor Platform"),
@@ -87,9 +85,7 @@ pub(super) fn whpx_fix(done: bool) -> HostFix {
 /// Elevation mirrors [`whpx_fix`]: one UAC prompt, effect at restart.
 pub(super) fn hyperv_hypervisor_command() -> String {
     let inner = "try { & dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit 1 }; & dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all /norestart; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit 1 }; exit 0 } catch { exit 1 }";
-    format!(
-        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
-    )
+    elevated_powershell(inner)
 }
 
 pub(super) fn hyperv_hypervisor_fix(done: bool) -> HostFix {
@@ -107,6 +103,17 @@ pub(super) fn hyperv_hypervisor_fix(done: bool) -> HostFix {
         done,
         restart: true,
     }
+}
+
+/// The elevated runner shared by every Windows fix: one UAC prompt that
+/// executes `inner` in an elevated PowerShell. `inner` is embedded as a
+/// single-quoted literal (`reims_platform::powershell_single_quoted`),
+/// never as bare script text.
+fn elevated_powershell(inner: &str) -> String {
+    format!(
+        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command',{} | Out-Null",
+        reims_platform::powershell_single_quoted(inner)
+    )
 }
 
 /// Whether a packet-capture backend is already usable on Windows:
@@ -133,10 +140,11 @@ const TAP_BRIDGE_BODY: &str = r#"function Test-Bridged { $row = (netsh bridge sh
 /// (see [`TAP_BRIDGE_BODY`]), for the start-time prepare below.
 #[cfg(any(not(target_os = "linux"), test))]
 pub(super) fn tap_bridge_command(tap_guid: &str) -> String {
-    let inner = format!("try {{ $tap = \"{tap_guid}\"; {TAP_BRIDGE_BODY} }} catch {{ exit 1 }}");
-    format!(
-        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
-    )
+    let inner = format!(
+        "try {{ $tap = {}; {TAP_BRIDGE_BODY} }} catch {{ exit 1 }}",
+        reims_platform::powershell_single_quoted(tap_guid)
+    );
+    elevated_powershell(&inner)
 }
 
 /// Ensures the TAP-Windows adapter named by `tap_guid` (any
@@ -181,13 +189,11 @@ fn tap_install_command(root: &Path) -> String {
     let dir = root.join("cache").join("tap0901");
     let exe = std::env::current_exe().unwrap_or_default();
     let inner = format!(
-        "try {{ $d = \"{}\"; pnputil.exe /add-driver \"$d\\oemvista.inf\" /install | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; & \"{}\" --tap-create \"$d\\oemvista.inf\"; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; $ta = Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -like '*TAP-Windows*' }} | Select-Object -First 1; if (-not $ta) {{ exit 1 }}; $tap = $ta.InterfaceGuid; {TAP_BRIDGE_BODY} exit 0 }} catch {{ exit 1 }}",
-        dir.display(),
-        exe.display()
+        "try {{ $d = {}; pnputil.exe /add-driver \"$d\\oemvista.inf\" /install | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; & {} --tap-create \"$d\\oemvista.inf\"; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; $ta = Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -like '*TAP-Windows*' }} | Select-Object -First 1; if (-not $ta) {{ exit 1 }}; $tap = $ta.InterfaceGuid; {TAP_BRIDGE_BODY} exit 0 }} catch {{ exit 1 }}",
+        reims_platform::powershell_single_quoted(&dir.to_string_lossy()),
+        reims_platform::powershell_single_quoted(&exe.to_string_lossy())
     );
-    format!(
-        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}' | Out-Null"
-    )
+    elevated_powershell(&inner)
 }
 
 /// The bundled TAP-Windows 9.24.2 driver package (OpenVPN

@@ -25,6 +25,15 @@ const MAX_PENDING: usize = 16;
 /// Per-write stall budget toward the management chardev, set once per
 /// claimed connection instead of on every packet.
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Receive timeout on every relay connection: a blocking read must return
+/// periodically so a shutdown can be observed (a pending Winsock recv is
+/// not reliably woken by `shutdown`), and a mid-frame timeout keeps its
+/// bytes because `forward` reassembles frames itself.
+const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long `close` waits for a serve thread before detaching it. The
+/// thread holds its own connection handle and exits as soon as the peer
+/// closes; a stuck Winsock read must not hang VM shutdown.
+const SERVE_JOIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// Decides whether a just-accepted peer may use the relay.
 pub type PeerAuthorizer = Arc<dyn Fn(&UnixStream) -> bool + Send + Sync>;
@@ -148,6 +157,9 @@ impl ManagementRelay {
         }
         self.join_on_close = false;
         self.core.closed.store(true, Ordering::SeqCst);
+        // The receive timeout set when the connection was claimed lets the
+        // blocked serve reads observe the closed flag; shutdown additionally
+        // wakes them where the platform supports it.
         if let Some(stream) = self
             .core
             .out_conn
@@ -175,7 +187,7 @@ impl ManagementRelay {
         }
         if let Ok(mut threads) = self.core.threads.lock() {
             for handle in threads.drain(..) {
-                let _ = handle.join();
+                join_bounded(handle, SERVE_JOIN_BUDGET);
             }
         }
         if let Ok(mut early) = self.core.early_frames.lock() {
@@ -214,8 +226,12 @@ fn claim(
     match stream.try_clone() {
         Ok(clone) => {
             // The stall budget belongs to the connection: one setsockopt
-            // here instead of one per forwarded packet.
+            // here instead of one per forwarded packet. The receive timeout
+            // bounds every blocking read so the serve loops can observe
+            // `close` (Winsock does not reliably wake a pending recv with
+            // shutdown); `forward` reassembles frames across timeouts.
             let _ = clone.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
+            let _ = clone.set_read_timeout(Some(RELAY_READ_TIMEOUT));
             *guard = Some(Arc::new(clone));
             true
         }
@@ -254,12 +270,25 @@ fn serve_input(core: &Arc<RelayCore>, conn: UnixStream) {
         }
     }
     // The input side only receives; drain whatever arrives until EOF
-    // (mirrors io.Copy(io.Discard) in Go).
+    // (mirrors io.Copy(io.Discard) in Go). The receive timeout is not an
+    // end: keep the chardev connection alive while idle and leave only
+    // when the relay closes.
     let mut sink = [0u8; 4096];
     loop {
         match conn.read_some(&mut sink) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if core.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
     clear_slot(&core.in_conn);
@@ -271,35 +300,71 @@ fn clear_slot(slot: &Mutex<Option<Arc<UnixStream>>>) {
     }
 }
 
-fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
-    // One buffer per connection, holding the length prefix plus payload so
-    // forwarding never re-copies the frame.
-    let mut packet = Vec::new();
-    loop {
-        match crate::read_stream_frame_into(conn, &mut packet) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => return,
+/// Joins `handle` unless it has not finished within `budget`. A detached
+/// serve thread is preferable to an unbounded close: it owns its connection
+/// handle and exits as soon as the peer closes it.
+fn join_bounded(handle: JoinHandle<()>, budget: Duration) {
+    let deadline = std::time::Instant::now() + budget;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return;
         }
-        strip_management_routes(&mut packet[4..]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
 
-        let target: Option<Arc<UnixStream>> = core
-            .in_conn
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(Arc::clone));
-        if target.is_none() {
-            if core.closed.load(Ordering::SeqCst) {
+fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
+    // Frames are reassembled here instead of by `read_stream_frame_into`:
+    // the connection carries a short receive timeout so the loop can
+    // observe close, and a timeout in the middle of a frame must keep the
+    // bytes already received. `pending` never exceeds one maximal frame.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        while pending.len() >= 4 {
+            let header = [pending[0], pending[1], pending[2], pending[3]];
+            let Ok(len) = crate::stream::checked_frame_len(header) else {
+                return;
+            };
+            if pending.len() < 4 + len {
+                break;
+            }
+            let mut packet: Vec<u8> = pending.drain(..4 + len).collect();
+            strip_management_routes(&mut packet[4..]);
+
+            let target: Option<Arc<UnixStream>> = core
+                .in_conn
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(Arc::clone));
+            if target.is_none() {
+                if core.closed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Ok(mut early) = core.early_frames.lock()
+                    && early.len() < MAX_EARLY_FRAMES
+                {
+                    early.push(packet);
+                }
                 continue;
             }
-            if let Ok(mut early) = core.early_frames.lock()
-                && early.len() < MAX_EARLY_FRAMES
-            {
-                early.push(packet.clone());
+            if let Some(target) = target {
+                let _ = write_packet(core, &target, &packet);
             }
-            continue;
         }
-        if let Some(target) = target {
-            let _ = write_packet(core, &target, &packet);
+        if core.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        match conn.read_some(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => pending.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return,
         }
     }
 }

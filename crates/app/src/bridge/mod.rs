@@ -137,6 +137,34 @@ pub(crate) fn host_drop_token(vm_dir: &std::path::Path) -> String {
     token
 }
 
+/// The `/bootstrap` query secret for a bridge serving `token`: derived
+/// from the bridge bearer token, so it needs no file or lifecycle of its
+/// own. The guest receives it inside the typed install command; a
+/// host-local peer that cannot read the owner-only token file cannot
+/// derive it. The standalone/headless bridge leaves the route ungated
+/// (no UI renders the command there).
+pub(crate) fn install_secret(token: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(format!("reims-studio/install:{token}").as_bytes());
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The `/bootstrap` secret the UI may render for the current VM: set when
+/// its bridge starts (the token actually served) and cleared when it
+/// stops. A pair stamped with another VM's name is ignored.
+pub(crate) fn bridge_install_secret(studio: &Studio) -> Option<&str> {
+    studio
+        .bridge
+        .install_secret
+        .as_ref()
+        .filter(|(name, _)| name == &studio.vm.name)
+        .map(|(_, secret)| secret.as_str())
+}
+
 /// Starts the guest bridge inside the launcher process.
 ///
 /// The bridge is a library in this workspace, not a separate binary that must
@@ -189,7 +217,13 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // stale secret); whether the engine is told the URL at all is the
     // start-time env gate in `actions::ctl` (capability +
     // `drop_to_guest`), so an untold engine simply never posts.
-    .with_drop_token(Some(host_drop_token(&vm_dir)));
+    .with_drop_token(Some(host_drop_token(&vm_dir)))
+    .with_install_secret(Some(install_secret(token.trim())));
+    // The UI renders the bootstrap command from this pair: it is stamped
+    // with the VM it belongs to, so a command is never shown for another VM
+    // (the token field itself is shared boot state and must not be
+    // overwritten here - VM creation reads it).
+    studio.bridge.install_secret = Some((studio.vm.name.clone(), install_secret(token.trim())));
     // Keep the shared handle: the policy saver retunes the running
     // bridge through it, and a restart installs a fresh handle here
     // (the old one simply stops mattering with the old bridge).
@@ -359,6 +393,9 @@ pub(crate) fn current_dns_config(studio: &Studio) -> reims_core::contracts::DnsC
 }
 
 pub(crate) fn stop_bridge(studio: &mut Studio) {
+    // Cleared even when no stop token is left: a stale pair must never
+    // render an install command for a bridge that is gone.
+    studio.bridge.install_secret = None;
     if let Some(stop) = studio.bridge.stop.take() {
         // The receiver may already be gone when the server failed to bind.
         // Its exit is reported through BridgeExited either way.

@@ -695,9 +695,22 @@ fn guest_bridge_runs_in_process_and_reports_health() {
     let _task = start_bridge(&mut studio);
     assert!(studio.bridge.stop.is_some());
     assert!(studio.bridge.healthy);
+    // The running bridge stamps the bootstrap secret for this VM, and the
+    // UI helper only returns it for that VM.
+    let (secret_vm, _secret) = studio
+        .bridge
+        .install_secret
+        .clone()
+        .expect("the running bridge exposes its install secret");
+    assert_eq!(secret_vm, studio.vm.name);
+    assert!(crate::bridge::bridge_install_secret(&studio).is_some());
     stop_bridge(&mut studio);
     assert!(studio.bridge.stop.is_none());
     assert!(!studio.bridge.healthy);
+    assert!(
+        studio.bridge.install_secret.is_none(),
+        "a stopped bridge must not leave a rendered install secret"
+    );
 }
 
 #[test]

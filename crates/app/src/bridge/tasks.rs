@@ -669,16 +669,18 @@ pub(crate) fn parse_host_drop_events(
 }
 
 /// Drains the bridge's buffered engine drop reports
-/// (`GET /host-drop-events`) and parses them. Blocking; call on a
-/// worker.
+/// (`GET /host-drop-events`) and parses them. The drain is authorized by
+/// the VM's persistent drop token (never the guest bridge token), read in
+/// this worker thread. Blocking; call on a worker.
 fn drain_host_drop_events(
     port: u16,
-    token: &str,
+    vm_dir: &std::path::Path,
     locale: crate::i18n::Locale,
 ) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
+    let token = crate::bridge::host_drop_token(vm_dir);
     let body = bridge_get_text(
         port,
-        token,
+        &token,
         "/host-drop-events",
         locale,
         "clip-network-read-failed",
@@ -692,12 +694,12 @@ fn drain_host_drop_events(
 /// to stage and paste into the guest.
 pub(crate) fn host_drop_events_task(
     port: u16,
-    token: String,
+    vm_dir: std::path::PathBuf,
     locale: crate::i18n::Locale,
 ) -> Task<Message> {
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &token, locale))
+            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &vm_dir, locale))
                 .await
                 .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
         },
@@ -1164,10 +1166,10 @@ mod tests {
         pub(crate) async fn drain_host_drop_events_for_test(
             &self,
             port: u16,
-            token: String,
+            vm_dir: std::path::PathBuf,
         ) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
             let locale = self.locale.active;
-            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &token, locale))
+            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &vm_dir, locale))
                 .await
                 .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
         }

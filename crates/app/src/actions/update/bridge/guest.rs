@@ -175,8 +175,9 @@ pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
                     studio.status = Notice::info(text.clone());
                     studio.push_log(text);
                     let command = format!(
-                        "curl -fsS http://{}:{port}/bootstrap | sh",
-                        crate::constants::bridge_host(studio.form.network_mode)
+                        "curl -fsS http://{}:{port}/bootstrap?secret={} | sh",
+                        crate::constants::bridge_host(studio.form.network_mode),
+                        crate::bridge::install_secret(&token)
                     );
                     clipboard::write(command).map(|_| Message::ClipboardWritten)
                 }

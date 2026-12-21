@@ -946,6 +946,11 @@ pub(super) async fn handle_clipboard_from_files(
             }
             None => flat_path,
         };
+        // The name is plain but the share can hold a link: never read
+        // through one out of the share root.
+        if crate::dav::ensure_share_containment(&state.share_dir, &path, false).is_err() {
+            return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+        }
         let metadata = match tokio::fs::metadata(&path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -412,6 +412,7 @@ pub(super) fn boot_from_with_probe(
         },
         bridge: BridgeUiState {
             token: bridge_token,
+            install_secret: None,
             stop: None,
             healthy: false,
             health_pending: false,

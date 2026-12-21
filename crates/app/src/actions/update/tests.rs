@@ -308,8 +308,8 @@ mod host_drop_pipeline {
         let drop_token =
             crate::host_drop_token(&directory.path().join("vms").join(&studio.vm.name));
         // The real bridge on an ephemeral loopback port, serving this
-        // root's share: the drop route carries the VM's drop token, the
-        // drain the guest bridge token.
+        // root's share: the drop route and the drain both carry the VM's
+        // drop token; the guest bridge token cannot drain the queue.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
@@ -342,7 +342,10 @@ mod host_drop_pipeline {
 
         // Drain -> HostDropEvents: the kick pops the report and stages it.
         let events = studio
-            .drain_host_drop_events_for_test(port, bridge_token)
+            .drain_host_drop_events_for_test(
+                port,
+                directory.path().join("vms").join(&studio.vm.name),
+            )
             .await
             .expect("drain");
         assert_eq!(events, vec![inside.clone()]);

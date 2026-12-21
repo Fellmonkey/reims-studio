@@ -162,3 +162,12 @@ local/161	An acked echo payload was re-read by the next longpoll, spinning acks 
 local/162	Guest files and images over ureq's 10 MiB default body limit uploaded to the bridge but their host reads failed on that default every poll, leaving an empty staging dir and no delivery	guest_files_over_the_ureq_default_limit_round_trip_to_the_host
 local/163	Re-copying the same guest file minted name-copy and name-copy-2 duplicates on the Desktop instead of reusing the byte-identical landed file	delivery_reuses_an_existing_identical_destination
 local/164	A second different guest file whose GUID name already exists at the destination must land under a collision name, never over the first	delivery_keeps_both_files_when_a_second_same_named_file_differs
+local/165	DAV path containment was lexical only: a symlink inside the share escaped it for read/write/delete	share_containment_refuses_links_that_escape_the_root
+local/166	Windows accept inherited the listener's non-blocking mode, so the first idle chardev read dropped the QEMU connection	accepted_connection_is_blocking_even_from_a_nonblocking_listener
+local/167	The elevated TAP install interpolated the portable root into PowerShell script text, so a folder named $(calc) executed elevated	tap_install_command_quotes_the_portable_root
+local/168	Token-bearing guest scripts and plists were world-readable in the share	prepare_writes_token_bearing_share_files_owner_only
+local/169	/bootstrap served install.sh (with the bearer token) to any local peer	bootstrap_requires_the_install_secret_when_configured
+local/170	/host-drop-events returned host paths to, and let the guest drain, the host queue	host_drop_events_requires_the_drop_token
+local/171	An empty expected credential matched Basic Og== (empty user and password)	empty_expected_token_authorizes_nothing
+local/172	The rendered install command and the bridge gate could disagree on the bootstrap secret	install_secret_is_derived_from_the_bridge_token
+local/173	A hub being shut down could still be handed out from the registry	hub_registry_never_hands_out_a_hub_being_released

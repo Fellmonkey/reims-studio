@@ -486,3 +486,39 @@ fn invoking_user_validation_rejects_shell_unsafe_names() {
     assert!(command.contains("invoking_user='alice'"));
     assert!(command.contains("usermod -aG kvm \"$invoking_user\""));
 }
+
+/// The TAP install command embeds the portable root only as a quoted
+/// literal: a folder named `$(calc)` must not become an elevated command,
+/// and a quote in the name must not break out of the literal.
+#[test]
+fn tap_install_command_quotes_the_portable_root() {
+    let root = std::path::Path::new(r"C:\portable $(calc) 'quoted'");
+    let command = crate::host_setup::windows::tap_fix(root, false).command;
+    assert!(
+        !command.contains("$d = \""),
+        "the path must never sit in an expandable string: {command}"
+    );
+    // The command embeds the inner script as one single-quoted literal:
+    // undo exactly that layer and inspect what the elevated shell receives.
+    let rest = command
+        .split_once("'-Command',")
+        .expect("the elevated runner passes -Command")
+        .1
+        .strip_suffix(" | Out-Null")
+        .expect("the runner pipes to Out-Null");
+    assert!(
+        rest.starts_with('\'') && rest.ends_with('\''),
+        "the inner script must be one quoted literal: {rest}"
+    );
+    let inner = rest[1..rest.len() - 1].replace("''", "'");
+    let dir = root
+        .join("cache")
+        .join("tap0901")
+        .to_string_lossy()
+        .into_owned();
+    let dir_literal = format!("'{}'", dir.replace('\'', "''"));
+    assert!(
+        inner.contains(&format!("$d = {dir_literal};")),
+        "the staged driver directory must be one quoted literal in the inner script: {inner}"
+    );
+}

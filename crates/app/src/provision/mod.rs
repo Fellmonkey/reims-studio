@@ -248,8 +248,9 @@ pub(crate) fn has_provision_image(vm_dir: &Path) -> bool {
 /// renders both scripts, packs `provision.pkg`, adds the guest-agent
 /// payload (when supplied) to the volume root, wraps everything in a
 /// GPT+HFS+ image, publishes it atomically (`.tmp` + rename via
-/// [`crate::fsutil::write_atomic`]), clears any wipe-pending/ready
-/// markers, and writes the one-shot staged marker.
+/// [`crate::fsutil::write_atomic_private`] — the image embeds the guest
+/// install script with the bridge token, so it is owner-only), clears any
+/// wipe-pending/ready markers, and writes the one-shot staged marker.
 ///
 /// # Errors
 ///
@@ -307,7 +308,7 @@ pub(crate) fn build_provision_image(
     let image_bytes = hfs::build_hfs_plus_image_bytes(PROVISION_VOLUME_NAME, &files)?;
 
     let out_path = provision_image_path(vm_dir);
-    crate::fsutil::write_atomic(&out_path, &image_bytes)?;
+    crate::fsutil::write_atomic_private(&out_path, &image_bytes)?;
 
     // Marker housekeeping mirrors the Go builder (best-effort: a marker
     // failure must not fail a successfully published image).
@@ -462,6 +463,9 @@ mod tests {
         assert!(has_provision_image(&vm_dir));
         assert!(has_provision_staged_marker(&vm_dir));
         assert!(!has_provision_wipe_pending(&vm_dir));
+        // The image embeds the guest install script with the bridge token.
+        #[cfg(unix)]
+        crate::test_support::assert_owner_only(&path);
 
         let image = std::fs::read(&path).expect("read image");
         // GPT + HFS+ signatures.

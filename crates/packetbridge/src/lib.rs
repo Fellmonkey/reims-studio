@@ -139,7 +139,7 @@ use capture::CaptureDevice;
 use frame::Translator;
 use guest_conn::{ConnHandles, accept_loop, write_loop};
 use host::{HostLink, normalize_host_frames};
-use stream::{read_stream_frame_into, stream_packet};
+use stream::stream_packet;
 use unix_sock::{UnixListener, UnixStream};
 
 /// Bounded per-bridge guest send queue (Go `bridgeSendQueueSize`).
@@ -674,6 +674,16 @@ const MAC_ENTRY_TTL: Duration = Duration::from_secs(300);
 /// Table size at which expired entries are swept on the next learn.
 const MAC_TABLE_PRUNE_AT: usize = 4096;
 
+/// Reference state of one hub. `count` and `closing` share one lock so
+/// "the last reference is gone" and "a new bridge may reuse this hub" are
+/// decided in the same critical section: an acquirer either bumps `count`
+/// first or observes `closing` and replaces the registry entry with a
+/// fresh hub.
+struct HubRefs {
+    count: usize,
+    closing: bool,
+}
+
 /// Shared capture hub for one uplink: one capture, many guest bridges.
 struct HubInner {
     key: String,
@@ -688,7 +698,7 @@ struct HubInner {
     /// or detaches.
     bridges: RwLock<HashMap<u64, Weak<BridgeCore>>>,
     mac_table: RwLock<HashMap<[u8; 6], MacEntry>>,
-    refs: Mutex<usize>,
+    refs: Mutex<HubRefs>,
     closed: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -713,7 +723,10 @@ impl HubInner {
             host_rx: Mutex::new(Some(host_rx)),
             bridges: RwLock::new(HashMap::new()),
             mac_table: RwLock::new(HashMap::new()),
-            refs: Mutex::new(1),
+            refs: Mutex::new(HubRefs {
+                count: 1,
+                closing: false,
+            }),
             closed: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         });
@@ -750,8 +763,28 @@ impl HubInner {
         }
     }
 
+    /// Takes one reference on this hub unless it is already retiring;
+    /// `false` means the caller must install a fresh hub instead of
+    /// reusing this one.
+    fn try_acquire(&self) -> bool {
+        let Ok(mut refs) = self.refs.lock() else {
+            return false;
+        };
+        if refs.closing {
+            return false;
+        }
+        refs.count += 1;
+        true
+    }
+
     /// Detaches a bridge and drops one reference; returns `true` when the
     /// hub reached zero references with no bridges left (caller shuts down).
+    ///
+    /// The zero count and the retirement flag are decided under the `refs`
+    /// lock: a concurrent [`acquire_hub`] either bumps the count first (the
+    /// hub stays live) or observes `closing` and replaces the registry
+    /// entry. Once this returns `true` the hub is never handed out again,
+    /// even though it stays alive until the caller's shutdown finishes.
     fn release(&self, bridge_id: Option<u64>) -> bool {
         if let Some(id) = bridge_id
             && let Ok(mut bridges) = self.bridges.write()
@@ -763,15 +796,21 @@ impl HubInner {
         {
             table.retain(|_, entry| entry.bridge_id != id);
         }
-        let refs_zero = {
-            let Ok(mut refs) = self.refs.lock() else {
-                return false;
-            };
-            *refs = refs.saturating_sub(1);
-            *refs == 0
+        let Ok(mut refs) = self.refs.lock() else {
+            return false;
         };
+        refs.count = refs.count.saturating_sub(1);
+        if refs.count != 0 {
+            return false;
+        }
+        // Still under the refs lock: attach only follows a successful
+        // acquire, and every acquire is excluded while this lock is held,
+        // so an empty bridge map here really is final.
         let no_bridges = self.bridges.read().is_ok_and(|bridges| bridges.is_empty());
-        refs_zero && no_bridges
+        if no_bridges {
+            refs.closing = true;
+        }
+        no_bridges
     }
 
     fn shutdown(&self) {
@@ -1009,6 +1048,15 @@ fn registry() -> &'static Mutex<HashMap<String, Weak<HubInner>>> {
     HUB_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Returns the registry entry for `key` with one reference taken, or
+/// `None` when it is absent or retiring. A retiring entry stays in the
+/// map for the caller to replace; the releasing side removes it only
+/// while it still owns it.
+fn acquire_registered(map: &HashMap<String, Weak<HubInner>>, key: &str) -> Option<Arc<HubInner>> {
+    let existing = map.get(key).and_then(Weak::upgrade)?;
+    existing.try_acquire().then_some(existing)
+}
+
 fn acquire_hub(cfg: &BridgeConfig) -> Result<Arc<HubInner>, Error> {
     let resolved = uplink_impl::resolve_uplink(&cfg.adapter_guid, cfg.adapter_index, cfg.wireless)?;
     if resolved.wireless && cfg.wireless != Some(false) {
@@ -1017,10 +1065,7 @@ fn acquire_hub(cfg: &BridgeConfig) -> Result<Arc<HubInner>, Error> {
     let key = normalize_adapter_key(&cfg.adapter_guid);
     {
         let map = registry().lock().map_err(|_| Error::BridgeClosed)?;
-        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-            if let Ok(mut refs) = existing.refs.lock() {
-                *refs += 1;
-            }
+        if let Some(existing) = acquire_registered(&map, &key) {
             return Ok(existing);
         }
     }
@@ -1040,16 +1085,16 @@ fn acquire_hub(cfg: &BridgeConfig) -> Result<Arc<HubInner>, Error> {
     let host = HostLink::new(resolved.mac, resolved.mtu, provider);
     let hub = HubInner::new(key.clone(), resolved.mac, resolved.mtu, capture, host, true);
     let mut map = registry().lock().map_err(|_| Error::BridgeClosed)?;
-    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-        if let Ok(mut refs) = existing.refs.lock() {
-            *refs += 1;
-        }
+    if let Some(existing) = acquire_registered(&map, &key) {
         drop(map);
         // Lost the race: tear down the just-created hub without touching
         // the winner.
         hub.shutdown();
         return Ok(existing);
     }
+    // No entry, or one that is retiring: install this hub. The retiring
+    // hub's `release_hub` will see it no longer owns the entry and skip the
+    // removal, so it can never delete this fresh one.
     map.insert(key, Arc::downgrade(&hub));
     Ok(hub)
 }
@@ -1331,3 +1376,83 @@ mod tests;
 
 #[cfg(test)]
 mod prop_tests;
+
+#[cfg(test)]
+mod hub_registry_tests {
+    use super::*;
+
+    /// Minimal capture: the registry test never touches the wire.
+    struct QuietCapture;
+
+    impl CaptureDevice for QuietCapture {
+        fn wait_readable(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn read_packet(&self) -> Result<Option<Vec<u8>>, Error> {
+            Ok(None)
+        }
+        fn write_packet(&self, _frame: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn write_host_packet(&self, _frame: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn reopen(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn signal_close(&self) {}
+        fn close(&self) {}
+    }
+
+    fn test_hub() -> Arc<HubInner> {
+        let mac = [0x02, 0, 0, 0, 0, 0xf0];
+        let host = HostLink::new(mac, 1500, Arc::new(|| Ok(Vec::<std::net::IpAddr>::new())));
+        HubInner::new_for_test(mac, 1500, Arc::new(QuietCapture), host)
+    }
+
+    /// Deterministic interleaving of the last-stop and a racing start:
+    /// while a reference remains the registry keeps handing out the same
+    /// hub; once the last reference is released the still-alive `Weak`
+    /// must never be upgraded into a hub that is about to be shut down.
+    #[test]
+    fn hub_registry_never_hands_out_a_hub_being_released() {
+        let key = "test-uplink".to_string();
+        let hub = test_hub();
+        let mut map: HashMap<String, Weak<HubInner>> =
+            HashMap::from([(key.clone(), Arc::downgrade(&hub))]);
+
+        // Acquire twice, release once: another VM still holds a
+        // reference, so the entry stays usable.
+        let first = acquire_registered(&map, &key).expect("first acquire");
+        let second = acquire_registered(&map, &key).expect("second acquire");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(
+            !hub.release(None),
+            "one of several references is not the last"
+        );
+        let still = acquire_registered(&map, &key).expect("live hub stays usable");
+        assert!(Arc::ptr_eq(&still, &hub));
+
+        // Release to zero: the hub is marked closing under the refs lock.
+        // Its Weak still upgrades (the releaser holds the Arc), but the
+        // registry must refuse to hand it out.
+        assert!(!hub.release(None));
+        assert!(!hub.release(None));
+        assert!(hub.release(None), "the last reference retires the hub");
+        assert!(
+            Arc::downgrade(&hub).upgrade().is_some(),
+            "the retired hub is still alive while its releaser finishes"
+        );
+        assert!(
+            acquire_registered(&map, &key).is_none(),
+            "a hub being released must never be handed out"
+        );
+
+        // The racing start installs a fresh hub, as acquire_hub does.
+        let fresh = test_hub();
+        map.insert(key.clone(), Arc::downgrade(&fresh));
+        let acquired = acquire_registered(&map, &key).expect("fresh hub is usable");
+        assert!(Arc::ptr_eq(&acquired, &fresh));
+        assert!(!Arc::ptr_eq(&acquired, &hub));
+    }
+}

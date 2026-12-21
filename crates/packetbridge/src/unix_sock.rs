@@ -272,6 +272,15 @@ mod imp {
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
             guard.set_write_timeout(timeout)
         }
+
+        /// Sets the read timeout applied to subsequent reads.
+        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
+            guard.set_read_timeout(timeout)
+        }
     }
 
     impl StreamRead for UnixStream {
@@ -325,6 +334,7 @@ mod imp {
     const SD_BOTH: i32 = 2;
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDTIMEO: i32 = 0x1005;
+    const SO_RCVTIMEO: i32 = 0x1006;
     const FIONBIO: u32 = 0x8004_667e;
     const WSAEWOULDBLOCK: i32 = 10035;
     const FROM_PROTOCOL_INFO: i32 = -1;
@@ -484,16 +494,29 @@ mod imp {
             }
         }
 
-        /// Accepts one connection (blocking unless set non-blocking).
+        /// Accepts one connection. Winsock returns the accepted socket in the
+        /// listener's mode, so a non-blocking listener (the accept loop) would
+        /// otherwise hand back a non-blocking connection whose first idle read
+        /// fails with `WouldBlock` and is treated as fatal by the readers.
+        /// The connection is forced back to blocking mode here.
         #[expect(
             unsafe_code,
-            reason = "Winsock FFI: accept is called with null address outputs; the returned socket is validated before wrapping"
+            reason = "Winsock FFI: accept is called with null address outputs; the returned socket is validated and reset to blocking mode before wrapping, and closed if that fails"
         )]
         pub fn accept(&self) -> io::Result<UnixStream> {
             // SAFETY: null outputs are documented as allowed by accept().
             let sock = unsafe { accept(self.sock, std::ptr::null_mut(), std::ptr::null_mut()) };
             if sock == INVALID_SOCKET {
                 return Err(last_error());
+            }
+            let mut mode: u32 = 0; // 0 = blocking
+            // SAFETY: `mode` is a live, aligned u32 for the duration of the call.
+            let rc = unsafe { ioctlsocket(sock, FIONBIO, &mut mode) };
+            if rc == SOCKET_ERROR {
+                let err = last_error();
+                // SAFETY: `sock` was just created by accept and is not shared.
+                unsafe { closesocket(sock) };
+                return Err(err);
             }
             Ok(UnixStream { sock })
         }
@@ -634,6 +657,30 @@ mod imp {
             }
             Ok(())
         }
+
+        /// Sets `SO_RCVTIMEO`; the DWORD is passed by value copy.
+        #[expect(
+            unsafe_code,
+            reason = "Winsock FFI: SO_RCVTIMEO takes a DWORD millisecond count copied by the kernel during setsockopt"
+        )]
+        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            let millis: u32 =
+                timeout.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+            // SAFETY: `millis` outlives the call; optlen matches its size.
+            let rc = unsafe {
+                setsockopt(
+                    self.sock,
+                    SOL_SOCKET,
+                    SO_RCVTIMEO,
+                    (&raw const millis).cast::<u8>(),
+                    4, // sizeof(DWORD)
+                )
+            };
+            if rc == SOCKET_ERROR {
+                return Err(last_error());
+            }
+            Ok(())
+        }
     }
 
     impl Drop for UnixStream {
@@ -743,6 +790,10 @@ mod imp {
         }
         /// Always fails: no AF_UNIX transport on this platform.
         pub fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Err(unsupported())
+        }
+        /// Always fails: no AF_UNIX transport on this platform.
+        pub fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
             Err(unsupported())
         }
     }
@@ -965,6 +1016,39 @@ mod tests {
         check_socket_path(at_limit).expect("path at the limit fits");
         let err = check_socket_path(over_limit).expect_err("path over the limit must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// Winsock returns the accepted socket in the listener's mode. The accept
+    /// loop runs the listener non-blocking, so `accept` must hand back a
+    /// blocking connection: otherwise the first idle read returns `WouldBlock`,
+    /// which the stream readers treat as fatal, and the QEMU chardev is dropped.
+    #[test]
+    fn accepted_connection_is_blocking_even_from_a_nonblocking_listener() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("nonblocking-accept.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let connect_path = path.clone();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            UnixStream::connect(&connect_path).expect("connect")
+        });
+        let server = loop {
+            match listener.accept() {
+                Ok(stream) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        let client = client.join().expect("connect thread");
+        // The client writes only now: a non-blocking server read would hit
+        // WouldBlock before these bytes arrive instead of waiting for them.
+        client.write_all(b"late").expect("client write");
+        let mut buf = [0u8; 4];
+        read_exact(&server, &mut buf);
+        assert_eq!(&buf, b"late");
     }
 
     #[test]

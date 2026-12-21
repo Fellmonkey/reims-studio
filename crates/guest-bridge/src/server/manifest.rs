@@ -8,8 +8,33 @@ use crate::{BridgeError, State};
 pub(super) async fn handle_bootstrap(
     stream: &mut TcpStream,
     state: &State,
+    target: &str,
 ) -> Result<(), BridgeError> {
+    // install.sh embeds the bridge bearer token: when the launcher
+    // configured an install secret, only the command it rendered (which
+    // carries `?secret=`) may fetch it. A local peer that cannot read the
+    // owner-only token file cannot derive it.
+    if let Some(expected) = state
+        .install_secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty())
+    {
+        let presented = bootstrap_secret(target).unwrap_or_default();
+        if !crate::http::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+            return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
+        }
+    }
     serve_share_file(stream, state, "install.sh").await
+}
+
+/// The `?secret=` value of a `/bootstrap` request target (the install
+/// secret is hex, so no percent-decoding is needed).
+fn bootstrap_secret(target: &str) -> Option<&str> {
+    let (_, query) = target.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "secret").then_some(value)
+    })
 }
 
 /// `GET /reims-install`: the autoinstall runner's Recovery-phase

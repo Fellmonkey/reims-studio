@@ -144,12 +144,12 @@ pub(super) fn tick_bridge_polls(studio: &mut Studio, tasks: &mut Vec<Task<Messag
         && studio.bridge.healthy
         && !studio.bridge.host_drop_pending
         && studio.ticks.is_multiple_of(2)
-        && let Some((port, token)) = bridge_credentials(studio)
+        && let Some((port, _token)) = bridge_credentials(studio)
     {
         studio.bridge.host_drop_pending = true;
         tasks.push(crate::bridge::host_drop_events_task(
             port,
-            token,
+            studio.portable_root.join("vms").join(&studio.vm.name),
             studio.locale.active,
         ));
     }
