@@ -1003,6 +1003,7 @@ act-export-diagnostics-failed = No se pudo exportar el diagnóstico: { $error }
 act-drop-too-many = La carpeta soltada tiene demasiados archivos (límite de { $limit } archivos)
 act-drop-too-large = El archivo soltado es demasiado grande para enviarlo al invitado: { $path }
 act-guest-files-delivered-log = Archivos del invitado entregados en { $path }
+act-guest-files-ambiguous-tab = No se pudo determinar qué pestaña del Explorador está activa; el archivo se guardó en el Escritorio
 act-clipboard-files-applied-log =
     Los archivos del portapapeles del invitado se copiaron en el portapapeles del equipo anfitrión ({ $count ->
         [one] { $count } archivo en { $path }

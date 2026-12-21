@@ -25,6 +25,8 @@ pub(crate) use drop_files::DroppedFileFailure;
 pub(crate) use drop_files::{
     StagedDrop, collect_incoming_files, copy_dropped_file, new_incoming_files, stage_dropped_files,
 };
+#[cfg(test)]
+pub(crate) use file_delivery::FilesDeliveryTarget;
 pub(crate) use tasks::{
     FrontmostWrittenPayload, GuestActivity, GuestAgentState, GuestDnsState, PasteSendResult,
     frontmost_clipboard_write_task, frontmost_paste_press_task, guest_active_window_task,

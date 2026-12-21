@@ -5,7 +5,8 @@ use iced::{Task, clipboard};
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
 use crate::bridge::ClipboardWrite;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, NoticeText, Tone};
+use crate::ui::toast::Kind as ToastKind;
 use crate::{Message, Studio, current_clipboard_policy, post_clipboard};
 
 use super::bridge_credentials;
@@ -277,7 +278,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // keeps the payload for the next poll instead of acking
                     // it away.
                     let settled = match &delivery {
-                        crate::bridge::FilesDelivery::Folder(_) => true,
+                        crate::bridge::FilesDelivery::Folder { .. } => true,
                         crate::bridge::FilesDelivery::Clipboard(write) => write.is_settled(),
                     };
                     if settled {
@@ -287,7 +288,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     studio.bridge.agent_active = true;
                     studio.bridge.clipboard_sequence = reims_platform::clipboard_sequence();
                     match delivery {
-                        crate::bridge::FilesDelivery::Folder(_) => {
+                        crate::bridge::FilesDelivery::Folder { ambiguous, .. } => {
                             let text = studio.locale.tr_args(
                                 "act-guest-files-delivered-log",
                                 &crate::i18n::make_args([(
@@ -296,6 +297,19 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                 )]),
                             );
                             studio.push_log(text);
+                            if ambiguous {
+                                // The active Explorer tab could not be
+                                // named, so the Desktop fallback was used:
+                                // never leave that silent.
+                                studio.push_log(studio.locale.tr("act-guest-files-ambiguous-tab"));
+                                studio.status =
+                                    Notice::key(Tone::Warning, "act-guest-files-ambiguous-tab");
+                                studio.toasts.push_notice(
+                                    NoticeText::key("act-guest-files-ambiguous-tab"),
+                                    None,
+                                    ToastKind::Warning,
+                                );
+                            }
                         }
                         crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Applied) => {
                             let count =

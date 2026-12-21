@@ -1087,6 +1087,7 @@ act-export-diagnostics-failed = تعذّر تصدير التشخيص: { $error }
 act-drop-too-many = يحتوي المجلد المُفلت على ملفات كثيرة جدًا (بحد أقصى { $limit })
 act-drop-too-large = الملف المُفلت كبير جدًا ولا يمكن إرساله إلى الضيف: { $path }
 act-guest-files-delivered-log = تم تسليم ملفات الضيف إلى { $path }
+act-guest-files-ambiguous-tab = تعذّر تحديد علامة التبويب النشطة في مستكشف الملفات؛ وُضع الملف على سطح المكتب
 act-clipboard-files-applied-log =
     نُسخت ملفات حافظة الضيف إلى حافظة المضيف ({ $count ->
         [zero] لا ملفات في { $path }

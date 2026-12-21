@@ -250,7 +250,12 @@ async fn guest_files_round_trip_to_the_host() {
             port,
             "token",
             &root,
-            &|| Some(delivery_target.clone()),
+            &|| {
+                Some(crate::bridge::FilesDeliveryTarget {
+                    folder: delivery_target.clone(),
+                    ambiguous: false,
+                })
+            },
             "",
             0,
             &reims_core::prelude::ClipboardPolicy {
@@ -268,7 +273,10 @@ async fn guest_files_round_trip_to_the_host() {
             assert_eq!(dir, target, "the outcome names the delivery folder");
             assert_eq!(
                 delivery,
-                crate::bridge::FilesDelivery::Folder(vec![target.join("g2h.txt")])
+                crate::bridge::FilesDelivery::Folder {
+                    files: vec![target.join("g2h.txt")],
+                    ambiguous: false,
+                }
             );
             assert_eq!(
                 std::fs::read(target.join("g2h.txt")).expect("delivered file"),
@@ -334,7 +342,12 @@ async fn guest_files_over_the_ureq_default_limit_round_trip_to_the_host() {
             port,
             "token",
             &root,
-            &|| Some(delivery_target.clone()),
+            &|| {
+                Some(crate::bridge::FilesDeliveryTarget {
+                    folder: delivery_target.clone(),
+                    ambiguous: false,
+                })
+            },
             "",
             0,
             &reims_core::prelude::ClipboardPolicy {
@@ -351,7 +364,10 @@ async fn guest_files_over_the_ureq_default_limit_round_trip_to_the_host() {
         crate::bridge::GuestTypedClipboard::Files { delivery, .. } => {
             assert_eq!(
                 delivery,
-                crate::bridge::FilesDelivery::Folder(vec![target.join("big.bin")])
+                crate::bridge::FilesDelivery::Folder {
+                    files: vec![target.join("big.bin")],
+                    ambiguous: false,
+                }
             );
             assert_eq!(
                 std::fs::read(target.join("big.bin")).expect("delivered file"),
@@ -438,6 +454,61 @@ fn guest_typed_clipboard_skips_a_policy_forbidden_kind_without_applying() {
     );
     assert_eq!(studio.bridge.clipboard_local, "", "never written locally");
     assert!(!studio.bridge.agent_active);
+}
+
+/// An ambiguous Explorer tab still delivers (here: to the Desktop), but
+/// says so through the status line, a warning toast and the log. The old
+/// silent fallback was the bug: a file could land in a random tab with no
+/// trace the user would ever read.
+#[test]
+fn ambiguous_explorer_tab_warns_after_the_desktop_delivery() {
+    use reims_core::prelude::ClipboardPolicy;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.form.clipboard = ClipboardPolicy {
+        sync_files: true,
+        ..ClipboardPolicy::default()
+    };
+    let desktop = directory.path().join("Desktop");
+    let _ = update(
+        &mut studio,
+        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Files {
+            id: 7,
+            dir: desktop.clone(),
+            delivery: crate::bridge::FilesDelivery::Folder {
+                files: vec![desktop.join("a.txt")],
+                ambiguous: true,
+            },
+        })),
+    );
+    // The delivery itself is unchanged and acked; the warning is additive.
+    assert_eq!(studio.bridge.clipboard_applied_id, 7);
+    assert_eq!(studio.status.tone, Tone::Warning);
+    assert!(
+        studio
+            .status
+            .text
+            .contains("Could not tell which Explorer tab is active")
+    );
+    assert!(
+        studio
+            .toasts
+            .items()
+            .iter()
+            .any(|toast| toast.kind == crate::ui::toast::Kind::Warning
+                && toast
+                    .title
+                    .contains("Could not tell which Explorer tab is active")),
+        "a warning toast surfaces the fallback"
+    );
+    assert!(
+        studio
+            .logs
+            .entries()
+            .any(|(line, _)| line.contains("Could not tell which Explorer tab is active")),
+        "the fallback is logged"
+    );
 }
 
 /// A launched, agent-proven studio whose form policy lets files travel

@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
+use super::file_delivery::FilesDeliveryTarget;
+
 /// Pushes host clipboard text to the guest through the loopback bridge.
 pub(crate) fn post_clipboard(
     port: u16,
@@ -82,7 +84,13 @@ pub(crate) enum FilesDelivery {
     /// references the staging copy, and the OS clipboard was left
     /// untouched — the landed files are the one delivery; seeding them
     /// would make the next manual paste a second, colliding copy.
-    Folder(Vec<PathBuf>),
+    Folder {
+        /// Destinations that landed.
+        files: Vec<PathBuf>,
+        /// True when the frontmost Explorer tab could not be identified,
+        /// so the folder is the Desktop fallback and the user is warned.
+        ambiguous: bool,
+    },
     /// No folder target: the staging folder stays and this is what the
     /// OS clipboard write did.
     Clipboard(ClipboardWrite),
@@ -761,7 +769,8 @@ fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
 /// recognize the host's own echo payloads. `delivery` resolves the folder
 /// a files payload is handed to directly (frontmost Explorer, Desktop or
 /// the incoming fallback, resolved lazily only when a files payload
-/// arrives); resolving to `None` keeps the clipboard delivery. A folder
+/// arrives) and whether the Explorer tab was ambiguous; resolving to
+/// `None` keeps the clipboard delivery. A folder
 /// delivery deliberately does not seed the OS clipboard with the landed
 /// paths: the landed file already is the delivery, and a seeded path
 /// would invite a second copy (Explorer's same-name dialogs) on the
@@ -783,7 +792,7 @@ pub(crate) fn guest_typed_clipboard(
     port: u16,
     token: &str,
     root: &Path,
-    delivery: &dyn Fn() -> Option<PathBuf>,
+    delivery: &dyn Fn() -> Option<FilesDeliveryTarget>,
     posted_fingerprint: &str,
     applied_id: u64,
     policy: &ClipboardPolicy,
@@ -870,10 +879,10 @@ pub(crate) fn guest_typed_clipboard(
             // explicit incoming fallback) is where the user is looking,
             // so the files move there and the payload is acked. Only a
             // failed delivery falls back to the OS clipboard.
-            if let Some(target) = delivery()
+            if let Some(FilesDeliveryTarget { folder, ambiguous }) = delivery()
                 && !paths.is_empty()
                 && let Some(delivered) =
-                    super::file_delivery::deliver_files_to_folder(&paths, &target)
+                    super::file_delivery::deliver_files_to_folder(&paths, &folder)
             {
                 let _ = std::fs::remove_dir_all(&dir);
                 // The folder keeps the files and the OS clipboard is
@@ -889,8 +898,11 @@ pub(crate) fn guest_typed_clipboard(
                 cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
                 return Ok(GuestTypedClipboard::Files {
                     id,
-                    dir: target,
-                    delivery: FilesDelivery::Folder(delivered),
+                    dir: folder,
+                    delivery: FilesDelivery::Folder {
+                        files: delivered,
+                        ambiguous,
+                    },
                 });
             }
             // CF_HDROP needs absolute paths (see `absolutize_paths`):

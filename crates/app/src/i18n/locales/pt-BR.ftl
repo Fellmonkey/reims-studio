@@ -1007,6 +1007,7 @@ act-export-diagnostics-failed = Não foi possível exportar o diagnóstico: { $e
 act-drop-too-many = A pasta arrastada tem arquivos demais (limite de { $limit } arquivos)
 act-drop-too-large = O arquivo arrastado é grande demais para ser enviado ao convidado: { $path }
 act-guest-files-delivered-log = Arquivos do convidado entregues em { $path }
+act-guest-files-ambiguous-tab = Não foi possível identificar qual aba do Explorador está ativa; o arquivo foi colocado na Área de Trabalho
 act-clipboard-files-applied-log =
     Arquivos da área de transferência do convidado copiados para a área de transferência do anfitrião ({ $count ->
         [one] { $count } arquivo em { $path }

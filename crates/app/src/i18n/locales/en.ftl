@@ -1003,6 +1003,7 @@ act-export-diagnostics-failed = Could not export diagnostics: { $error }
 act-drop-too-many = Dropped folder has too many files ({ $limit } at most)
 act-drop-too-large = Dropped file is too large to send to the guest: { $path }
 act-guest-files-delivered-log = Guest files delivered to { $path }
+act-guest-files-ambiguous-tab = Could not tell which Explorer tab is active; the file was put on the Desktop
 act-clipboard-files-applied-log =
     Guest clipboard files applied to the host clipboard ({ $count ->
         [one] { $count } file in { $path }

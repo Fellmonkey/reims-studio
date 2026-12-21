@@ -1032,6 +1032,7 @@ act-export-diagnostics-failed = Не удалось экспортировать
 act-drop-too-many = В перетащенной папке слишком много файлов (не более { $limit })
 act-drop-too-large = Перетащенный файл слишком большой, чтобы отправить его гостю: { $path }
 act-guest-files-delivered-log = Файлы гостя доставлены в { $path }
+act-guest-files-ambiguous-tab = Не удалось определить активную вкладку Проводника; файл сохранён на Рабочий стол
 act-clipboard-files-applied-log =
     Файлы из буфера обмена гостя помещены в буфер обмена хоста ({ $count ->
         [one] { $count } файл в { $path }
