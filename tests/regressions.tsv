@@ -171,3 +171,12 @@ local/170	/host-drop-events returned host paths to, and let the guest drain, the
 local/171	An empty expected credential matched Basic Og== (empty user and password)	empty_expected_token_authorizes_nothing
 local/172	The rendered install command and the bridge gate could disagree on the bootstrap secret	install_secret_is_derived_from_the_bridge_token
 local/173	A hub being shut down could still be handed out from the registry	hub_registry_never_hands_out_a_hub_being_released
+local/174	Concurrent vm.toml writers overwrote each other's fields	concurrent_vm_toml_updates_lose_no_field
+local/175	The vm.toml lock stayed held after a refused update	vm_toml_lock_is_released_after_an_error
+local/176	Concurrent atomic writers shared one temporary file and could publish mixed contents	write_atomic_concurrent_writers_publish_only_whole_contents
+local/177	The private atomic writer deleted another writer's in-flight temporary	write_atomic_private_leaves_a_foreign_temporary_alone
+local/178	Preview capture dialed the QMP socket while a suspend migration owned it	qmp_preview_never_dials_while_a_private_suspend_connection_owns_the_socket
+local/179	The preview gate ignored a held QMP socket ownership	preview_capture_is_skipped_while_suspend_owns_the_qmp_socket
+local/180	An older VM start's failure closed the newer network session	stale_start_failure_does_not_close_the_newer_network_session
+local/181	Network sessions leaked listeners across concurrent open/close	concurrent_open_close_loop_leaves_no_listener_after_the_final_close
+local/182	A close that ran during an open still let the session install afterwards	a_close_during_open_does_not_let_the_session_install_afterwards

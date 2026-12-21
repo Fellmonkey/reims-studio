@@ -3,7 +3,7 @@
 //! restart. Split out of `vm.rs` (now `vm/mod.rs`) by concern.
 
 use super::create::{read_extra_args, read_vm_config, with_share_path};
-use super::network::{close_network_session, ensure_network_mgmt_mac, open_network_session};
+use super::network::{close_network_session_if, ensure_network_mgmt_mac, open_network_session};
 use crate::CtlClient;
 use crate::InstallerKind;
 use crate::Message;
@@ -153,10 +153,11 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     // Bridge/off: bind the packetbridge listeners *before* QEMU starts
     // (its chardevs connect as clients), and refuse here — before any
     // QEMU process exists — when the capture driver or the uplink cannot open. A
-    // failed start closes the just-opened session again.
-    open_network_session(&job.root, &job.name, &start_config)?;
+    // failed start closes the just-opened session again, by its token:
+    // a newer start's session must survive this one's failure.
+    let network_token = open_network_session(&job.root, &job.name, &start_config)?;
     if let Err(error) = client.start(&job.name, set_legacy_aspect_lock_env) {
-        close_network_session(&job.name);
+        close_network_session_if(&job.name, network_token);
         return Err(error.to_string());
     }
     // Launcher-owned runtime record (pid, engine, start time) for cold
@@ -620,13 +621,19 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     // start (a suspend sealed while it was up, or this session never
     // opened it): QEMU's chardevs connect as clients at launch, and an
     // unavailable capture driver is refused here, before QEMU exists.
-    if let Ok(config) = read_vm_config(&job.root, &job.name) {
-        open_network_session(&job.root, &job.name, &config)?;
-    }
+    // The token keeps this resume's failure paths from closing a newer
+    // start's session.
+    let network_token = match read_vm_config(&job.root, &job.name) {
+        Ok(config) => Some(open_network_session(&job.root, &job.name, &config)?),
+        Err(_) => None,
+    };
     let incoming_args = merge_incoming_defer(&original_args);
-    client
-        .set_extra_args(&job.name, &incoming_args)
-        .map_err(|error| error.to_string())?;
+    if let Err(error) = client.set_extra_args(&job.name, &incoming_args) {
+        if let Some(token) = network_token {
+            close_network_session_if(&job.name, token);
+        }
+        return Err(error.to_string());
+    }
     let start_result = client.start(&job.name, set_legacy_aspect_lock_env);
     let restore_result = client.set_extra_args(&job.name, &original_args);
     let tr = crate::i18n::Translator::new(job.locale);
@@ -640,7 +647,9 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
         }
     };
     if let Err(error) = start_result {
-        close_network_session(&job.name);
+        if let Some(token) = network_token {
+            close_network_session_if(&job.name, token);
+        }
         return Err(with_cleanup(tr.format_error("vm-start-incoming", error)));
     }
     if let Err(error) = restore_result {

@@ -3,6 +3,11 @@
 //! Split out of `vm.rs` (now `vm/mod.rs`) by concern; the
 //! `set_vm_*` savers and the headless `apply_vm_update` twin
 //! share the `update_saved_config` tail here.
+//!
+//! Every `vm.toml` read-modify-write runs under [`with_config_lock`]: an
+//! in-process mutex per VM plus an OS file lock, so the iced update thread
+//! and blocking workers (autoinstall, lifecycle, CLI) no longer overwrite
+//! each other's fields with a stale read.
 
 use super::create::{load_vm_config, read_vm_config, vm_toml};
 use super::network::enable_bridge_mac;
@@ -16,35 +21,114 @@ use reims_core::prelude::{
     DiskBus, DiskCache, DiskKind, GraphicsMode, GuestForward, KeymapConfig, NetworkMode, Validate,
     VmConfig, effective_network_config,
 };
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+/// Lock file beside `vm.toml` serializing its read-modify-write across
+/// processes. Never deleted: the OS lock lives on the open file (see
+/// [`fsutil::FileLock`]).
+const CONFIG_LOCK_FILE: &str = "vm.toml.lock";
+
+/// How long one update waits for another process's short critical
+/// section (a read, a validate and one atomic write) before refusing.
+const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Process-wide mutexes, one per canonical VM directory: the in-process
+/// half of the `vm.toml` lock. Entries live for the process lifetime (one
+/// small `Arc` per VM ever touched).
+static CONFIG_MUTEXES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The process-wide mutex of one VM's `vm.toml`, keyed by the canonical VM
+/// directory so path spellings (relative/absolute, symlinked root) fold to
+/// the same lock.
+fn config_mutex(vm_dir: &Path) -> Arc<Mutex<()>> {
+    let key = fsutil::canonical_or_self(vm_dir);
+    let mut mutexes = CONFIG_MUTEXES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(mutexes.entry(key).or_default())
+}
+
+/// Runs `update` holding both `vm.toml` locks, so a read-modify-write never
+/// loses a concurrent writer's fields.
+///
+/// Lock order, fixed for every caller: the in-process mutex first, then the
+/// OS file lock. Nothing else is acquired between them, and an update
+/// closure must not take another VM lock (`autoinstall.lock`,
+/// `runtime.lock`): the autoinstall worker holds its guard for the whole run
+/// and then updates `vm.toml`, so these two locks are the innermost ones.
+/// Both are released on every outcome, including an error from `update`, and
+/// a poisoned mutex is recovered because the config file is written
+/// atomically.
+fn with_config_lock<T>(
+    root: &Path,
+    name: &str,
+    update: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    let vm_dir = root.join("vms").join(name);
+    let mutex = config_mutex(&vm_dir);
+    let _guard = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !vm_dir.is_dir() {
+        // No VM directory to lock: the in-process mutex already excludes
+        // this process's writers, and creating the lock file would leave an
+        // empty `vms/<name>` behind. The update's own read reports the
+        // missing config; VM creation writes `vm.toml` outside this lock
+        // anyway.
+        return update();
+    }
+    let lock_path = vm_dir.join(CONFIG_LOCK_FILE);
+    let _file_lock = fsutil::FileLock::acquire(&lock_path, CONFIG_LOCK_WAIT)
+        .map_err(|error| AppError::io_at(&lock_path, error))?
+        .ok_or_else(|| {
+            AppError::Task(format!(
+                "{name}'s vm.toml is locked by another process; refusing an unlocked update"
+            ))
+        })?;
+    update()
+}
 
 /// Applies `update` to the saved VM config, validates and persists it, and
 /// refreshes the in-memory copy — the shared tail of every `set_vm_*` saver.
 fn update_saved_config(studio: &mut Studio, update: impl FnOnce(&mut VmConfig)) -> AppResult<()> {
-    let path = vm_toml(&studio.portable_root, &studio.vm.name);
-    let mut config = read_vm_config(&studio.portable_root, &studio.vm.name)?;
-    update(&mut config);
-    config.validate()?;
-    fsutil::write_toml(&path, &config)?;
-    studio.vm_config = Some(config);
-    Ok(())
+    // Cloned because the update closure borrows `studio` mutably while the
+    // lock needs the path for its whole critical section.
+    let root = studio.portable_root.clone();
+    let name = studio.vm.name.clone();
+    with_config_lock(&root, &name, || {
+        let path = vm_toml(&root, &name);
+        let mut config = read_vm_config(&root, &name)?;
+        update(&mut config);
+        config.validate()?;
+        fsutil::write_toml(&path, &config)?;
+        studio.vm_config = Some(config);
+        Ok(())
+    })
 }
 
 /// Headless twin of [`update_saved_config`]: reads `vms/<name>/vm.toml`,
 /// applies `update`, validates the whole config and writes it back,
 /// returning the persisted config. Validation runs before any write, so a
-/// refused update leaves the file byte-for-byte untouched. Errors come
-/// back as text for the CLI's structured outcome.
+/// refused update leaves the file byte-for-byte untouched. The whole
+/// read-modify-write runs under [`with_config_lock`]. Errors come back as
+/// text for the CLI's structured outcome.
 pub(crate) fn apply_vm_update(
     root: &Path,
     name: &str,
     update: impl FnOnce(&mut VmConfig),
 ) -> Result<VmConfig, String> {
-    let mut config = read_vm_config(root, name).map_err(|error| error.to_string())?;
-    update(&mut config);
-    config.validate().map_err(|error| error.to_string())?;
-    fsutil::write_toml(&vm_toml(root, name), &config).map_err(|error| error.to_string())?;
-    Ok(config)
+    with_config_lock(root, name, || {
+        let mut config = read_vm_config(root, name)?;
+        update(&mut config);
+        config.validate()?;
+        fsutil::write_toml(&vm_toml(root, name), &config)?;
+        Ok(config)
+    })
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn set_vm_settings(
@@ -373,4 +457,102 @@ pub(crate) fn set_vm_usb_devices(
     update_saved_config(studio, |config| {
         config.usb_devices = devices;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONFIG_LOCK_FILE, apply_vm_update};
+    use reims_core::prelude::VmConfig;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    /// Seeds `vms/<name>/vm.toml` with the default config.
+    fn seeded_vm() -> (tempfile::TempDir, PathBuf, String) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        let name = String::from("macos-tahoe");
+        let vm_dir = root.join("vms").join(&name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &VmConfig::new(name.clone()))
+            .expect("saved vm");
+        (directory, root, name)
+    }
+
+    /// Two writers racing on one `vm.toml` (an autoinstall worker finishing
+    /// and a UI settings save) must both land: the guard covers the read,
+    /// not just the write, so the second writer starts from the first's
+    /// result instead of a stale base.
+    #[test]
+    fn concurrent_vm_toml_updates_lose_no_field() {
+        let (_directory, root, name) = seeded_vm();
+        let barrier = Arc::new(Barrier::new(2));
+        let race = |update: fn(&mut VmConfig)| {
+            let root = root.clone();
+            let name = name.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                apply_vm_update(&root, &name, |config| {
+                    // Hold the read-to-write window open so the two reads
+                    // overlap: without the lock both writes start from the
+                    // same base and the later one drops the other's field.
+                    std::thread::sleep(Duration::from_millis(100));
+                    update(config);
+                })
+                .expect("update");
+            })
+        };
+        // Autoinstall worker style: the finish update.
+        let autoinstall = race(|config| {
+            config.installer_attached = false;
+            config.scan_policy = crate::constants::SCAN_POLICY;
+        });
+        // UI style: the fields a display-settings save writes.
+        let ui = race(|config| {
+            config.borderless = true;
+            config.displays = 2;
+        });
+        autoinstall.join().expect("autoinstall writer");
+        ui.join().expect("ui writer");
+
+        let on_disk = super::read_vm_config(&root, &name).expect("read back");
+        assert!(
+            !on_disk.installer_attached,
+            "the autoinstall field survived"
+        );
+        assert_eq!(on_disk.scan_policy, crate::constants::SCAN_POLICY);
+        assert!(on_disk.borderless, "the UI field survived");
+        assert_eq!(on_disk.displays, 2);
+    }
+
+    /// A failed update must release both locks: the file lock is free for
+    /// the next process, and the in-process mutex can be locked again (a
+    /// leaked guard would block that thread forever).
+    #[test]
+    fn vm_toml_lock_is_released_after_an_error() {
+        let (_directory, root, name) = seeded_vm();
+        let error = apply_vm_update(&root, &name, |config| config.ram_mib = 1)
+            .expect_err("1 MiB must not validate");
+        assert!(!error.is_empty(), "the refusal carries its reason");
+
+        let lock_path = root.join("vms").join(&name).join(CONFIG_LOCK_FILE);
+        let lock = crate::fsutil::FileLock::try_acquire(&lock_path)
+            .expect("open the lock file")
+            .expect("the failed update released the file lock");
+        drop(lock);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                apply_vm_update(&root, &name, |config| config.vcpus = 2).map(|config| config.vcpus);
+            let _ = sender.send(result);
+        });
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the failed update released the in-process mutex"),
+            Ok(2)
+        );
+    }
 }

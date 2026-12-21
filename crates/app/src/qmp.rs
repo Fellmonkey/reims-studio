@@ -6,6 +6,12 @@
 //! the connection, greeting and reply framing; callers own the commands
 //! they send (`screendump`, migration, `quit`, …) over one connection.
 //!
+//! Exactly one client owns the QMP socket at a time: a shared session
+//! operation ([`with_qmp_session`]) or one private connection
+//! ([`connect_unix`]), guarded by [`QmpSocketOwner`]. QEMU's socket
+//! chardev accepts one client at a time, so a second dial would queue on
+//! (and later steal) the slot a suspend migration is using.
+//!
 //! It also owns the one spelling table for key chords: both the CLI `key`
 //! command and the guest paste chord spell chords through
 //! [`parse_key_chord`], so `cmd+c` means Cmd+C everywhere.
@@ -122,9 +128,148 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Who currently owns the single QMP socket, and how deep.
+///
+/// Private connections nest on one thread: a suspend flow that reconnects
+/// (or reconciles recursively) dials again while its previous connection is
+/// still alive, and that nested dial must not wait on ownership its own
+/// thread already holds. Depth counts those nested owners; `thread` is set
+/// while depth is non-zero.
+#[derive(Default)]
+struct SocketOwnerState {
+    thread: Option<std::thread::ThreadId>,
+    depth: usize,
+}
+
+/// The single QMP socket has one owning thread at a time. QEMU's socket
+/// chardev serves one client at a time, so two independent dials would
+/// fight over the slot: the second connect queues behind the first, and
+/// commands on a stale cached session can land on (or stall) the
+/// connection a suspend migration is using.
+///
+/// Ownership is an RAII latch, not the connection mutex:
+///
+/// * the shared cached session holds it for one [`with_qmp_session`]
+///   operation;
+/// * a private dial ([`connect_unix`]) holds it for the whole life of the
+///   returned connection — the suspend/resume/discard flow keeps that
+///   connection across its migration poll, so the flow owns the socket for
+///   the whole operation;
+/// * a flow-level guard, if taken, nests with the private dials on the same
+///   thread (see [`SocketOwnerState`]).
+///
+/// Anyone who wants the socket while another thread owns it gets
+/// [`QmpBusy`] from [`with_qmp_session`], or waits in [`connect_unix`].
+/// Nobody ever opens a second concurrent client.
+static QMP_SOCKET_OWNER: std::sync::Mutex<SocketOwnerState> =
+    std::sync::Mutex::new(SocketOwnerState {
+        thread: None,
+        depth: 0,
+    });
+static QMP_SOCKET_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// RAII exclusive owner of the single QMP socket (see the ownership rule
+/// on [`QMP_SOCKET_OWNER`]). Dropping it releases one ownership level, and
+/// the last level wakes the next waiter.
+#[derive(Debug)]
+pub(crate) struct QmpSocketOwner;
+
+impl QmpSocketOwner {
+    /// Waits until the socket is free (or owned by this thread) and takes
+    /// one ownership level. Used by private dials: a suspend must wait for
+    /// one in-flight session operation, never fail because a preview
+    /// happened to run, and a reconnect inside the same flow must not
+    /// deadlock on the flow's own ownership.
+    pub(crate) fn acquire() -> Self {
+        let current = std::thread::current().id();
+        let mut state = lock_unpoisoned(&QMP_SOCKET_OWNER);
+        if state.thread == Some(current) {
+            state.depth += 1;
+            return Self;
+        }
+        while state.depth > 0 {
+            state = QMP_SOCKET_RELEASED
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.thread = Some(current);
+        state.depth = 1;
+        Self
+    }
+
+    /// Takes one ownership level only if no thread owns the socket. Used
+    /// by session operations: a preview during a suspend gets `None` and
+    /// skips the frame instead of queueing a second client on the slot.
+    /// Deliberately not reentrant — a nested session operation on the same
+    /// thread would deadlock on the session mutex anyway, so it is refused
+    /// here first.
+    pub(crate) fn try_acquire() -> Option<Self> {
+        let mut state = lock_unpoisoned(&QMP_SOCKET_OWNER);
+        if state.depth > 0 {
+            return None;
+        }
+        state.thread = Some(std::thread::current().id());
+        state.depth = 1;
+        Some(Self)
+    }
+
+    /// Whether any thread owns the socket right now.
+    pub(crate) fn is_held() -> bool {
+        lock_unpoisoned(&QMP_SOCKET_OWNER).depth > 0
+    }
+}
+
+impl Drop for QmpSocketOwner {
+    fn drop(&mut self) {
+        let mut state = lock_unpoisoned(&QMP_SOCKET_OWNER);
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.thread = None;
+            drop(state);
+            QMP_SOCKET_RELEASED.notify_all();
+        }
+    }
+}
+
+/// Whether a QMP client (a running session operation or a private
+/// connection) currently owns the socket. The preview skips a frame while
+/// true instead of dialing onto the slot.
+pub(crate) fn socket_owned() -> bool {
+    QmpSocketOwner::is_held()
+}
+
+/// The single QMP socket is owned elsewhere, so [`with_qmp_session`]
+/// refused to dial. The refusal travels through the usual `String` error
+/// channel; callers that must tell a busy skip from a real failure compare
+/// against [`QmpBusy::MESSAGE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QmpBusy;
+
+impl QmpBusy {
+    /// Stable message returned when the socket is owned elsewhere.
+    pub(crate) const MESSAGE: &str =
+        "QMP is busy: another operation or a suspend/resume connection owns the socket";
+}
+
+impl std::fmt::Display for QmpBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for QmpBusy {}
+
 /// One QMP connection: the Unix socket used by `reims-ctl`, or legacy TCP.
 pub(crate) enum QmpStream {
-    Unix(UnixStream),
+    /// A Unix-domain connection. `_owner` is `Some` for a private dial
+    /// ([`connect_unix`]), which keeps the QMP socket exclusively owned
+    /// until the connection drops; the cached shared session carries
+    /// `None` because [`with_qmp_session`] owns the socket itself for the
+    /// duration of one operation.
+    Unix {
+        stream: UnixStream,
+        _owner: Option<QmpSocketOwner>,
+    },
     Tcp(TcpStream),
 }
 
@@ -141,7 +286,13 @@ impl QmpStream {
         if let Some(path) = socket
             && let Ok(stream) = UnixStream::connect(path)
         {
-            let stream = Self::with_timeouts(Self::Unix(stream), timeout)?;
+            let stream = Self::with_timeouts(
+                Self::Unix {
+                    stream,
+                    _owner: None,
+                },
+                timeout,
+            )?;
             return Ok((stream, ResolvedEndpoint::Socket));
         }
         let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -159,7 +310,7 @@ impl QmpStream {
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
         let result = match self {
-            Self::Unix(stream) => stream.set_read_timeout(timeout),
+            Self::Unix { stream, .. } => stream.set_read_timeout(timeout),
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
         };
         result.map_err(|error| format!("cannot set QMP timeout: {error}"))
@@ -167,7 +318,7 @@ impl QmpStream {
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
         let result = match self {
-            Self::Unix(stream) => stream.set_write_timeout(timeout),
+            Self::Unix { stream, .. } => stream.set_write_timeout(timeout),
             Self::Tcp(stream) => stream.set_write_timeout(timeout),
         };
         result.map_err(|error| format!("cannot set QMP timeout: {error}"))
@@ -177,7 +328,7 @@ impl QmpStream {
 impl Read for QmpStream {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Unix(stream) => stream.read(buffer),
+            Self::Unix { stream, .. } => stream.read(buffer),
             Self::Tcp(stream) => stream.read(buffer),
         }
     }
@@ -186,14 +337,14 @@ impl Read for QmpStream {
 impl Write for QmpStream {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Unix(stream) => stream.write(buffer),
+            Self::Unix { stream, .. } => stream.write(buffer),
             Self::Tcp(stream) => stream.write(buffer),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Unix(stream) => stream.flush(),
+            Self::Unix { stream, .. } => stream.flush(),
             Self::Tcp(stream) => stream.flush(),
         }
     }
@@ -203,19 +354,39 @@ impl Write for QmpStream {
 ///
 /// Used by live suspend/resume, which drives several commands over one
 /// connection instead of the single screendump [`capture`] sends.
+///
+/// The returned connection is the exclusive owner of the QMP socket for
+/// its whole lifetime (see [`QmpSocketOwner`]): while it lives, every
+/// [`with_qmp_session`] call on another thread is refused with
+/// [`QmpBusy`], so a preview can never dial onto the slot the migration
+/// is using. A nested dial on the same thread (a reconnect or a recursive
+/// reconcile inside one suspend flow) nests instead of deadlocking.
+///
+/// # Errors
+///
+/// Returns the dial, timeout or greeting failure.
 pub(crate) fn connect_unix(
     socket: &Path,
     io_timeout: Duration,
 ) -> Result<BufReader<QmpStream>, String> {
-    // A private dial takes over the single QMP slot: drop the cached
-    // session first so its connection does not block this one's greeting
-    // (QEMU's socket chardev accepts one client at a time).
+    // A private dial takes over the single QMP slot for its whole life:
+    // own it before dialing so no session can open in the window after the
+    // cached one is dropped, then drop the cached session so its connection
+    // does not block this one's greeting (QEMU's socket chardev accepts one
+    // client at a time).
+    let owner = QmpSocketOwner::acquire();
     invalidate_qmp_session();
     let stream = UnixStream::connect(socket)
         .map_err(|error| format!("QMP socket is not answering: {error}"))?;
     // The caller's timeout covers the greeting too: a busy QEMU can take
     // longer than the dial-per-op default just to accept and answer.
-    let stream = QmpStream::with_timeouts(QmpStream::Unix(stream), io_timeout)?;
+    let stream = QmpStream::with_timeouts(
+        QmpStream::Unix {
+            stream,
+            _owner: Some(owner),
+        },
+        io_timeout,
+    )?;
     let mut reader = BufReader::new(stream);
     read_greeting(&mut reader)?;
     send(
@@ -348,20 +519,31 @@ fn session_ping(reader: &mut BufReader<QmpStream>) -> SessionPing {
 /// with idempotent ops (screendump) retry at their own layer. A failed op
 /// drops the session so the next caller redials.
 ///
+/// The call owns the QMP socket for the whole operation (see
+/// [`QmpSocketOwner`]). When a private suspend/resume connection owns it,
+/// this returns [`QmpBusy`]'s message without dialing and without running
+/// `op`; a preview treats that as a skipped frame.
+///
 /// When the idle validation ping is `Unresponsive` (the ping write
 /// succeeded but no reply arrived), this returns `Err` *without* dialing
 /// a fresh connection and *without* running `op`: a previous reply may
 /// still be in flight, so the session is dropped for the next caller to
 /// redial cleanly.
 ///
-/// `op` runs while the session lock is held, so it must never call
-/// [`connect_unix`] or `with_qmp_session` (directly or indirectly):
-/// both take the same lock — `connect_unix` via
-/// [`invalidate_qmp_session`] — and would self-deadlock.
+/// `op` runs while the session lock and the socket ownership are held, so
+/// it must never call [`connect_unix`] (directly or indirectly): that dial
+/// waits for ownership on the same thread and would deadlock. A nested
+/// [`with_qmp_session`] is refused as busy instead.
 pub(crate) fn with_qmp_session<R>(
     key: &SessionKey,
     op: impl FnOnce(&mut BufReader<QmpStream>) -> Result<R, String>,
 ) -> Result<R, String> {
+    // One operation owns the socket at a time. A private suspend/resume
+    // connection keeps it for its whole life, so the preview skips this
+    // frame instead of queueing a second client on QEMU's single slot.
+    let Some(_owner) = QmpSocketOwner::try_acquire() else {
+        return Err(QmpBusy.to_string());
+    };
     let mut guard = lock_unpoisoned(&QMP_SESSION);
     // QEMU's socket chardev accepts one client at a time: a cached reader
     // that is being replaced (key mismatch or dead ping) must be dropped
@@ -407,8 +589,9 @@ pub(crate) fn with_qmp_session<R>(
     }
 }
 
-/// Drops the cached session, freeing the single QMP slot for a private
-/// dial (suspend/resume flows that own their connection end to end).
+/// Drops the cached session, freeing the connection it holds. Does not
+/// touch socket ownership: a private dial in progress keeps its own
+/// [`QmpSocketOwner`] independently of the cache.
 pub(crate) fn invalidate_qmp_session() {
     let mut guard = lock_unpoisoned(&QMP_SESSION);
     *guard = None;
@@ -736,6 +919,80 @@ mod tests {
         invalidate_qmp_session();
         server.join().expect("server thread");
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A private suspend connection owns the QMP socket for its whole
+    /// life: a preview session dialed meanwhile is refused as busy (no
+    /// second client reaches the listener), and once the private
+    /// connection is gone a session opens normally.
+    #[test]
+    fn qmp_preview_never_dials_while_a_private_suspend_connection_owns_the_socket() {
+        use super::fake::FakeQmpListener;
+        use super::{
+            FakeAction, QmpBusy, SessionKey, bind_fake_qmp_socket, connect_unix, expect_success,
+            lock_for_test, read_reply, send, serve_fake_qmp, socket_owned, wake_fake_qmp_listener,
+            with_qmp_session,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _session_lock = lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let socket = directory.path().join("qmp.sock");
+        let listener = bind_fake_qmp_socket(&socket).expect("socket listener");
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server_accepts = accepts.clone();
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            loop {
+                let stream = listener.fake_accept().expect("accept");
+                if server_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                serve_fake_qmp(stream, |_request, _captured| FakeAction::AutoReply);
+            }
+        });
+
+        // The suspend dial: this connection owns the socket while it lives.
+        let private = connect_unix(&socket, std::time::Duration::from_secs(2))
+            .expect("private suspend connection");
+        assert!(socket_owned());
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the private dial is the only accepted client"
+        );
+
+        // A preview (any session) meanwhile must be refused before dialing:
+        // no second connection may queue on QEMU's single-client slot.
+        let key = SessionKey::new(Some(socket.clone()), 0);
+        let busy = with_qmp_session(&key, |_reader| Ok(())).expect_err("session refused");
+        assert_eq!(busy, QmpBusy::MESSAGE);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the refused preview never dialed"
+        );
+
+        // Releasing the private connection frees the socket for a session.
+        drop(private);
+        assert!(!socket_owned());
+        with_qmp_session(&key, |reader| {
+            send(reader, &serde_json::json!({ "execute": "query-status" }))?;
+            expect_success(read_reply(reader)?)
+        })
+        .expect("session opens after the private connection ends");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "the session dialed exactly once after release"
+        );
+
+        super::invalidate_qmp_session();
+        stop.store(true, Ordering::SeqCst);
+        wake_fake_qmp_listener(&socket).expect("wake listener");
+        server.join().expect("server thread");
     }
 
     #[test]

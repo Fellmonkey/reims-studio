@@ -289,15 +289,20 @@ pub(super) fn tick_bridge_health(
 const PREVIEW_TICKS: u64 = 12;
 
 /// Whether a preview screendump may start now: VM launched, on the
-/// [`PREVIEW_TICKS`] cadence, no capture in flight, and the shared
-/// page/visibility/minimum gate. A window hidden to the tray counts as
-/// minimized: nobody can see the frame, so the QMP dump, PPM read and
-/// downsample are skipped and the last frame stays cached.
+/// [`PREVIEW_TICKS`] cadence, no capture in flight, no suspend/resume/discard
+/// owning the QMP socket, and the shared page/visibility/minimum gate. A
+/// window hidden to the tray counts as minimized: nobody can see the frame,
+/// so the QMP dump, PPM read and downsample are skipped and the last frame
+/// stays cached. While the socket is owned, the frame is skipped instead of
+/// dialing a second client onto the slot the migration is using (the busy
+/// window between two of its reconnects is covered by `suspend.busy`).
 #[must_use]
 fn preview_capture_due(studio: &Studio, now: Instant) -> bool {
     studio.vm.launched
         && studio.ticks.is_multiple_of(PREVIEW_TICKS)
         && !studio.preview.busy
+        && !studio.suspend.busy
+        && !crate::qmp::socket_owned()
         && super::should_capture_preview(
             studio.stage == Stage::Dashboard,
             studio.tray.hidden,
@@ -779,5 +784,34 @@ mod tests {
         studio.ticks = super::PREVIEW_TICKS;
         studio.vm.launched = false;
         assert!(!preview_capture_due(&studio, Instant::now()));
+    }
+
+    /// A suspend/resume/discard owns the QMP socket (or is between two of
+    /// its connections): the preview skips the frame instead of dialing a
+    /// second client onto the migration's slot.
+    #[test]
+    fn preview_capture_is_skipped_while_suspend_owns_the_qmp_socket() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let (_root, mut studio) = crate::test_support::test_studio();
+        studio.stage = Stage::Dashboard;
+        studio.vm.launched = true;
+        studio.ticks = super::PREVIEW_TICKS;
+        studio.preview.busy = false;
+        studio.preview.last_capture = None;
+        studio.tray.hidden = false;
+        studio.suspend.busy = false;
+        assert!(preview_capture_due(&studio, Instant::now()));
+
+        // Between two connections of the flow: the UI flag covers the gap.
+        studio.suspend.busy = true;
+        assert!(!preview_capture_due(&studio, Instant::now()));
+        studio.suspend.busy = false;
+
+        // While a private connection lives, the guard covers it even
+        // without the UI flag (a synchronous discard never sets it).
+        let owner = crate::qmp::QmpSocketOwner::acquire();
+        assert!(!preview_capture_due(&studio, Instant::now()));
+        drop(owner);
+        assert!(preview_capture_due(&studio, Instant::now()));
     }
 }

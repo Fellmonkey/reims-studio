@@ -6,7 +6,8 @@
 //! dependency and keeps its shell-parity publish shapes.
 
 use std::io::{Error, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Largest target whose bytes are compared before skipping a rewrite.
 ///
@@ -15,11 +16,66 @@ use std::path::Path;
 /// read would dominate.
 const SKIP_COMPARE_BYTES: u64 = 64 * 1024;
 
-/// Replaces `path` with `contents` atomically: the bytes go to a
-/// `.{name}.tmp` sibling, are synced, then renamed over `path`, so a
-/// crash or power loss mid-write leaves the old file intact. On
-/// rename failure the temporary is removed on a best-effort basis and
-/// the rename error is returned.
+/// Process-wide sequence that gives every publish attempt its own
+/// temporary name; the process id separates processes.
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// The unique sibling temporary of one publish attempt:
+/// `.{name}.{pid}.{sequence}.tmp`.
+fn temporary_path(path: &Path, name: &str, sequence: u64) -> PathBuf {
+    path.with_file_name(format!(".{name}.{}.{sequence}.tmp", std::process::id()))
+}
+
+/// Opens a fresh temporary next to `path` with `create_new`, which never
+/// truncates an existing file and never follows a symlink. A collision (a
+/// stale temporary from a crashed process whose id was reused, or a wrapped
+/// sequence) is retried once under a new name; a second collision is
+/// returned as the error.
+fn create_temporary(
+    path: &Path,
+    name: &str,
+    options: &std::fs::OpenOptions,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let first = temporary_path(
+        path,
+        name,
+        TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    );
+    match options.open(&first) {
+        Ok(file) => return Ok((file, first)),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let second = temporary_path(
+        path,
+        name,
+        TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    );
+    options.open(&second).map(|file| (file, second))
+}
+
+/// On Unix a rename is durable only once the parent directory entry is
+/// synced. Best effort: the file is already published, so a filesystem that
+/// cannot sync a directory must not turn a successful write into an error.
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(directory) = std::fs::File::open(parent) {
+        // The write already succeeded; durability is the only thing at
+        // stake, and callers cannot act on a failed directory sync.
+        let _ = directory.sync_all();
+    }
+}
+
+/// Replaces `path` with `contents` atomically: the bytes go to a unique
+/// `.{name}.{pid}.{sequence}.tmp` sibling, are synced, then renamed over
+/// `path`, so a crash or power loss mid-write leaves the old file intact.
+/// The temporary is exclusive to the call (`create_new`), so concurrent
+/// writers of one path never share, truncate or remove each other's file;
+/// on failure only the temporary this call created is removed.
 ///
 /// This is the non-critical-state writer: when `path` already holds
 /// exactly `contents` nothing is written (no rewrite, no sync), and the
@@ -47,18 +103,24 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no file name"))?;
-    let temporary = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
-    {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_data()?;
-    }
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        // Best effort: the temporary file is abandoned and must not mask the
-        // rename failure that is returned below.
+    let name = name.to_string_lossy();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let (mut file, temporary) = create_temporary(path, &name, &options)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_data());
+    drop(file);
+    if let Err(error) = written {
+        // Best effort: this call's temporary must not outlive its failure,
+        // and the removal must not mask the original error.
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    sync_parent_directory(path);
     Ok(())
 }
 
@@ -81,26 +143,29 @@ pub fn write_atomic_private(path: &Path, contents: &[u8]) -> std::io::Result<()>
     let name = path
         .file_name()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no file name"))?;
-    let temporary = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
-    // A stale temporary from an earlier failure could carry wider
-    // permissions; `create_new` below refuses it, so remove it first.
-    let _ = std::fs::remove_file(&temporary);
+    let name = name.to_string_lossy();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (mut file, temporary) = create_temporary(path, &name, &options)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        // Best effort: this call's temporary must not outlive its failure,
+        // and the removal must not mask the original error.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
+    #[cfg(unix)]
+    sync_parent_directory(path);
     Ok(())
 }
 
@@ -124,7 +189,37 @@ pub fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_executable_file, write_atomic, write_atomic_private};
+    use std::path::Path;
+
+    use super::{SKIP_COMPARE_BYTES, is_executable_file, write_atomic, write_atomic_private};
+
+    /// A per-test directory under the host temp directory, emptied first so
+    /// a crashed earlier run cannot leak a stale temporary into the
+    /// assertions.
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("reims-core-fsutil-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// The directory's entry names, sorted: an exact list proves both what
+    /// survived and what did not.
+    fn directory_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("list directory")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
 
     #[cfg_attr(
         miri,
@@ -132,12 +227,7 @@ mod tests {
     )]
     #[test]
     fn write_atomic_private_replaces_and_is_owner_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "reims-core-fsutil-private-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("private");
         let path = dir.join("bridge.token");
         write_atomic_private(&path, b"secret-one").expect("first write");
         assert_eq!(std::fs::read(&path).expect("read back"), b"secret-one");
@@ -149,7 +239,33 @@ mod tests {
             let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "token files are owner-only");
         }
-        assert!(!dir.join(".bridge.token.tmp").exists());
+        assert_eq!(
+            directory_names(&dir),
+            ["bridge.token".to_owned()],
+            "no temporary may survive a successful publish"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
+    #[test]
+    fn write_atomic_private_leaves_a_foreign_temporary_alone() {
+        let dir = temp_dir("private-foreign");
+        let path = dir.join("bridge.token");
+        // The historical fixed staging name: a temporary this call did not
+        // create must never be reused, truncated or removed.
+        let foreign = dir.join(".bridge.token.tmp");
+        std::fs::write(&foreign, b"not ours").expect("plant the foreign temporary");
+        write_atomic_private(&path, b"secret").expect("write");
+        assert_eq!(
+            std::fs::read(&foreign).expect("foreign temporary"),
+            b"not ours",
+            "a name this call did not create is never removed"
+        );
+        assert_eq!(std::fs::read(&path).expect("read back"), b"secret");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -159,22 +275,25 @@ mod tests {
     )]
     #[test]
     fn write_atomic_replaces_and_leaves_no_temporary() {
-        let dir =
-            std::env::temp_dir().join(format!("reims-core-fsutil-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("replace");
         let path = dir.join("settings.toml");
         write_atomic(&path, b"one").expect("first write");
         assert_eq!(std::fs::read(&path).expect("read back"), b"one");
         write_atomic(&path, b"two-two").expect("replace");
         assert_eq!(std::fs::read(&path).expect("read back"), b"two-two");
-        assert!(
-            !dir.join(".settings.toml.tmp").exists(),
+        assert_eq!(
+            directory_names(&dir),
+            ["settings.toml".to_owned()],
             "temporary must not survive a successful publish"
         );
         assert!(
             write_atomic(&dir, b"x").is_err(),
             "a directory is not a file"
+        );
+        assert_eq!(
+            directory_names(&dir),
+            ["settings.toml".to_owned()],
+            "a failed publish removes its own temporary"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -185,21 +304,29 @@ mod tests {
     )]
     #[test]
     fn write_atomic_skips_an_unchanged_rewrite() {
-        let dir =
-            std::env::temp_dir().join(format!("reims-core-fsutil-skip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("skip");
         let path = dir.join("state.json");
         write_atomic(&path, b"same").expect("first write");
-        // A directory squatting on the temporary name makes any real write
-        // fail, so success proves the unchanged content was not rewritten.
-        std::fs::create_dir(dir.join(".state.json.tmp")).expect("block the temporary");
+        // A hard link is a second name for the same file: if the unchanged
+        // write really skipped, an in-place write through the alias stays
+        // visible through `path`; a rename would have replaced `path` with
+        // a new file detached from the alias.
+        let alias = dir.join("state.alias");
+        std::fs::hard_link(&path, &alias).expect("hard link");
         write_atomic(&path, b"same").expect("unchanged content needs no write");
-        assert!(
-            write_atomic(&path, b"changed").is_err(),
-            "changed content must still write"
+        std::fs::write(&alias, b"mutated").expect("write through the alias");
+        assert_eq!(
+            std::fs::read(&path).expect("read back"),
+            b"mutated",
+            "the unchanged write must not replace the file"
         );
-        assert_eq!(std::fs::read(&path).expect("read back"), b"same");
+        write_atomic(&path, b"changed").expect("changed content must still write");
+        assert_eq!(std::fs::read(&path).expect("read back"), b"changed");
+        assert_eq!(
+            std::fs::read(&alias).expect("read alias"),
+            b"mutated",
+            "the changed write publishes a new file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -209,20 +336,22 @@ mod tests {
     )]
     #[test]
     fn write_atomic_skips_an_unchanged_target_at_the_compare_limit() {
-        assert_eq!(super::SKIP_COMPARE_BYTES, 64 * 1024);
-        let dir =
-            std::env::temp_dir().join(format!("reims-core-fsutil-edge-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(SKIP_COMPARE_BYTES, 64 * 1024);
+        let dir = temp_dir("edge");
         let path = dir.join("state.json");
-        let contents = vec![7_u8; 64 * 1024];
+        let contents = vec![7_u8; usize::try_from(SKIP_COMPARE_BYTES).expect("fits")];
         write_atomic(&path, &contents).expect("first write");
         // Exactly at the limit the unchanged target is still compared and
-        // skipped: a directory squatting on the temporary name makes any
-        // real write fail, so success proves there was no rewrite.
-        std::fs::create_dir(dir.join(".state.json.tmp")).expect("block the temporary");
+        // skipped: the hard-linked alias proves `path` was not replaced.
+        let alias = dir.join("state.alias");
+        std::fs::hard_link(&path, &alias).expect("hard link");
         write_atomic(&path, &contents).expect("unchanged content at the limit needs no write");
-        assert_eq!(std::fs::read(&path).expect("read back"), contents);
+        std::fs::write(&alias, b"mutated").expect("write through the alias");
+        assert_eq!(
+            std::fs::read(&path).expect("read back"),
+            b"mutated",
+            "content at the compare limit is skipped, not rewritten"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -232,22 +361,66 @@ mod tests {
     )]
     #[test]
     fn write_atomic_rewrites_an_oversized_target_instead_of_reading_it_back() {
-        let dir =
-            std::env::temp_dir().join(format!("reims-core-fsutil-large-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("large");
         let path = dir.join("disk.img");
-        let contents = vec![7_u8; usize::try_from(super::SKIP_COMPARE_BYTES).expect("fits") + 1];
+        let contents = vec![7_u8; usize::try_from(SKIP_COMPARE_BYTES).expect("fits") + 1];
         write_atomic(&path, &contents).expect("first write");
-        // A directory squatting on the temporary name makes any real write
-        // fail, so an error proves the oversized unchanged target was not
-        // skipped by reading the whole file back.
-        std::fs::create_dir(dir.join(".disk.img.tmp")).expect("block the temporary");
-        assert!(
-            write_atomic(&path, &contents).is_err(),
+        // The hard-linked alias proves the oversized unchanged target was
+        // rewritten: a skip would have kept `path` attached to the alias.
+        let alias = dir.join("disk.alias");
+        std::fs::hard_link(&path, &alias).expect("hard link");
+        write_atomic(&path, &contents).expect("oversized unchanged target is rewritten");
+        std::fs::write(&alias, b"mutated").expect("write through the alias");
+        assert_eq!(
+            std::fs::read(&path).expect("read back"),
+            contents,
             "an oversized target is rewritten, not compared byte for byte"
         );
-        assert_eq!(std::fs::read(&path).expect("read back"), contents);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
+    #[test]
+    fn write_atomic_concurrent_writers_publish_only_whole_contents() {
+        let dir = temp_dir("race");
+        let path = dir.join("shared.json");
+        // Distinct lengths and markers: a torn write matches no payload.
+        let payloads: Vec<Vec<u8>> = (0..4_u8)
+            .map(|writer| {
+                let body = format!("{writer}").repeat(1024 + usize::from(writer) * 512);
+                format!("writer-{writer}-start-{body}-writer-{writer}-end").into_bytes()
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(payloads.len()));
+        let mut writers = Vec::new();
+        for payload in &payloads {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let payload = payload.clone();
+            writers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..25 {
+                    write_atomic(&path, &payload).expect("concurrent write");
+                }
+            }));
+        }
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+        let published = std::fs::read(&path).expect("read the published file");
+        assert!(
+            payloads.contains(&published),
+            "the published file mixes writers ({} bytes)",
+            published.len()
+        );
+        assert_eq!(
+            directory_names(&dir),
+            ["shared.json".to_owned()],
+            "no temporary may survive the race"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -257,10 +430,7 @@ mod tests {
     )]
     #[test]
     fn is_executable_file_reads_the_execute_bit() {
-        let dir =
-            std::env::temp_dir().join(format!("reims-core-fsutil-exec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("exec");
         let plain = dir.join("plain");
         std::fs::write(&plain, b"x").expect("plain file");
         assert!(!is_executable_file(&dir.join("missing")));

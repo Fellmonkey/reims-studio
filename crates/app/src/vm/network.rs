@@ -9,8 +9,15 @@ use super::create::{load_vm_config, vm_toml};
 use crate::host_setup;
 use reims_core::prelude::{NetworkMode, Validate, VmConfig, effective_network_config};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// How long an open waits for another lifecycle operation on the same VM
+/// (the per-VM `op.lock`) before refusing. The TAP preparation can hold it
+/// while an elevation prompt is up, hence the generous bound.
+const OP_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// One VM's open packetbridge endpoints: the main bridge (bridge mode
 /// only, Windows capture path) and the management relay (bridge and
@@ -19,6 +26,10 @@ use std::sync::{Mutex, OnceLock};
 /// `linux_tap`/`linux_tap_created` below (always `None`/`false` off
 /// Linux).
 struct PacketBridgeSession {
+    /// Registry generation this session was opened under. A close
+    /// carrying an older token must never touch it: a start's failure
+    /// path can race a newer start for the same VM.
+    generation: u64,
     bridge: Option<reims_packetbridge::Bridge>,
     /// The management relay: it binds the two AF_UNIX listeners the
     /// rendered QEMU management chardevs (`reimstools-out-chardev` /
@@ -41,6 +52,13 @@ struct PacketBridgeSession {
     linux_tap_created: bool,
 }
 
+/// Opaque identity of one successfully opened packetbridge session,
+/// returned by [`open_network_session`]. A close compares it with the
+/// session's stored generation, so a stale start failure path can never
+/// tear down a newer start's listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NetworkSessionToken(u64);
+
 impl PacketBridgeSession {
     fn close(&mut self) {
         if let Some(mut bridge) = self.bridge.take() {
@@ -62,6 +80,16 @@ impl PacketBridgeSession {
     }
 }
 
+/// Every way a session leaves the registry closes its endpoints: a
+/// replaced or forgotten entry (a bug) must leak nothing, not even the
+/// Linux TAP device it created. `close` is idempotent (it takes each
+/// handle), so an explicit close before the drop is free.
+impl Drop for PacketBridgeSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Process-wide registry of open packetbridge sessions, by VM name —
 /// the minimal home for `Bridge`/`ManagementRelay` handles that must
 /// outlive the start/resume worker threads but die with the VM. Stop
@@ -73,10 +101,68 @@ impl PacketBridgeSession {
 /// pointing at dead sockets — the guest's bridge/off NIC simply has no
 /// carrier until the next launcher session reopens the session at the
 /// next start; that is the documented MVP limitation.
-static NETWORK_SESSIONS: OnceLock<Mutex<HashMap<String, PacketBridgeSession>>> = OnceLock::new();
+static NETWORK_SESSIONS: OnceLock<Mutex<HashMap<String, VmNetworkState>>> = OnceLock::new();
 
-fn network_sessions() -> &'static Mutex<HashMap<String, PacketBridgeSession>> {
+/// One VM's registry slot. Slots outlive their session: the closed
+/// watermark must still supersede an open that is building when a
+/// close runs, so entries are never removed.
+#[derive(Default)]
+struct VmNetworkState {
+    /// Portable root the VM was last opened under: where `op.lock` lives.
+    root: PathBuf,
+    /// Newest generation an open has claimed for this VM.
+    latest_generation: u64,
+    /// Every open at or below this generation is superseded: a close
+    /// ran after it started. An open that finishes building at or below
+    /// the watermark must not install its session.
+    closed_through: u64,
+    /// The live session, when one is open.
+    session: Option<PacketBridgeSession>,
+}
+
+/// Source of session generations: process-wide and monotonic, so a token
+/// is unique across VMs and can never be mistaken for another open's.
+static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_SESSION_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn network_sessions() -> &'static Mutex<HashMap<String, VmNetworkState>> {
     NETWORK_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The registry guard, recovering from a poisoned lock: a panic in one
+/// session close must not disable every later close (that would leak
+/// listeners). The map is never left half-mutated, so the recovered
+/// value is usable.
+fn lock_sessions() -> std::sync::MutexGuard<'static, HashMap<String, VmNetworkState>> {
+    network_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The per-VM lifecycle operation lock: one open/close at a time for a
+/// VM, across threads and launcher processes.
+fn op_lock_path(root: &Path, name: &str) -> PathBuf {
+    root.join("vms").join(name).join("op.lock")
+}
+
+/// Waits (bounded) for the VM's lifecycle lock. The file itself is never
+/// deleted: the OS lock lives on the open handle.
+fn acquire_op_lock(root: &Path, name: &str) -> Result<crate::fsutil::FileLock, String> {
+    crate::fsutil::FileLock::acquire(&op_lock_path(root, name), OP_LOCK_WAIT)
+        .map_err(|error| format!("cannot lock the {name} lifecycle operation: {error}"))?
+        .ok_or_else(|| format!("another lifecycle operation for {name} is still running"))
+}
+
+/// Takes the lifecycle lock only when it is free: a stop must not wait
+/// behind a start that may sit in an elevation prompt, and the
+/// generation watermark already keeps a close during an open safe.
+fn try_op_lock(root: &Path, name: &str) -> Option<crate::fsutil::FileLock> {
+    crate::fsutil::FileLock::try_acquire(&op_lock_path(root, name))
+        .ok()
+        .flatten()
 }
 
 /// Live packetbridge counters for `name` — `(sent, received,
@@ -92,8 +178,8 @@ fn network_sessions() -> &'static Mutex<HashMap<String, PacketBridgeSession>> {
 /// run after it drops).
 pub(crate) fn bridge_stats(name: &str) -> Option<(u64, u64, u64, bool)> {
     let tap = {
-        let sessions = network_sessions().lock().ok()?;
-        let session = sessions.get(name)?;
+        let sessions = lock_sessions();
+        let session = sessions.get(name)?.session.as_ref()?;
         if let Some(bridge) = session.bridge.as_ref() {
             let (sent, received) = bridge.stats();
             return Some((sent, received, bridge.dropped(), false));
@@ -156,16 +242,65 @@ fn tap_sysfs_stats(tap: &str) -> Option<(u64, u64, u64)> {
     tap_sysfs_stats_at(Path::new(TAP_SYSFS_ROOT), tap)
 }
 
-/// Closes `name`'s packetbridge session, when one is open. Called by
-/// the stop paths in `actions::ctl` once QEMU is gone (and by the start
-/// path when the start itself failed, so no listener leaks).
+/// Closes `name`'s packetbridge session, whichever generation is current.
+/// Called by the stop paths in `actions::ctl` once QEMU is gone: it also
+/// supersedes an open that is still building, so no listener can be
+/// installed after the close has run.
 pub(crate) fn close_network_session(name: &str) {
-    let session = network_sessions()
-        .lock()
-        .ok()
-        .and_then(|mut sessions| sessions.remove(name));
-    // Close outside the lock: joining bridge threads must not block
-    // other VMs' starts.
+    let Some(root) = lock_sessions().get(name).map(|state| state.root.clone()) else {
+        return;
+    };
+    let _op_lock = try_op_lock(&root, name);
+    let session = {
+        let mut sessions = lock_sessions();
+        let Some(state) = sessions.get_mut(name) else {
+            return;
+        };
+        // Every open that started before this close is superseded, even
+        // one that has not installed its session yet.
+        state.closed_through = state.latest_generation;
+        state.session.take()
+    };
+    // Close outside the registry lock: joining bridge threads must not
+    // block other VMs' starts.
+    if let Some(mut session) = session {
+        session.close();
+    }
+}
+
+/// Closes `name`'s session only when `token` still names the current one.
+/// The start/resume failure paths call this: an older start's failure
+/// must never tear down a newer start's listeners.
+pub(crate) fn close_network_session_if(name: &str, token: NetworkSessionToken) {
+    let Some(root) = lock_sessions()
+        .get(name)
+        .filter(|state| {
+            state.latest_generation == token.0
+                && state
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.generation == token.0)
+        })
+        .map(|state| state.root.clone())
+    else {
+        return;
+    };
+    let _op_lock = try_op_lock(&root, name);
+    let session = {
+        let mut sessions = lock_sessions();
+        let Some(state) = sessions.get_mut(name) else {
+            return;
+        };
+        if state.latest_generation != token.0
+            || state.session.as_ref().map(|session| session.generation) != Some(token.0)
+        {
+            return;
+        }
+        // Only this generation is consumed: a newer open that has claimed
+        // a generation but not installed yet still survives.
+        state.closed_through = state.closed_through.max(token.0);
+        state.session.take()
+    };
     if let Some(mut session) = session {
         session.close();
     }
@@ -197,34 +332,67 @@ pub(super) fn tap_prepare_decision(bridged: Option<bool>) -> TapPrepare {
 }
 
 /// Opens `name`'s packetbridge session for `config`'s network mode,
-/// replacing any previous one: NAT opens nothing, off binds only the
-/// management relay's two listeners, bridge additionally opens the
-/// main bridge on the configured uplink (or prepares the kernel TAP on
-/// Linux). Listeners bind before QEMU starts, so the guest chardevs can
-/// connect as clients; in the current shape no QEMU object references
-/// the management chardevs, so the relay forwards no frames and only
-/// its bound listeners matter. On Linux bridge mode opens no
-/// main-bridge listener at all: it prepares the VM's kernel TAP device
-/// on the selected bridge instead (see `prepare_linux_bridge_tap`), and
-/// only the relay binds. On Windows a TAP-Windows uplink opens no hub
-/// at all (QEMU's tap netdev owns the adapter; this session only
-/// records the holder and checks the OS bridge membership). An
-/// unavailable capture driver (on Windows hub paths), an unbridged or
-/// doubly-held TAP adapter, or a down/wireless/missing uplink
-/// (everywhere) is refused here, before QEMU exists.
+/// replacing any previous one, and returns the token that names it: NAT
+/// opens nothing, off binds only the management relay's two listeners,
+/// bridge additionally opens the main bridge on the configured uplink
+/// (or prepares the kernel TAP on Linux). Listeners bind before QEMU
+/// starts, so the guest chardevs can connect as clients; in the current
+/// shape no QEMU object references the management chardevs, so the relay
+/// forwards no frames and only its bound listeners matter. On Linux
+/// bridge mode opens no main-bridge listener at all: it prepares the
+/// VM's kernel TAP device on the selected bridge instead (see
+/// `prepare_linux_bridge_tap`), and only the relay binds. On Windows a
+/// TAP-Windows uplink opens no hub at all (QEMU's tap netdev owns the
+/// adapter; this session only records the holder and checks the OS
+/// bridge membership). An unavailable capture driver (on Windows hub
+/// paths), an unbridged or doubly-held TAP adapter, or a
+/// down/wireless/missing uplink (everywhere) is refused here, before
+/// QEMU exists.
+///
+/// Concurrent opens for one VM are serialized by `vms/<name>/op.lock`,
+/// and every open claims a generation before it waits: a close that runs
+/// meanwhile supersedes it, so a session is never installed after the
+/// close that was meant to end it. A failed open leaves no session behind.
 pub(super) fn open_network_session(
     root: &Path,
     name: &str,
     config: &VmConfig,
-) -> Result<(), String> {
+) -> Result<NetworkSessionToken, String> {
     let network = effective_network_config(config);
-    if matches!(network.mode, NetworkMode::Nat) {
-        close_network_session(name);
-        return Ok(());
+    // Claim the generation and remember the root before any slow work or
+    // waiting: a concurrent close from here on can supersede this open.
+    let generation = {
+        let mut sessions = lock_sessions();
+        let state = sessions.entry(name.to_owned()).or_default();
+        state.root = root.to_path_buf();
+        state.latest_generation = next_generation();
+        state.latest_generation
+    };
+    let token = NetworkSessionToken(generation);
+
+    // One bring-up per VM at a time, across threads and processes: two
+    // starts must not prepare the same TAP or bind the same sockets.
+    let _op_lock = acquire_op_lock(root, name)?;
+
+    // A close (or a newer open) that ran while this one waited wins.
+    if is_superseded(name, generation) {
+        return Err(format!(
+            "network session for {name} was closed by a concurrent operation"
+        ));
     }
-    close_network_session(name);
+    // Retire the previous session under the lifecycle lock, so its
+    // listeners are gone before the new ones bind the same paths.
+    if let Some(mut previous) = take_session(name) {
+        previous.close();
+    }
+
+    if matches!(network.mode, NetworkMode::Nat) {
+        return Ok(token);
+    }
+
     let sockets = crate::actions::ctl::network_socket_paths(root, name);
     let mut session = PacketBridgeSession {
+        generation,
         bridge: None,
         relay: None,
         windows_tap: None,
@@ -266,11 +434,11 @@ pub(super) fn open_network_session(
             }
             let stored_key = network.uplink_guid.as_deref().unwrap_or_default();
             if reims_packetbridge::is_tap_adapter_guid(stored_key) {
-                // Direct TAP: refuse a second simultaneous opener
-                // (the TAP driver admits one) here, before QEMU
-                // exists. The alias lookup doubles as the
-                // adapter-still-exists check. Bridge membership is
-                // created automatically when missing (the elevated
+                // Direct TAP: the alias lookup doubles as the
+                // adapter-still-exists check, and the exclusivity
+                // check runs at install time (under the registry
+                // lock, together with the insert). Bridge membership
+                // is created automatically when missing (the elevated
                 // netsh prepare, mirroring the Linux TAP prep) — the
                 // user never bridges adapters by hand.
                 if reims_packetbridge::adapter_alias_for_guid(stored_key).is_none() {
@@ -288,18 +456,7 @@ pub(super) fn open_network_session(
                         })?;
                     }
                 }
-                let holder_key = reims_packetbridge::normalize_adapter_key(stored_key);
-                if let Ok(sessions) = network_sessions().lock()
-                    && let Some((other, _)) = sessions.iter().find(|(other_name, other_session)| {
-                        other_name.as_str() != name
-                            && other_session.windows_tap.as_deref() == Some(holder_key.as_str())
-                    })
-                {
-                    return Err(format!(
-                        "cannot start bridge networking for {name}: TAP-Windows adapter {stored_key} is already in use by {other}"
-                    ));
-                }
-                session.windows_tap = Some(holder_key);
+                session.windows_tap = Some(reims_packetbridge::normalize_adapter_key(stored_key));
             } else {
                 reims_packetbridge::available().map_err(|error| {
                     format!("cannot start bridge networking for {name}: {error}")
@@ -343,8 +500,66 @@ pub(super) fn open_network_session(
             return Err(format!("cannot open management relay for {name}: {error}"));
         }
     }
-    if let Ok(mut sessions) = network_sessions().lock() {
-        sessions.insert(name.to_owned(), session);
+    install_session(name, session)?;
+    Ok(token)
+}
+
+/// Whether `generation` was overtaken: a newer open claimed the VM, or a
+/// close ran after it started.
+fn is_superseded(name: &str, generation: u64) -> bool {
+    lock_sessions().get(name).is_none_or(|state| {
+        state.latest_generation != generation || state.closed_through >= generation
+    })
+}
+
+/// Removes the current session from the registry, if any.
+fn take_session(name: &str) -> Option<PacketBridgeSession> {
+    lock_sessions().get_mut(name)?.session.take()
+}
+
+/// Installs `session` as the VM's current one, atomically with the
+/// direct-TAP exclusivity check: a second VM naming the same adapter must
+/// see this session (or be seen), never both pass a check before either
+/// inserts. A session superseded while it was built is closed instead.
+fn install_session(name: &str, mut session: PacketBridgeSession) -> Result<(), String> {
+    let generation = session.generation;
+    let mut sessions = lock_sessions();
+    if sessions.get(name).is_none_or(|state| {
+        state.latest_generation != generation || state.closed_through >= generation
+    }) {
+        drop(sessions);
+        session.close();
+        return Err(format!(
+            "network session for {name} was closed by a concurrent operation"
+        ));
+    }
+    let holder = session.windows_tap.clone();
+    if let Some(holder) = holder.as_deref()
+        && let Some(other) = sessions.iter().find_map(|(other_name, state)| {
+            (other_name.as_str() != name
+                && state
+                    .session
+                    .as_ref()
+                    .and_then(|other| other.windows_tap.as_deref())
+                    == Some(holder))
+            .then(|| other_name.clone())
+        })
+    {
+        drop(sessions);
+        session.close();
+        return Err(format!(
+            "cannot start bridge networking for {name}: TAP-Windows adapter {holder} is already in use by {other}"
+        ));
+    }
+    let displaced = sessions
+        .entry(name.to_owned())
+        .or_default()
+        .session
+        .replace(session);
+    drop(sessions);
+    // A displaced session is closed outside the lock (it joins threads).
+    if let Some(mut displaced) = displaced {
+        displaced.close();
     }
     Ok(())
 }
@@ -737,6 +952,7 @@ pub(super) fn ensure_network_mgmt_mac(
 mod tests {
     use super::linux_tap_decision;
     use reims_packetbridge::Adapter;
+    use std::path::Path;
 
     /// One enumerated adapter as the decision reads it: `status` is the
     /// sysfs-style `"Up"`/`"Disconnected"` spelling.
@@ -920,7 +1136,7 @@ mod tests {
             mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
         });
         let sockets = crate::actions::ctl::network_socket_paths(root, name);
-        open_network_session(root, name, &config).expect("off-mode session opens");
+        let _token = open_network_session(root, name, &config).expect("off-mode session opens");
         assert!(
             sockets.mgmt_out.exists(),
             "the relay binds the output chardev listener: {}",
@@ -960,10 +1176,203 @@ mod tests {
         let mut nat = VmConfig::new("relay-listener-nat");
         nat.set_network_config(NetworkConfig::nat());
         let nat_sockets = crate::actions::ctl::network_socket_paths(root, "relay-listener-nat");
-        open_network_session(root, "relay-listener-nat", &nat).expect("NAT session");
+        let _token = open_network_session(root, "relay-listener-nat", &nat).expect("NAT session");
         assert!(!nat_sockets.mgmt_out.exists());
         assert!(!nat_sockets.mgmt_in.exists());
         assert!(!nat_sockets.bridge.exists());
         close_network_session("relay-listener-nat");
+    }
+
+    /// A config whose session binds only the management relay listeners
+    /// (off mode, no uplink, no TAP): the cheapest real session for the
+    /// concurrency tests.
+    fn off_mode_config(name: &str) -> reims_core::prelude::VmConfig {
+        use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig};
+
+        let mut config = VmConfig::new(name);
+        config.set_network_config(NetworkConfig {
+            mode: NetworkMode::Off,
+            uplink_guid: None,
+            uplink_name: None,
+            mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+        });
+        config
+    }
+
+    /// Whether the AF_UNIX listener at `path` is still accepting: the
+    /// relay listener is the only server on that path, so a connect
+    /// proves it is alive and a refused one proves it is gone.
+    fn listener_accepts(path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::net::UnixStream::connect(path).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            uds_windows::UnixStream::connect(path).is_ok()
+        }
+    }
+
+    /// Generation of the registry's current session for `name`, if any.
+    fn current_generation(name: &str) -> Option<u64> {
+        super::lock_sessions()
+            .get(name)?
+            .session
+            .as_ref()
+            .map(|session| session.generation)
+    }
+
+    /// A start that fails after a newer start for the same VM opened its
+    /// session must not close that newer session: closes carry the token
+    /// of the open they belong to.
+    #[test]
+    fn stale_start_failure_does_not_close_the_newer_network_session() {
+        use super::{close_network_session_if, open_network_session};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "stale-start-close";
+        let config = off_mode_config(name);
+        let sockets = crate::actions::ctl::network_socket_paths(root, name);
+
+        let stale = open_network_session(root, name, &config).expect("first session");
+        let current = open_network_session(root, name, &config).expect("second session");
+        assert_eq!(
+            current_generation(name),
+            Some(current.0),
+            "the second open owns the registry"
+        );
+
+        close_network_session_if(name, stale);
+
+        assert!(
+            listener_accepts(&sockets.mgmt_out),
+            "a stale close must not touch the newer session's output listener"
+        );
+        assert!(
+            listener_accepts(&sockets.mgmt_in),
+            "a stale close must not touch the newer session's input listener"
+        );
+        assert_eq!(current_generation(name), Some(current.0));
+
+        close_network_session_if(name, current);
+        assert!(
+            !listener_accepts(&sockets.mgmt_out),
+            "the owning token closes the output listener"
+        );
+        assert!(
+            !listener_accepts(&sockets.mgmt_in),
+            "the owning token closes the input listener"
+        );
+        assert_eq!(current_generation(name), None);
+    }
+
+    /// A close that runs while an open is still waiting for the
+    /// lifecycle lock supersedes that open: it must not install a
+    /// listener after the close (the insert-after-close leak).
+    #[test]
+    fn a_close_during_open_does_not_let_the_session_install_afterwards() {
+        use super::{close_network_session, op_lock_path, open_network_session};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "close-during-open";
+        let config = off_mode_config(name);
+        let sockets = crate::actions::ctl::network_socket_paths(root, name);
+
+        // Hold the lifecycle lock the open will wait on.
+        let held = crate::fsutil::FileLock::try_acquire(&op_lock_path(root, name))
+            .expect("lock file opens")
+            .expect("the lifecycle lock is free");
+
+        let root_owned = root.to_path_buf();
+        let name_owned = name.to_owned();
+        let worker =
+            std::thread::spawn(move || open_network_session(&root_owned, &name_owned, &config));
+
+        // Wait until the open has claimed its generation: it claims
+        // before it waits on the lock.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let claimed = super::lock_sessions()
+                .get(name)
+                .is_some_and(|state| state.latest_generation > 0 && state.session.is_none());
+            if claimed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the open never claimed a generation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // A stop closes while the open is blocked: the open must refuse.
+        close_network_session(name);
+        drop(held);
+
+        let result = worker.join().expect("open thread");
+        assert!(result.is_err(), "a superseded open must refuse to install");
+        assert!(
+            !listener_accepts(&sockets.mgmt_out),
+            "no output listener after the superseded open"
+        );
+        assert!(
+            !listener_accepts(&sockets.mgmt_in),
+            "no input listener after the superseded open"
+        );
+        assert_eq!(current_generation(name), None);
+    }
+
+    /// Opens and closes race for one VM; whatever the interleaving, the
+    /// final close leaves no listener bound and no session behind.
+    #[test]
+    fn concurrent_open_close_loop_leaves_no_listener_after_the_final_close() {
+        use super::{close_network_session, close_network_session_if, open_network_session};
+        use std::sync::{Arc, Barrier};
+
+        const WORKERS: usize = 4;
+        const ROUNDS: usize = 20;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let name = "concurrent-open-close";
+        let config = off_mode_config(name);
+        let sockets = crate::actions::ctl::network_socket_paths(&root, name);
+        let barrier = Arc::new(Barrier::new(WORKERS + 1));
+        let mut workers = Vec::new();
+        for worker in 0..WORKERS {
+            let root = root.clone();
+            let name = name.to_owned();
+            let config = config.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..ROUNDS {
+                    if (worker + round) % 2 == 0 {
+                        if let Ok(token) = open_network_session(&root, &name, &config) {
+                            close_network_session_if(&name, token);
+                        }
+                    } else {
+                        close_network_session(&name);
+                    }
+                }
+            }));
+        }
+        barrier.wait();
+        for worker in workers {
+            worker.join().expect("worker thread");
+        }
+        close_network_session(name);
+        assert!(
+            !listener_accepts(&sockets.mgmt_out),
+            "no output listener survives the final close"
+        );
+        assert!(
+            !listener_accepts(&sockets.mgmt_in),
+            "no input listener survives the final close"
+        );
+        assert_eq!(current_generation(name), None);
     }
 }
