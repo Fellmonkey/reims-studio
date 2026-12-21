@@ -8,6 +8,7 @@ use crate::AppError;
 use crate::AppResult;
 use crate::constants;
 use reims_core::prelude::NetworkMode;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// Applies the host-side OpenCore settings right after VM creation, off the
@@ -78,10 +79,32 @@ pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DI
 /// The agent is embedded as a prebuilt binary, not linked in, so the
 /// launcher's `CARGO_PKG_VERSION` is not its version. A report naming any
 /// other version (`agent_version=<crate version>`, emitted unconditionally
-/// by the Rust agent) means the guest still runs an older install —
-/// autoupdate of the guest agent does not exist, only a bootstrap
-/// reinstall.
+/// by the Rust agent) means the guest still runs an older install; the
+/// agent's self-update reads the same version from the manifest served
+/// beside its binary and swaps itself in, and the panel's reinstall command
+/// stays the manual fallback.
 pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("GUEST_AGENT_VERSION");
+
+/// Version manifest served beside the agent binary at
+/// `/files/guest-agent.version`: the agent's self-update compares
+/// `version=` against its own and verifies the download against `size=`
+/// and `sha256=`.
+pub(crate) const GUEST_AGENT_VERSION_FILE: &str = "guest-agent.version";
+
+/// Renders [`GUEST_AGENT_VERSION_FILE`]'s content for the embedded agent:
+/// the version it reports, its exact byte length and its lowercase hex
+/// SHA-256 (the hash the guest verifies before swapping the binary).
+fn guest_agent_manifest() -> String {
+    let digest = Sha256::digest(GUEST_AGENT_BIN);
+    let mut sha256 = String::with_capacity(64);
+    for byte in digest {
+        sha256.push_str(&format!("{byte:02x}"));
+    }
+    format!(
+        "version={GUEST_AGENT_EXPECTED_VERSION}\nsize={}\nsha256={sha256}\n",
+        GUEST_AGENT_BIN.len()
+    )
+}
 
 /// Names of the embedded guest binaries that are empty in this build.
 pub(super) fn missing_guest_binaries() -> Vec<&'static str> {
@@ -490,6 +513,12 @@ pub(crate) fn prepare_guest_agent(
     ] {
         std::fs::write(share.join(name), bytes).map_err(AppError::io)?;
     }
+    // The agent's self-update manifest, written last and atomically: it
+    // only ever describes a binary already in place, and the guest's hash
+    // check rejects a manifest that raced a rewrite anyway.
+    let manifest_tmp = share.join(format!("{GUEST_AGENT_VERSION_FILE}.tmp"));
+    std::fs::write(&manifest_tmp, guest_agent_manifest()).map_err(AppError::io)?;
+    std::fs::rename(&manifest_tmp, share.join(GUEST_AGENT_VERSION_FILE)).map_err(AppError::io)?;
     Ok(())
 }
 
@@ -523,6 +552,50 @@ mod tests {
                 .windows(needle.len())
                 .any(|window| window == needle.as_bytes()),
             "assets-prebuilt/guest-agent is stale: it does not report {needle}"
+        );
+    }
+
+    /// `prepare_guest_agent` serves the self-update manifest beside the
+    /// agent binary: the version the embedded agent reports, its exact
+    /// length and its SHA-256 (the guest verifies all three before it
+    /// swaps itself in).
+    #[test]
+    fn prepare_serves_the_self_update_manifest() {
+        if GUEST_AGENT_BIN.is_empty() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("temp dir");
+        super::prepare_guest_agent(
+            directory.path(),
+            "token",
+            "8080",
+            1_048_576,
+            NetworkMode::Nat,
+        )
+        .expect("prepare guest agent");
+        let manifest = std::fs::read_to_string(
+            directory
+                .path()
+                .join("share")
+                .join(super::GUEST_AGENT_VERSION_FILE),
+        )
+        .expect("version manifest");
+        assert!(
+            manifest.contains(&format!("version={GUEST_AGENT_EXPECTED_VERSION}\n")),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!("size={}\n", GUEST_AGENT_BIN.len())),
+            "{manifest}"
+        );
+        let digest = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(GUEST_AGENT_BIN)
+        };
+        let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(
+            manifest.contains(&format!("sha256={sha256}\n")),
+            "{manifest}"
         );
     }
 

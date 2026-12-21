@@ -30,8 +30,10 @@
 use std::path::PathBuf;
 
 use reims_guest_agent::dns_proxy::{DnsProxyConfig, run as run_dns_proxy_srv};
+use reims_guest_agent::update::{UpdateOutcome, Updater};
 use reims_guest_agent::{
-    Agent, AgentConfig, Pasteboard, SAMPLE_PNG_1X1, has_png_signature, system_pasteboard,
+    Agent, AgentConfig, BridgeClient, Pasteboard, SAMPLE_PNG_1X1, has_png_signature,
+    system_pasteboard,
 };
 
 const USAGE: &str = "\
@@ -48,9 +50,36 @@ USAGE:
 Unknown modes are usage errors.
 ";
 
+/// The self-updater for this install, or `None` when the running
+/// executable path cannot be resolved (the agent then runs without
+/// updating rather than failing to start).
+fn updater_from(config: &AgentConfig) -> Option<Updater> {
+    let install_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "guest-agent: self-update unavailable: cannot resolve the executable path: {error}"
+            );
+            return None;
+        }
+    };
+    // Resolve a symlinked launch path to the real binary so the atomic
+    // rename replaces the file launchd will exec, not the link.
+    let install_path = std::fs::canonicalize(&install_path).unwrap_or(install_path);
+    Some(Updater::new(
+        BridgeClient::new(config.bridge_authority(), config.bridge_token()),
+        config.state_dir().to_path_buf(),
+        install_path,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
 /// `--agent`: build the loop from the environment and run it until
 /// Ctrl-C. A missing bridge token is a startup failure (exit 1),
-/// mirroring the shell agent's required-variable abort.
+/// mirroring the shell agent's required-variable abort. Before the loop
+/// (and on a slow interval inside it) the agent checks the version the
+/// launcher serves and swaps itself in, exiting so launchd's KeepAlive
+/// starts the new binary.
 fn run_agent() -> i32 {
     let config = match AgentConfig::from_env() {
         Ok(config) => config,
@@ -70,10 +99,24 @@ fn run_agent() -> i32 {
         }
     };
     runtime.block_on(async {
+        let updater = updater_from(&config);
+        if let Some(updater) = &updater {
+            let outcome = updater.check().await;
+            eprintln!("guest-agent: self-update: {}", outcome.summary());
+            if matches!(outcome, UpdateOutcome::Updated { .. }) {
+                // launchd KeepAlive restarts us from the new binary; this
+                // process still runs the old image.
+                return 0;
+            }
+        }
         let mut agent = Agent::new(config, system_pasteboard());
+        if let Some(updater) = updater {
+            let shutdown = agent.shutdown_handle();
+            tokio::spawn(async move { updater.watch(shutdown).await });
+        }
         agent.run().await;
-    });
-    0
+        0
+    })
 }
 
 /// `--dns-proxy`: run the host-DNS proxy daemon until killed. A bad

@@ -405,6 +405,18 @@ impl AgentConfig {
         &self.state_dir
     }
 
+    /// The bridge authority (`host:port`) the agent talks to.
+    #[must_use]
+    pub fn bridge_authority(&self) -> &str {
+        &self.authority
+    }
+
+    /// The bridge bearer token the agent authenticates with.
+    #[must_use]
+    pub fn bridge_token(&self) -> &str {
+        &self.token
+    }
+
     /// Overrides the home directory the `ReimsClipboard-<id>`
     /// staging dirs live under (derived from the state dir layout;
     /// `$HOME` itself in the production layout).

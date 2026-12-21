@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# SHA-256 verification of a downloaded agent binary before it is swapped in.
+sha2.workspace = true
 thiserror.workspace = true
 # `signal` for the agent loop's Ctrl-C shutdown (cfg-gated unix/windows).
 tokio = { workspace = true, features = ["signal"] }
