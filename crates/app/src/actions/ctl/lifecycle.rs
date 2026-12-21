@@ -1,7 +1,7 @@
 //! VM lifecycle commands: start, stop, force-stop, delete and the
 //! post-register `set` follow-ups.
 
-use std::process::Command;
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 use reims_engine_mgr::{Tool, tool};
@@ -15,6 +15,30 @@ use super::{
     ctl_registered_resolution, ctl_vm_dir, delete_args, host_drop_env_enabled, plain_absolute_arg,
     qmp_socket_path, resume_resolution_update, wait_qemu_dead,
 };
+
+/// Kills `child` and reaps it without draining its pipes.
+///
+/// `wait_with_output` reads both pipes to EOF, which a grandchild that
+/// inherited them can hold open past the documented bound. The stop children
+/// here are spawned with inherited stdio (never piped), so there is nothing
+/// to drain: after the kill only the exit status is collected, and the wait
+/// is what guarantees the child is reaped.
+fn reap_killed(child: &mut Child) -> Option<Output> {
+    let status = match child.try_wait() {
+        // Already reaped by the caller's bounded poll: never signal a pid
+        // that may since belong to another process.
+        Ok(Some(status)) => Some(status),
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            child.wait().ok()
+        }
+    };
+    status.map(|status| Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    })
+}
 
 impl CtlClient {
     /// Starts a registered VM.
@@ -64,8 +88,7 @@ impl CtlClient {
                 crate::host_drop_token(&self.root.join("vms").join(name)),
             );
         }
-        let output = command
-            .output()
+        let output = Self::bounded_output(&mut command, super::CTL_ACTION_TIMEOUT)
             .map_err(|error| AppError::Ctl(format!("cannot start VM with reims-ctl: {error}")))?;
         let text = combined(&output);
         let log = self.root.join("vms").join(name).join("vm-launch.log");
@@ -122,13 +145,18 @@ impl CtlClient {
                 expected.display()
             )));
         }
-        let output = Command::new(&img)
+        let mut command = Command::new(&img);
+        command
             .args(["rebase", "-b"])
             .arg(plain_absolute_arg(&expected))
             .args(["-F", "qcow2"])
-            .arg(&disk)
-            .output()
-            .map_err(|error| AppError::Ctl(format!("cannot run qemu-img rebase: {error}")))?;
+            .arg(&disk);
+        crate::output::no_console_window(&mut command);
+        let output = reims_platform::run_bounded_output_command(
+            &mut command,
+            crate::installer::BUNDLED_TOOL_TIMEOUT,
+        )
+        .map_err(|error| AppError::Ctl(format!("cannot run qemu-img rebase: {error}")))?;
         if !output.status.success() {
             return Err(AppError::Ctl(format!(
                 "cannot rebase clone {name} backing onto {}: {}",
@@ -158,7 +186,7 @@ impl CtlClient {
         let Some(pid) = self.qemu_pid(name) else {
             // No pidfile to poll: keep the tool's own bounded wait.
             let output = self
-                .output(super::argv::stop_args(name))
+                .output_bounded(super::argv::stop_args(name), super::CTL_ACTION_TIMEOUT)
                 .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
             return if output.status.success() {
                 crate::vm::close_network_session(name);
@@ -191,8 +219,7 @@ impl CtlClient {
         while child.try_wait().ok().flatten().is_none() && Instant::now() < reap_deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = child.kill();
-        let output = child.wait_with_output().ok();
+        let output = reap_killed(&mut child);
         if !wait_qemu_dead(pid, Duration::from_secs(5)) {
             return Err(AppError::Ctl(String::from(
                 "VM did not stop after graceful shutdown and QMP quit",
@@ -253,8 +280,7 @@ impl CtlClient {
         while child.try_wait().ok().flatten().is_none() && Instant::now() < reap_deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = child.kill();
-        let output = child.wait_with_output().ok();
+        let output = reap_killed(&mut child);
         if reims_platform::qemu_process_is_alive(pid) {
             return Err(AppError::Ctl(String::from(
                 "VM did not stop after force stop and QMP quit",
@@ -363,7 +389,10 @@ impl CtlClient {
     pub(crate) fn set_extra_args(&self, name: &str, args: &str) -> AppResult<()> {
         self.ensure_bin()?;
         let output = self
-            .output(super::argv::set_extra_args(name, args))
+            .output_bounded(
+                super::argv::set_extra_args(name, args),
+                super::CTL_ACTION_TIMEOUT,
+            )
             .map_err(|error| AppError::Ctl(format!("cannot set extra args: {error}")))?;
         if output.status.success() {
             Ok(())
@@ -387,7 +416,10 @@ impl CtlClient {
     pub(crate) fn set_resolution(&self, name: &str, resolution: &str) -> AppResult<()> {
         self.ensure_bin()?;
         let output = self
-            .output(super::argv::set_resolution_args(name, resolution))
+            .output_bounded(
+                super::argv::set_resolution_args(name, resolution),
+                super::CTL_ACTION_TIMEOUT,
+            )
             .map_err(|error| AppError::Ctl(format!("cannot set resolution: {error}")))?;
         if output.status.success() {
             Ok(())
@@ -422,5 +454,61 @@ impl CtlClient {
             self.set_resolution(name, &resolution)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::reap_killed;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A running stop child is killed and reaped within the bound, and its
+    /// (non-success) exit status is still reported.
+    #[test]
+    fn reap_killed_kills_and_reaps_a_running_child() {
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let started = Instant::now();
+        let output = reap_killed(&mut child).expect("the killed child is reaped");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the reap must return promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(!output.status.success(), "{:?}", output.status);
+    }
+
+    /// A grandchild that inherited the child's stdout must not keep the reap
+    /// blocked: `reap_killed` collects only the exit status and never drains
+    /// pipes (`wait_with_output` would wait for the background sleep holding
+    /// them open).
+    #[cfg(unix)]
+    #[test]
+    fn reap_killed_does_not_drain_a_grandchild_held_pipe() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 5 &"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn shell");
+        let started = Instant::now();
+        let output = reap_killed(&mut child).expect("the child exits");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the reap must not wait for the grandchild's pipe, took {:?}",
+            started.elapsed()
+        );
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
 }

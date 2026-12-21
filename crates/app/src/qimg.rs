@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
 use crate::i18n::Translator;
@@ -366,7 +368,60 @@ pub(crate) fn ensure_tools(img: &Path, disk: &Path, tr: &Translator) -> AppResul
 /// Bound for one `qemu-img info` probe: a healthy tool answers in
 /// well under a second, so 60 s only fires on a wedged tool or a
 /// frozen filesystem share.
-const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const INFO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Deadline for one `qemu-img convert` rewrite: a 200 GB image at a few
+/// hundred MB/s stays under an hour, so the deadline only fires on a
+/// wedged tool or a frozen filesystem share.
+const CONVERT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Deadline for the verifying `qemu-img check` of the rewritten image:
+/// a full-image scan takes minutes on a large disk, never hours.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Poll slice of the convert loop: cancel and the deadline are re-checked
+/// at this cadence even while the tool writes nothing.
+const CONVERT_POLL: Duration = Duration::from_millis(250);
+
+/// How long the post-convert stderr drain may wait: the detail is
+/// diagnostic, so a descendant holding that pipe must not stall the check.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Kills and reaps `child`: the wait is mandatory, so a killed convert can
+/// never linger as a zombie or keep writing into `part` after the caller
+/// removed it.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Waits for `child` until `deadline`, polling so a child that never exits
+/// cannot block the caller. On expiry (or a wait error) the child is killed
+/// and reaped and `None` is returned.
+fn wait_child_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    || Instant::now() >= deadline
+                {
+                    kill_and_reap(child);
+                    return None;
+                }
+                std::thread::sleep(CONVERT_POLL);
+            }
+            Err(_) => {
+                kill_and_reap(child);
+                return None;
+            }
+        }
+    }
+}
 
 /// Runs one `qemu-img convert -p ... <part>` rewrite plus the verifying
 /// `qemu-img check -q <part>`, driving the convert child's progress
@@ -375,12 +430,12 @@ const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// only the failure message keys differing, which stay the callers').
 ///
 /// `part` is the staging image the convert writes: it is removed on a
-/// cancel, a convert/read failure and a failed check, exactly as both
-/// callers did. When `cancel` is present and set (checked before each
-/// stdout read and once more after a successful convert), the child is
-/// killed and the error is keyed by `cancelled_key`; compaction passes
-/// no cancel flag at all.
-/// A successful convert steps `progress` to 1000 before the check runs.
+/// cancel, a convert/read failure, a timeout and a failed check, exactly
+/// as both callers did. When `cancel` is present and set (checked between
+/// reads and while waiting for the child to exit), the child is killed and
+/// reaped and the error is keyed by `cancelled_key`; compaction passes
+/// no cancel flag at all. A successful convert steps `progress` to 1000
+/// before the check runs.
 ///
 /// # Errors
 ///
@@ -404,8 +459,52 @@ pub(crate) fn convert_checked(
     check_key: &str,
     cancelled_key: Option<&str>,
 ) -> AppResult<()> {
+    convert_checked_bounded(
+        img,
+        args,
+        part,
+        progress,
+        cancel,
+        tr,
+        convert_key,
+        check_key,
+        cancelled_key,
+        CONVERT_TIMEOUT,
+    )
+}
+
+/// [`convert_checked`] under an explicit deadline (a parameter so tests can
+/// prove the deadline path without waiting the production budget).
+///
+/// Both pipes are drained on helper threads against one deadline: a chatty
+/// stderr can never fill its pipe while the caller reads stdout, and a
+/// descendant holding either pipe cannot block the caller past the
+/// deadline. Every failure path kills and waits the child before returning.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the convert worker's inputs plus the injectable deadline; see convert_checked"
+)]
+fn convert_checked_bounded(
+    img: &Path,
+    args: &[impl AsRef<OsStr>],
+    part: &Path,
+    progress: &AtomicU64,
+    cancel: Option<&AtomicBool>,
+    tr: &Translator,
+    convert_key: &str,
+    check_key: &str,
+    cancelled_key: Option<&str>,
+    timeout: Duration,
+) -> AppResult<()> {
     let cancelled =
         |tr: &Translator| AppError::Task(tr.format(cancelled_key.unwrap_or(convert_key)));
+    let timeout_error = || {
+        tr.task_error(
+            "disk-convert-wait",
+            format!("qemu-img convert timed out after {timeout:?}"),
+        )
+    };
+    let deadline = Instant::now() + timeout;
     let mut convert = Command::new(img);
     output::no_console_window(&mut convert);
     convert
@@ -415,39 +514,86 @@ pub(crate) fn convert_checked(
     let mut child = convert
         .spawn()
         .map_err(|error| tr.task_error("disk-convert-run", error.to_string()))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::Task(tr.format("disk-convert-no-pipe")))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_and_reap(&mut child);
+        return Err(AppError::Task(tr.format("disk-convert-no-pipe")));
+    };
+    // The stdout reader forwards chunks to the polling loop below; the
+    // stderr reader collects its text in parallel. Neither can deadlock the
+    // other, because both pipes are drained concurrently.
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if stdout_tx.send(Ok(chunk[..read].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = stdout_tx.send(Err(error.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    match child.stderr.take() {
+        Some(mut stderr) => {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = stderr.read_to_string(&mut text);
+                let _ = stderr_tx.send(text);
+            });
+        }
+        None => {
+            let _ = stderr_tx.send(String::new());
+        }
+    }
     let mut buffer: Vec<u8> = Vec::new();
-    let mut chunk = [0_u8; 4096];
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            let _ = child.kill();
+            kill_and_reap(&mut child);
             let _ = std::fs::remove_file(part);
             return Err(cancelled(tr));
         }
-        match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                if let Some(permille) = progress_from_chunk(&mut buffer, &chunk[..read]) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_and_reap(&mut child);
+            let _ = std::fs::remove_file(part);
+            return Err(timeout_error());
+        }
+        match stdout_rx.recv_timeout(remaining.min(CONVERT_POLL)) {
+            Ok(Ok(chunk)) => {
+                if let Some(permille) = progress_from_chunk(&mut buffer, &chunk) {
                     progress.store(permille, Ordering::Relaxed);
                 }
             }
-            Err(error) => {
-                let _ = child.kill();
+            Ok(Err(error)) => {
+                kill_and_reap(&mut child);
                 let _ = std::fs::remove_file(part);
-                return Err(tr.task_error("disk-convert-output", error.to_string()));
+                return Err(tr.task_error("disk-convert-output", error));
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let mut stderr_text = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut stderr_text);
-    }
-    let status = child
-        .wait()
-        .map_err(|error| tr.task_error("disk-convert-wait", error.to_string()))?;
+    let Some(status) = wait_child_until(&mut child, deadline, cancel) else {
+        let _ = std::fs::remove_file(part);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(cancelled(tr));
+        }
+        return Err(timeout_error());
+    };
+    let stderr_text = stderr_rx
+        .recv_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(STDERR_DRAIN_GRACE),
+        )
+        .unwrap_or_default();
     if !status.success() {
         let _ = std::fs::remove_file(part);
         let detail = output::detail_text(&stderr_text, &status);
@@ -467,11 +613,12 @@ pub(crate) fn convert_checked(
 
     let mut check = Command::new(img);
     output::no_console_window(&mut check);
-    let checked = check
-        .args(["check", "-q"])
-        .arg(part)
-        .output()
-        .map_err(|error| tr.task_error("disk-check-run", error.to_string()))?;
+    check.args(["check", "-q"]).arg(part);
+    // The verifying scan is a separate child with its own bound; the
+    // injected (test) deadline caps it too, production keeps CHECK_TIMEOUT.
+    let checked =
+        reims_platform::run_bounded_output_command(&mut check, timeout.min(CHECK_TIMEOUT))
+            .map_err(|error| tr.task_error("disk-check-run", error.to_string()))?;
     if !checked.status.success() {
         let _ = std::fs::remove_file(part);
         let combined_text = output::combined(&checked);
@@ -774,5 +921,192 @@ mod tests {
             progress_from_chunk(&mut buffer, b"(2048/2048) 100.00%"),
             Some(1000)
         );
+    }
+
+    /// One stub dir per test: tests in this binary run in parallel, so the
+    /// folder name carries the test's own tag beside the process id.
+    fn stub_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("reims-qimg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        dir
+    }
+
+    fn english() -> crate::i18n::Translator {
+        crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH)
+    }
+
+    /// A stub that writes far more than one pipe buffer to stderr before it
+    /// produces any stdout: with stderr drained only after stdout EOF (the
+    /// old shape) the child blocks on the full stderr pipe while the parent
+    /// blocks on stdout, forever. Both pipes must drain concurrently.
+    #[test]
+    fn convert_checked_survives_a_chatty_stderr() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = stub_dir("chatty");
+        let noise = "0123456789".repeat(9);
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            &format!(
+                "@echo off\r\nfor /L %%i in (1,1,1500) do @echo {noise} 1>&2\r\necho done\r\n"
+            ),
+            &format!(
+                "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 1500 ]; do\n  echo '{noise}' >&2\n  i=$((i + 1))\ndone\necho done\n"
+            ),
+        );
+        let part = dir.join("disk.qcow2.part");
+        std::fs::write(&part, b"staging").expect("part");
+        let progress = AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        super::convert_checked_bounded(
+            &shim,
+            &["convert"],
+            &part,
+            &progress,
+            None,
+            &english(),
+            "disk-convert-failed",
+            "disk-check-failed",
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .expect("a chatty stderr must not deadlock the convert");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the convert must finish promptly, took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A convert that never exits is killed at the deadline, reaped, and its
+    /// staging image removed before the error returns.
+    #[test]
+    fn convert_checked_times_out_and_reaps_a_hung_child() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = stub_dir("hang");
+        let pid_file = dir.join("child.pid");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "@echo off\r\n:loop\r\ngoto loop\r\n",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nwhile :; do :; done\n",
+                pid_file.display()
+            ),
+        );
+        let part = dir.join("disk.qcow2.part");
+        std::fs::write(&part, b"staging").expect("part");
+        let progress = AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        let error = super::convert_checked_bounded(
+            &shim,
+            &["convert"],
+            &part,
+            &progress,
+            None,
+            &english(),
+            "disk-convert-failed",
+            "disk-check-failed",
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("a hung qemu-img must hit the deadline");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !part.exists(),
+            "a timed-out convert removes the staging image"
+        );
+        #[cfg(unix)]
+        {
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .expect("stub wrote its pid")
+                .trim()
+                .parse()
+                .expect("pid");
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "the hung child must be reaped, pid {pid} survived"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A convert still sleeping when the cancel flag is raised is killed and
+    /// reaped, and the staging image is removed before the caller sees the
+    /// cancellation.
+    #[test]
+    fn convert_checked_cancel_reaps_the_child_and_removes_the_part() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = stub_dir("cancel");
+        let pid_file = dir.join("child.pid");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "@echo off\r\n:loop\r\ngoto loop\r\n",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nwhile :; do :; done\n",
+                pid_file.display()
+            ),
+        );
+        let part = dir.join("disk.qcow2.part");
+        std::fs::write(&part, b"staging").expect("part");
+        let progress = AtomicU64::new(0);
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            super::convert_checked_bounded(
+                &shim,
+                &["convert"],
+                &part,
+                &progress,
+                Some(&cancel),
+                &english(),
+                "disk-convert-failed",
+                "disk-check-failed",
+                Some("disk-import-cancelled"),
+                std::time::Duration::from_secs(30),
+            )
+            .expect_err("cancel must stop the convert")
+        });
+        assert!(
+            error.to_string().contains("disk import cancelled"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "cancel must not wait for the deadline, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !part.exists(),
+            "a cancelled convert removes the staging image"
+        );
+        #[cfg(unix)]
+        {
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .expect("stub wrote its pid")
+                .trim()
+                .parse()
+                .expect("pid");
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "the cancelled child must be reaped, pid {pid} survived"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

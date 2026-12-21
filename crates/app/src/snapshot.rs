@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
 use crate::output;
@@ -142,18 +143,37 @@ pub(crate) fn list_snapshots(
     })
 }
 
+/// Bound for one `qemu-img snapshot` operation: creating or restoring a
+/// restore point rewrites metadata on a large image, so minutes are normal
+/// and ten only fires on a wedged tool.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Runs one snapshot operation and returns a one-line summary for the log.
 ///
 /// # Errors
 ///
 /// Returns the tool's stderr when `qemu-img` rejects the operation, for
-/// example because the image is locked by a running VM.
+/// example because the image is locked by a running VM, or when it does not
+/// answer within [`SNAPSHOT_TIMEOUT`].
 pub(crate) fn run_snapshot_op(
     img: &Path,
     disk: &Path,
     op: SnapshotOp,
     tag: &str,
     locale: crate::i18n::Locale,
+) -> AppResult<String> {
+    run_snapshot_op_with_timeout(img, disk, op, tag, locale, SNAPSHOT_TIMEOUT)
+}
+
+/// [`run_snapshot_op`] under an explicit deadline (a parameter so tests can
+/// prove the deadline path without waiting the production budget).
+fn run_snapshot_op_with_timeout(
+    img: &Path,
+    disk: &Path,
+    op: SnapshotOp,
+    tag: &str,
+    locale: crate::i18n::Locale,
+    timeout: Duration,
 ) -> AppResult<String> {
     let tr = crate::i18n::Translator::new(locale);
     // Internal snapshots exist only on a qcow2 image; a raw host device
@@ -171,9 +191,9 @@ pub(crate) fn run_snapshot_op(
     {
         crate::vm_clone::ensure_not_backing_parent(&root, disk, img).map_err(AppError::Invalid)?;
     }
-    let output = snapshot_command(img, disk, op, &tag)
-        .output()
-        .map_err(|error| {
+    let mut command = snapshot_command(img, disk, op, &tag);
+    let output =
+        reims_platform::run_bounded_output_command(&mut command, timeout).map_err(|error| {
             AppError::Task(tr.format_args(
                 "disk-img-run",
                 Some(&crate::i18n::make_args([(
@@ -267,5 +287,41 @@ mod tests {
         assert!(validate_snapshot_name("bad\"name", &tr).is_err());
         assert!(validate_snapshot_name("bad\\name", &tr).is_err());
         assert!(validate_snapshot_name("bad\nname", &tr).is_err());
+    }
+
+    /// A wedged `qemu-img snapshot` is killed at the deadline and surfaces
+    /// as an error instead of blocking the worker forever.
+    #[test]
+    fn snapshot_op_times_out_on_a_hung_qemu_img() {
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("reims-snapshot-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "qemu-img",
+            "@echo off\r\n:loop\r\ngoto loop\r\n",
+            "#!/bin/sh\nwhile :; do :; done\n",
+        );
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"qcow2").expect("disk");
+        let started = Instant::now();
+        let error = super::run_snapshot_op_with_timeout(
+            &shim,
+            &disk,
+            SnapshotOp::Create,
+            "studio-1",
+            crate::i18n::Locale::ENGLISH,
+            Duration::from_millis(200),
+        )
+        .expect_err("a hung qemu-img must hit the deadline");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

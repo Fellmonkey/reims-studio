@@ -25,7 +25,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
 /// Budget for one bundled-tool invocation on the install path (the
 /// `qemu-img` DMG conversion here, firmware and disk work in
@@ -35,6 +37,28 @@ use std::time::Duration;
 /// reports the tool and the deadline instead of blocking a worker
 /// forever.
 pub(crate) const BUNDLED_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Deadline for one `reims-util online/offline-installer` run: a healthy
+/// install downloads ~1 GB (online) or 13-20 GB (offline) plus conversion,
+/// so half an hour only fires on a wedged tool. On expiry the child is
+/// killed and reaped and the caller reports the deadline instead of
+/// blocking a worker forever.
+const INSTALLER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Poll slice of the bounded progress loop: the deadline is re-checked at
+/// this cadence even while `reims-util` writes nothing.
+const INSTALLER_POLL: Duration = Duration::from_millis(250);
+
+/// How often the post-EOF wait polls the child before the deadline kills it.
+const INSTALLER_WAIT_POLL: Duration = Duration::from_millis(20);
+
+/// Kills and reaps `child`; the wait is mandatory so a killed installer can
+/// never linger as a zombie or keep writing into the image folder.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // The `String` payload is the retained boundary for direct callers that
 // still speak the legacy text form; the `CatalogFetched` message handler
 // converts its typed `AppError` to this text before calling here.
@@ -304,6 +328,24 @@ pub(crate) fn run_with_progress(
     total: &AtomicU64,
     tr: &crate::i18n::Translator,
 ) -> Result<PathBuf, String> {
+    run_with_progress_bounded(command, done, total, INSTALLER_TIMEOUT, tr)
+}
+
+/// [`run_with_progress`] under an explicit deadline (a parameter so tests
+/// can prove the deadline path without waiting the production budget).
+///
+/// stdout is read on a helper thread and polled against one deadline, so a
+/// tool that hangs without writing is killed and reaped instead of blocking
+/// the caller on a read that never returns; a stdout read error, a timeout
+/// and a post-EOF child that never exits all take the same kill-then-wait
+/// path before the error is returned.
+fn run_with_progress_bounded(
+    command: &mut Command,
+    done: &AtomicU64,
+    total: &AtomicU64,
+    timeout: Duration,
+    tr: &crate::i18n::Translator,
+) -> Result<PathBuf, String> {
     let err = |key: &str, value: String| {
         tr.format_args(
             key,
@@ -313,51 +355,111 @@ pub(crate) fn run_with_progress(
             )])),
         )
     };
+    let deadline = Instant::now() + timeout;
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let mut child = command
         .spawn()
         .map_err(|error| err("inst-cannot-run-util", error.to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| tr.format("inst-cannot-read-progress"))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_reap(&mut child);
+        return Err(tr.format("inst-cannot-read-progress"));
+    };
+    // The reader owns the pipe: lines travel to the polling loop below, and
+    // a read error is delivered as the last message instead of unwinding
+    // past a still-running child.
+    let (lines_tx, lines_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if lines_tx.send(Ok(std::mem::take(&mut line))).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = lines_tx.send(Err(error.to_string()));
+                    break;
+                }
+            }
+        }
+    });
     let mut image = None;
     let mut failure = None;
-    for line in std::io::BufReader::new(stdout).lines() {
-        let line = line.map_err(|error| err("inst-cannot-read-output", error.to_string()))?;
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        match value.get("event").and_then(serde_json::Value::as_str) {
-            Some("progress") => {
-                if let Some(value) = value.get("done").and_then(serde_json::Value::as_u64) {
-                    done.store(value, Ordering::Relaxed);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_and_reap(&mut child);
+            return Err(err(
+                "inst-cannot-wait",
+                format!("reims-util did not finish within {timeout:?}"),
+            ));
+        }
+        match lines_rx.recv_timeout(remaining.min(INSTALLER_POLL)) {
+            Ok(Ok(line)) => {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                match value.get("event").and_then(serde_json::Value::as_str) {
+                    Some("progress") => {
+                        if let Some(value) = value.get("done").and_then(serde_json::Value::as_u64) {
+                            done.store(value, Ordering::Relaxed);
+                        }
+                        if let Some(value) = value.get("total").and_then(serde_json::Value::as_u64)
+                        {
+                            total.store(value, Ordering::Relaxed);
+                        }
+                    }
+                    Some("done") => {
+                        image = value
+                            .get("result")
+                            .and_then(|result| result.get("image"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(PathBuf::from);
+                    }
+                    Some("error") => {
+                        failure = value
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    _ => {}
                 }
-                if let Some(value) = value.get("total").and_then(serde_json::Value::as_u64) {
-                    total.store(value, Ordering::Relaxed);
-                }
             }
-            Some("done") => {
-                image = value
-                    .get("result")
-                    .and_then(|result| result.get("image"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(PathBuf::from);
+            Ok(Err(error)) => {
+                kill_and_reap(&mut child);
+                return Err(err("inst-cannot-read-output", error));
             }
-            Some("error") => {
-                failure = value
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-            }
-            _ => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child
-        .wait()
-        .map_err(|error| err("inst-cannot-wait", error.to_string()))?;
+    // stdout reached EOF, but the tool may still be running: wait for it
+    // under the same deadline, killing it on expiry.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_reap(&mut child);
+                    return Err(err(
+                        "inst-cannot-wait",
+                        format!("reims-util did not finish within {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(INSTALLER_WAIT_POLL);
+            }
+            Err(error) => {
+                kill_and_reap(&mut child);
+                return Err(err("inst-cannot-wait", error.to_string()));
+            }
+        }
+    };
     if let Some(message) = failure {
         return Err(message);
     }
@@ -537,6 +639,63 @@ mod tests {
             "the deadline bounds the call, took {:?}",
             started.elapsed()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hung `reims-util` is killed at the installer deadline and the call
+    /// returns a named error instead of blocking the worker; the child is
+    /// reaped before the error returns (a survivor would keep the pipe open
+    /// and the pid alive).
+    #[test]
+    fn installer_prepare_times_out_on_a_hung_reims_util() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir =
+            std::env::temp_dir().join(format!("reims-installer-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let pid_file = dir.join("child.pid");
+        let shim = reims_testkit::write_executable(
+            &dir,
+            "reims-util",
+            "@echo off\r\n:loop\r\ngoto loop\r\n",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nwhile :; do :; done\n",
+                pid_file.display()
+            ),
+        );
+        let done = AtomicU64::new(0);
+        let total = AtomicU64::new(0);
+        let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let started = Instant::now();
+        let mut command = std::process::Command::new(&shim);
+        let error = super::run_with_progress_bounded(
+            &mut command,
+            &done,
+            &total,
+            Duration::from_secs(1),
+            &english,
+        )
+        .expect_err("a hung reims-util must hit the deadline");
+        assert!(error.contains("reims-util"), "{error}");
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        #[cfg(unix)]
+        {
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .expect("stub wrote its pid")
+                .trim()
+                .parse()
+                .expect("pid");
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "the hung child must be reaped, pid {pid} survived"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -795,6 +795,16 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         active_on: &[Os::Linux, Os::Macos],
         ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
     },
+    OsScopedGuard {
+        test: "a_hung_reims_ctl_is_killed_at_the_deadline",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+    },
+    OsScopedGuard {
+        test: "reap_killed_does_not_drain_a_grandchild_held_pipe",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+    },
 ];
 
 /// A mapped test whose `cfg` limits it to some architectures.

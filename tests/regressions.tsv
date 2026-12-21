@@ -180,3 +180,13 @@ local/179	The preview gate ignored a held QMP socket ownership	preview_capture_i
 local/180	An older VM start's failure closed the newer network session	stale_start_failure_does_not_close_the_newer_network_session
 local/181	Network sessions leaked listeners across concurrent open/close	concurrent_open_close_loop_leaves_no_listener_after_the_final_close
 local/182	A close that ran during an open still let the session install afterwards	a_close_during_open_does_not_let_the_session_install_afterwards
+local/183	qemu-img convert deadlocked when stderr filled while stdout was still read	convert_checked_survives_a_chatty_stderr
+local/184	A wedged qemu-img convert had no deadline and left its child running	convert_checked_times_out_and_reaps_a_hung_child
+local/185	Cancelling a convert did not reap the child and could leave the .part	convert_checked_cancel_reaps_the_child_and_removes_the_part
+local/186	A hung reims-util installer parked the download worker forever	installer_prepare_times_out_on_a_hung_reims_util
+local/187	A hung qemu-img snapshot op had no deadline	snapshot_op_times_out_on_a_hung_qemu_img
+local/188	A ctl timeout surfaced as a generic failure instead of a typed deadline	a_ctl_timeout_maps_to_a_typed_deadline_message
+local/189	Probe and action ctl budgets drifted from their intent	ctl_budgets_stay_generous_for_actions_and_short_for_probes
+local/190	A hung reims-ctl was not killed at its deadline	a_hung_reims_ctl_is_killed_at_the_deadline
+local/191	Killing a child did not reap it	reap_killed_kills_and_reaps_a_running_child
+local/192	Waiting after kill drained a grandchild-held pipe past the bound	reap_killed_does_not_drain_a_grandchild_held_pipe

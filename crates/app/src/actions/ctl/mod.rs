@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use reims_core::prelude::{
     DiskCache, DiskKind, GraphicsMode, NetworkMode, VmConfig, effective_network_config,
@@ -68,6 +69,32 @@ use probe::flag_support;
 #[cfg(test)]
 use probe::stream_netdev_supported;
 pub(crate) use vm_config::CtlVmConfig;
+
+/// Deadline for a short `reims-ctl` query or `--help` capability probe: a
+/// healthy tool answers in well under a second, so a minute only fires on a
+/// wedged tool.
+const CTL_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Deadline for a `reims-ctl` command that mutates a VM's registration or
+/// launches QEMU: firmware copies, disk registration and the tool's own
+/// shutdown waits take minutes on a slow disk.
+const CTL_ACTION_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Deadline for the arm64 `--ipsw` create: the tool may download and convert
+/// a full installer before it returns.
+const CTL_ARM_CREATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Maps a bounded-runner failure onto the control-plane error: a timeout is
+/// the typed message naming the deadline, anything else keeps the runner's
+/// own text (spawn failures stay the plain I/O reason).
+fn bounded_output_error(error: reims_platform::BoundedToolError, timeout: Duration) -> AppError {
+    match error {
+        reims_platform::BoundedToolError::Timeout { .. } => {
+            AppError::Ctl(format!("timed out after {timeout:?}"))
+        }
+        other => AppError::Ctl(other.to_string()),
+    }
+}
 
 /// `path` as a plain absolute argument: drops a Windows verbatim
 /// (`\\?\`, `\\?\UNC\`) prefix so qemu-img records and opens the plain
@@ -493,12 +520,32 @@ impl CtlClient {
         }
     }
 
-    fn output<I, S>(&self, args: I) -> std::io::Result<Output>
+    /// Runs `reims-ctl` with `args` under [`CTL_PROBE_TIMEOUT`].
+    fn output<I, S>(&self, args: I) -> AppResult<Output>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        self.command().args(args).output()
+        self.output_bounded(args, CTL_PROBE_TIMEOUT)
+    }
+
+    /// Runs `reims-ctl` with `args` under an explicit deadline.
+    fn output_bounded<I, S>(&self, args: I, timeout: Duration) -> AppResult<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let mut command = self.command();
+        command.args(args);
+        Self::bounded_output(&mut command, timeout)
+    }
+
+    /// Runs one configured `reims-ctl` command through the shared bounded
+    /// runner: on expiry the child is killed and reaped and the failure is
+    /// the typed [`AppError::Ctl`] naming the deadline.
+    fn bounded_output(command: &mut Command, timeout: Duration) -> AppResult<Output> {
+        reims_platform::run_bounded_output_command(command, timeout)
+            .map_err(|error| bounded_output_error(error, timeout))
     }
 
     /// Runs `reims-ctl` with `args` and returns its trimmed output.
@@ -514,7 +561,7 @@ impl CtlClient {
     {
         self.ensure_bin()?;
         let output = self
-            .output(args)
+            .output_bounded(args, CTL_ACTION_TIMEOUT)
             .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl: {error}")))?;
         let text = combined(&output);
         if output.status.success() {
@@ -716,8 +763,7 @@ impl CtlClient {
         {
             std::fs::copy(&bundle_code, &code).map_err(AppError::io)?;
         }
-        let output = command
-            .output()
+        let output = Self::bounded_output(&mut command, CTL_ACTION_TIMEOUT)
             .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl create: {error}")))?;
         if !output.status.success() {
             return Err(AppError::Ctl(format!(
@@ -733,8 +779,7 @@ impl CtlClient {
         if !plan.extras.extra_args.is_empty() {
             let mut set = self.command();
             set.args(argv::set_extra_args(&config.name, &plan.extras.extra_args));
-            let result = set
-                .output()
+            let result = Self::bounded_output(&mut set, CTL_ACTION_TIMEOUT)
                 .map_err(|error| AppError::Ctl(format!("cannot set QEMU data dir: {error}")))?;
             if !result.status.success() {
                 return Err(AppError::Ctl(format!(
@@ -749,8 +794,7 @@ impl CtlClient {
         if let Some(args) = plan.extras.controller_set {
             let mut set = self.command();
             set.args(&args);
-            let result = set
-                .output()
+            let result = Self::bounded_output(&mut set, CTL_ACTION_TIMEOUT)
                 .map_err(|error| AppError::Ctl(format!("cannot set disk controller: {error}")))?;
             if !result.status.success() {
                 return Err(AppError::Ctl(format!(
@@ -765,8 +809,7 @@ impl CtlClient {
         if let Some(args) = plan.extras.disk_cache_set {
             let mut set = self.command();
             set.args(&args);
-            let result = set
-                .output()
+            let result = Self::bounded_output(&mut set, CTL_ACTION_TIMEOUT)
                 .map_err(|error| AppError::Ctl(format!("cannot set disk cache: {error}")))?;
             if !result.status.success() {
                 return Err(AppError::Ctl(format!(
@@ -784,8 +827,7 @@ impl CtlClient {
         if let Some(args) = plan.extras.usb_set {
             let mut usb = self.command();
             usb.args(&args);
-            let result = usb
-                .output()
+            let result = Self::bounded_output(&mut usb, CTL_ACTION_TIMEOUT)
                 .map_err(|error| AppError::Ctl(format!("cannot set USB devices: {error}")))?;
             if !result.status.success() {
                 return Err(AppError::Ctl(format!(
@@ -825,9 +867,8 @@ impl CtlClient {
                 "This engine bundle has no reims-ctl for arm64 VMs.",
             )));
         }
-        let output = self
-            .arm_command(name, util, root)
-            .output()
+        let mut command = self.arm_command(name, util, root);
+        let output = Self::bounded_output(&mut command, CTL_ARM_CREATE_TIMEOUT)
             .map_err(|error| AppError::Ctl(format!("cannot run reims-ctl: {error}")))?;
         if output.status.success() {
             Ok(stdout(&output))
@@ -837,6 +878,82 @@ impl CtlClient {
                 stderr(&output)
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::{
+        CTL_ACTION_TIMEOUT, CTL_ARM_CREATE_TIMEOUT, CTL_PROBE_TIMEOUT, bounded_output_error,
+    };
+    use crate::AppError;
+    use std::time::Duration;
+
+    /// A timeout is the typed control-plane error naming the deadline, not
+    /// the runner's debug output and not an empty message.
+    #[test]
+    fn a_ctl_timeout_maps_to_a_typed_deadline_message() {
+        let error = bounded_output_error(
+            reims_platform::BoundedToolError::Timeout {
+                tool: std::path::PathBuf::from("reims-ctl"),
+                timeout: CTL_PROBE_TIMEOUT,
+            },
+            CTL_PROBE_TIMEOUT,
+        );
+        match error {
+            AppError::Ctl(text) => {
+                assert!(text.contains("timed out"), "{text}");
+                assert!(text.contains("60s"), "{text}");
+            }
+            other => panic!("expected AppError::Ctl, got {other:?}"),
+        }
+    }
+
+    /// The budgets are policy numbers: a slow create or the tool's own
+    /// 90 s shutdown wait fits the action budget, while a help probe stays
+    /// short enough that a wedged tool cannot stall registration for long.
+    #[test]
+    fn ctl_budgets_stay_generous_for_actions_and_short_for_probes() {
+        assert_eq!(CTL_PROBE_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(CTL_ACTION_TIMEOUT, Duration::from_secs(600));
+        assert!(CTL_ARM_CREATE_TIMEOUT >= Duration::from_secs(30 * 60));
+        assert!(CTL_PROBE_TIMEOUT < CTL_ACTION_TIMEOUT);
+    }
+
+    /// A `reims-ctl` that never answers is killed at the deadline and the
+    /// call returns the typed timeout error instead of hanging. Unix-only
+    /// because on Windows the tool path is `reims-ctl.exe`, where no script
+    /// stub can stand (the same limit the registration tests document).
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_reims_ctl_is_killed_at_the_deadline() {
+        use super::CtlClient;
+        use reims_engine_mgr::{Tool, tool};
+
+        let root = reims_testkit::temp_root();
+        let bin = tool(root.path(), "test-engine", Tool::ReimsCtl);
+        let bin_dir = bin.parent().expect("bin dir");
+        std::fs::create_dir_all(bin_dir).expect("bin dir");
+        reims_testkit::write_executable(
+            bin_dir,
+            "reims-ctl",
+            "",
+            "#!/bin/sh\nwhile :; do :; done\n",
+        );
+        let client = CtlClient::at(root.path(), "test-engine");
+        let started = std::time::Instant::now();
+        let error = client
+            .output_bounded(["show", "vm1"], Duration::from_millis(200))
+            .expect_err("a hung reims-ctl must hit the deadline");
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.contains("timed out")),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
     }
 }
 
