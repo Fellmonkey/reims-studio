@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Flags, dispatch_for_cli, is_local_only};
+use super::{Flags, dispatch_for_cli, is_local_only, parse_cli};
 
 /// How long one row's dispatch may take before the route probe gives up.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -195,6 +195,38 @@ const NOT_LISTED: &[(&str, &str)] = &[
         "held-input primitive behind click, not a user command",
     ),
 ];
+
+/// The held-input verbs are one-word commands: their chord/button must
+/// reach the handler as args, not be swallowed into the command path.
+/// The CLI used to lose them, so `--cli key-down shift` was unusable
+/// while the same call over MCP worked.
+#[test]
+fn held_input_verbs_keep_their_arguments_out_of_the_command_path() {
+    for (words, expected_path, expected_args) in [
+        (
+            &["key-down", "shift"][..],
+            &["key-down"][..],
+            &["shift"][..],
+        ),
+        (&["key-up", "shift"], &["key-up"], &["shift"]),
+        (
+            &["button-down", "left", "1", "2"],
+            &["button-down"],
+            &["left", "1", "2"],
+        ),
+        (&["button-up", "left"], &["button-up"], &["left"]),
+        (
+            &["release", "shift+a", "left"],
+            &["release"],
+            &["shift+a", "left"],
+        ),
+    ] {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        let (_, path, args, _) = parse_cli(&words);
+        assert_eq!(path, expected_path, "{words:?}");
+        assert_eq!(args, expected_args, "{words:?}");
+    }
+}
 
 /// One pattern of the `execute` dispatch match.
 #[derive(Debug, Clone, PartialEq, Eq)]

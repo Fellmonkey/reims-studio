@@ -143,7 +143,24 @@ pub(super) fn vm_list_outcome(root: &Path) -> CmdOutcome {
 }
 
 pub(super) fn vm_start_outcome(root: &Path, flags: &Flags) -> CmdOutcome {
+    vm_start_outcome_inner(root, flags, &live_pid)
+}
+
+/// The live-process probe `vm start` refuses on: pid plus process uptime,
+/// injected so the refusal is unit-testable without a real QEMU.
+type LivePidProbe<'a> = dyn Fn(&Path, &str) -> Option<(u32, Option<u64>)> + 'a;
+
+fn vm_start_outcome_inner(root: &Path, flags: &Flags, live: &LivePidProbe<'_>) -> CmdOutcome {
     let name = target_vm(flags);
+    // A second start used to reach reims-ctl's lock and surface a bare
+    // `os error 32`; the live pid is knowable here, so say it plainly.
+    if let Some((pid, _)) = live(root, name) {
+        let message = format!("VM {name} is already running (pid {pid})");
+        return CmdOutcome::fail_with(
+            json!({ "error": message, "running": true, "name": name }),
+            message,
+        );
+    }
     let settings = match settings(root) {
         Ok(settings) => settings,
         Err(error) => return CmdOutcome::fail(error),
@@ -660,8 +677,13 @@ fn vm_set_outcome_inner(
         Ok(parsed) => parsed,
         Err(error) => return CmdOutcome::usage(error),
     };
+    // Neither a positional nor --vm: like every other per-VM command, the
+    // default VM is the target (the usage already marks --vm optional).
     let name = match resolve_name(parsed.name.clone(), flags.vm.as_deref(), SET_USAGE) {
         Ok(name) => name,
+        Err(_) if parsed.name.is_none() && flags.vm.is_none() => {
+            reims_engine_mgr::DEFAULT_VM.to_owned()
+        }
         Err(error) => return CmdOutcome::usage(error),
     };
     if !parsed.has_any_field() {
@@ -1020,6 +1042,49 @@ mod set_tests {
             allowed.data["changed"]["resolution"],
             serde_json::json!(["1920x1080", "1280x720"])
         );
+    }
+
+    #[test]
+    fn vm_set_without_a_name_targets_the_default_vm() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"master\"\nbridge_port = 8080\nqmp_port = 4444\n",
+        )
+        .expect("settings");
+        let vm_dir = root.join("vms").join(reims_engine_mgr::DEFAULT_VM);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let config = reims_core::prelude::VmConfig::new(reims_engine_mgr::DEFAULT_VM);
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            toml::to_string(&config).expect("serialize"),
+        )
+        .expect("vm.toml");
+
+        // No positional name, no --vm: the default VM is edited.
+        let outcome =
+            vm_set_outcome_inner(root, &args(&["--cpus", "2"]), &Flags::default(), &|_, _| {
+                VmLiveState::Stopped
+            });
+        assert_eq!(outcome.code, 0, "{}", outcome.human);
+        assert_eq!(outcome.data["name"], reims_engine_mgr::DEFAULT_VM);
+        assert_eq!(outcome.data["changed"]["vcpus"], serde_json::json!([4, 2]));
+    }
+
+    #[test]
+    fn starting_a_running_vm_names_the_live_pid_instead_of_a_lock_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let _ = write_vm_fixture(root);
+        let outcome = super::vm_start_outcome_inner(root, &flags(), &|_, _| Some((4242, Some(10))));
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert!(
+            outcome.human.contains("already running (pid 4242)"),
+            "{}",
+            outcome.human
+        );
+        assert_eq!(outcome.data["running"], true);
     }
 
     #[test]

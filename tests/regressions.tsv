@@ -318,3 +318,9 @@ local/317	A multiline string hid later test definitions from the registry scan	m
 local/318	UI savers slept on the vm.toml lock instead of asking for a retry	ui_savers_refuse_a_held_config_lock_without_waiting
 local/319	The continue gate was recomputed from scratch every frame	the_continue_gate_fingerprint_changes_with_every_gate_input
 local/320	The engine manifest cache could not be re-entered and held its lock across disk I/O	manifest_consumers_may_reenter_the_cache
+local/321	Held-input verbs swallowed their arguments into the command path, so key-down/key-up/button-down/button-up/release could not work from --cli	input_sugar_words_split_as_one_word_commands
+local/322	The typed reims-ctl config model rejected the [audio]/[gpu] table shapes, so every start read as stale and the provision merge dropped -L	parses_the_table_shapes_reims_ctl_writes_today
+local/323	A resume issued right after a suspend raced the dying source QEMU and was refused with already runs	a_sealed_suspend_waits_for_the_source_qemu_to_exit
+local/324	Path-looking snapshot tags (../evil) were written into the qcow2 metadata	snapshot_names_are_trimmed_and_bounded
+local/325	vm set without a name refused even though --vm is optional	vm_set_without_a_name_targets_the_default_vm
+local/326	A second start surfaced a bare lock error instead of naming the live pid	starting_a_running_vm_names_the_live_pid_instead_of_a_lock_error

@@ -71,8 +71,8 @@ impl SnapshotOp {
 /// Trims and validates a snapshot tag.
 ///
 /// The rules mirror the upstream-facing contract: at most 64 characters, no
-/// controls and no quotes, so a tag can always be shown verbatim and passed to
-/// `qemu-img` without shell quoting.
+/// controls, quotes or path separators, and no dot-leading name, so a tag can
+/// always be shown verbatim and passed to `qemu-img` without shell quoting.
 ///
 /// # Errors
 ///
@@ -89,10 +89,15 @@ pub(crate) fn validate_snapshot_name(
     if name.chars().count() > 64 {
         return Err(tr.format("act-snap-name-too-long"));
     }
+    // A tag is a label, not a path: a dot-leading name (`../evil`) used to
+    // ride into the qcow2 metadata as a "snapshot name".
+    if name.starts_with('.') {
+        return Err(tr.format("act-snap-name-invalid"));
+    }
     if name.chars().any(|character| {
         character < '\u{20}'
             || character == '\u{7f}'
-            || matches!(character, '"' | '\'' | '`' | '\\')
+            || matches!(character, '"' | '\'' | '`' | '\\' | '/')
     }) {
         return Err(tr.format("act-snap-name-invalid"));
     }
@@ -293,6 +298,11 @@ mod tests {
         assert!(validate_snapshot_name("bad\"name", &tr).is_err());
         assert!(validate_snapshot_name("bad\\name", &tr).is_err());
         assert!(validate_snapshot_name("bad\nname", &tr).is_err());
+        // Path-looking tags are refused, not written into the metadata.
+        assert!(validate_snapshot_name("../evil", &tr).is_err());
+        assert!(validate_snapshot_name("a/b", &tr).is_err());
+        assert!(validate_snapshot_name(".hidden", &tr).is_err());
+        assert!(validate_snapshot_name("..", &tr).is_err());
     }
 
     /// A compaction crash between its two renames leaves no `disk.qcow2`;

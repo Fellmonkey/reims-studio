@@ -62,6 +62,40 @@ impl CtlScalar {
     }
 }
 
+/// One known key whose value `reims-ctl` has written both as a scalar
+/// (older shape: `audio = true`, `gpu = "gpu0"`) and as a table (the
+/// current shape: `[audio] enabled = true`, an empty `[gpu]`). A file
+/// with the table shape must still parse: an unparsable file reads as
+/// stale on every start, and its `extra_args` read back empty, which the
+/// provision merge then replaces wholesale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum CtlField {
+    /// Scalar spelling.
+    Scalar(CtlScalar),
+    /// Table spelling; known facts are read from it, unknown keys kept.
+    Table(toml::Table),
+}
+
+impl CtlField {
+    /// The scalar's text spelling; a table has none.
+    fn as_text(&self) -> Option<String> {
+        match self {
+            Self::Scalar(scalar) => Some(scalar.as_text()),
+            Self::Table(_) => None,
+        }
+    }
+
+    /// The boolean fact: a scalar's spelling, or a table's `enabled` key
+    /// (the shape the tool writes for `[audio]`).
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Scalar(scalar) => scalar.as_bool(),
+            Self::Table(table) => table.get("enabled").and_then(toml::Value::as_bool),
+        }
+    }
+}
+
 /// `extra_args` in either shape `reims-ctl` has written: the current
 /// array of tokens, or the older single shell string.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -284,10 +318,10 @@ pub(crate) struct CtlVmConfig {
     pub(crate) memory: Option<CtlScalar>,
     /// Audio devices enabled.
     #[serde(default)]
-    pub(crate) audio: Option<CtlScalar>,
+    pub(crate) audio: Option<CtlField>,
     /// Selected GPU.
     #[serde(default)]
-    pub(crate) gpu: Option<CtlScalar>,
+    pub(crate) gpu: Option<CtlField>,
     /// Disk controller spelling.
     #[serde(default)]
     pub(crate) disk_controller: Option<CtlScalar>,
@@ -400,12 +434,12 @@ impl CtlVmConfig {
 
     /// The registered audio choice.
     pub(crate) fn audio(&self) -> Option<bool> {
-        self.audio.as_ref().and_then(CtlScalar::as_bool)
+        self.audio.as_ref().and_then(CtlField::as_bool)
     }
 
     /// The registered GPU selection.
     pub(crate) fn gpu(&self) -> Option<String> {
-        self.gpu.as_ref().map(CtlScalar::as_text)
+        self.gpu.as_ref().and_then(CtlField::as_text)
     }
 
     /// The registered disk controller.
@@ -559,6 +593,43 @@ pid = \"5678\"
             config.extra_args_text().as_deref(),
             Some("-L C:/Reims Studio/engines/win64/share/qemu")
         );
+    }
+
+    /// The shape the bundled `reims-ctl` writes today for keys the launcher
+    /// also reads: `[audio]` and `[gpu]` are tables, not scalars. Failing to
+    /// parse this shape made every start read as stale and handed the
+    /// provision merge an empty `extra_args`, which it replaced wholesale
+    /// (dropping `-L` and leaving QEMU without its ROM files).
+    #[test]
+    fn parses_the_table_shapes_reims_ctl_writes_today() {
+        const REAL_SHAPE: &str = "\
+name = \"vm1\"
+disk = 'C:/vms/vm1/disk.qcow2'
+extra_args = [\"-L\", \"C:/engines/e/share/qemu\"]
+[display]
+resolution = \"1920x1080\"
+borderless = false
+[gpu]
+[audio]
+enabled = true
+[network]
+enabled = true
+mac = \"52:54:00:aa:bb:cc\"
+[logs]
+enabled = false
+[q35]
+cpu_model = \"Skylake-Client-noTSX-IBRS\"
+";
+        let config = CtlVmConfig::parse(REAL_SHAPE).expect("the tool's real shape parses");
+        assert_eq!(config.audio(), Some(true));
+        assert_eq!(config.gpu(), None, "an empty [gpu] table selects nothing");
+        assert_eq!(
+            config.extra_args_text().as_deref(),
+            Some("-L C:/engines/e/share/qemu")
+        );
+        // The table shapes survive a write round trip like every other key.
+        let written = config.to_toml_string().expect("model serializes");
+        assert_eq!(CtlVmConfig::parse(&written).expect("reparses"), config);
     }
 
     #[test]

@@ -92,7 +92,14 @@ pub(crate) fn suspend_to_file(
         }
     }
     match attempt {
-        Ok(()) => seal_and_quit(socket, &mut conn, dir, &tmp_state, &media, expected),
+        Ok(()) => {
+            let info = seal_and_quit(socket, &mut conn, dir, &tmp_state, &media, expected)?;
+            // The quit is sent, but the source process can linger while it
+            // tears down; an immediate resume would race `reims-ctl
+            // start`'s "already runs" check against the dying pid.
+            wait_for_source_exit(dir);
+            Ok(info)
+        }
         Err(error) => {
             let error = error.message();
             let poll = poll_migration_outcome(
@@ -134,6 +141,45 @@ pub(crate) fn suspend_to_file(
                 }
             }
         }
+    }
+}
+
+/// How long a sealed suspend waits for the source QEMU to finish exiting
+/// before returning. Best effort: a process that outlives it is left to
+/// the resume's own reconcile path.
+const SOURCE_EXIT_WAIT: Duration = Duration::from_secs(20);
+
+/// Poll interval of the source-exit wait.
+const SOURCE_EXIT_POLL: Duration = Duration::from_millis(100);
+
+/// Waits, bounded, until the QEMU pid recorded in `dir` is gone, so a
+/// resume issued right after a suspend does not race a dying process.
+fn wait_for_source_exit(dir: &Path) {
+    let pid = std::fs::read_to_string(dir.join("qemu.pid"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    wait_for_process_exit(pid, SOURCE_EXIT_WAIT, SOURCE_EXIT_POLL, &|pid| {
+        reims_platform::qemu_process_is_alive(pid)
+    });
+}
+
+/// [`wait_for_source_exit`] with the pid, budget and liveness probe
+/// injected, so the wait is unit-testable without a real QEMU.
+fn wait_for_process_exit(
+    pid: Option<u32>,
+    budget: Duration,
+    poll: Duration,
+    alive: &dyn Fn(u32) -> bool,
+) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + budget;
+    while alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(poll);
     }
 }
 
@@ -495,6 +541,41 @@ mod tests {
     use crate::qmp::{QmpSocketOwner, lock_for_test};
     use std::path::Path;
     use std::time::Duration;
+
+    /// A sealed suspend returns only once the source QEMU is gone: the
+    /// quit was sent, but the process can linger, and an immediate resume
+    /// then hits `reims-ctl`'s "already runs" refusal. The probe is
+    /// injected here; production passes `qemu_process_is_alive`.
+    #[test]
+    fn a_sealed_suspend_waits_for_the_source_qemu_to_exit() {
+        use std::cell::Cell;
+
+        let polls = Cell::new(0_u32);
+        // Alive for two polls, then gone: the wait follows it to the end.
+        super::wait_for_process_exit(
+            Some(4242),
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            &|_| {
+                polls.set(polls.get() + 1);
+                polls.get() < 3
+            },
+        );
+        assert_eq!(polls.get(), 3, "polls until the process is gone");
+
+        // No pid (QEMU already exited, or no pidfile): no probe at all.
+        let probed = Cell::new(false);
+        super::wait_for_process_exit(
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            &|_| {
+                probed.set(true);
+                true
+            },
+        );
+        assert!(!probed.get(), "a missing pid is not polled");
+    }
 
     /// Holds the single QMP socket owner on another thread for `hold`, so a
     /// probe with a shorter timeout sees exactly the busy refusal.
