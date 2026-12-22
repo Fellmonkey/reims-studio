@@ -221,7 +221,7 @@ fn dispatch_with(
     if flags.vm_invalid {
         return CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
     }
-    let local_only = is_local_only(path);
+    let local_only = routes_locally(path, args);
     // A live GUI instance owns the VM lifecycle state; ask it first so
     // status/start/stop/suspend agree with the window the user sees.
     let request = request_for(path, args, flags);
@@ -246,10 +246,15 @@ fn dispatch_with(
                     .unwrap_or_else(|| String::from("command failed"));
                 // Keep the structured fail data (e.g. `running: true`) when the
                 // instance sent it; the bare error is the fallback.
+                let code = served_failure_code(&response);
                 let data = response
                     .data
                     .unwrap_or_else(|| json!({ "error": message.clone() }));
-                return CmdOutcome::fail_with(data, message);
+                return CmdOutcome {
+                    code,
+                    data,
+                    human: message,
+                };
             }
             crate::pipe_proto::PipeAttempt::Failed(reason) => {
                 return CmdOutcome::fail(unanswered_instance_message(&reason));
@@ -269,6 +274,22 @@ fn dispatch_with(
 /// to the instance, which re-validates and executes it there.
 fn is_local_only(path: &[String]) -> bool {
     path == ["vm", "list"] || path == ["vm", "clone"] || path == ["data", "migrate"]
+}
+
+/// [`is_local_only`] plus the argument-dependent local case: `vm provision
+/// --password-stdin` reads the *caller's* stdin, while the running
+/// instance's stdin is the GUI's (empty, or a worker blocked forever), so
+/// the password must be resolved in this process.
+fn routes_locally(path: &[String], args: &[String]) -> bool {
+    is_local_only(path)
+        || (path == ["vm", "provision"] && provision::reads_password_from_stdin(args))
+}
+
+/// Exit code of a served failure: the instance's reported code (a usage
+/// error stays 2 across the pipe), `1` when an older instance sent none or
+/// sent a nonsensical 0 for a failed reply.
+fn served_failure_code(response: &crate::pipe_proto::Response) -> i32 {
+    response.code.filter(|code| *code != 0).unwrap_or(1)
 }
 
 /// Error shown when a running instance was reached but did not answer.
@@ -508,7 +529,9 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
         ["host", "raw-disks"] => snapshot::raw_disks_outcome(root),
         ["data", "migrate", ..] => datamigrate::data_migrate_outcome(root, args, flags),
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root, flags),
-        ["vm", "resize", ..] | ["disk", "resize", ..] => snapshot::resize_outcome(root, args),
+        ["vm", "resize", ..] | ["disk", "resize", ..] => {
+            snapshot::resize_outcome(root, args, flags)
+        }
         ["shot", ..] => capture::shot_outcome(root, target_vm(flags), args),
         ["qmp", ..] => input::qmp_outcome(root, target_vm(flags), args),
         ["key", ..] => input::key_outcome(root, target_vm(flags), args, flags),
@@ -671,6 +694,76 @@ mod outcome_render_tests {
     }
 }
 
+#[cfg(test)]
+mod served_reply_tests {
+    use super::{routes_locally, served_failure_code};
+    use crate::pipe_proto::{PROTOCOL_VERSION, Response};
+
+    fn response(ok: bool, code: Option<i32>) -> Response {
+        Response {
+            v: PROTOCOL_VERSION,
+            id: 1,
+            ok,
+            data: None,
+            error: (!ok).then(|| String::from("failed")),
+            code,
+            human: None,
+        }
+    }
+
+    /// The exit code of a served failure: a usage error keeps 2 across the
+    /// pipe, an old instance's code-less reply falls back to 1, and a failed
+    /// reply can never claim success.
+    #[test]
+    fn a_served_usage_error_keeps_exit_code_2_and_old_replies_fall_back_to_1() {
+        assert_eq!(served_failure_code(&response(false, Some(2))), 2);
+        assert_eq!(served_failure_code(&response(false, Some(1))), 1);
+        assert_eq!(
+            served_failure_code(&response(false, None)),
+            1,
+            "an older instance sends no code"
+        );
+        assert_eq!(
+            served_failure_code(&response(false, Some(0))),
+            1,
+            "a failed reply never exits 0"
+        );
+    }
+
+    /// `vm provision --password-stdin` must not be piped: the instance's
+    /// stdin is not the caller's. Every other form keeps its old route.
+    #[test]
+    fn password_stdin_provision_is_local_only() {
+        let path = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|word| (*word).to_owned()).collect()
+        };
+        let args = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|word| (*word).to_owned()).collect()
+        };
+        assert!(routes_locally(
+            &path(&["vm", "provision"]),
+            &args(&["--password-stdin"])
+        ));
+        assert!(routes_locally(
+            &path(&["vm", "provision"]),
+            &args(&["--password-stdin=ignored"])
+        ));
+        assert!(!routes_locally(
+            &path(&["vm", "provision"]),
+            &args(&["--status"])
+        ));
+        assert!(!routes_locally(
+            &path(&["vm", "provision"]),
+            &args(&["--password", "secret"])
+        ));
+        // The pre-existing local-only routes are unchanged.
+        assert!(routes_locally(&path(&["vm", "list"]), &[]));
+        assert!(routes_locally(&path(&["vm", "clone"]), &[]));
+        assert!(routes_locally(&path(&["data", "migrate"]), &[]));
+        assert!(!routes_locally(&path(&["vm", "status"]), &[]));
+    }
+}
+
 /// Spawns (or flag-resumes) the unattended-install worker inside the
 /// long-lived GUI process. The pipe request handler in the reducer
 /// intercepts `vm autoinstall start|resume` and calls this, so the spawn
@@ -697,7 +790,7 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   diagnostics export [p]  write a redacted diagnostics bundle (zip) for a bug report
   runtime list            catalog engines and what is installed
   runtime check           verify the recorded/installed engine bundle (--check)
-  vm list                 every VM under vms/ (name, status, engine); --vm applies to status/start/stop/force-stop/restart/delete/clone, suspend/resume/fullscreen, snapshot *, compact, installer *, shot, qmp, key, type, click, mouse, drag
+  vm list                 every VM under vms/ (name, status, engine); --vm applies to status/start/stop/force-stop/restart/delete/clone, suspend/resume/fullscreen, snapshot *, compact, resize, installer *, shot, qmp, key, type, click, mouse, drag
   vm status               launched?, pid, uptime, suspended state, QMP status
   vm start | stop         start or stop the VM (stop is graceful, then QMP quit)
   vm restart              stop the VM (when running) and start it again

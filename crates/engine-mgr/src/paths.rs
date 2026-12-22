@@ -6,6 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
+use reims_core::contracts::{has_windows_prefix, is_safe_name};
+
+use crate::manager::EngineError;
+
 /// Name of the VM created by the setup wizard.
 pub const DEFAULT_VM: &str = "macos-tahoe";
 
@@ -44,9 +48,42 @@ impl Tool {
     }
 }
 
+/// Returns true when `engine_id` is a safe single folder name on every host.
+///
+/// [`is_safe_name`] alone is not enough on Windows: a drive-relative name such
+/// as `D:evil` has no separator, yet joining it replaces the whole base
+/// directory. The drive prefix is therefore rejected on every host, not only
+/// where the join would misbehave.
+pub fn is_valid_engine_id(engine_id: &str) -> bool {
+    is_safe_name(engine_id) && !has_windows_prefix(engine_id)
+}
+
+/// Returns the folder of one engine bundle, refusing ids that could escape.
+///
+/// # Errors
+///
+/// Returns [`EngineError::UnsafePath`] when `engine_id` is not a safe folder
+/// name or the joined path no longer starts with `portable_dir`.
+pub fn engine_dir_checked(portable_dir: &Path, engine_id: &str) -> Result<PathBuf, EngineError> {
+    if !is_valid_engine_id(engine_id) {
+        return Err(EngineError::UnsafePath(engine_id.to_owned()));
+    }
+    let path = portable_dir.join("engines").join(engine_id);
+    if !path.starts_with(portable_dir) {
+        return Err(EngineError::UnsafePath(engine_id.to_owned()));
+    }
+    Ok(path)
+}
+
 /// Returns the folder of one engine bundle.
+///
+/// The id is untrusted text from `index.json` or a VM's `engine.id`: an id
+/// that fails [`is_valid_engine_id`] resolves to a placeholder inside
+/// `engines/` instead of honouring a drive prefix and replacing the portable
+/// folder. Callers that must report the bad id use [`engine_dir_checked`].
 pub fn engine_dir(portable_dir: &Path, engine_id: &str) -> PathBuf {
-    portable_dir.join("engines").join(engine_id)
+    engine_dir_checked(portable_dir, engine_id)
+        .unwrap_or_else(|_| portable_dir.join("engines").join("invalid-engine-id"))
 }
 
 /// Returns the path of a tool inside an engine bundle's `bin/` folder.
@@ -74,8 +111,11 @@ pub fn bundle_ovmf_code(bundle: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use crate::DEFAULT_VM;
+    use crate::EngineError;
     use crate::Tool;
     use crate::engine_dir;
+    use crate::engine_dir_checked;
+    use crate::is_valid_engine_id;
     use crate::tool;
     use crate::vm_dir;
     use std::path::Path;
@@ -141,5 +181,60 @@ mod tests {
                 "{tool:?} windows={windows}"
             );
         }
+    }
+
+    #[test]
+    fn drive_relative_engine_ids_are_rejected() {
+        let root = Path::new("ReimsStudio");
+        for engine_id in ["D:evil", "C:", "c:windows", "C:../escape"] {
+            assert!(
+                !is_valid_engine_id(engine_id),
+                "{engine_id:?} must be invalid"
+            );
+            assert!(
+                matches!(
+                    engine_dir_checked(root, engine_id),
+                    Err(EngineError::UnsafePath(_))
+                ),
+                "{engine_id:?} must be rejected by the checked join"
+            );
+            assert!(
+                engine_dir(root, engine_id).starts_with(root),
+                "{engine_id:?} must stay inside the portable root"
+            );
+        }
+        for engine_id in ["linux64-master-a", "win64-master-20261203T114355Z"] {
+            assert!(is_valid_engine_id(engine_id), "{engine_id:?} must be valid");
+            assert_eq!(
+                engine_dir_checked(root, engine_id).expect("valid id"),
+                root.join("engines").join(engine_id)
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_engine_ids_are_rejected() {
+        let root = Path::new("ReimsStudio");
+        for engine_id in ["", ".", "..", ".hidden", "../escape", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                !is_valid_engine_id(engine_id),
+                "{engine_id:?} must be invalid"
+            );
+            assert!(
+                engine_dir_checked(root, engine_id).is_err(),
+                "{engine_id:?} must be rejected"
+            );
+            assert!(engine_dir(root, engine_id).starts_with(root));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_engine_id_cannot_replace_the_windows_base() {
+        let root = Path::new("C:\\portable");
+        // `Path::join` with `D:evil` would otherwise discard `C:\portable`.
+        assert!(engine_dir_checked(root, "D:evil").is_err());
+        assert!(engine_dir(root, "D:evil").starts_with(root));
+        assert!(engine_dir_checked(root, "C:\\evil").is_err());
     }
 }

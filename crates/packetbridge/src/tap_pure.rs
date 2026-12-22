@@ -57,6 +57,30 @@ pub(crate) fn wait_outcome(status: u32) -> WaitOutcome {
     }
 }
 
+/// What a pending overlapped operation must do after one wait outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingWait {
+    /// The operation signalled: reap its completion.
+    Reap,
+    /// The poll slice elapsed: wait again after re-checking shutdown.
+    Poll,
+    /// The wait itself failed: cancel the I/O and reap it before the
+    /// stack-resident `OVERLAPPED` (and its buffer) can expire.
+    CancelAndReap,
+}
+
+/// Maps one wait outcome onto the pending-operation action. A failed wait
+/// never leaves the operation pending: the kernel still owns the
+/// overlapped structure, so returning without cancelling and reaping it
+/// would be a use-after-free.
+pub(crate) fn pending_wait(outcome: WaitOutcome) -> PendingWait {
+    match outcome {
+        WaitOutcome::Signaled => PendingWait::Reap,
+        WaitOutcome::TimedOut => PendingWait::Poll,
+        WaitOutcome::Failed => PendingWait::CancelAndReap,
+    }
+}
+
 /// NUL-terminated UTF-16 encoding of `text` for the wide Win32 APIs.
 pub(crate) fn wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -323,6 +347,23 @@ mod tests {
         assert_eq!(wait_outcome(0x80), WaitOutcome::Failed);
         assert_eq!(wait_outcome(WAIT_OBJECT_0 + 1), WaitOutcome::Failed);
         assert_eq!(wait_outcome(u32::MAX - 1), WaitOutcome::Failed);
+    }
+
+    /// A failed wait must cancel and reap the pending overlapped I/O, not
+    /// just abandon it: the kernel still points at the stack OVERLAPPED.
+    #[test]
+    fn pending_wait_cancels_and_reaps_on_a_failed_wait() {
+        assert_eq!(pending_wait(WaitOutcome::Signaled), PendingWait::Reap);
+        assert_eq!(pending_wait(WaitOutcome::TimedOut), PendingWait::Poll);
+        assert_eq!(
+            pending_wait(WaitOutcome::Failed),
+            PendingWait::CancelAndReap
+        );
+        // The only failure code the loops can see maps the same way.
+        assert_eq!(
+            pending_wait(wait_outcome(WAIT_FAILED)),
+            PendingWait::CancelAndReap
+        );
     }
 
     #[test]

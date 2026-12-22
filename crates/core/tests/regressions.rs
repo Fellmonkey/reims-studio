@@ -820,6 +820,26 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         active_on: &[Os::Linux, Os::Macos],
         ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
     },
+    OsScopedGuard {
+        test: "close_waits_for_an_in_flight_reopen_and_reaps_its_reader",
+        active_on: &[Os::Windows],
+        ci_legs: "Windows PR gates and nightly",
+    },
+    OsScopedGuard {
+        test: "close_signals_without_closing_the_event_a_waiter_may_hold",
+        active_on: &[Os::Windows],
+        ci_legs: "Windows PR gates and nightly",
+    },
+    OsScopedGuard {
+        test: "read_only_directory_modes_do_not_wedge_extraction_or_the_next_install",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates and nightly (engine-mgr ships Windows and Linux only)",
+    },
+    OsScopedGuard {
+        test: "plain_unpack_does_not_follow_a_preexisting_symlink",
+        active_on: &[Os::Linux, Os::Macos],
+        ci_legs: "Linux PR gates and nightly (engine-mgr ships Windows and Linux only)",
+    },
 ];
 
 /// A mapped test whose `cfg` limits it to some architectures.

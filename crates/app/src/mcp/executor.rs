@@ -189,6 +189,12 @@ impl JobRegistry {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if jobs.len() >= MAX_JOBS {
+                // Finished jobs stay addressable only until the cap
+                // matters: pruning them keeps a long-lived server
+                // accepting new work instead of refusing forever.
+                prune_finished(&mut jobs);
+            }
+            if jobs.len() >= MAX_JOBS {
                 return Err(format!(
                     "too many jobs in flight ({MAX_JOBS} kept); wait for one to finish before starting another"
                 ));
@@ -204,16 +210,16 @@ impl JobRegistry {
         let registry = std::sync::Arc::clone(self);
         let thread_id = job_id.clone();
         let spawned = std::thread::Builder::new().spawn(move || {
+            // The guard records a terminal state even when `work`
+            // panics: without it the job stayed `running` forever
+            // (job_status and await_job would hang on it, and its
+            // MAX_JOBS slot would never be freed).
+            let guard = JobFinishGuard {
+                registry,
+                job_id: Some(thread_id),
+            };
             let outcome = work();
-            let status = if outcome.code == 0 { "done" } else { "failed" };
-            let mut jobs = registry
-                .jobs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(record) = jobs.get_mut(&thread_id) {
-                record.status = String::from(status);
-                record.outcome = Some(outcome);
-            }
+            guard.finish(outcome);
         });
         if spawned.is_err() {
             let mut jobs = self
@@ -227,12 +233,52 @@ impl JobRegistry {
     }
 }
 
+/// Drops every finished job; running jobs still count against [`MAX_JOBS`].
+fn prune_finished(jobs: &mut HashMap<String, JobSnapshot>) {
+    jobs.retain(|_, job| job.status == "running");
+}
+
+/// Records one job's terminal state exactly once: the normal path calls
+/// [`finish`](Self::finish); a panicking worker unwinds into [`Drop`],
+/// which records `failed` instead of leaving the job `running`.
+struct JobFinishGuard {
+    registry: std::sync::Arc<JobRegistry>,
+    job_id: Option<String>,
+}
+
+impl JobFinishGuard {
+    fn finish(mut self, outcome: CmdOutcome) {
+        self.record(outcome);
+        self.job_id = None;
+    }
+
+    fn record(&self, outcome: CmdOutcome) {
+        let status = if outcome.code == 0 { "done" } else { "failed" };
+        let mut jobs = self
+            .registry
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(record) = self.job_id.as_ref().and_then(|job_id| jobs.get_mut(job_id)) {
+            record.status = String::from(status);
+            record.outcome = Some(outcome);
+        }
+    }
+}
+
+impl Drop for JobFinishGuard {
+    fn drop(&mut self) {
+        if self.job_id.is_some() {
+            self.record(CmdOutcome::fail("the job thread panicked"));
+        }
+    }
+}
+
 /// Production [`Executor`]: every command dispatches against the
 /// portable root through the pipe-first CLI dispatcher; async jobs run
 /// the same dispatch on a spawned thread into the shared registry.
 pub(crate) struct ProdExecutor {
     root: PathBuf,
-    shot_seq: AtomicU64,
     jobs: std::sync::Arc<JobRegistry>,
 }
 
@@ -240,10 +286,44 @@ impl ProdExecutor {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self {
             root,
-            shot_seq: AtomicU64::new(0),
             jobs: std::sync::Arc::new(JobRegistry::default()),
         }
     }
+}
+
+/// A private, uniquely named directory for one screenshot capture.
+///
+/// The old `%TEMP%\reims-mcp-shot-<pid>-<seq>.png` file name was
+/// predictable: a local process could pre-create a symlink there and have
+/// guest pixels overwrite an arbitrary file. `create_dir` is atomic (it
+/// fails when the name exists, symlink or not) and the directory is `0700`
+/// on Unix; the Windows temp directory is already per-user.
+fn screenshot_temp_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let candidate = base.join(format!(
+            "reims-mcp-shot-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("cannot create the screenshot temp dir: {error}"));
+            }
+        }
+    }
+    Err(String::from("cannot create a unique screenshot temp dir"))
 }
 
 impl Executor for ProdExecutor {
@@ -253,9 +333,8 @@ impl Executor for ProdExecutor {
     }
 
     fn capture_png(&self, vm: &str) -> Result<Vec<u8>, String> {
-        let seq = self.shot_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp =
-            std::env::temp_dir().join(format!("reims-mcp-shot-{}-{seq}.png", std::process::id()));
+        let directory = screenshot_temp_dir()?;
+        let tmp = directory.join("shot.png");
         let outcome = self.execute(
             &["shot"],
             vec![tmp.to_string_lossy().into_owned()],
@@ -265,11 +344,11 @@ impl Executor for ProdExecutor {
             },
         );
         if outcome.code != 0 {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_dir_all(&directory);
             return Err(outcome.human);
         }
         let read = std::fs::read(&tmp);
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&directory);
         read.map_err(|error| format!("cannot read screenshot: {error}"))
     }
 
@@ -287,5 +366,111 @@ impl Executor for ProdExecutor {
 
     fn portable_root(&self) -> &Path {
         &self.root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use super::{JobRegistry, JobSnapshot, MAX_JOBS, prune_finished, screenshot_temp_dir};
+    use crate::cli_cmd::CmdOutcome;
+
+    fn snapshot(status: &str) -> JobSnapshot {
+        JobSnapshot {
+            status: status.to_owned(),
+            outcome: None,
+        }
+    }
+
+    /// Only running jobs count against the registry cap: finished ones are
+    /// pruned first, so a long-lived server keeps accepting work.
+    #[test]
+    fn finished_jobs_are_pruned_before_the_cap_refuses_new_work() {
+        let mut jobs = HashMap::new();
+        jobs.insert(String::from("running"), snapshot("running"));
+        jobs.insert(String::from("done"), snapshot("done"));
+        jobs.insert(String::from("failed"), snapshot("failed"));
+        prune_finished(&mut jobs);
+        assert_eq!(
+            jobs.keys().collect::<Vec<_>>(),
+            ["running"],
+            "finished jobs must not count against the cap"
+        );
+    }
+
+    /// A panicking worker unwinds into the guard: the job is recorded
+    /// `failed` (so job_status does not hang on `running` forever) and its
+    /// slot is released.
+    #[test]
+    fn a_panicking_job_is_recorded_failed_instead_of_staying_running() {
+        let registry = std::sync::Arc::new(JobRegistry::default());
+        let job_id = registry
+            .start(|| panic!("intentional worker panic"))
+            .expect("job starts");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = registry.status(&job_id).expect("job exists");
+            if status.status != "running" {
+                assert_eq!(status.status, "failed");
+                let outcome = status
+                    .outcome
+                    .expect("a terminal record carries its outcome");
+                assert_eq!(outcome.code, 1);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the job stayed running after its thread panicked"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// With the registry full of finished jobs, a new start succeeds (the
+    /// prune runs before the refusal).
+    #[test]
+    fn a_registry_full_of_finished_jobs_accepts_a_new_job() {
+        let registry = std::sync::Arc::new(JobRegistry::default());
+        let ids: Vec<String> = (0..MAX_JOBS)
+            .map(|_| {
+                registry
+                    .start(|| CmdOutcome::ok(serde_json::Value::Null, String::new()))
+                    .expect("job starts")
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if ids
+                .iter()
+                .all(|id| registry.status(id).is_ok_and(|job| job.status != "running"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "jobs never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        registry
+            .start(|| CmdOutcome::ok(serde_json::Value::Null, String::new()))
+            .expect("finished jobs are pruned, so a new job fits");
+    }
+
+    /// The screenshot directory is unique per capture (no predictable name
+    /// to pre-create) and private.
+    #[test]
+    fn screenshot_temp_dirs_are_unique_and_private() {
+        let first = screenshot_temp_dir().expect("first dir");
+        let second = screenshot_temp_dir().expect("second dir");
+        assert_ne!(first, second, "each capture gets its own directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(&first).expect("dir").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the screenshot dir is private");
+        }
+        std::fs::remove_dir_all(&first).expect("cleanup first");
+        std::fs::remove_dir_all(&second).expect("cleanup second");
     }
 }

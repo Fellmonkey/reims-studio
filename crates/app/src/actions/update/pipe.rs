@@ -88,6 +88,8 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
             error: Some(String::from(
                 "--vm requires a VM folder name (a safe single path component)",
             )),
+            // Usage error, same code a local run would return.
+            code: Some(2),
             human: None,
         });
         return Task::none();
@@ -344,6 +346,7 @@ fn ok_response(request: &Request, data: serde_json::Value) -> Response {
         ok: true,
         data: Some(data),
         error: None,
+        code: None,
         human: None,
     }
 }
@@ -361,6 +364,9 @@ fn response_for(request: &Request, outcome: &CmdOutcome) -> Response {
         ok: outcome.code == 0,
         data: Some(outcome.data.clone()),
         error: (outcome.code != 0).then(|| outcome.human.clone()),
+        // Carries the reason a failure failed: without it a served usage
+        // error flattened to exit 1 instead of the local 2.
+        code: (outcome.code != 0).then_some(outcome.code),
         human: (!outcome.human.is_empty()).then(|| outcome.human.clone()),
     }
 }

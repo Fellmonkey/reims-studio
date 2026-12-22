@@ -444,6 +444,116 @@ fn request_lines_are_validated() {
     }
 }
 
+/// `Content-Length` is parsed strictly: plain decimal digits only, and
+/// repeated headers must agree. A signed value or a conflicting repeat is
+/// a framing error, never a number to salvage.
+#[test]
+fn content_length_is_strict_and_rejects_conflicts() {
+    use crate::http::content_length;
+
+    assert_eq!(content_length("Content-Length: 5"), Ok(5));
+    assert_eq!(content_length("Host: localhost"), Ok(0));
+    assert_eq!(
+        content_length("Content-Length: 5\r\nContent-Length: 5"),
+        Ok(5),
+        "identical repeats are one length"
+    );
+    for header in [
+        "Content-Length: +5",
+        "Content-Length: 5, 5",
+        "Content-Length: 0x5",
+        "Content-Length: -5",
+        "Content-Length: ",
+        "Content-Length: 5\r\nContent-Length: 6",
+    ] {
+        assert!(content_length(header).is_err(), "{header:?} was accepted");
+    }
+}
+
+/// The header search resumes at the already scanned offset and still finds
+/// a terminator straddling every previous end (a one-byte drip).
+#[test]
+fn header_scan_resumes_at_the_scanned_offset() {
+    let mut buffer = b"GET / HTTP/1.1\r\nX-Drip: ".to_vec();
+    let mut scanned = 0;
+    assert_eq!(crate::http::find_headers_from(&buffer, scanned), None);
+    scanned = buffer.len().saturating_sub(3);
+    for byte in b"\r\n\r\n" {
+        buffer.push(*byte);
+        if let Some(position) = crate::http::find_headers_from(&buffer, scanned) {
+            assert_eq!(position, buffer.len() - 4);
+            return;
+        }
+        scanned = buffer.len().saturating_sub(3);
+    }
+    panic!("terminator not found");
+}
+
+/// A chunked request is refused outright: parsed as Content-Length 0 it
+/// would overwrite the PUT target with an empty file (silent data loss)
+/// or dispatch an empty POST body.
+#[tokio::test]
+async fn chunked_requests_are_rejected_instead_of_losing_their_body() {
+    let fixture = fixture().await;
+    tokio::fs::create_dir_all(&fixture.share)
+        .await
+        .expect("share");
+    tokio::fs::write(fixture.share.join("keep.txt"), b"keep")
+        .await
+        .expect("file");
+    let raw = b"PUT /dav/keep.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
+                Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let response = request(fixture.address, raw).await;
+    assert!(response.contains("400 Bad Request"), "got: {response}");
+    assert_eq!(
+        tokio::fs::read(fixture.share.join("keep.txt"))
+            .await
+            .expect("kept file"),
+        b"keep",
+        "the target must never be truncated by a chunked PUT"
+    );
+    // A Transfer-Encoding next to a Content-Length is the smuggling shape.
+    let raw = b"POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
+                Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello";
+    let response = request(fixture.address, raw).await;
+    assert!(response.contains("400 Bad Request"), "got: {response}");
+}
+
+/// Conflicting duplicate Content-Length headers are refused, while a single
+/// strict value still frames the body normally.
+#[tokio::test]
+async fn conflicting_content_length_headers_are_rejected() {
+    let fixture = fixture().await;
+    let raw = b"POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
+                Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello!";
+    let response = request(fixture.address, raw).await;
+    assert!(response.contains("400 Bad Request"), "got: {response}");
+    let raw = b"POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
+                Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+    let response = request(fixture.address, raw).await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+}
+
+/// A signed length is not a number: `+5` must not frame a body (it would
+/// otherwise be stored as five bytes).
+#[tokio::test]
+async fn a_signed_content_length_is_not_a_number() {
+    let fixture = fixture().await;
+    let raw = b"POST /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\
+                Content-Length: +5\r\n\r\nhello";
+    let response = request(fixture.address, raw).await;
+    assert!(response.contains("400 Bad Request"), "got: {response}");
+    let response = request(
+        fixture.address,
+        b"GET /clipboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.ends_with("\r\n\r\n"),
+        "nothing must have been stored: {response:?}"
+    );
+}
+
 #[test]
 fn empty_expected_token_authorizes_nothing() {
     // Basic `Og==` decodes to an empty user and password; an empty bearer

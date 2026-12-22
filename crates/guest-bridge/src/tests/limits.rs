@@ -130,6 +130,41 @@ async fn files_get_streams_instead_of_reading_to_end() {
     );
 }
 
+/// The declared `Content-Length` of a file response is the length of the
+/// opened handle, so it always matches the streamed bytes: a metadata
+/// error must never send `Content-Length: 0` and then stream the body
+/// anyway (a desynchronized response).
+#[tokio::test]
+async fn file_response_declares_the_streamed_length() {
+    let fixture = fixture().await;
+    tokio::fs::create_dir_all(&fixture.share)
+        .await
+        .expect("share dir");
+    let contents = b"length must match".to_vec();
+    tokio::fs::write(fixture.share.join("sized.bin"), &contents)
+        .await
+        .expect("write file");
+    let response = request_bytes(
+        fixture.address,
+        &http_request("GET", "/files/sized.bin", b""),
+    )
+    .await;
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header end");
+    let header = String::from_utf8_lossy(&response[..header_end]).into_owned();
+    let declared: usize = header
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .expect("content length")
+        .trim()
+        .parse()
+        .expect("numeric content length");
+    assert_eq!(declared, response.len() - header_end - 4);
+    assert_eq!(&response[header_end + 4..], contents.as_slice());
+}
+
 /// A/B measurement of the buffered-body path: the buffer grows with what
 /// is actually read, never with the declared length, and a fully read body
 /// ends at exactly its content length (past the halfway point every

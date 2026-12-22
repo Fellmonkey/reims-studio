@@ -192,10 +192,10 @@ fn snapshot_op_outcome_inner(
     }
 }
 
-/// Whether the pidfile names a still-running QEMU process (the same
-/// liveness signal `vm status` uses).
-fn vm_is_live(root: &Path) -> bool {
-    let dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
+/// Whether the pidfile of `name` names a still-running QEMU process (the
+/// same liveness signal `vm status` uses).
+fn vm_is_live(root: &Path, name: &str) -> bool {
+    let dir = crate::actions::ctl::ctl_vm_dir(root, name);
     let Ok(raw) = std::fs::read_to_string(dir.join("qemu.pid")) else {
         return false;
     };
@@ -215,26 +215,51 @@ fn vm_is_live(root: &Path) -> bool {
 /// saved `disk_size_gib` follows when the new size is a whole GiB count,
 /// and the guest APFS expansion is left to the user (Phase 1: the command
 /// is printed, never typed into the guest).
-pub(super) fn resize_outcome(root: &Path, args: &[String]) -> CmdOutcome {
-    resize_outcome_inner(root, args, &|root, engine_id, tool_kind| {
-        tool(root, engine_id, tool_kind)
-    })
+pub(super) fn resize_outcome(root: &Path, args: &[String], flags: &Flags) -> CmdOutcome {
+    resize_outcome_for(
+        root,
+        target_vm(flags),
+        args,
+        &|root, engine_id, tool_kind| tool(root, engine_id, tool_kind),
+    )
+}
+
+/// [`resize_outcome`] against the default VM: the historical entry the
+/// tool-seam tests drive.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the default-VM entry is kept for the resize tool-seam tests; production goes through resize_outcome"
+    )
+)]
+pub(super) fn resize_outcome_inner(
+    root: &Path,
+    args: &[String],
+    resolve_tool: &ToolResolver<'_>,
+) -> CmdOutcome {
+    resize_outcome_for(root, reims_engine_mgr::DEFAULT_VM, args, resolve_tool)
 }
 
 /// [`resize_outcome`] with the `qemu-img` resolution injected (see
 /// [`ToolResolver`]): production resolves `bin/qemu-img.exe` on
 /// Windows, tests point it at a `reims_testkit::write_executable`
 /// shim so the full resize outcome runs dual-host.
-pub(super) fn resize_outcome_inner(
+///
+/// `name` is the VM the caller targeted (`--vm`, else the default): the
+/// running/suspended guards, the disk and the saved `disk_size_gib` all
+/// follow it, so `--vm other-vm` never resizes the default VM's disk.
+fn resize_outcome_for(
     root: &Path,
+    name: &str,
     args: &[String],
     resolve_tool: &ToolResolver<'_>,
 ) -> CmdOutcome {
     let Some(spec) = args.first() else {
         return CmdOutcome::usage("disk resize requires a size, e.g. 256G or +64G");
     };
-    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, reims_engine_mgr::DEFAULT_VM);
-    if vm_is_live(root) {
+    let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, name);
+    if vm_is_live(root, name) {
         return CmdOutcome::fail("VM is running; stop it before resizing the disk");
     }
     if crate::suspend::has_suspend_state(&ctl_dir) {
@@ -242,7 +267,7 @@ pub(super) fn resize_outcome_inner(
             "VM is suspended; resume or discard the suspend state before resizing the disk",
         );
     }
-    let (img, disk) = match snapshot_paths_with(root, reims_engine_mgr::DEFAULT_VM, resolve_tool) {
+    let (img, disk) = match snapshot_paths_with(root, name, resolve_tool) {
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
@@ -260,7 +285,7 @@ pub(super) fn resize_outcome_inner(
             if result.new_virtual_bytes % GIB == 0 {
                 // Locked read-modify-write: only the size field changes, so
                 // a concurrent settings save keeps its fields.
-                let _ = crate::vm::apply_vm_update(root, reims_engine_mgr::DEFAULT_VM, |config| {
+                let _ = crate::vm::apply_vm_update(root, name, |config| {
                     config.disk_size_gib = result.new_virtual_bytes / GIB;
                 });
             }
@@ -417,6 +442,36 @@ mod tests {
         std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
         std::fs::write(ctl_dir.join("qemu.pid"), std::process::id().to_string()).expect("pidfile");
         directory
+    }
+
+    #[test]
+    fn resize_targets_the_vm_named_by_the_flag() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        // A suspended non-default VM: the guard fires only when the resize
+        // actually targets the VM `--vm` named.
+        let ctl_dir = crate::actions::ctl::ctl_vm_dir(root, "other-vm");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::write(ctl_dir.join(crate::suspend::STATE_FILE), b"state").expect("state");
+        std::fs::write(ctl_dir.join(crate::suspend::META_FILE), b"{}").expect("meta");
+
+        let flags = Flags {
+            vm: Some(String::from("other-vm")),
+            ..Flags::default()
+        };
+        let outcome = super::resize_outcome(root, &[String::from("+1G")], &flags);
+        assert_eq!(outcome.code, 1, "{}", outcome.human);
+        assert!(
+            outcome.human.contains("suspended"),
+            "the --vm target's suspend state must be seen: {}",
+            outcome.human
+        );
+
+        // Without --vm the default VM is targeted, which has no suspend
+        // state: it gets past the guard (and fails later on the missing
+        // engine), so the flag really changed the target.
+        let outcome = super::resize_outcome(root, &[String::from("+1G")], &Flags::default());
+        assert!(!outcome.human.contains("suspended"), "{}", outcome.human);
     }
 
     #[test]

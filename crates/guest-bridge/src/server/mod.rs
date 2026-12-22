@@ -1,14 +1,18 @@
 //! Connection handling and routing: read one request per connection
 //! (streaming WebDAV PUT bodies straight to disk, buffering everything
 //! else under a size cap), then route it to the health/bootstrap,
-//! clipboard and file-portal handlers or on to WebDAV. Accepting never
-//! waits on a slot: each accepted connection runs as its own task under
-//! a request deadline, and buffered body memory is bounded across
+//! clipboard and file-portal handlers or on to WebDAV. Connections are
+//! capped by a permit taken before each accept, and each runs as its own
+//! task under a request deadline; buffered body memory is bounded across
 //! connections by a shared byte budget, so stalled connections cannot
-//! starve `/health` or the other small routes.
+//! starve `/health` or the other small routes. The tasks live in a
+//! `JoinSet` owned by the serving future, so dropping the server aborts
+//! every handler still running instead of letting it write on after the
+//! portal is gone.
 
 mod clipboard_bytes;
 mod clipboard_http;
+mod clipboard_support;
 mod dispatch;
 pub(crate) mod dns;
 mod manifest;
@@ -22,7 +26,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 
 use crate::dav::{handle_dav_put, is_dav_path};
-use crate::http::{find_headers, header_value, parse_request_line, respond};
+use crate::http::{content_length, find_headers_from, header_values, parse_request_line, respond};
 use crate::{
     BridgeConfig, BridgeError, ClipboardState, MAX_HEADER_BYTES, REQUEST_TIMEOUT, State,
     buffered_body_cap,
@@ -53,6 +57,34 @@ const MAX_BUFFERED_BODY_BYTES: usize = 8 * crate::MAX_BODY_BYTES;
 /// `MAX_DAV_BYTES`, not by a buffer) and a slow-but-progressing transfer
 /// must not be killed.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(300);
+
+/// Concurrent connections served at once. One permit is taken before each
+/// accept and held by its handler task until it finishes, so a flood of
+/// stalled peers queues in the OS backlog instead of growing unbounded
+/// tasks, sockets and 64 KiB header buffers. Far above the handful of
+/// agents one VM runs.
+const MAX_CONNECTIONS: usize = 256;
+
+/// Consecutive `accept` failures tolerated before the portal gives up: a
+/// transient error (a reset peer, descriptor pressure) must not kill
+/// clipboard and file sharing, while a listener that keeps failing is
+/// broken. The retry delay doubles per failure up to the cap.
+const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 10;
+const ACCEPT_ERROR_BACKOFF_BASE_MS: u64 = 10;
+const ACCEPT_ERROR_BACKOFF_CAP_MS: u64 = 1000;
+
+/// How long to wait before retrying a failed accept, or `None` once the
+/// consecutive-error budget is spent and the error must be propagated.
+fn accept_retry_delay(consecutive_errors: u32) -> Option<Duration> {
+    if consecutive_errors > MAX_CONSECUTIVE_ACCEPT_ERRORS {
+        return None;
+    }
+    let exponent = consecutive_errors.saturating_sub(1).min(7);
+    let millis = ACCEPT_ERROR_BACKOFF_BASE_MS
+        .saturating_mul(1_u64 << exponent)
+        .min(ACCEPT_ERROR_BACKOFF_CAP_MS);
+    Some(Duration::from_millis(millis))
+}
 
 /// One read bounded by both the per-read [`REQUEST_TIMEOUT`] and the
 /// request deadline, whichever expires first: a silent peer times out at
@@ -109,15 +141,21 @@ async fn handle_connection(
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; READ_CHUNK_BYTES];
+    // Bytes already searched for the header terminator: a drip of one byte
+    // per read then costs one window check, not a rescan of the buffer.
+    let mut scanned = 0;
     let header_end = loop {
         let read = read_before(&mut stream, &mut chunk, deadline).await?;
         if read == 0 {
             return Ok(());
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = find_headers(&buffer) {
+        if let Some(position) = find_headers_from(&buffer, scanned) {
             break position;
         }
+        // A terminator must start at most three bytes before the end of
+        // what was already searched; keep that overlap for the next read.
+        scanned = buffer.len().saturating_sub(3);
         if buffer.len() > MAX_HEADER_BYTES {
             return respond(
                 &mut stream,
@@ -154,23 +192,35 @@ async fn handle_connection(
             return Err(error);
         }
     };
-    let content_length = match header_value(&header, "content-length") {
-        Some(value) => match value.parse::<usize>() {
-            Ok(length) => length,
-            Err(_) => {
-                respond(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    b"bad content-length",
-                )
-                .await?;
-                return Err(BridgeError::InvalidRequest(format!(
-                    "bad content-length {value}"
-                )));
-            }
-        },
-        None => 0,
+    // Transfer codings are not implemented, and a body framed by one must
+    // never fall through as Content-Length 0: a chunked PUT would then
+    // overwrite its target with an empty file and a chunked POST would
+    // dispatch an empty body. A TE header next to a Content-Length is the
+    // classic smuggling shape, so every TE is refused outright.
+    if header_values(&header, "transfer-encoding").next().is_some() {
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"transfer-encoding not supported",
+        )
+        .await?;
+        return Err(BridgeError::InvalidRequest(String::from(
+            "transfer-encoding is not supported",
+        )));
+    }
+    let content_length = match content_length(&header) {
+        Ok(length) => length,
+        Err(reason) => {
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"bad content-length",
+            )
+            .await?;
+            return Err(BridgeError::InvalidRequest(reason));
+        }
     };
     // WebDAV uploads stream straight to disk, so they skip the buffered cap
     // and enforce MAX_DAV_BYTES while streaming instead.
@@ -306,8 +356,19 @@ pub async fn serve(config: BridgeConfig) -> Result<(), BridgeError> {
 /// # Errors
 ///
 /// Returns [`BridgeError::InvalidRequest`] when the bearer token is empty,
-/// and [`BridgeError::Io`] when an accept fails.
+/// and [`BridgeError::Io`] when the listener fails past the accept-retry
+/// budget (a closed listener ends the portal immediately).
 pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(), BridgeError> {
+    serve_on_with_connection_cap(listener, config, MAX_CONNECTIONS).await
+}
+
+/// [`serve_on`] with an explicit connection cap, so a test can hold the
+/// whole cap with one connection and watch a second one wait for its slot.
+async fn serve_on_with_connection_cap(
+    listener: TcpListener,
+    config: BridgeConfig,
+    max_connections: usize,
+) -> Result<(), BridgeError> {
     config.validate_for_serve(false)?;
     // Probe each share root once: case folding of lock keys must follow the
     // filesystem, not the OS (a Linux host can serve exFAT, which is
@@ -345,16 +406,51 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
         dns_resolver: config.dns_resolver.clone(),
     });
     let body_budget = Arc::new(Semaphore::new(MAX_BUFFERED_BODY_BYTES));
+    let connection_slots = Arc::new(Semaphore::new(max_connections));
+    // The serving future owns every connection task: a shutdown (VM stop,
+    // abort, error) drops this set and with it every handler still
+    // running, so none keeps writing the share or mutating the clipboard
+    // after the portal is gone and two generations never answer at once.
+    let mut connections = tokio::task::JoinSet::new();
+    let mut consecutive_accept_errors: u32 = 0;
     loop {
-        // Never wait on a slot before accepting: a stalled connection (a
-        // header drip, a long WebDAV transfer) must not stop new ones from
-        // being accepted and served. Each task bounds its own request by
-        // the deadline, and buffered body memory is bounded by the shared
-        // byte budget inside it.
-        let (stream, _) = listener.accept().await?;
+        // Reap finished handlers so the set tracks live connections, not
+        // every connection ever served.
+        while connections.try_join_next().is_some() {}
+        // One slot before each accept: at the cap, new peers wait in the
+        // OS backlog instead of stacking unbounded tasks. Each handler
+        // bounds its own request by the deadline, and buffered body
+        // memory is bounded by the shared byte budget inside it.
+        let Ok(slot) = Arc::clone(&connection_slots).acquire_owned().await else {
+            return Err(BridgeError::InvalidRequest(String::from(
+                "connection slots closed unexpectedly",
+            )));
+        };
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => {
+                consecutive_accept_errors = 0;
+                accepted
+            }
+            Err(error) => {
+                // A transient accept failure must not kill the portal: retry
+                // with backoff. A listener that no longer even reports an
+                // address is closed (fatal), and a run of failures past the
+                // budget gives up too.
+                consecutive_accept_errors = consecutive_accept_errors.saturating_add(1);
+                match accept_retry_delay(consecutive_accept_errors) {
+                    Some(delay) if listener.local_addr().is_ok() => {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    _ => return Err(error.into()),
+                }
+            }
+        };
         let state = Arc::clone(&state);
         let body_budget = Arc::clone(&body_budget);
-        tokio::spawn(async move {
+        connections.spawn(async move {
+            // Held for the whole request; released when the handler ends.
+            let _slot = slot;
             // A failed client connection cannot stop the portal.
             let _ = handle_connection(stream, state, body_budget).await;
         });
@@ -365,7 +461,7 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
     use super::*;
@@ -486,5 +582,105 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the deadline must fire before the per-read timeout"
         );
+    }
+
+    /// Dropping the serving future must abort its connection handlers: a
+    /// longpoll handler parked for seconds otherwise keeps running (and
+    /// could answer or mutate the clipboard) after the VM stopped, and two
+    /// generations could answer after a restart.
+    #[tokio::test]
+    async fn dropping_the_server_aborts_live_connections() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+            .await
+            .expect("bind");
+        let config = crate::BridgeConfig::new(0, "secret", directory.path().join("share"));
+        let server = tokio::spawn(serve_on(listener, config));
+        // A longpoll request holds its handler for up to five seconds.
+        let mut stream = reims_testkit::connect_with_retry(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(
+                b"GET /clipboard/meta?since=999&wait=5 HTTP/1.1\r\nHost: localhost\r\n\
+                  Authorization: Bearer secret\r\n\r\n",
+            )
+            .await
+            .expect("write");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        server.abort();
+        let _ = server.await;
+        let mut buffer = [0_u8; 256];
+        let read = timeout(Duration::from_secs(2), stream.read(&mut buffer))
+            .await
+            .expect("the in-flight handler must be aborted with the server")
+            .expect("read");
+        assert_eq!(read, 0, "an aborted handler sends nothing: {read} bytes");
+    }
+
+    /// One connection slot is taken before accept: while a stalled peer
+    /// holds it, a second connection waits; when the first goes away the
+    /// second is accepted and served.
+    #[tokio::test]
+    async fn connection_cap_holds_new_connections_until_a_slot_frees() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+            .await
+            .expect("bind");
+        let config = crate::BridgeConfig::new(0, "secret", directory.path().join("share"));
+        let server = tokio::spawn(serve_on_with_connection_cap(listener, config, 1));
+        // A partial header holds the only slot (a slowloris).
+        let mut stalled = reims_testkit::connect_with_retry(address)
+            .await
+            .expect("connect");
+        stalled
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Drip: ")
+            .await
+            .expect("write");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut second = reims_testkit::connect_with_retry(address)
+            .await
+            .expect("connect");
+        second
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write");
+        let mut buffer = [0_u8; 256];
+        assert!(
+            timeout(Duration::from_millis(200), second.read(&mut buffer))
+                .await
+                .is_err(),
+            "the second connection must wait while the only slot is held"
+        );
+        drop(stalled);
+        let read = timeout(Duration::from_secs(5), second.read(&mut buffer))
+            .await
+            .expect("the second connection is served once the slot frees")
+            .expect("read");
+        assert!(
+            String::from_utf8_lossy(&buffer[..read]).contains("200 OK"),
+            "got: {}",
+            String::from_utf8_lossy(&buffer[..read])
+        );
+        server.abort();
+    }
+
+    /// Transient accept errors back off exponentially and the portal only
+    /// gives up once the consecutive-error budget is spent.
+    #[test]
+    fn accept_errors_back_off_and_give_up_after_the_budget() {
+        assert_eq!(
+            accept_retry_delay(1),
+            Some(Duration::from_millis(ACCEPT_ERROR_BACKOFF_BASE_MS))
+        );
+        assert_eq!(
+            accept_retry_delay(2),
+            Some(Duration::from_millis(ACCEPT_ERROR_BACKOFF_BASE_MS * 2))
+        );
+        assert_eq!(
+            accept_retry_delay(MAX_CONSECUTIVE_ACCEPT_ERRORS),
+            Some(Duration::from_millis(ACCEPT_ERROR_BACKOFF_CAP_MS))
+        );
+        assert_eq!(accept_retry_delay(MAX_CONSECUTIVE_ACCEPT_ERRORS + 1), None);
     }
 }

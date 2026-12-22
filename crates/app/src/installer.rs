@@ -326,6 +326,37 @@ pub(crate) struct InstallerJob<'a> {
     pub(crate) tr: &'a crate::i18n::Translator,
 }
 
+/// Forwards `reader`'s output to `lines_tx` as capped, lossily decoded text
+/// lines: a separator-free run is split into bounded chunks instead of
+/// growing one buffer without bound, and a cap that cuts a multibyte code
+/// point decodes to a replacement character (the malformed-JSON skip the
+/// caller already does) instead of failing the whole install with
+/// `InvalidData`.
+fn forward_event_lines(reader: impl std::io::Read, lines_tx: mpsc::Sender<Result<String, String>>) {
+    let mut reader = std::io::BufReader::new(reader);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader
+            .by_ref()
+            .take(MAX_EVENT_LINE_BYTES as u64)
+            .read_until(b'\n', &mut bytes)
+        {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&bytes).into_owned();
+                if lines_tx.send(Ok(line)).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let _ = lines_tx.send(Err(error.to_string()));
+                break;
+            }
+        }
+    }
+}
+
 /// Runs `reims-util --json` to completion, forwarding progress and returning
 /// the image path from its final `done` event.
 pub(crate) fn run_with_progress(
@@ -380,32 +411,7 @@ fn run_with_progress_bounded(
     // receiver is dropped (the send fails); killing and reaping the child
     // closes the tool's end, and the thread holds nothing but the pipe.
     let (lines_tx, lines_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            // One line at a time, capped: a separator-free run is split into
-            // bounded chunks (each malformed JSON, skipped by the caller)
-            // instead of growing `line` until memory runs out.
-            match reader
-                .by_ref()
-                .take(MAX_EVENT_LINE_BYTES as u64)
-                .read_line(&mut line)
-            {
-                Ok(0) => break,
-                Ok(_) => {
-                    if lines_tx.send(Ok(std::mem::take(&mut line))).is_err() {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    let _ = lines_tx.send(Err(error.to_string()));
-                    break;
-                }
-            }
-        }
-    });
+    std::thread::spawn(move || forward_event_lines(stdout, lines_tx));
     let mut image = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -780,5 +786,35 @@ mod tests {
             started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line longer than the cap is split, lossily decoded, and skipped as
+    /// malformed JSON - a cap that cuts a multibyte code point must not error
+    /// the reader out and fail the whole install.
+    #[test]
+    fn a_capped_multibyte_event_line_is_skipped_without_a_read_error() {
+        let valid = "{\"event\":\"progress\",\"done\":1}\n";
+        let mut bytes = valid.as_bytes().to_vec();
+        // One byte short of the cap of ASCII, then a 3-byte code point: the
+        // cap cuts it after its first byte.
+        bytes.extend(std::iter::repeat_n(b'a', super::MAX_EVENT_LINE_BYTES - 1));
+        bytes.extend_from_slice("€\n".as_bytes());
+        bytes.extend_from_slice(valid.as_bytes());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::forward_event_lines(std::io::Cursor::new(bytes), tx);
+        let lines: Vec<String> = rx
+            .iter()
+            .map(|line| line.expect("a cut code point must not surface as a read error"))
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.trim_end() == valid.trim_end()),
+            "the valid lines still arrive ({} lines)",
+            lines.len()
+        );
+        assert!(
+            lines.iter().any(|line| line.contains('\u{FFFD}')),
+            "the cut code point decodes lossily"
+        );
     }
 }

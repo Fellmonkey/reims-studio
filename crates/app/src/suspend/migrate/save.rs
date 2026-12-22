@@ -5,6 +5,7 @@
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use super::super::format::{
     clear_pending, has_suspend_state, read_pending, read_suspend_info, remove_suspend_state,
@@ -310,6 +311,26 @@ pub(crate) fn reconcile_completed_suspend(
     }
 }
 
+/// One probe dial: `Ok(Some(connection))` when QEMU answers, `Ok(None)` when
+/// no live QEMU is reachable, and `Err` when the QMP socket is owned by
+/// another operation. The busy case is deliberately not folded into
+/// "absent": a running migration owns the socket, and taking the absent-QEMU
+/// branch could destroy the snapshot it is writing.
+fn probe_connect(
+    socket: &Path,
+    timeout: Duration,
+    action: &str,
+) -> Result<Option<BufReader<QmpStream>>, String> {
+    match connect_unix(socket, timeout) {
+        Ok(reader) => Ok(Some(reader)),
+        Err(error) if error == crate::qmp::QmpBusy::MESSAGE => Err(format!(
+            "QMP is busy: another operation or a suspend/resume connection owns the \
+             socket, so {action} was not attempted; retry once it is free"
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
 /// One-shot live probe for the sealed fast path: a sealed pair with no
 /// marker is the normal resume shape (QEMU long quit), so this must stay
 /// a single short dial — an unreachable QEMU means "proceed normally",
@@ -317,9 +338,13 @@ pub(crate) fn reconcile_completed_suspend(
 /// source (its quit was lost after sealing) is acted on: quit it, so the
 /// resume's incoming QEMU does not fight a second owner of the media.
 fn reconcile_sealed_live(socket: &Path, dir: &Path) -> Result<Option<SuspendInfo>, String> {
-    let mut conn = match connect_unix(socket, PROBE_TIMEOUT) {
-        Ok(reader) => reader,
-        Err(_) => return Ok(None),
+    let Some(mut conn) = probe_connect(
+        socket,
+        PROBE_TIMEOUT,
+        "reconciling the sealed suspend snapshot",
+    )?
+    else {
+        return Ok(None);
     };
     let migrate = migrate_status(&mut conn);
     let vm_label = match query_status(&mut conn) {
@@ -356,9 +381,13 @@ fn reconcile_sealed_live(socket: &Path, dir: &Path) -> Result<Option<SuspendInfo
 /// the one state that must not be misreported as a plain missing
 /// snapshot — its guest state is already handed off and unrecoverable.
 fn reconcile_nothing_on_disk(socket: &Path, dir: &Path) -> Result<Option<SuspendInfo>, String> {
-    let mut conn = match connect_unix(socket, PROBE_TIMEOUT) {
-        Ok(reader) => reader,
-        Err(_) => return Ok(None),
+    let Some(mut conn) = probe_connect(
+        socket,
+        PROBE_TIMEOUT,
+        "checking for an interrupted suspend migration",
+    )?
+    else {
+        return Ok(None);
     };
     let migrate = migrate_status(&mut conn);
     let vm_label = match query_status(&mut conn) {
@@ -398,7 +427,17 @@ fn reconcile_nothing_on_disk(socket: &Path, dir: &Path) -> Result<Option<Suspend
 ///
 /// Returns why the discard refused; nothing is removed in that case.
 pub(crate) fn discard_suspend_state(socket: &Path, dir: &Path) -> Result<(), String> {
-    if let Ok(mut reader) = connect_unix(socket, PROBE_TIMEOUT) {
+    discard_suspend_state_with_timeout(socket, dir, PROBE_TIMEOUT)
+}
+
+/// [`discard_suspend_state`] under an explicit probe timeout (a parameter so
+/// tests can prove the busy refusal without waiting the production budget).
+fn discard_suspend_state_with_timeout(
+    socket: &Path,
+    dir: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    if let Some(mut reader) = probe_connect(socket, timeout, "discarding the suspend state")? {
         let migrate = migrate_status(&mut reader);
         match query_status(&mut reader) {
             Ok((_, vm_label)) => {
@@ -443,4 +482,91 @@ pub(crate) fn discard_suspend_state(socket: &Path, dir: &Path) -> Result<(), Str
         }
     }
     remove_suspend_state(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discard_suspend_state_with_timeout, probe_connect};
+    use crate::qmp::{QmpSocketOwner, lock_for_test};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Holds the single QMP socket owner on another thread for `hold`, so a
+    /// probe with a shorter timeout sees exactly the busy refusal.
+    fn with_held_qmp_owner<R>(hold: Duration, run: impl FnOnce() -> R) -> R {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let owner =
+                QmpSocketOwner::acquire_timeout(Duration::from_secs(10)).expect("test owns QMP");
+            ready_tx.send(()).expect("ready");
+            std::thread::sleep(hold);
+            drop(owner);
+        });
+        ready_rx.recv().expect("holder owns the socket");
+        let result = run();
+        holder.join().expect("holder thread");
+        result
+    }
+
+    /// A busy socket is not an absent QEMU: the probe reports the ownership
+    /// conflict instead of the "nothing there" answer the reconcilers use to
+    /// take the no-VM branch.
+    #[test]
+    fn a_busy_qmp_socket_is_distinct_from_an_absent_qemu() {
+        let _session = lock_for_test();
+        // No listener: the dial would answer "absent" if it were reached.
+        let socket = Path::new("no-such-qmp.sock");
+        let busy = with_held_qmp_owner(Duration::from_millis(300), || {
+            match probe_connect(socket, Duration::from_millis(50), "probing") {
+                Err(error) => error,
+                Ok(_) => panic!("a busy socket must not read as absent"),
+            }
+        });
+        assert!(busy.contains("QMP is busy"), "{busy}");
+        assert!(!busy.contains("not answering"), "{busy}");
+    }
+
+    /// Discarding while another operation (a running migration) owns the QMP
+    /// socket refuses and removes nothing: the snapshot may still be being
+    /// written.
+    #[test]
+    fn discarding_a_suspend_state_refuses_while_the_qmp_socket_is_busy() {
+        use super::super::super::format::{has_suspend_state, meta_path, state_path};
+
+        let _session = lock_for_test();
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(state_path(dir.path()), b"vmstate").expect("state file");
+        std::fs::write(meta_path(dir.path()), b"{}").expect("meta file");
+        assert!(has_suspend_state(dir.path()), "fixture is sealed");
+
+        let error = with_held_qmp_owner(Duration::from_millis(300), || {
+            discard_suspend_state_with_timeout(
+                Path::new("no-such-qmp.sock"),
+                dir.path(),
+                Duration::from_millis(50),
+            )
+            .expect_err("a busy socket must refuse the discard")
+        });
+        assert!(error.contains("QMP is busy"), "{error}");
+        assert!(
+            has_suspend_state(dir.path()),
+            "the snapshot must survive a busy discard"
+        );
+    }
+
+    /// Without an owner the same dial is the ordinary absent-QEMU answer.
+    #[test]
+    fn an_unowned_missing_socket_reads_as_absent() {
+        let _session = lock_for_test();
+        assert!(
+            probe_connect(
+                Path::new("no-such-qmp.sock"),
+                Duration::from_millis(50),
+                "probing"
+            )
+            .expect("absent is not an error")
+            .is_none(),
+            "no listener is the absent-QEMU branch"
+        );
+    }
 }

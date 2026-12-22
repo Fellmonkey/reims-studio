@@ -217,3 +217,47 @@ local/216	The convert .part stayed when the verifying check failed	convert_check
 local/217	Cancel was not observed around the verifying check	convert_checked_observes_cancel_around_the_check
 local/218	The verifying check started a fresh deadline instead of sharing the convert one	the_check_shares_the_convert_deadline
 local/219	The installer kept waiting for EOF after a reader error event	installer_prepare_stops_at_an_error_event_instead_of_waiting_for_eof
+local/220	A partial frame write desynced the guest chardev stream	write_frame_distinguishes_full_partial_and_zero_progress
+local/221	The connection slot stayed occupied after a failed read clone	conn_slot_guard_clears_only_its_own_connection
+local/222	A failed overlapped wait left kernel I/O pointing at freed stack memory	pending_wait_cancels_and_reaps_on_a_failed_wait
+local/223	A reopen could spawn a reader after close returned	close_waits_for_an_in_flight_reopen_and_reaps_its_reader
+local/224	pcap_close could destroy the RX event under a waiter	close_signals_without_closing_the_event_a_waiter_may_hold
+local/225	An early frame was stranded after a target connected meanwhile	park_frame_hands_a_frame_to_a_target_that_connected_meanwhile
+local/226	Host address refresh ran the provider under the state lock	host_address_refresh_does_not_hold_the_state_lock_across_the_provider
+local/227	A failed wire write was counted as neither sent nor dropped	failed_wire_write_counts_as_dropped_not_sent
+local/228	A drive-relative engine id could replace the base path	drive_relative_engine_ids_are_rejected
+local/229	A truncated OVMF pair passed the firmware check	rejects_a_truncated_or_headerless_firmware_file
+local/230	Two concurrent verified unpacks corrupted each other's staging	concurrent_verified_unpacks_to_one_destination_both_succeed
+local/231	Read-only directory modes wedged extraction and every later install	read_only_directory_modes_do_not_wedge_extraction_or_the_next_install
+local/232	Plain unpack followed a pre-existing symlink out of the destination	plain_unpack_does_not_follow_a_preexisting_symlink
+local/233	Oversized tar long names were buffered before any limit	oversized_long_name_is_refused_by_the_size_budget
+local/234	Backup restore picked the newest mtime instead of the journal	backup_restore_follows_the_journal_not_the_newest_mtime
+local/235	Dropping the server left connection handlers running	dropping_the_server_aborts_live_connections
+local/236	One transient accept error killed the whole portal	accept_errors_back_off_and_give_up_after_the_budget
+local/237	A chunked request lost its body and overwrote the target with an empty file	chunked_requests_are_rejected_instead_of_losing_their_body
+local/238	File reads allocated the whole file before the cap check	capped_file_reads_stop_one_byte_past_the_cap
+local/239	Lock owners were stored unbounded	lock_owners_are_capped_on_a_char_boundary
+local/240	The lock table had no size cap	lock_table_takes_at_most_its_cap
+local/241	The case probe measured the root's parent filesystem	case_probe_uses_a_child_of_the_root
+local/242	A file response declared zero length and still streamed the body	file_response_declares_the_streamed_length
+local/243	Backslashes inside double quotes were eaten from Windows paths	double_quotes_keep_literal_backslashes_and_unescape_only_the_shell_set
+local/244	The console attach missed a NULL standard handle	a_missing_std_handle_covers_null_and_invalid_handle_value
+local/245	Exit code 2 was lost over the pipe response	response_exit_code_is_optional_and_round_trips
+local/246	An oversized request line was parsed as a JSON EOF error	a_request_that_fills_the_cap_without_a_newline_is_truncated
+local/247	A second GUI could serve the same named pipe	a_second_server_cannot_own_the_same_endpoint
+local/248	A client that stopped reading pinned its handler slot	a_client_that_stops_reading_does_not_pin_its_handler_forever
+local/249	A served usage error exited 1 while the local run exited 2	a_served_usage_error_keeps_exit_code_2_and_old_replies_fall_back_to_1
+local/250	--password-stdin was piped to the instance, reading the GUI's stdin	password_stdin_provision_is_local_only
+local/251	Resize ignored --vm and resized the default VM's disk	resize_targets_the_vm_named_by_the_flag
+local/252	A panicking job stayed running forever	a_panicking_job_is_recorded_failed_instead_of_staying_running
+local/253	wait: true busy-waited without a deadline	wait_true_gives_up_at_the_deadline_and_reports_the_job_id
+local/254	MCP stdin was unbounded and invalid UTF-8 killed the server	serve_caps_an_oversized_line_and_survives_invalid_utf8
+local/255	The MCP screenshot temp path was predictable	screenshot_temp_dirs_are_unique_and_private
+local/256	A busy QMP socket was mistaken for an absent QEMU	a_busy_qmp_socket_is_distinct_from_an_absent_qemu
+local/257	A suspend state was discarded while a migration held the QMP socket	discarding_a_suspend_state_refuses_while_the_qmp_socket_is_busy
+local/258	A newer claim left the older installed session marked current	a_newer_claim_makes_the_installed_session_not_current
+local/259	A close without the lifecycle lock claimed cross-process serialization	a_close_that_cannot_take_the_lifecycle_lock_falls_back_to_the_watermark
+local/260	Pid identity accepted a process older than the start attempt	pid_identity_rejects_a_process_older_than_the_attempt
+local/261	A recycled pid was killed as if it were the started VM	a_recycled_pid_is_reported_not_killed
+local/262	A capped multibyte event line failed the install as invalid UTF-8	a_capped_multibyte_event_line_is_skipped_without_a_read_error
+local/263	An exhausted check budget was reported as a convert timeout	an_exhausted_check_budget_is_not_reported_as_a_convert_timeout

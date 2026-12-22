@@ -28,6 +28,26 @@ pub(crate) struct ConnHandles {
     pub(crate) write: Arc<UnixStream>,
 }
 
+/// Clears the installed connection slot on drop, but only while it still
+/// holds this serve path's connection. A reader that ends (EOF, read
+/// error, failed handle clone, panic) must not leave the slot occupied:
+/// `is_connected()` would stay true, the write loop would write to a dead
+/// stream, and every reconnect would be refused until the bridge closes.
+struct ConnSlotGuard<'a> {
+    core: &'a BridgeCore,
+    id: u64,
+}
+
+impl Drop for ConnSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.core.conn.lock()
+            && slot.as_ref().is_some_and(|handles| handles.id == self.id)
+        {
+            *slot = None;
+        }
+    }
+}
+
 /// Simplified MVP peer authorization.
 ///
 /// The per-VM socket lives in a directory the launcher creates for that
@@ -40,7 +60,8 @@ fn authorize_peer(_stream: &UnixStream, _cfg: &BridgeConfig) -> bool {
 
 /// Serves one accepted guest chardev until it disconnects: installs the
 /// connection (cloning the write handle and setting its stall timeout
-/// once), then reads frames into one reused buffer.
+/// once), then reads frames into one reused buffer. The slot guard clears
+/// the installed connection however this returns.
 pub(crate) fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
     if !authorize_peer(&stream, &core.cfg) {
         return;
@@ -66,6 +87,8 @@ pub(crate) fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
             write: Arc::new(write),
         });
     }
+    // From here the slot is ours: every exit below releases it.
+    let _slot = ConnSlotGuard { core: &core, id };
     let read_handle = {
         let Ok(slot) = core.conn.lock() else {
             return;
@@ -80,11 +103,6 @@ pub(crate) fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
     let mut buf = Vec::new();
     while let Ok(true) = read_stream_frame_into(&read_handle, &mut buf) {
         core.handle_guest_frame(&buf);
-    }
-    if let Ok(mut slot) = core.conn.lock()
-        && slot.as_ref().is_some_and(|h| h.id == id)
-    {
-        *slot = None;
     }
 }
 
@@ -106,8 +124,53 @@ pub(crate) fn accept_loop(
     );
 }
 
+/// What became of one queued frame write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameWrite {
+    /// Every byte of the frame reached the guest.
+    Written,
+    /// The write timed out before any byte of this frame: the frame is
+    /// dropped and the connection kept (QEMU RX backpressure).
+    Dropped,
+    /// The write timed out after a partial frame: the guest stream is now
+    /// desynchronized (a truncated frame in front of the next length
+    /// prefix), so the connection must be shut down.
+    Desynced,
+    /// A hard error (or a zero-length write): the connection must be shut
+    /// down.
+    Failed,
+}
+
+/// Writes one whole queued frame, reporting whether the stream stays
+/// usable. `write_all` is not enough: it hides how many bytes went out
+/// before a timeout, and a partial frame can never be followed by another.
+fn write_frame<W: StreamWrite>(handle: &W, packet: &[u8]) -> FrameWrite {
+    let mut written = 0usize;
+    while written < packet.len() {
+        match handle.write_some(&packet[written..]) {
+            Ok(0) => return FrameWrite::Failed,
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return if written == 0 {
+                    FrameWrite::Dropped
+                } else {
+                    FrameWrite::Desynced
+                };
+            }
+            Err(_) => return FrameWrite::Failed,
+        }
+    }
+    FrameWrite::Written
+}
+
 /// Drains the bridge queue to the guest chardev: each queued item already
-/// carries its length prefix, so one `write_all` sends a whole frame.
+/// carries its length prefix, so it is written as one whole frame.
 pub(crate) fn write_loop(core: Arc<BridgeCore>, rx: Receiver<Arc<[u8]>>) {
     loop {
         if core.closed.load(Ordering::SeqCst) {
@@ -121,32 +184,64 @@ pub(crate) fn write_loop(core: Arc<BridgeCore>, rx: Receiver<Arc<[u8]>>) {
         let Some(handle) = core.write_handle() else {
             continue;
         };
-        match handle.write_all(&packet) {
-            Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                // The guest stopped reading (QEMU RX backpressure): drop
-                // this frame and keep the channel, like Go does.
+        match write_frame(&*handle, &packet) {
+            FrameWrite::Written => {}
+            FrameWrite::Dropped => {
                 core.dropped.fetch_add(1, Ordering::SeqCst);
             }
-            Err(_) => {
-                core.shutdown_conn();
-            }
+            FrameWrite::Desynced | FrameWrite::Failed => core.shutdown_conn(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnHandles, write_loop};
+    use super::{
+        ConnHandles, ConnSlotGuard, FrameWrite, serve_guest_conn, write_frame, write_loop,
+    };
     use crate::stream::stream_packet;
-    use crate::unix_sock::{UnixListener, UnixStream};
+    use crate::unix_sock::{StreamWrite, UnixListener, UnixStream};
     use crate::{BridgeCore, read_stream_frame};
-    use std::sync::Arc;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    /// A writer that replays canned `write_some` outcomes, for the
+    /// write-progress decision the real socket path cannot force.
+    struct StepWriter {
+        steps: Mutex<VecDeque<io::Result<usize>>>,
+    }
+
+    impl StepWriter {
+        fn new(steps: Vec<io::Result<usize>>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+            }
+        }
+    }
+
+    impl StreamWrite for StepWriter {
+        fn write_some(&self, _buf: &[u8]) -> io::Result<usize> {
+            self.steps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+        }
+    }
+
+    fn connected_pair(dir: &std::path::Path, name: &str) -> (UnixStream, UnixStream) {
+        let path = dir.join(name);
+        let listener = UnixListener::bind(&path).unwrap_or_else(|e| panic!("bind: {e}"));
+        let connect_path = path.clone();
+        let connector = std::thread::spawn(move || UnixStream::connect(&connect_path));
+        let server = listener.accept().unwrap_or_else(|e| panic!("accept: {e}"));
+        let client = connector
+            .join()
+            .unwrap_or_else(|e| panic!("connector: {e:?}"))
+            .unwrap_or_else(|e| panic!("connect: {e}"));
+        (client, server)
+    }
 
     #[test]
     fn write_loop_sends_each_queued_frame_with_its_prefix() {
@@ -183,5 +278,93 @@ mod tests {
         core.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         core.shutdown_conn();
         writer.join().unwrap_or_else(|e| panic!("writer: {e:?}"));
+    }
+
+    /// The write-progress decision: a timeout before any byte keeps the
+    /// connection (the frame is dropped), a timeout after a partial frame
+    /// desynchronizes it, and hard errors always end it.
+    #[test]
+    fn write_frame_distinguishes_full_partial_and_zero_progress() {
+        let timeout = || io::Error::from(io::ErrorKind::TimedOut);
+        let would_block = || io::Error::from(io::ErrorKind::WouldBlock);
+        let frame = [0x5a; 8];
+        for (steps, expected) in [
+            (vec![Ok(8)], FrameWrite::Written),
+            (vec![Ok(3), Ok(5)], FrameWrite::Written),
+            (
+                vec![
+                    Ok(3),
+                    Err(io::Error::from(io::ErrorKind::Interrupted)),
+                    Ok(5),
+                ],
+                FrameWrite::Written,
+            ),
+            (vec![Err(would_block())], FrameWrite::Dropped),
+            (vec![Err(timeout())], FrameWrite::Dropped),
+            (vec![Ok(3), Err(would_block())], FrameWrite::Desynced),
+            (vec![Ok(7), Err(timeout())], FrameWrite::Desynced),
+            (
+                vec![Err(io::Error::from(io::ErrorKind::BrokenPipe))],
+                FrameWrite::Failed,
+            ),
+            (vec![Ok(0)], FrameWrite::Failed),
+        ] {
+            let writer = StepWriter::new(steps);
+            assert_eq!(
+                write_frame(&writer, &frame),
+                expected,
+                "wrong decision for the canned write sequence"
+            );
+        }
+    }
+
+    /// The slot guard only releases its own connection: a later connection
+    /// installed in the slot survives an older serve path ending.
+    #[test]
+    fn conn_slot_guard_clears_only_its_own_connection() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (client, server) = connected_pair(dir.path(), "guard.sock");
+        let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+        let (hub, _fake) = crate::tests::test_hub(host_mac);
+        let (core, _rx) = BridgeCore::new_for_test(1, [0x52, 0x54, 0, 0, 0, 1], hub, 8);
+        {
+            let mut slot = core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(ConnHandles {
+                id: 7,
+                read: server,
+                write: Arc::new(client),
+            });
+        }
+        drop(ConnSlotGuard { core: &core, id: 8 });
+        assert!(
+            core.is_connected(),
+            "a guard for another connection must not clear the slot"
+        );
+        drop(ConnSlotGuard { core: &core, id: 7 });
+        assert!(
+            !core.is_connected(),
+            "the owner's guard clears the installed connection"
+        );
+    }
+
+    /// The serve path releases the slot when the guest disconnects, so the
+    /// next chardev connect is admitted.
+    #[test]
+    fn serve_guest_conn_clears_the_slot_when_the_guest_disconnects() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (client, server) = connected_pair(dir.path(), "serve.sock");
+        let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+        let (hub, _fake) = crate::tests::test_hub(host_mac);
+        let (core, _rx) = BridgeCore::new_for_test(1, [0x52, 0x54, 0, 0, 0, 1], hub, 8);
+        let serving = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || serve_guest_conn(core, server))
+        };
+        drop(client);
+        serving.join().unwrap_or_else(|e| panic!("serve: {e:?}"));
+        assert!(
+            !core.is_connected(),
+            "the slot must be free after the guest disconnects"
+        );
     }
 }

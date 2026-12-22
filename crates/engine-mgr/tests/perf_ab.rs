@@ -44,8 +44,13 @@ fn record(size: usize) {
     PEAK.fetch_max(live, Ordering::Relaxed);
 }
 
+// SAFETY: `Tracked` delegates every allocation operation to `System`, the
+// platform allocator, and only adds atomic bookkeeping. It returns exactly the
+// pointers `System` returned, so every `GlobalAlloc` invariant (non-null on
+// success, layout-compatible deallocation) is the system allocator's.
 unsafe impl GlobalAlloc for Tracked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: `layout` is the valid layout `GlobalAlloc::alloc` received.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             record(layout.size());
@@ -54,6 +59,8 @@ unsafe impl GlobalAlloc for Tracked {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: `layout` is the valid layout `GlobalAlloc::alloc_zeroed`
+        // received.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             record(layout.size());
@@ -63,10 +70,15 @@ unsafe impl GlobalAlloc for Tracked {
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller passes a pointer and layout this allocator
+        // returned from `alloc`/`alloc_zeroed`/`realloc`, which `System`
+        // allocated and which was not freed yet.
         unsafe { System.dealloc(pointer, layout) };
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller passes a live pointer from this allocator with its
+        // original layout, and `new_size` is positive per `GlobalAlloc`.
         let new_pointer = unsafe { System.realloc(pointer, layout, new_size) };
         if !new_pointer.is_null() {
             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);

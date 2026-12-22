@@ -103,6 +103,10 @@ pub fn sha256_file(path: &Path) -> Result<String, EngineError> {
 
 /// Verifies a downloaded archive against `index.json` before unpacking.
 ///
+/// For an install prefer [`crate::unpack_verified_tar_zst`], which verifies and
+/// unpacks in one pass: a separate check followed by an unpack re-reads the
+/// file and leaves a time-of-check/time-of-use gap.
+///
 /// # Errors
 ///
 /// Returns [`EngineError::HashMismatch`] for a corrupted or replaced asset.

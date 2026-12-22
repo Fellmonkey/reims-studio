@@ -141,8 +141,8 @@ pub(crate) fn host_drop_token(vm_dir: &std::path::Path) -> String {
 /// from the bridge bearer token, so it needs no file or lifecycle of its
 /// own. The guest receives it inside the typed install command; a
 /// host-local peer that cannot read the owner-only token file cannot
-/// derive it. The standalone/headless bridge leaves the route ungated
-/// (no UI renders the command there).
+/// derive it. The launcher always gates the route: the GUI with this
+/// derived value, the headless bridge with an unprinted random one.
 pub(crate) fn install_secret(token: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(format!("reims-studio/install:{token}").as_bytes());

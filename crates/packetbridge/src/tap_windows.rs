@@ -35,9 +35,10 @@ use std::time::{Duration, Instant};
 use crate::Error;
 use crate::capture::CaptureDevice;
 use crate::tap_pure::{
-    IOCTL_GET_MAC, IOCTL_GET_MTU, IOCTL_SET_MEDIA_STATUS, RegistryRow, TapAdapterInfo, WAIT_FAILED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, WaitOutcome, find_tap_adapter, media_status_payload,
-    parse_tap_adapters, passes_capture_filter, read_buffer_size, wait_outcome, wide_null,
+    IOCTL_GET_MAC, IOCTL_GET_MTU, IOCTL_SET_MEDIA_STATUS, PendingWait, RegistryRow, TapAdapterInfo,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, find_tap_adapter, media_status_payload,
+    parse_tap_adapters, passes_capture_filter, pending_wait, read_buffer_size, wait_outcome,
+    wide_null,
 };
 use crate::windows_pure::parse_guid;
 
@@ -724,6 +725,9 @@ struct TapInner {
     device: Mutex<Option<Device>>,
     queue: Mutex<QueueState>,
     write_lock: Mutex<()>,
+    /// Serializes the whole reopen/close lifecycle: the hub's receive thread
+    /// reopens after a disconnect while another thread may be closing.
+    lifecycle: Mutex<()>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_stop: AtomicBool,
     closed: AtomicBool,
@@ -748,6 +752,12 @@ impl TapInner {
 
     fn lock_write(&self) -> MutexGuard<'_, ()> {
         self.write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -797,6 +807,81 @@ impl TapInner {
         let device = self.lock_device().take();
         if let Some(device) = device {
             close_device(&device);
+        }
+    }
+
+    /// Starts one reader thread for the installed device, if any.
+    fn spawn_reader(self: &Arc<Self>) {
+        let (handle, buffer_size) = {
+            let device = self.lock_device();
+            match device.as_ref() {
+                Some(device) => (device.handle, read_buffer_size(device.mtu)),
+                None => return,
+            }
+        };
+        let inner = Arc::clone(self);
+        let join = std::thread::spawn(move || reader_loop(inner, handle, buffer_size));
+        let mut slot = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(join);
+    }
+
+    /// Closes the capture under the lifecycle lock: a concurrent
+    /// [`Self::reopen`] either finished before this (and is reaped here) or
+    /// sees `closed` and refuses, so no reader can be spawned after this
+    /// returns.
+    fn close(&self) {
+        let _lifecycle = self.lock_lifecycle();
+        self.closed.store(true, Ordering::SeqCst);
+        set_event(self.close_event);
+        self.stop_reader_and_close_device();
+    }
+
+    /// Reopens the device unless the capture is closed, re-checked under
+    /// the lifecycle lock: close and reopen never interleave, so a reopen
+    /// that wins the lock installs its reader before close runs, and close
+    /// then joins that reader instead of leaking it.
+    ///
+    /// `open` is the device opener (injected by the tests, which cannot open
+    /// a real TAP device).
+    fn reopen(
+        self: &Arc<Self>,
+        open: impl FnOnce(&str) -> Result<Device, Error>,
+    ) -> Result<(), Error> {
+        let _lifecycle = self.lock_lifecycle();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::CaptureClosed);
+        }
+        self.stop_reader_and_close_device();
+        {
+            let mut queue = self.lock_queue();
+            queue.frames.clear();
+            queue.failed = None;
+            reset_event(self.data_event);
+        }
+        self.reader_stop.store(false, Ordering::SeqCst);
+        match open(&self.device_path) {
+            Ok(device) => {
+                // `signal_close` does not take the lifecycle lock: it may
+                // have flipped `closed` while the device was opening.
+                if self.closed.load(Ordering::SeqCst) {
+                    close_device(&device);
+                    return Err(Error::CaptureClosed);
+                }
+                *self.lock_device() = Some(device);
+                self.spawn_reader();
+                Ok(())
+            }
+            Err(err) => {
+                let code = match &err {
+                    Error::WindowsApi { code, .. } => *code,
+                    _ => ERROR_GEN_FAILURE,
+                };
+                self.mark_failed(code);
+                Err(err)
+            }
         }
     }
 }
@@ -856,14 +941,20 @@ fn reader_loop(inner: Arc<TapInner>, handle: usize, buffer_size: usize) {
                         let _ = overlapped_result(handle, &mut overlapped, true);
                         break 'outer;
                     }
-                    match wait_outcome(wait_for_single(read_event, OVERLAP_POLL_MS)) {
-                        WaitOutcome::Signaled => {
+                    match pending_wait(wait_outcome(wait_for_single(read_event, OVERLAP_POLL_MS))) {
+                        PendingWait::Reap => {
                             signalled = true;
                             break;
                         }
-                        WaitOutcome::TimedOut => continue,
-                        WaitOutcome::Failed => {
-                            failed_code = Some(get_last_error());
+                        PendingWait::Poll => continue,
+                        PendingWait::CancelAndReap => {
+                            // The wait failed but the read is still pending:
+                            // cancel and reap it before this stack-resident
+                            // overlapped and its buffer go out of scope.
+                            let code = get_last_error();
+                            cancel_io(handle, &overlapped);
+                            let _ = overlapped_result(handle, &mut overlapped, true);
+                            failed_code = Some(code);
                             break;
                         }
                     }
@@ -918,28 +1009,8 @@ fn reader_loop(inner: Arc<TapInner>, handle: usize, buffer_size: usize) {
 }
 
 impl TapCapture {
-    fn spawn_reader(&self) {
-        let (handle, buffer_size) = {
-            let device = self.inner.lock_device();
-            match device.as_ref() {
-                Some(device) => (device.handle, read_buffer_size(device.mtu)),
-                None => return,
-            }
-        };
-        let inner = Arc::clone(&self.inner);
-        let join = std::thread::spawn(move || reader_loop(inner, handle, buffer_size));
-        let mut slot = self
-            .inner
-            .reader
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = Some(join);
-    }
-
     fn close_impl(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        set_event(self.inner.close_event);
-        self.inner.stop_reader_and_close_device();
+        self.inner.close();
     }
 
     /// The adapter MAC reported by `TAP_WIN_IOCTL_GET_MAC` (while open).
@@ -1001,10 +1072,21 @@ impl TapCapture {
                         let _ = overlapped_result(handle, &mut overlapped, true);
                         return Err(send_error(ERROR_TIMEOUT));
                     }
-                    match wait_outcome(wait_for_single(self.inner.write_event, OVERLAP_POLL_MS)) {
-                        WaitOutcome::Signaled => break,
-                        WaitOutcome::TimedOut => continue,
-                        WaitOutcome::Failed => return Err(send_error(get_last_error())),
+                    match pending_wait(wait_outcome(wait_for_single(
+                        self.inner.write_event,
+                        OVERLAP_POLL_MS,
+                    ))) {
+                        PendingWait::Reap => break,
+                        PendingWait::Poll => continue,
+                        PendingWait::CancelAndReap => {
+                            // The wait failed but the write is still pending:
+                            // cancel and reap it before returning, or the
+                            // kernel keeps pointing at the stack overlapped.
+                            let code = get_last_error();
+                            cancel_io(handle, &overlapped);
+                            let _ = overlapped_result(handle, &mut overlapped, true);
+                            return Err(send_error(code));
+                        }
                     }
                 }
                 match overlapped_result(handle, &mut overlapped, false) {
@@ -1070,32 +1152,7 @@ impl CaptureDevice for TapCapture {
     }
 
     fn reopen(&self) -> Result<(), Error> {
-        if self.inner.closed.load(Ordering::SeqCst) {
-            return Err(Error::CaptureClosed);
-        }
-        self.inner.stop_reader_and_close_device();
-        {
-            let mut queue = self.inner.lock_queue();
-            queue.frames.clear();
-            queue.failed = None;
-            reset_event(self.inner.data_event);
-        }
-        self.inner.reader_stop.store(false, Ordering::SeqCst);
-        match open_device(&self.inner.device_path) {
-            Ok(device) => {
-                *self.inner.lock_device() = Some(device);
-                self.spawn_reader();
-                Ok(())
-            }
-            Err(err) => {
-                let code = match &err {
-                    Error::WindowsApi { code, .. } => *code,
-                    _ => ERROR_GEN_FAILURE,
-                };
-                self.inner.mark_failed(code);
-                Err(err)
-            }
-        }
+        self.inner.reopen(open_device)
     }
 
     fn signal_close(&self) {
@@ -1170,6 +1227,7 @@ pub(crate) fn open_tap(guid: &str) -> Result<Arc<TapCapture>, Error> {
                 failed: None,
             }),
             write_lock: Mutex::new(()),
+            lifecycle: Mutex::new(()),
             reader: Mutex::new(None),
             reader_stop: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -1179,13 +1237,14 @@ pub(crate) fn open_tap(guid: &str) -> Result<Arc<TapCapture>, Error> {
             device_path: info.device_path,
         }),
     });
-    capture.spawn_reader();
+    capture.inner.spawn_reader();
     Ok(capture)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tap_pure::WaitOutcome;
 
     const KNOWN_GUID: &str = "{4B03FA05-AD77-464B-8598-B5468E57A379}";
 
@@ -1246,6 +1305,88 @@ mod tests {
         assert_eq!(overlapped.offset, 0);
         assert_eq!(overlapped.offset_low, 0);
         assert_eq!(overlapped.event, 42, "reset keeps the event handle");
+    }
+
+    /// A capture with events but no device, for lifecycle tests that never
+    /// touch real hardware.
+    fn test_capture() -> Arc<TapCapture> {
+        let data_event = create_event().unwrap_or_else(|e| panic!("{e}"));
+        let close_event = create_event().unwrap_or_else(|e| panic!("{e}"));
+        let write_event = create_event().unwrap_or_else(|e| panic!("{e}"));
+        Arc::new(TapCapture {
+            inner: Arc::new(TapInner {
+                device: Mutex::new(None),
+                queue: Mutex::new(QueueState {
+                    frames: VecDeque::new(),
+                    failed: None,
+                }),
+                write_lock: Mutex::new(()),
+                lifecycle: Mutex::new(()),
+                reader: Mutex::new(None),
+                reader_stop: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                data_event,
+                close_event,
+                write_event,
+                device_path: String::from("unused-device-path"),
+            }),
+        })
+    }
+
+    /// A reopen in flight and a close must not interleave: close waits for
+    /// the lifecycle lock, then reaps the device and reader the reopen
+    /// installed. Without the shared lock close returns first and the
+    /// reopen leaks a reader thread (and a device handle) afterwards.
+    #[test]
+    fn close_waits_for_an_in_flight_reopen_and_reaps_its_reader() {
+        let capture = test_capture();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let reopener = {
+            let inner = Arc::clone(&capture.inner);
+            std::thread::spawn(move || {
+                inner.reopen(|_path| {
+                    entered_tx.send(()).expect("signal reopen entry");
+                    let _ = release_rx.recv();
+                    Ok(Device {
+                        handle: 0,
+                        host_mac: [0u8; 6],
+                        mtu: 1500,
+                    })
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reopen reaches the device opener");
+        let closer = {
+            let inner = Arc::clone(&capture.inner);
+            std::thread::spawn(move || inner.close())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !closer.is_finished(),
+            "close must wait for the in-flight reopen"
+        );
+        release_tx.send(()).expect("release the reopen");
+        reopener
+            .join()
+            .expect("reopen thread")
+            .expect("reopen installs the device");
+        closer.join().expect("close thread");
+        assert!(
+            capture.inner.lock_device().is_none(),
+            "close reaps the device the reopen installed"
+        );
+        assert!(
+            capture
+                .inner
+                .reader
+                .lock()
+                .map(|slot| slot.is_none())
+                .unwrap_or(false),
+            "close joins the reader the reopen spawned"
+        );
     }
 
     #[test]

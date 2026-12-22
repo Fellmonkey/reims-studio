@@ -138,8 +138,10 @@ pub(crate) fn recorded_engine_id(root: &Path, vm_name: &str) -> Option<String> {
     if engine_id.is_empty() {
         return None;
     }
-    let manifest = engine_dir(root, &engine_id).join("manifest.json");
-    manifest.is_file().then_some(engine_id)
+    // `engine.id` is attacker-reachable text: reject separators, hidden names
+    // and Windows drive prefixes before joining it anywhere.
+    let bundle = reims_engine_mgr::engine_dir_checked(root, &engine_id).ok()?;
+    bundle.join("manifest.json").is_file().then_some(engine_id)
 }
 
 /// Fourteen-digit `YYYYMMDDHHMMSS` timestamp key for one build, preferring

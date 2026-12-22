@@ -221,10 +221,10 @@ pub struct BridgeConfig {
     /// `503`; a present-but-unmatched credential answers `401`.
     pub drop_token: Option<String>,
     /// Query secret required by `GET /bootstrap` when set. The install
-    /// script embeds the guest bridge bearer token, so a host-local peer
-    /// that cannot read the owner-only token file must not fetch it.
-    /// `None` (the default, and the standalone/headless bridge) keeps the
-    /// historical public route documented under the SLIRP boundary.
+    /// script embeds the bridge bearer token, so a host-local peer that
+    /// cannot read the owner-only token file must not fetch it. `None`
+    /// (the default, e.g. the standalone binary) keeps the historical
+    /// public route; the launcher always sets one.
     pub install_secret: Option<String>,
     /// Directory for the file portal.
     pub share_dir: PathBuf,
@@ -909,8 +909,7 @@ struct State {
     token: String,
     /// `POST /host-drop` credential; `None` disables the route (`503`).
     drop_token: Option<String>,
-    /// `?secret=` value required by `GET /bootstrap`; `None` keeps it
-    /// public (standalone and headless bridges).
+    /// `?secret=` required by `GET /bootstrap`; `None` keeps it public.
     install_secret: Option<String>,
     /// Engine drop reports buffered for the host tick's
     /// `GET /host-drop-events` drain, oldest first, capped at

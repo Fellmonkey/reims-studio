@@ -92,6 +92,16 @@ fn parse_provision_args(args: &[String]) -> Result<ProvisionArgs, String> {
     Ok(parsed)
 }
 
+/// Whether this `vm provision` invocation reads the caller's stdin for the
+/// password (`--password-stdin`, including the `=`-joined spelling the
+/// parser treats the same): such a command must run in the caller's
+/// process, because a served instance's stdin is the GUI's, not the pipe
+/// client's.
+pub(super) fn reads_password_from_stdin(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--password-stdin" || arg.starts_with("--password-stdin="))
+}
+
 fn resolve_vm_name(parsed: &ProvisionArgs, flags: &Flags) -> Result<String, String> {
     let name = parsed
         .name
@@ -582,6 +592,23 @@ mod tests {
         );
         assert_eq!(outcome.code, 0, "{}", outcome.human);
         assert!(stdin_read.get(), "stdin read under --password-stdin");
+    }
+
+    #[test]
+    fn password_stdin_flag_is_detected_for_routing() {
+        use super::reads_password_from_stdin;
+
+        let args = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        assert!(reads_password_from_stdin(&args(&["--password-stdin"])));
+        assert!(reads_password_from_stdin(&args(&[
+            "vm-name",
+            "--password-stdin=ignored"
+        ])));
+        assert!(!reads_password_from_stdin(&args(&["--password", "x"])));
+        assert!(!reads_password_from_stdin(&args(&["--status"])));
+        assert!(!reads_password_from_stdin(&[]));
     }
 
     #[test]

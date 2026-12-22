@@ -65,13 +65,15 @@ pub(crate) use protocol::run;
 #[cfg(test)]
 pub(crate) use executor::{JobRegistry, JobSnapshot, secret_env_name};
 #[cfg(test)]
-pub(crate) use protocol::{ServerState, handle_line, parse_mcp_root, serve};
+pub(crate) use protocol::{MAX_LINE_BYTES, ServerState, handle_line, parse_mcp_root, serve};
 #[cfg(test)]
 pub(crate) use screenshot::{
     Region, ScreenshotFormat, clamp_region, map_region_to_source, process_screenshot,
 };
 #[cfg(test)]
 pub(crate) use tools_console::scale_coord;
+#[cfg(test)]
+pub(crate) use tools_lifecycle::await_job_within;
 #[cfg(test)]
 pub(crate) use tools_session::{
     SESSION_MARKER_FILE, SessionMarker, SessionMarkerCheck, check_session_marker,

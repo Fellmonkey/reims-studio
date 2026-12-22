@@ -4,6 +4,9 @@ use reims_core::contracts::has_png_signature;
 
 use reims_core::contracts::ClipboardPolicy;
 
+use super::clipboard_support::{
+    base64_len_exceeds, count_policy_error, policy_snapshot, read_capped,
+};
 use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
     BridgeError, ClipboardKind, ClipboardMethod, ClipboardPayload, PASTE_REQUEST_TIMEOUT, State,
@@ -12,12 +15,6 @@ use crate::{
 
 use std::borrow::Cow;
 use std::sync::Arc;
-
-/// True when a strictly padded base64 string is longer than any encoding of
-/// `max_decoded` bytes, so oversize payloads are rejected before decoding.
-fn base64_len_exceeds(encoded_len: usize, max_decoded: usize) -> bool {
-    encoded_len > max_decoded.div_ceil(3) * 4
-}
 
 /// One file entry of a `POST /clipboard.json` files payload. Fields
 /// borrow from the request body when JSON leaves them unescaped (the
@@ -115,16 +112,6 @@ async fn wait_for_paste_done(state: &State, seq: u64) -> bool {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-}
-
-/// A snapshot of the live clipboard policy behind the shared handle.
-fn policy_snapshot(state: &State) -> ClipboardPolicy {
-    state.clipboard_policy_snapshot()
-}
-
-async fn count_policy_error(state: &State) {
-    let mut stats = state.clipboard_stats.lock().await;
-    stats.errors = stats.errors.saturating_add(1);
 }
 
 /// `503` for a disabled clipboard policy, with `Retry-After: 5` so
@@ -502,12 +489,15 @@ pub(super) async fn handle_clipboard_json_post(
                 return respond(stream, "400 Bad Request", "text/plain", b"no files").await;
             }
             let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
+            let mut seen_names = std::collections::HashSet::with_capacity(files.len());
             let mut total: usize = 0;
             for file in files {
                 if !is_valid_clipboard_name(&file.name) {
                     return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
                 }
-                if entries.iter().any(|(name, _)| name == file.name.as_ref()) {
+                // A set lookup, not a scan of every earlier entry: the body
+                // cap allows a huge list, and the scan made it quadratic.
+                if !seen_names.insert(file.name.as_ref()) {
                     return respond(stream, "400 Bad Request", "text/plain", b"duplicate name")
                         .await;
                 }
@@ -525,6 +515,9 @@ pub(super) async fn handle_clipboard_json_post(
                 }
                 entries.push((file.name.to_string(), bytes));
             }
+            // The set borrows from `post`; end that borrow before the body
+            // is released.
+            drop(seen_names);
             drop(post);
             drop(body);
             // Only after the body is gone are the decoded buffers wrapped:
@@ -919,11 +912,14 @@ pub(super) async fn handle_clipboard_from_files(
     if names.is_empty() {
         return respond(stream, "400 Bad Request", "text/plain", b"no files").await;
     }
-    for (index, name) in names.iter().enumerate() {
+    // One pass with a set: the body cap allows a huge name list and the
+    // old linear scan per name made duplicate detection quadratic.
+    let mut seen_names = std::collections::HashSet::with_capacity(names.len());
+    for name in &names {
         if !is_valid_clipboard_name(name) {
             return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
         }
-        if names[..index].contains(name) {
+        if !seen_names.insert(name.as_str()) {
             return respond(stream, "400 Bad Request", "text/plain", b"duplicate name").await;
         }
     }
@@ -963,23 +959,22 @@ pub(super) async fn handle_clipboard_from_files(
         if !metadata.is_file() {
             return respond(stream, "404 Not Found", "text/plain", b"not found").await;
         }
-        if (total as u64).saturating_add(metadata.len()) > policy.limits.max_files_bytes {
-            return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
-        }
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                total = total.saturating_add(bytes.len());
-                if total > cap_to_usize(policy.limits.max_files_bytes) {
-                    return respond(stream, "413 Payload Too Large", "text/plain", b"too large")
-                        .await;
-                }
-                entries.push((name.clone(), Arc::from(bytes)));
-            }
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return respond(stream, "404 Not Found", "text/plain", b"not found").await;
             }
             Err(error) => return Err(error.into()),
-        }
+        };
+        // Read at most what the remaining cap allows plus one byte: an
+        // oversize file is detected without allocating it whole (the old
+        // path trusted metadata.len() and then read everything).
+        let remaining = cap_to_usize(policy.limits.max_files_bytes).saturating_sub(total);
+        let Some(bytes) = read_capped(&mut file, remaining).await? else {
+            return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+        };
+        total = total.saturating_add(bytes.len());
+        entries.push((name.clone(), Arc::from(bytes)));
     }
     // Guest uploads are clipboard copies by construction (the user
     // copied the files in the guest), so the payload carries `copy`
@@ -1017,6 +1012,38 @@ pub(super) async fn handle_clipboard_from_files(
 #[cfg(test)]
 mod tests {
     use crate::tests::{fixture, http_request, request};
+
+    /// Duplicate names are refused on both file-posting routes.
+    #[tokio::test]
+    async fn duplicate_file_names_are_rejected_in_both_file_routes() {
+        let fixture = fixture().await;
+        let body = br#"{"kind":"files","files":[{"name":"a.txt","data_base64":"YQ=="},{"name":"a.txt","data_base64":"Yg=="}]}"#;
+        let response = request(
+            fixture.address,
+            &http_request("POST", "/clipboard.json", body),
+        )
+        .await;
+        assert!(response.contains("400 Bad Request"), "got: {response}");
+        assert!(response.contains("duplicate name"), "got: {response}");
+
+        tokio::fs::create_dir_all(&fixture.share)
+            .await
+            .expect("share");
+        tokio::fs::write(fixture.share.join("dup.txt"), b"x")
+            .await
+            .expect("file");
+        let response = request(
+            fixture.address,
+            &http_request(
+                "POST",
+                "/clipboard/from-files",
+                b"name=dup.txt\nname=dup.txt\n",
+            ),
+        )
+        .await;
+        assert!(response.contains("400 Bad Request"), "got: {response}");
+        assert!(response.contains("duplicate name"), "got: {response}");
+    }
 
     /// The name is plain but the share can hold a link: a linked name that
     /// resolves outside the share is refused with `400 unsafe name` before

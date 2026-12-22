@@ -2,12 +2,13 @@
 //! post-register `set` follow-ups.
 
 use std::process::{Child, Command, Output};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reims_engine_mgr::{Tool, tool};
 
 use crate::error::{AppError, AppResult};
 use crate::output::{combined, stderr, stdout};
+use crate::vm::NetworkSessionToken;
 
 use super::launch::{delete_help_supports_keep_files, write_vm_launch_log};
 use super::{
@@ -16,6 +17,19 @@ use super::{
     qmp_socket_path, resume_resolution_update, wait_qemu_dead,
 };
 
+/// Slack when comparing a process creation time with wall-clock stamps:
+/// Linux reports start times in whole seconds, so a process created in the
+/// same second as the reference can read up to one second older.
+const PID_IDENTITY_SLACK: Duration = Duration::from_secs(2);
+
+/// Short grace before an absence is declared: `reims-ctl` writes
+/// `qemu.pid` just before QEMU is ready, and a just-killed process may take
+/// a moment to disappear, so a single instant read is not proof either way.
+const PID_RECONCILE_GRACE: Duration = Duration::from_secs(1);
+
+/// Poll cadence of the short pidfile/process grace.
+const PID_RECONCILE_POLL: Duration = Duration::from_millis(50);
+
 /// What the post-timeout reconciliation proved about the VM's QEMU process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TimeoutReconciliation {
@@ -23,6 +37,9 @@ pub(super) enum TimeoutReconciliation {
     NotRunning,
     /// The recorded process was running and the stop path took it down.
     Stopped,
+    /// The recorded pid could not be proven to be this VM's QEMU, so it was
+    /// deliberately left running: a recycled pid may belong to another VM.
+    Unverified(String),
     /// The recorded process is still alive after the stop path, with the
     /// stop reply or error that explains why.
     StillRunning(String),
@@ -35,10 +52,131 @@ impl TimeoutReconciliation {
         match self {
             Self::NotRunning => String::from("no QEMU process was recorded for the VM"),
             Self::Stopped => String::from("the QEMU process was stopped"),
+            Self::Unverified(detail) => format!(
+                "the recorded QEMU process could not be verified as this VM's ({detail}); it was left running"
+            ),
             Self::StillRunning(detail) => {
                 format!("the VM may still be running and its state is inconsistent ({detail})")
             }
         }
+    }
+}
+
+/// Identity of one VM's `qemu.pid` and packetbridge generation, taken
+/// before a bounded attempt: after a timeout only a pid that did not
+/// predate the attempt (or that was already recorded) is reconciled, and
+/// only the attempt's own network session is closed.
+#[derive(Debug, Clone)]
+struct AttemptSnapshot {
+    /// Wall-clock start of the attempt, compared against process creation
+    /// times (whole-second on Linux, hence [`PID_IDENTITY_SLACK`]).
+    started: SystemTime,
+    /// Pid already recorded before the attempt: an existing QEMU is this
+    /// VM's own, not a process the attempt must have started.
+    pid_before: Option<u32>,
+    /// Newest packetbridge generation before the attempt.
+    network: Option<NetworkSessionToken>,
+}
+
+impl AttemptSnapshot {
+    fn capture(client: &CtlClient, name: &str) -> Self {
+        Self {
+            started: SystemTime::now(),
+            pid_before: client.qemu_pid(name),
+            network: crate::vm::network_session_generation(name),
+        }
+    }
+}
+
+/// One read of a VM's pidfile: the pid it names and when the file was last
+/// written (the moment that pid was recorded).
+struct PidfileReading {
+    pid: u32,
+    modified: Option<SystemTime>,
+}
+
+impl PidfileReading {
+    fn read(client: &CtlClient, name: &str) -> Option<Self> {
+        let path = ctl_vm_dir(&client.root, name).join("qemu.pid");
+        let pid = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        Some(Self { pid, modified })
+    }
+}
+
+/// Waits up to `grace` for the pidfile to name a process (it is written just
+/// before QEMU is ready).
+fn wait_pidfile(client: &CtlClient, name: &str, grace: Duration) -> Option<PidfileReading> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(reading) = PidfileReading::read(client, name) {
+            return Some(reading);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(PID_RECONCILE_POLL);
+    }
+}
+
+/// Waits up to `grace` for `pid` to become visible as a live QEMU; answers
+/// whether it is.
+fn wait_pid_alive(pid: u32, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if reims_platform::qemu_process_is_alive(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(PID_RECONCILE_POLL);
+    }
+}
+
+/// Why a recorded pid must not be stopped, or `None` when its identity
+/// holds. The pidfile's own write time rejects a pid recycled after it was
+/// recorded; the attempt start rejects a pidfile entry older than the
+/// attempt that supposedly wrote it.
+fn pid_identity_problem(
+    reading: &PidfileReading,
+    attempt: Option<&AttemptSnapshot>,
+    created: Option<SystemTime>,
+) -> Option<String> {
+    let Some(created) = created else {
+        return Some(format!(
+            "QEMU pid {} is alive but the OS reports no creation time, so a reused pid cannot be ruled out",
+            reading.pid
+        ));
+    };
+    if let Some(modified) = reading.modified
+        && created > modified + PID_IDENTITY_SLACK
+    {
+        return Some(format!(
+            "QEMU pid {} was created after its pidfile was written, so the pid was reused",
+            reading.pid
+        ));
+    }
+    if let Some(attempt) = attempt
+        && attempt.pid_before != Some(reading.pid)
+        && created + PID_IDENTITY_SLACK < attempt.started
+    {
+        return Some(format!(
+            "QEMU pid {} predates the timed-out attempt, so it is not the process that attempt started",
+            reading.pid
+        ));
+    }
+    None
+}
+
+/// Closes `name`'s packetbridge session by the attempt's token when there is
+/// one: a newer start's session must survive this attempt's cleanup.
+fn close_network(name: &str, token: Option<NetworkSessionToken>) {
+    match token {
+        Some(token) => crate::vm::close_network_session_if(name, token),
+        None => crate::vm::close_network_session(name),
     }
 }
 
@@ -125,9 +263,10 @@ impl CtlClient {
                 crate::host_drop_token(&self.root.join("vms").join(name)),
             );
         }
+        let attempt = AttemptSnapshot::capture(self, name);
         let output = match Self::bounded_output_typed(&mut command, timeout) {
             Ok(output) => output,
-            Err(error) => return Err(self.reconcile_failed_ctl(error, name, false)),
+            Err(error) => return Err(self.reconcile_failed_start(error, name, &attempt)),
         };
         let text = combined(&output);
         let log = self.root.join("vms").join(name).join("vm-launch.log");
@@ -294,14 +433,25 @@ impl CtlClient {
     /// Returns an error when QEMU is still alive after the forced stop
     /// and the QMP `quit` fallback.
     pub(crate) fn stop_force(&self, name: &str) -> AppResult<String> {
+        self.stop_force_for(name, None)
+    }
+
+    /// [`Self::stop_force`] closing the packetbridge session by `network`
+    /// (the attempt's token) instead of by name when one is given: a newer
+    /// start's session must survive a failed attempt's cleanup.
+    fn stop_force_for(
+        &self,
+        name: &str,
+        network: Option<NetworkSessionToken>,
+    ) -> AppResult<String> {
         /// How long the forced power-off gets to take QEMU down.
         const FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
         let Some(pid) = self.qemu_pid(name) else {
-            crate::vm::close_network_session(name);
+            close_network(name, network);
             return Ok(String::from("VM stopped"));
         };
         if !reims_platform::qemu_process_is_alive(pid) {
-            crate::vm::close_network_session(name);
+            close_network(name, network);
             return Ok(String::from("VM stopped"));
         }
         self.ensure_bin()?;
@@ -326,7 +476,7 @@ impl CtlClient {
             )));
         }
         // QEMU is gone: close its packetbridge session too.
-        crate::vm::close_network_session(name);
+        close_network(name, network);
         match output {
             Some(output) if output.status.success() => Ok(stdout(&output)),
             Some(output) => {
@@ -353,26 +503,79 @@ impl CtlClient {
 
     /// Reconciles a timed-out `reims-ctl`: the bounded runner killed only
     /// the direct tool child, so a QEMU the tool launched (daemonized on
-    /// Unix) can outlive it. Re-reads the pidfile, stops a live QEMU through
-    /// the normal force-stop path (QMP quit included) and reports only what
-    /// was proven - a pid that is still alive after the stop is named as
-    /// such, never folded into a clean answer.
+    /// Unix) can outlive it. Polls the pidfile briefly (it is written just
+    /// before QEMU is ready), proves the recorded pid belongs to this VM
+    /// before touching it, stops it through the force-stop path (QMP quit
+    /// included) and reports only what was proven - a pid that is still
+    /// alive after the stop is named as such, never folded into a clean
+    /// answer.
     pub(super) fn reconcile_after_timeout(&self, name: &str) -> TimeoutReconciliation {
-        let Some(pid) = self.qemu_pid(name) else {
+        self.reconcile_after_timeout_at(name, None)
+    }
+
+    /// [`Self::reconcile_after_timeout`] with the identity `start_bounded`
+    /// captured before running the tool.
+    fn reconcile_after_timeout_at(
+        &self,
+        name: &str,
+        attempt: Option<&AttemptSnapshot>,
+    ) -> TimeoutReconciliation {
+        let Some(reading) = wait_pidfile(self, name, PID_RECONCILE_GRACE) else {
             return TimeoutReconciliation::NotRunning;
         };
-        if !reims_platform::qemu_process_is_alive(pid) {
+        if !wait_pid_alive(reading.pid, PID_RECONCILE_GRACE) {
             return TimeoutReconciliation::NotRunning;
         }
-        let stop = self.stop_force(name);
-        if !reims_platform::qemu_process_is_alive(pid) {
-            return TimeoutReconciliation::Stopped;
+        let created = reims_platform::process_created_at(reading.pid);
+        if let Some(problem) = pid_identity_problem(&reading, attempt, created) {
+            return TimeoutReconciliation::Unverified(problem);
         }
-        let detail = match stop {
-            Ok(reply) => reply,
-            Err(error) => error.to_string(),
-        };
-        TimeoutReconciliation::StillRunning(format!("QEMU pid {pid}: {detail}"))
+        // The pidfile may have been rewritten since the reading: never stop a
+        // pid this check did not verify.
+        if self.qemu_pid(name) != Some(reading.pid) {
+            return TimeoutReconciliation::Unverified(format!(
+                "the pidfile changed while QEMU pid {} was being verified",
+                reading.pid
+            ));
+        }
+        let stop = self.stop_force_for(name, attempt.and_then(|attempt| attempt.network));
+        if wait_qemu_dead(reading.pid, PID_RECONCILE_GRACE) {
+            TimeoutReconciliation::Stopped
+        } else {
+            let detail = match stop {
+                Ok(reply) => reply,
+                Err(error) => error.to_string(),
+            };
+            TimeoutReconciliation::StillRunning(format!("QEMU pid {}: {detail}", reading.pid))
+        }
+    }
+
+    /// [`Self::reconcile_failed_ctl`] for `start`: the attempt's pidfile and
+    /// network generation were snapshotted before the tool ran, so the
+    /// reconciliation can prove a leftover QEMU is this attempt's and close
+    /// exactly the session the attempt opened.
+    fn reconcile_failed_start(
+        &self,
+        error: reims_platform::BoundedToolError,
+        name: &str,
+        attempt: &AttemptSnapshot,
+    ) -> AppError {
+        match error {
+            reims_platform::BoundedToolError::Timeout { tool, timeout } => {
+                let outcome = self.reconcile_after_timeout_at(name, Some(attempt));
+                let text = format!(
+                    "{} timed out after {timeout:?}; {}",
+                    tool.display(),
+                    outcome.describe()
+                );
+                write_vm_launch_log(
+                    &self.root.join("vms").join(name).join("vm-launch.log"),
+                    &text,
+                );
+                AppError::Ctl(text)
+            }
+            other => super::bounded_output_error(other),
+        }
     }
 
     /// Asks QEMU to exit over its QMP socket; failures are ignored because
@@ -523,8 +726,8 @@ impl CtlClient {
 #[cfg(test)]
 mod bounded_tests {
     use super::reap_killed;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime};
 
     /// A running stop child is killed and reaped within the bound: the call
     /// returns its (non-success) status, a second wait answers that same
@@ -659,5 +862,102 @@ mod bounded_tests {
         );
         assert!(output.stdout.is_empty(), "{:?}", output.stdout);
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    }
+
+    /// A sleeper the platform liveness check recognizes as QEMU (its name
+    /// contains "qemu"), standing in for another VM's process.
+    fn spawn_fake_qemu(root: &std::path::Path) -> Child {
+        let dir = root.join("fake-qemu");
+        std::fs::create_dir_all(&dir).expect("qemu dir");
+        let mut command = if cfg!(windows) {
+            let ping =
+                reims_platform::find_executable(&["ping.exe", "ping"]).expect("ping on PATH");
+            let bin = dir.join("qemu-system-x86_64.exe");
+            std::fs::copy(&ping, &bin).expect("copy ping as qemu");
+            let mut command = Command::new(&bin);
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let sleep = reims_platform::find_executable(&["sleep"]).expect("sleep on PATH");
+            let bin = dir.join("qemu-system-x86_64");
+            std::fs::copy(&sleep, &bin).expect("copy sleep as qemu");
+            let mut command = Command::new(&bin);
+            command.arg("30");
+            command
+        };
+        command.spawn().expect("spawn fake QEMU")
+    }
+
+    /// A pid recorded before an attempt is only reconciled when its process
+    /// does not predate the attempt; a pidfile entry older than the attempt
+    /// is a recycled pid, never a QEMU to kill.
+    #[test]
+    fn pid_identity_rejects_a_process_older_than_the_attempt() {
+        use super::{AttemptSnapshot, PidfileReading, pid_identity_problem};
+
+        let now = SystemTime::now();
+        let reading = PidfileReading {
+            pid: 42,
+            modified: Some(now),
+        };
+        let attempt = AttemptSnapshot {
+            started: now,
+            pid_before: None,
+            network: None,
+        };
+        // Created well before the attempt: not the process it started.
+        let old = Some(now - Duration::from_secs(60));
+        assert!(pid_identity_problem(&reading, Some(&attempt), old).is_some());
+        // Created during the attempt: trusted.
+        assert!(pid_identity_problem(&reading, Some(&attempt), Some(now)).is_none());
+        // The same old process recorded before the attempt is the VM's own.
+        let recorded = AttemptSnapshot {
+            pid_before: Some(42),
+            ..attempt
+        };
+        assert!(pid_identity_problem(&reading, Some(&recorded), old).is_none());
+        // A pid created after the pidfile was written was recycled.
+        let later = Some(now + Duration::from_secs(60));
+        assert!(pid_identity_problem(&reading, None, later).is_some());
+        // No creation time: identity cannot be proven either.
+        assert!(pid_identity_problem(&reading, None, None).is_some());
+    }
+
+    /// A live QEMU behind a backdated pidfile is a recycled pid:
+    /// reconciliation leaves it running and says it could not verify it.
+    #[test]
+    fn a_recycled_pid_is_reported_not_killed() {
+        let root = reims_testkit::temp_root();
+        let name = "vm1";
+        let ctl_dir = super::ctl_vm_dir(root.path(), name);
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        let mut qemu = spawn_fake_qemu(root.path());
+        let pid = qemu.id();
+        let pidfile = ctl_dir.join("qemu.pid");
+        std::fs::write(&pidfile, pid.to_string()).expect("qemu.pid");
+        // The pidfile predates the process: exactly a pid recycled after it
+        // was recorded.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pidfile)
+            .expect("pidfile");
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60)),
+        )
+        .expect("backdate pidfile");
+        drop(file);
+
+        let client = super::CtlClient::at(root.path(), "test-engine");
+        let outcome = client.reconcile_after_timeout(name);
+        assert!(
+            matches!(outcome, super::TimeoutReconciliation::Unverified(_)),
+            "{outcome:?}"
+        );
+        assert!(
+            reims_platform::qemu_process_is_alive(pid),
+            "an unverified process must never be killed"
+        );
+        let _ = qemu.kill();
+        let _ = qemu.wait();
     }
 }

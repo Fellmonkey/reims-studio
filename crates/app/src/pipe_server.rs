@@ -6,9 +6,10 @@
 //! starting a competing one; with no instance listening, commands run
 //! directly in-process. Requests are one JSON object per line:
 //! `{"v":2,"id":N,"cmd":"vm.status","args":[...],"vm":"other-vm"}` and
-//! replies mirror it with `ok` plus `data` or `error`, and an optional
-//! `human` terminal rendering that older clients ignore. Requests written
-//! at protocol v1 (no `vm` field) still decode and target the default VM.
+//! replies mirror it with `ok` plus `data` or `error`, an optional exit
+//! `code` (usage survives the pipe), and an optional `human` terminal
+//! rendering that older clients ignore. Requests written at protocol v1
+//! (no `vm` field) still decode and target the default VM.
 //!
 //! Each connection is handled on its own thread: a long-running request
 //! (suspend, unattended install) must never make the instance look absent
@@ -28,14 +29,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 use crate::pipe_bridge::PipeRequest;
-use crate::pipe_proto::{PROTOCOL_VERSION, Request, Response};
+use crate::pipe_proto::{MAX_REQUEST_BYTES, PROTOCOL_VERSION, Request, Response};
 
 /// Client-side helpers re-exported so existing `pipe_server::…` paths in
 /// `lib` keep working; the definitions live in the `pipe_proto` leaf.
 pub(crate) use crate::pipe_proto::{endpoint_for_root, try_focus_existing, try_ping_existing};
 
-/// Per-connection request cap: one JSON line, bounded.
-const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// Concurrent handler threads; a connection arriving over the cap is
 /// dropped instead of spawning unbounded threads.
 const MAX_CONCURRENT_HANDLERS: usize = 64;
@@ -50,6 +49,13 @@ const MAX_CONCURRENT_HANDLERS: usize = 64;
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(not(test))]
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Deadline for writing one reply: a client that stops reading must not
+/// pin a handler slot forever after the read guard was disarmed.
+#[cfg(test)]
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(not(test))]
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Counts one in-flight handler; dropping the guard releases the slot.
 struct HandlerGuard(Arc<AtomicUsize>);
@@ -136,9 +142,55 @@ fn error_frame(v: u32, id: u64, error: String) -> String {
         ok: false,
         data: None,
         error: Some(error),
+        code: None,
         human: None,
     }
     .encode_or_error_frame()
+}
+
+/// The dedicated reply for a request line that hit [`MAX_REQUEST_BYTES`]
+/// before its newline: parsing the truncated JSON would only produce a
+/// confusing EOF error, and the unread remainder is never a request.
+fn oversized_request_frame() -> String {
+    Response {
+        v: PROTOCOL_VERSION,
+        id: 0,
+        ok: false,
+        data: None,
+        error: Some(format!(
+            "request too large: one request line may be at most {MAX_REQUEST_BYTES} bytes"
+        )),
+        code: Some(2),
+        human: None,
+    }
+    .encode_or_error_frame()
+}
+
+/// Whether a finished request read hit the byte cap before its newline.
+/// Such a line is truncated, so it must be answered as too large instead
+/// of being parsed (the old behaviour replied with a JSON EOF error, and
+/// on Windows the rest of the line stayed unread).
+fn request_is_truncated(read: usize, ends_with_newline: bool) -> bool {
+    read >= MAX_REQUEST_BYTES && !ends_with_newline
+}
+
+/// `ERROR_NO_DATA`: the client connected and closed before the server
+/// accepted the instance.
+const ERROR_NO_DATA_CODE: i32 = 232;
+
+/// Whether a failed `ConnectNamedPipe` is a transient client event
+/// (client gone: recreate the instance and keep accepting) instead of a
+/// dead server (stop). `ERROR_PIPE_CONNECTED` is not a failure and is
+/// handled as an accepted client before this check.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(
+        dead_code,
+        reason = "only the Windows accept loop uses it in production; compiled everywhere so tests cover it"
+    )
+)]
+fn connect_failure_is_transient(raw: Option<i32>) -> bool {
+    raw == Some(ERROR_NO_DATA_CODE)
 }
 
 /// Whether a finished read may be processed: it must have won the
@@ -174,8 +226,10 @@ mod platform {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -183,18 +237,28 @@ mod platform {
 
     use crate::pipe_proto::IdleReadGuard;
 
-    use super::line_accepted;
+    use super::{connect_failure_is_transient, line_accepted, request_is_truncated};
 
     /// Creates one pipe instance. The returned handle is a raw
     /// `HANDLE` (`*mut c_void`); callers own it.
     ///
+    /// `first` adds `FILE_FLAG_FIRST_PIPE_INSTANCE`: without it a second
+    /// GUI's `CreateNamedPipeW` succeeds on the same name and both accept
+    /// loops would serve the endpoint. Later instances of this server must
+    /// not set it (it fails while any instance of the name exists).
+    ///
     /// # Safety
     /// `name` must be NUL-terminated and outlive the call.
-    unsafe fn make_pipe_instance(name: &[u16]) -> *mut std::ffi::c_void {
+    unsafe fn make_pipe_instance(name: &[u16], first: bool) -> *mut std::ffi::c_void {
+        let open_mode = if first {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
         unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
@@ -219,8 +283,8 @@ mod platform {
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `name` is NUL-terminated and outlives the serve loop.
-        let first = unsafe { make_pipe_instance(&name) };
-        if first == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        let first = unsafe { make_pipe_instance(&name, true) };
+        if first == INVALID_HANDLE_VALUE {
             return false;
         }
         // Raw handles cross into threads as `usize` (closures capture
@@ -234,21 +298,32 @@ mod platform {
             loop {
                 // SAFETY: `server` is a valid pipe handle owned by this thread.
                 let connected = unsafe { ConnectNamedPipe(server as _, std::ptr::null_mut()) };
-                if connected == 0
-                    && std::io::Error::last_os_error().raw_os_error()
-                        != Some(i32::try_from(ERROR_PIPE_CONNECTED).unwrap_or(-1))
-                {
-                    // Close the current server instance handle (File
-                    // drop) instead of leaking it on the way out.
-                    // SAFETY: `server` is a valid pipe handle owned by
-                    // this thread.
-                    let _closed = unsafe { std::fs::File::from_raw_handle(server as _) };
-                    break;
+                if connected == 0 {
+                    let error = std::io::Error::last_os_error().raw_os_error();
+                    if error != Some(i32::try_from(ERROR_PIPE_CONNECTED).unwrap_or(-1)) {
+                        // Close the current server instance handle (File
+                        // drop) instead of leaking it on the way out.
+                        // SAFETY: `server` is a valid pipe handle owned by
+                        // this thread.
+                        let _closed = unsafe { std::fs::File::from_raw_handle(server as _) };
+                        if !connect_failure_is_transient(error) {
+                            break;
+                        }
+                        // A client connected and closed before acceptance:
+                        // recreate the instance and keep accepting.
+                        // SAFETY: `name` outlives this loop.
+                        let next = unsafe { make_pipe_instance(&name, false) };
+                        if next == INVALID_HANDLE_VALUE {
+                            break;
+                        }
+                        server = next as usize;
+                        continue;
+                    }
                 }
                 let accepted = server;
                 // SAFETY: `name` outlives this loop (moved with the thread).
-                let next = unsafe { make_pipe_instance(&name) };
-                if next == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                let next = unsafe { make_pipe_instance(&name, false) };
+                if next == INVALID_HANDLE_VALUE {
                     // No next instance to serve on: the accepted client
                     // gets nothing, but its handle must still be closed
                     // (wrapping it in a File and dropping it does so)
@@ -283,7 +358,8 @@ mod platform {
                     let idle_read = IdleReadGuard::install(deadline);
                     let mut line = String::new();
                     let read = {
-                        let mut limited = BufReader::new(&file).take(super::MAX_REQUEST_BYTES);
+                        let mut limited =
+                            BufReader::new(&file).take(super::MAX_REQUEST_BYTES as u64);
                         limited.read_line(&mut line).unwrap_or(0)
                     };
                     // The read phase is over (line arrived, EOF, or the
@@ -297,10 +373,20 @@ mod platform {
                     if !line_accepted(won, read, Instant::now(), deadline) {
                         return;
                     }
-                    let mut outgoing = handle_line(line.trim());
-                    outgoing.push('\n');
+                    let outgoing = if request_is_truncated(read, line.ends_with('\n')) {
+                        super::oversized_request_frame()
+                    } else {
+                        let mut outgoing = handle_line(line.trim());
+                        outgoing.push('\n');
+                        outgoing
+                    };
+                    // The reply write gets its own deadline: a client that
+                    // stops reading must not pin this slot forever now that
+                    // the read guard is disarmed.
+                    let write_guard = IdleReadGuard::install(Instant::now() + super::WRITE_TIMEOUT);
                     let _ = (&file).write_all(outgoing.as_bytes());
                     let _ = (&file).flush();
+                    drop(write_guard);
                 });
                 if spawned.is_err() {
                     // The closure (and the accepted File it owned) was
@@ -325,30 +411,56 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    /// Binds the Unix socket (clearing a stale socket file first when no
-    /// live instance answers) and serves request lines on a thread per
+    use super::request_is_truncated;
+
+    /// Binds the Unix socket and serves request lines on a thread per
     /// connection, so a long-running request never blocks the next
     /// client's connect.
+    ///
+    /// A leftover socket file from a dead instance is only unlinked after
+    /// a probe proved nobody answers on it (the old connect-then-remove was
+    /// a TOCTOU that could delete a live instance's socket). The socket
+    /// directory is created `0700` and the socket `0600`: the `/tmp`
+    /// fallback must not be world-connectable.
     pub(super) fn serve<F>(endpoint: &str, handle_line: F) -> bool
     where
         F: Fn(&str) -> String + Send + Sync + 'static,
     {
         let path = Path::new(endpoint);
-        if crate::pipe_proto::connect(endpoint).is_none()
-            && path.exists()
-            && std::fs::remove_file(path).is_err()
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
         {
-            return false;
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
         let listener = match UnixListener::bind(path) {
             Ok(listener) => listener,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                // Only a stale socket is cleared: a live instance keeps it.
+                if UnixStream::connect(path).is_ok() {
+                    return false;
+                }
+                if std::fs::remove_file(path).is_err() {
+                    return false;
+                }
+                match UnixListener::bind(path) {
+                    Ok(listener) => listener,
+                    Err(_) => return false,
+                }
+            }
             Err(_) => return false,
         };
+        // User-only even when the surrounding directory is shared.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         let handle_line = Arc::new(handle_line);
         let handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // `Builder` spawn (not `thread::spawn`, which panics on failure):
@@ -387,23 +499,22 @@ mod platform {
                     let deadline = Instant::now() + super::READ_TIMEOUT;
                     let mut bytes: Vec<u8> = Vec::new();
                     let mut chunk = [0_u8; 8192];
-                    let complete = loop {
+                    let (complete, oversized) = loop {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
-                            break false;
+                            break (false, false);
                         }
                         let slice = remaining.min(Duration::from_secs(1));
                         if reader_stream.set_read_timeout(Some(slice)).is_err() {
-                            break false;
+                            break (false, false);
                         }
-                        let cap = usize::try_from(super::MAX_REQUEST_BYTES).unwrap_or(usize::MAX);
-                        let room = cap.saturating_sub(bytes.len());
+                        let room = super::MAX_REQUEST_BYTES.saturating_sub(bytes.len());
                         if room == 0 {
-                            break true;
+                            break (true, true);
                         }
                         let want = room.min(chunk.len());
                         match reader_stream.read(&mut chunk[..want]) {
-                            Ok(0) => break !bytes.is_empty(),
+                            Ok(0) => break (!bytes.is_empty(), false),
                             Ok(read) => {
                                 bytes.extend_from_slice(&chunk[..read]);
                                 if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n')
@@ -412,10 +523,10 @@ mod platform {
                                     // anything past the first newline,
                                     // exactly as `read_line` would.
                                     bytes.truncate(newline + 1);
-                                    break true;
+                                    break (true, false);
                                 }
-                                if bytes.len() as u64 >= super::MAX_REQUEST_BYTES {
-                                    break true;
+                                if bytes.len() >= super::MAX_REQUEST_BYTES {
+                                    break (true, true);
                                 }
                             }
                             Err(error)
@@ -428,17 +539,27 @@ mod platform {
                                 // absolute deadline before reading again.
                                 continue;
                             }
-                            Err(_) => break false,
+                            Err(_) => break (false, false),
                         }
                     };
                     if !complete {
                         return;
                     }
-                    let Ok(line) = String::from_utf8(bytes) else {
-                        return;
+                    let outgoing = if oversized
+                        || request_is_truncated(bytes.len(), bytes.last() == Some(&b'\n'))
+                    {
+                        super::oversized_request_frame()
+                    } else {
+                        let Ok(line) = String::from_utf8(bytes) else {
+                            return;
+                        };
+                        let mut outgoing = handle_line(line.trim());
+                        outgoing.push('\n');
+                        outgoing
                     };
-                    let mut outgoing = handle_line(line.trim());
-                    outgoing.push('\n');
+                    // The reply write is bounded too: a client that stops
+                    // reading must not pin this handler thread forever.
+                    let _ = stream.set_write_timeout(Some(super::WRITE_TIMEOUT));
                     let _ = stream.write_all(outgoing.as_bytes());
                     let _ = stream.flush();
                 });
@@ -453,3 +574,172 @@ mod platform {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod helper_tests {
+    use super::{MAX_REQUEST_BYTES, connect_failure_is_transient, request_is_truncated};
+
+    /// A line that fills the cap without its newline is truncated and must
+    /// be answered as too large; a newline at exactly the cap (or a short
+    /// final line at EOF) is a complete request.
+    #[test]
+    fn a_request_that_fills_the_cap_without_a_newline_is_truncated() {
+        assert!(request_is_truncated(MAX_REQUEST_BYTES, false));
+        assert!(
+            !request_is_truncated(MAX_REQUEST_BYTES, true),
+            "a newline at exactly the cap is a complete line"
+        );
+        assert!(
+            !request_is_truncated(MAX_REQUEST_BYTES - 1, false),
+            "a short final line at EOF is complete"
+        );
+        assert!(!request_is_truncated(0, false));
+    }
+
+    /// `ERROR_NO_DATA` (the client connected and closed) is transient: the
+    /// accept loop recreates the instance. Anything else stays fatal, and
+    /// `ERROR_PIPE_CONNECTED` is a client, not a failure.
+    #[test]
+    fn only_error_no_data_is_a_transient_connect_failure() {
+        assert!(connect_failure_is_transient(Some(232)));
+        assert!(!connect_failure_is_transient(Some(535)));
+        assert!(!connect_failure_is_transient(Some(5)));
+        assert!(!connect_failure_is_transient(None));
+    }
+
+    /// Two servers on one endpoint: the first owns it (on Windows through
+    /// FILE_FLAG_FIRST_PIPE_INSTANCE, on Unix through the live-socket probe),
+    /// so the second reports unbound instead of double-serving.
+    #[test]
+    fn a_second_server_cannot_own_the_same_endpoint() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let endpoint = crate::pipe_proto::endpoint_for_root(directory.path());
+        assert!(
+            super::platform::serve(&endpoint, |line| line.to_owned()),
+            "the first server binds"
+        );
+        assert!(
+            !super::platform::serve(&endpoint, |line| line.to_owned()),
+            "the endpoint already has an owner"
+        );
+    }
+
+    /// A request line past the shared cap is answered with the dedicated
+    /// "request too large" error instead of a truncated-JSON EOF error.
+    #[test]
+    fn an_oversized_request_line_is_answered_with_too_large() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let endpoint = crate::pipe_proto::endpoint_for_root(directory.path());
+        assert!(super::platform::serve(&endpoint, |line| line.to_owned()));
+        let mut client = crate::pipe_proto::connect(&endpoint).expect("connect");
+        let mut oversized = vec![b'a'; super::MAX_REQUEST_BYTES];
+        oversized.push(b'\n');
+        // Best effort: the server answers and closes as soon as it has the
+        // truncated line, so the trailing newline may already be refused.
+        let _ = client.write_all(&oversized);
+        let _ = client.flush();
+        let mut reply = String::new();
+        BufReader::new(client)
+            .read_line(&mut reply)
+            .expect("read reply");
+        assert!(reply.contains("request too large"), "{reply}");
+    }
+
+    /// A client that stops reading must not pin its handler slot: the
+    /// reply write gets its own deadline, the handler returns, and the
+    /// connection is closed (the draining reader reaches EOF).
+    #[test]
+    fn a_client_that_stops_reading_does_not_pin_its_handler_forever() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let endpoint = crate::pipe_proto::endpoint_for_root(directory.path());
+        // Far beyond any pipe/socket buffer, so the write really blocks.
+        assert!(super::platform::serve(&endpoint, |_line| "x".repeat(1024 * 1024)));
+        let mut client = crate::pipe_proto::connect(&endpoint).expect("connect");
+        client.write_all(b"hello\n").expect("write request");
+        client.flush().expect("flush request");
+        // Do not read for longer than the (test-shortened) write deadline.
+        std::thread::sleep(Duration::from_secs(3));
+
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(client);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(10)).expect(
+            "the handler closed the connection after its write deadline; without one it blocks forever",
+        );
+    }
+
+    #[cfg(not(windows))]
+    mod unix {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        /// A live instance's socket is never unlinked by a second server:
+        /// the bind fails, the probe succeeds, and the socket stays.
+        #[test]
+        fn a_live_socket_is_not_unlinked_by_a_second_server() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let endpoint = directory.path().join("live.sock");
+            let listener = UnixListener::bind(&endpoint).expect("bind live");
+            assert!(
+                !super::super::platform::serve(&endpoint.to_string_lossy(), |line| {
+                    line.to_owned()
+                }),
+                "a live endpoint is not bound twice"
+            );
+            assert!(endpoint.exists(), "the live instance's socket survives");
+            assert!(UnixStream::connect(&endpoint).is_ok());
+            drop(listener);
+        }
+
+        /// A leftover socket file from a dead instance is replaced, and the
+        /// created socket directory/socket are user-only.
+        #[test]
+        fn a_stale_socket_is_replaced_with_user_only_permissions() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let shared = directory.path().join("shared");
+            std::fs::create_dir(&shared).expect("shared dir");
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755))
+                .expect("loosen shared dir");
+            let stale = shared.join("stale.sock");
+            let listener = UnixListener::bind(&stale).expect("bind stale");
+            drop(listener);
+            assert!(stale.exists(), "the abandoned socket file stays behind");
+
+            let socket_dir = shared.join("reims-studio");
+            let endpoint = socket_dir.join("pipe.sock");
+            assert!(
+                super::super::platform::serve(&endpoint.to_string_lossy(), |line| {
+                    line.to_owned()
+                }),
+                "a stale socket is replaced"
+            );
+            let dir_mode = std::fs::metadata(&socket_dir)
+                .expect("socket dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "the socket dir is private");
+            let socket_mode = std::fs::metadata(&endpoint)
+                .expect("socket")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(socket_mode, 0o600, "the socket is user-only");
+        }
+    }
+}

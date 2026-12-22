@@ -16,8 +16,14 @@ use crate::dav_propfind::handle_propfind;
 use crate::http::{authorized, header_value, respond, respond_extra, respond_file};
 use crate::{BridgeError, MAX_DAV_BYTES, REQUEST_TIMEOUT, State};
 
+mod locks;
 mod share_path;
 pub(crate) use share_path::ensure_share_containment;
+
+use locks::{
+    bounded_lock_owner, lock_key, lock_key_is_strict_descendant, lock_table_has_capacity,
+    root_case_insensitive,
+};
 
 pub(crate) fn is_dav_path(target: &str) -> bool {
     let path = target.split('?').next().unwrap_or_default();
@@ -67,8 +73,7 @@ pub(crate) fn xml_escape(text: &str) -> String {
 }
 /// The normalized segments of a path or segment list: empty and `.`
 /// segments carry no meaning and are dropped. Callers add their own
-/// rules on top: unsafe-segment rejection in `resolve_share_path` and
-/// ASCII case-folding in `lock_key_segments`.
+/// rules on top, such as unsafe-segment rejection in `resolve_share_path`.
 fn normalized_segments<'a>(
     segments: impl Iterator<Item = &'a str> + 'a,
 ) -> impl Iterator<Item = &'a str> + 'a {
@@ -76,18 +81,22 @@ fn normalized_segments<'a>(
 }
 /// Whether one decoded path segment may be pushed onto a share root: a
 /// plain file name with no traversal, separators, controls, drive prefix
-/// or colon.
+/// or colon, and no trailing dot or space.
 ///
 /// The colon rule covers the Windows prefix (`C:`, `C:foo`, `c:`) and NTFS
 /// alternate data streams (`name:stream`): `PathBuf::push` *replaces* the
 /// whole accumulated path for a prefixed segment, so a colon must be
 /// refused on every host, not only under `cfg(windows)` (the bridge runs on
-/// Windows hosts and the path is resolved there too).
+/// Windows hosts and the path is resolved there too). A trailing dot or
+/// space is refused on every host for the same reason: Windows strips both
+/// when opening a name, so `foo.` / `foo ` would silently alias `foo` and
+/// bypass a lock (or write) keyed on the spelled form.
 fn is_plain_segment(segment: &str) -> bool {
     segment != ".."
         && !reims_core::contracts::has_windows_prefix(segment)
         && !segment.contains(['\\', '\0', ':'])
         && !segment.chars().any(|character| character < '\u{20}')
+        && !segment.ends_with(['.', ' '])
 }
 
 /// Resolves a decoded WebDAV relative path inside the share directory.
@@ -240,21 +249,29 @@ fn same_file(first: &std::path::Path, second: &std::path::Path) -> bool {
 }
 
 /// Whether `root` sits on a case-insensitive filesystem, probed without
-/// writing: canonicalize the root, flip the ASCII case of an existing
-/// component, and see whether that spelling still names the same file.
-/// A missing root, a component without ASCII letters, or a metadata error
-/// other than "not found" is inconclusive, so the host OS default is used
-/// then. Case sensitivity is a filesystem property, not an OS property: a
+/// writing: canonicalize the root, flip the ASCII case of one existing
+/// entry *inside* it, and see whether that spelling still names the same
+/// file. Probing a child, never a component of the root's own path: when
+/// the root is a mount point, its parent lives on a different filesystem
+/// and its case sensitivity says nothing about the root's. A missing or
+/// empty root, an entry without ASCII letters, or a metadata error other
+/// than "not found" is inconclusive, so the host OS default is used then.
+/// Case sensitivity is a filesystem property, not an OS property: a
 /// Linux host serving exFAT is case-insensitive, a case-sensitive NTFS
 /// directory is not.
 pub(crate) fn case_insensitive_root(root: &std::path::Path) -> bool {
     fn probe(root: &std::path::Path) -> Option<bool> {
         let canonical = std::fs::canonicalize(root).ok()?;
-        for candidate in canonical.ancestors() {
-            let Some(name) = candidate.file_name() else {
+        for entry in std::fs::read_dir(&canonical).ok()? {
+            let Ok(entry) = entry else {
                 continue;
             };
-            let name = name.to_string_lossy();
+            let name = entry.file_name();
+            // A non-UTF-8 name cannot be case-flipped textually: skip it
+            // rather than probe a lossy (different) name.
+            let Some(name) = name.to_str() else {
+                continue;
+            };
             let flipped: String = name
                 .chars()
                 .map(|character| match character {
@@ -264,13 +281,14 @@ pub(crate) fn case_insensitive_root(root: &std::path::Path) -> bool {
                 })
                 .collect();
             if flipped == name {
+                // No ASCII letter to flip: try the next entry.
                 continue;
             }
-            let flipped = candidate.with_file_name(flipped);
+            let flipped = canonical.join(flipped);
             return match std::fs::metadata(&flipped) {
-                Ok(_) => Some(same_file(&flipped, candidate)),
-                // An existing component whose case-flipped spelling does
-                // not resolve proves the filesystem is case-sensitive.
+                Ok(_) => Some(same_file(&flipped, &entry.path())),
+                // An existing entry whose case-flipped spelling does not
+                // resolve proves the filesystem is case-sensitive.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
                 Err(_) => None,
             };
@@ -279,60 +297,6 @@ pub(crate) fn case_insensitive_root(root: &std::path::Path) -> bool {
     }
 
     probe(root).unwrap_or(cfg!(windows))
-}
-
-/// The normalized segments a lock key is built from: `resolve_share_path`
-/// semantics (empty and `.` segments dropped — the resolved path is
-/// rebuilt from exactly these components), plus ASCII case-folding when the
-/// share root's filesystem is case-insensitive, so `FILE.txt` and
-/// `file.txt` share one lock there.
-fn lock_key_segments(segments: &[String], case_insensitive: bool) -> Vec<String> {
-    normalized_segments(segments.iter().map(String::as_str))
-        .map(|segment| {
-            if case_insensitive {
-                segment.to_ascii_lowercase()
-            } else {
-                segment.to_owned()
-            }
-        })
-        .collect()
-}
-
-/// The lock-map key for one target: folder root plus its normalized
-/// joined segments (the empty relative path is the folder root itself).
-fn lock_key(
-    root: &std::path::Path,
-    segments: &[String],
-    case_insensitive: bool,
-) -> (PathBuf, String) {
-    (
-        root.to_path_buf(),
-        lock_key_segments(segments, case_insensitive).join("/"),
-    )
-}
-
-/// Whether this share root's filesystem is case-insensitive. The policy is
-/// probed once at startup and stored in the bridge state; a root missing
-/// from it (a directly built state in tests) falls back to `cfg!(windows)`.
-fn root_case_insensitive(state: &State, root: &std::path::Path) -> bool {
-    state
-        .dav_case_insensitive
-        .get(root)
-        .copied()
-        .unwrap_or(cfg!(windows))
-}
-
-/// Whether `joined` (a normalized lock key) sits strictly below
-/// `target` (also normalized): a proper descendant at a segment
-/// boundary, never the target itself or a mere string prefix.
-fn lock_key_is_strict_descendant(joined: &str, target: &str) -> bool {
-    if target.is_empty() {
-        !joined.is_empty()
-    } else {
-        joined
-            .strip_prefix(target)
-            .is_some_and(|rest| rest.starts_with('/'))
-    }
 }
 
 /// Drops locks whose expiry has passed. Called at the top of every lock
@@ -363,21 +327,25 @@ fn presented_lock_token(header: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// The token of a live lock covering normalized `segments` or any of
-/// its ancestors (depth-infinity semantics), looked up in an
-/// already-held lock table.
+/// The token of a live lock covering normalized `target` or any of its
+/// ancestors (depth-infinity semantics), looked up in an already-held
+/// lock table.
 fn covering_token_in(
     locks: &std::collections::HashMap<(PathBuf, String), crate::DavLock>,
     root: &std::path::Path,
-    normalized: &[String],
+    target: &str,
 ) -> Option<String> {
-    for take in (0..=normalized.len()).rev() {
-        let key = (root.to_path_buf(), normalized[..take].join("/"));
-        if let Some(lock) = locks.get(&key) {
+    let mut candidate = target;
+    loop {
+        if let Some(lock) = locks.get(&(root.to_path_buf(), candidate.to_string())) {
             return Some(lock.token.clone());
         }
+        match candidate.rfind('/') {
+            Some(index) => candidate = &candidate[..index],
+            None if !candidate.is_empty() => candidate = "",
+            None => return None,
+        }
     }
-    None
 }
 
 /// The token of a live lock covering `segments` or any of its ancestors
@@ -387,12 +355,9 @@ async fn covering_lock_token(
     root: &std::path::Path,
     segments: &[String],
 ) -> Option<String> {
+    let (key_root, key) = lock_key(root, segments, root_case_insensitive(state, root)).await;
     let locks = state.dav_locks.lock().await;
-    covering_token_in(
-        &locks,
-        root,
-        &lock_key_segments(segments, root_case_insensitive(state, root)),
-    )
+    covering_token_in(&locks, &key_root, &key)
 }
 
 /// The lock token a write to this path must present right now: the token
@@ -426,20 +391,18 @@ async fn lock_allows(
     }
 }
 
-/// Whether any lock in the table sits strictly below (`root`, `segments`)
-/// — a descendant path. Lock creation rejects ancestors-locked targets
+/// Whether any lock in the table sits strictly below (`root`, `target`) —
+/// a descendant path. Lock creation rejects ancestors-locked targets
 /// already; this is the symmetric half: locking a child first must not
 /// let a later lock of its parent also succeed, or two overlapping locks
 /// would both claim to cover the child path.
 fn has_descendant_lock(
     locks: &std::collections::HashMap<(PathBuf, String), crate::DavLock>,
     root: &std::path::Path,
-    segments: &[String],
-    case_insensitive: bool,
+    target: &str,
 ) -> bool {
-    let target = lock_key_segments(segments, case_insensitive).join("/");
     locks.keys().any(|(key_root, joined)| {
-        key_root.as_path() == root && lock_key_is_strict_descendant(joined, &target)
+        key_root.as_path() == root && lock_key_is_strict_descendant(joined, target)
     })
 }
 
@@ -458,16 +421,15 @@ async fn delete_lock_allows(
 ) -> bool {
     purge_expired_locks(state).await;
     let presented = presented_lock_token(header);
-    let normalized = lock_key_segments(segments, root_case_insensitive(state, root));
+    let (key_root, target) = lock_key(root, segments, root_case_insensitive(state, root)).await;
     let locks = state.dav_locks.lock().await;
     // Covering lock (deepest ancestor-or-self), if any.
-    if let Some(token) = covering_token_in(&locks, root, &normalized)
+    if let Some(token) = covering_token_in(&locks, &key_root, &target)
         && presented.as_deref() != Some(token.as_str())
     {
         return false;
     }
     // Every descendant lock must be satisfied by the same token.
-    let target = normalized.join("/");
     locks.iter().all(|((key_root, joined), lock)| {
         key_root.as_path() != root
             || !lock_key_is_strict_descendant(joined, &target)
@@ -482,6 +444,19 @@ fn next_unique() -> u64 {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A unique sibling of `path` with `tag` appended to its file name:
+/// `file.txt` -> `file.txt.part-<pid>-<n>`. Built on the OS string, so a
+/// non-UTF-8 name keeps its exact bytes (a lossy conversion would name a
+/// different file, or none).
+fn sibling_temp_path(path: &std::path::Path, tag: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(format!("{tag}-{}-{}", std::process::id(), next_unique()));
+    path.with_file_name(name)
 }
 
 /// Fresh opaque lock token. Uniqueness within the process is enough here:
@@ -714,12 +689,14 @@ async fn handle_lock(
     let timeout_secs = requested_lock_timeout(header);
     let presented = presented_lock_token(header);
     let case_insensitive = root_case_insensitive(state, root);
-    let key = lock_key(root, segments, case_insensitive);
+    let key = lock_key(root, segments, case_insensitive).await;
     enum Decision {
         /// Refresh the lock already holding this token.
         Refresh(String),
         /// Another lock (here or on an ancestor) blocks this request.
         Locked,
+        /// The lock table is full.
+        Capacity,
         /// Nothing stands in the way; the lock is already reserved under
         /// this fresh token.
         Create(String),
@@ -738,15 +715,9 @@ async fn handle_lock(
                 // does (checked symmetrically below), so overlapping
                 // locks — where only the deepest token would be
                 // consulted — can never come into existence.
-                if has_descendant_lock(&locks, root, segments, case_insensitive) {
+                if has_descendant_lock(&locks, root, &key.1) {
                     Decision::Locked
-                } else if covering_token_in(
-                    &locks,
-                    root,
-                    &lock_key_segments(segments, case_insensitive),
-                )
-                .is_some()
-                {
+                } else if covering_token_in(&locks, &key.0, &key.1).is_some() {
                     // An ancestor lock covers this target (the exact key
                     // was absent above, so any hit is a strict ancestor):
                     // overlapping locks never coexist, even for the
@@ -754,10 +725,14 @@ async fn handle_lock(
                     // the ancestor lock itself instead of minting a
                     // second, overlapping one here.
                     Decision::Locked
+                } else if !lock_table_has_capacity(&locks) {
+                    Decision::Capacity
                 } else {
                     let token = new_lock_token();
-                    let owner = xml_text_between(&body_text, "D:href")
-                        .unwrap_or_else(|| String::from("reims-bridge"));
+                    let owner = bounded_lock_owner(
+                        xml_text_between(&body_text, "D:href")
+                            .unwrap_or_else(|| String::from("reims-bridge")),
+                    );
                     locks.insert(
                         key.clone(),
                         crate::DavLock {
@@ -776,6 +751,15 @@ async fn handle_lock(
         Decision::Refresh(token) => token,
         Decision::Locked => {
             return respond(stream, "423 Locked", "text/plain", b"locked").await;
+        }
+        Decision::Capacity => {
+            return respond(
+                stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"lock table full",
+            )
+            .await;
         }
         Decision::Create(token) => {
             if body_text.trim().is_empty() {
@@ -837,13 +821,10 @@ async fn lock_response(
     token: &str,
     timeout_secs: u64,
 ) -> Result<(), BridgeError> {
+    let key = lock_key(root, segments, root_case_insensitive(state, root)).await;
     let owner = {
         let mut locks = state.dav_locks.lock().await;
-        match locks.get_mut(&lock_key(
-            root,
-            segments,
-            root_case_insensitive(state, root),
-        )) {
+        match locks.get_mut(&key) {
             // The stored token must still be the granted one: if the
             // reservation expired and was retaken (or removed) while the
             // lock-null resource was being created, answering 200 with
@@ -904,7 +885,7 @@ async fn handle_unlock(
     let Some(token) = presented_lock_token(header) else {
         return respond(stream, "400 Bad Request", "text/plain", b"no lock token").await;
     };
-    let key = lock_key(root, segments, root_case_insensitive(state, root));
+    let key = lock_key(root, segments, root_case_insensitive(state, root)).await;
     enum UnlockDecision {
         Removed,
         Mismatch,
@@ -1020,13 +1001,9 @@ pub(crate) async fn handle_dav_put(
     }
     let existed = tokio::fs::metadata(&resolved).await.is_ok();
     // Unique temp name per PUT: concurrent uploads to the same target
-    // must not share (and clobber) one `.part` file.
-    let tmp = PathBuf::from(format!(
-        "{}.part-{}-{}",
-        resolved.to_string_lossy(),
-        std::process::id(),
-        next_unique()
-    ));
+    // must not share (and clobber) one `.part` file. Built on the OS
+    // string so a non-UTF-8 target name is never mangled.
+    let tmp = sibling_temp_path(&resolved, ".part");
     // RAII cleanup: every exit below (each `?`, the truncated/too-large
     // branches, a failed rename) removes the temp file unless the guard
     // is disarmed after a successful rename into place. The upload file
@@ -1122,16 +1099,12 @@ pub(crate) async fn handle_dav_put(
     // between. If the lock expired and was retaken mid-upload (or the
     // path was locked meanwhile), abort — the temp guard removes the
     // uploaded body.
+    let commit_key = lock_key(&root, &segments, root_case_insensitive(state, &root)).await;
     let lock_mismatch = {
         let mut locks = state.dav_locks.lock().await;
         let now = std::time::Instant::now();
         locks.retain(|_, lock| lock.expires > now);
-        if covering_token_in(
-            &locks,
-            &root,
-            &lock_key_segments(&segments, root_case_insensitive(state, &root)),
-        ) != expected_token
-        {
+        if covering_token_in(&locks, &commit_key.0, &commit_key.1) != expected_token {
             true
         } else {
             // Rename straight over the destination (replacement is
@@ -1148,12 +1121,7 @@ pub(crate) async fn handle_dav_put(
                     false
                 }
                 Err(_) => {
-                    let backup = PathBuf::from(format!(
-                        "{}.bak-{}-{}",
-                        resolved.to_string_lossy(),
-                        std::process::id(),
-                        next_unique()
-                    ));
+                    let backup = sibling_temp_path(&resolved, ".bak");
                     let backed_up = tokio::fs::metadata(&resolved).await.is_ok()
                         && tokio::fs::rename(&resolved, &backup).await.is_ok();
                     let mut backup_guard = BackupGuard {
@@ -1220,34 +1188,8 @@ pub(crate) async fn handle_dav_put(
 
 #[cfg(test)]
 mod tests {
-    use super::{lock_key_segments, percent_decode, resolve_share_path};
+    use super::{case_insensitive_root, percent_decode, resolve_share_path};
     use std::path::Path;
-
-    fn owned(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
-    }
-
-    #[test]
-    fn lock_keys_fold_ascii_case_only_under_the_case_insensitive_policy() {
-        let input = owned(&["Folder", "FILE.txt", "Ünïcode.txt"]);
-        assert_eq!(
-            lock_key_segments(&input, true),
-            owned(&["folder", "file.txt", "Ünïcode.txt"]),
-            "case-insensitive roots fold ASCII case, never other scripts"
-        );
-        assert_eq!(
-            lock_key_segments(&input, false),
-            input,
-            "case-sensitive roots keep the spelling the client sent"
-        );
-    }
-
-    #[test]
-    fn lock_keys_drop_empty_and_dot_segments_under_both_policies() {
-        let input = owned(&["", ".", "a", "", ".", "b"]);
-        assert_eq!(lock_key_segments(&input, true), owned(&["a", "b"]));
-        assert_eq!(lock_key_segments(&input, false), owned(&["a", "b"]));
-    }
 
     #[test]
     fn resolve_share_path_rejects_traversal_separators_controls_and_colons() {
@@ -1265,6 +1207,14 @@ mod tests {
             "C:..",
             "c:",
             "sub/C:foo",
+            // Windows silently strips a trailing dot or space when opening,
+            // so these spellings alias `a`/`dir` and would bypass a lock or
+            // overwrite keyed on the plain name. Refused on every host.
+            "a.",
+            "a ",
+            "dir/a. ",
+            "dir/trailing.",
+            "trailing ",
         ] {
             assert!(
                 resolve_share_path(root, relative).is_err(),
@@ -1284,6 +1234,7 @@ mod tests {
             "sub dir/отчёт.pdf",
             "a..b",
             ".hidden/x",
+            "a.b/c",
         ] {
             let resolved = resolve_share_path(root, relative).expect("plain path");
             assert!(
@@ -1298,6 +1249,67 @@ mod tests {
         let decoded = percent_decode("%43%3Aevil").expect("valid escape");
         assert_eq!(decoded, "C:evil");
         assert!(resolve_share_path(Path::new("share-root"), &decoded).is_err());
+    }
+
+    /// The case probe reads the root's own filesystem through a child
+    /// entry; an empty root is inconclusive and falls back to the host
+    /// default instead of guessing from the root's parent path.
+    #[test]
+    fn case_probe_uses_a_child_of_the_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("share");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("Child.txt"), b"x").expect("child");
+        // Independent expectation: does the case-flipped whole name resolve?
+        let expected = std::fs::metadata(root.join("child.txt")).is_ok();
+        assert_eq!(case_insensitive_root(&root), expected);
+        let empty = temp.path().join("empty");
+        std::fs::create_dir_all(&empty).expect("empty");
+        assert_eq!(case_insensitive_root(&empty), cfg!(windows));
+    }
+
+    /// PUT temp/backup siblings keep a non-UTF-8 file name byte for byte:
+    /// a lossy conversion would name a different file (or none) and the
+    /// upload would land nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn put_sibling_names_keep_non_utf8_file_names() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let name = OsString::from_vec(b"report-\xff.txt".to_vec());
+        let target = Path::new("/share").join(&name);
+        let sibling = super::sibling_temp_path(&target, ".part");
+        assert_eq!(sibling.parent(), target.parent());
+        let sibling_name = sibling.file_name().expect("name").as_bytes();
+        assert!(
+            sibling_name.starts_with(name.as_bytes()),
+            "{sibling_name:?}"
+        );
+        assert!(
+            sibling_name.windows(5).any(|window| window == b".part"),
+            "{sibling_name:?}"
+        );
+    }
+
+    /// The Windows counterpart: a name with an unpaired surrogate is not
+    /// valid UTF-8 and must survive the sibling-name construction too.
+    #[cfg(windows)]
+    #[test]
+    fn put_sibling_names_keep_wide_file_names() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let name = OsString::from_wide(&[0x72, 0xD800, 0x2E, 0x74]);
+        assert!(name.to_str().is_none(), "the fixture must be non-UTF-8");
+        let target = Path::new(r"C:\share").join(&name);
+        let sibling = super::sibling_temp_path(&target, ".part");
+        assert_eq!(sibling.parent(), target.parent());
+        let encoded: Vec<u16> = sibling.file_name().expect("name").encode_wide().collect();
+        assert!(
+            encoded.starts_with(&[0x72, 0xD800, 0x2E, 0x74]),
+            "{encoded:?}"
+        );
     }
 
     #[cfg(windows)]

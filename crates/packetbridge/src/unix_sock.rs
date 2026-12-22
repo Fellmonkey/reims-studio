@@ -886,11 +886,7 @@ pub fn accept_loop<S, F>(
                     serve_clone(&state_clone, conn);
                     state_clone.accept_pending().fetch_sub(1, Ordering::SeqCst);
                 });
-                if let Ok(mut parked) = threads.lock() {
-                    parked.push(handle);
-                } else {
-                    let _ = handle.join();
-                }
+                park_serve_thread(threads, handle);
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -902,6 +898,18 @@ pub fn accept_loop<S, F>(
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+}
+
+/// Parks one serve-thread handle, first pruning the handles whose threads
+/// already finished: a chardev that reconnects would otherwise accumulate
+/// one dead handle per connection until the owner closes.
+fn park_serve_thread(threads: &Mutex<Vec<JoinHandle<()>>>, handle: JoinHandle<()>) {
+    if let Ok(mut parked) = threads.lock() {
+        parked.retain(|thread| !thread.is_finished());
+        parked.push(handle);
+    } else {
+        let _ = handle.join();
     }
 }
 
@@ -1049,6 +1057,34 @@ mod tests {
         let mut buf = [0u8; 4];
         read_exact(&server, &mut buf);
         assert_eq!(&buf, b"late");
+    }
+
+    /// Parking a serve thread prunes the handles of finished threads first:
+    /// reconnects must not accumulate one dead handle per connection.
+    #[test]
+    fn parking_a_serve_thread_prunes_finished_handles() {
+        let threads = std::sync::Mutex::new(Vec::new());
+        for _ in 0..3 {
+            let handle = std::thread::spawn(|| {});
+            while !handle.is_finished() {
+                std::thread::yield_now();
+            }
+            threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle);
+        }
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let live = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        super::park_serve_thread(&threads, live);
+        let len = threads.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(len, 1, "finished handles must be pruned when parking");
+        release_tx.send(()).expect("release the live thread");
+        for handle in threads.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            handle.join().expect("parked thread joins");
+        }
     }
 
     #[test]

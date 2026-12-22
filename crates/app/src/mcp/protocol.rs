@@ -84,9 +84,16 @@ pub(crate) fn parse_mcp_root(rest: &[String]) -> Result<PathBuf, String> {
     Ok(root.unwrap_or_else(crate::fsutil::portable_root))
 }
 
+/// Longest accepted stdin message (one NDJSON line, newline excluded).
+/// A line past this is answered with a parse error and drained, so the
+/// server keeps serving instead of buffering without bound.
+pub(crate) const MAX_LINE_BYTES: usize = 1024 * 1024;
+
 /// The NDJSON serve loop: one JSON-RPC message per line in, one
 /// response line (plus flush) per request out; notifications produce
 /// no output, blank lines are skipped, and stdin EOF ends the loop.
+/// Lines are bounded ([`MAX_LINE_BYTES`]) and invalid UTF-8 is a
+/// per-line parse error, never the end of the server.
 pub(crate) fn serve<R: BufRead, W: Write>(
     mut input: R,
     mut output: W,
@@ -94,27 +101,76 @@ pub(crate) fn serve<R: BufRead, W: Write>(
 ) -> std::io::Result<()> {
     let mut state = ServerState::default();
     loop {
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
+        let Some(frame) = read_frame(&mut input)? else {
             return Ok(());
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = handle_line(&line, &mut state, exec) {
-            // Serializing a `Value` built only from JSON data cannot
-            // fail in practice; the fallback keeps stdout protocol-clean
-            // (a hard-coded parse-error line) even then.
-            let mut outgoing = serde_json::to_string(&response).unwrap_or_else(|_| {
-                String::from(
-                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}",
-                )
-            });
-            outgoing.push('\n');
-            output.write_all(outgoing.as_bytes())?;
-            output.flush()?;
-        }
+        };
+        let response = match frame {
+            Frame::TooLarge => error_response(
+                Value::Null,
+                -32700,
+                format!("Parse error: request line exceeds {MAX_LINE_BYTES} bytes"),
+            ),
+            Frame::Line(bytes) => match std::str::from_utf8(&bytes) {
+                // One bad line is answered and skipped: the old
+                // read_line turned invalid UTF-8 into an io::Error
+                // that ended the whole server.
+                Err(_) => error_response(
+                    Value::Null,
+                    -32700,
+                    String::from("Parse error: request is not valid UTF-8"),
+                ),
+                Ok(line) if line.trim().is_empty() => continue,
+                Ok(line) => match handle_line(line, &mut state, exec) {
+                    Some(response) => response,
+                    None => continue,
+                },
+            },
+        };
+        write_response(&mut output, &response)?;
     }
+}
+
+/// One stdin frame: a line, or a line that outgrew [`MAX_LINE_BYTES`].
+enum Frame {
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+/// Reads one bounded line, draining the rest of an oversized one so the
+/// next frame starts at a line boundary. `None` is EOF.
+fn read_frame<R: BufRead>(input: &mut R) -> std::io::Result<Option<Frame>> {
+    let mut bytes = Vec::new();
+    let read = std::io::Read::take(&mut *input, MAX_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut bytes)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    // A newline at exactly MAX_LINE_BYTES + 1 is a full line of exactly the
+    // cap; anything else past the cap is truncated.
+    let complete_at_cap = bytes.len() == MAX_LINE_BYTES + 1 && bytes.last() == Some(&b'\n');
+    if bytes.len() > MAX_LINE_BYTES && !complete_at_cap {
+        if bytes.last() != Some(&b'\n') {
+            let mut rest = Vec::new();
+            input.read_until(b'\n', &mut rest)?;
+        }
+        return Ok(Some(Frame::TooLarge));
+    }
+    Ok(Some(Frame::Line(bytes)))
+}
+
+/// Writes one JSON-RPC reply line and flushes it.
+fn write_response<W: Write>(output: &mut W, response: &Value) -> std::io::Result<()> {
+    // Serializing a `Value` built only from JSON data cannot fail in
+    // practice; the fallback keeps stdout protocol-clean (a hard-coded
+    // parse-error line) even then.
+    let mut outgoing = serde_json::to_string(response).unwrap_or_else(|_| {
+        String::from(
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}",
+        )
+    });
+    outgoing.push('\n');
+    output.write_all(outgoing.as_bytes())?;
+    output.flush()
 }
 
 /// Handles one input line: a single JSON-RPC message, or a batch array

@@ -15,19 +15,63 @@ pub use reims_core::units::base64_encode;
 
 use crate::{BridgeError, REQUEST_TIMEOUT};
 
-pub(crate) fn find_headers(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+/// Finds the end of a header block in `buffer`, resuming at `from`: a caller
+/// that grows one buffer read by read passes the offset it already scanned,
+/// so a one-byte drip costs one window check per byte instead of rescanning
+/// the whole buffer each time (quadratic before). A terminator can start at
+/// most three bytes before the previously scanned end, so the caller keeps
+/// `from` at `len - 3` after a miss.
+pub(crate) fn find_headers_from(buffer: &[u8], from: usize) -> Option<usize> {
+    let start = from.min(buffer.len());
+    buffer[start..]
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + start)
+}
+/// Every value of header `name`, case-insensitively, in wire order and
+/// trimmed. [`header_value`] keeps only the first; request framing reads all
+/// of them so duplicate or conflicting headers are rejected instead of
+/// silently trusting the first.
+pub(crate) fn header_values<'a>(header: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    header
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
 }
 /// Returns the value of header `name`, case-insensitively.
 ///
 /// Both the bearer token and `Content-Length` are read through this helper so
 /// the header grammar lives in one place.
 pub(crate) fn header_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-    header
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.trim())
+    header_values(header, name).next()
+}
+/// The strict `Content-Length` of one request: absent means an empty body.
+///
+/// The value must be plain ASCII decimal digits: a sign (`+5`), padding,
+/// hex or any other spelling is a framing error, not a number to salvage.
+/// Repeated `Content-Length` headers are accepted only when every repeat
+/// names the same length; conflicting repeats are refused instead of
+/// trusting the first (request smuggling).
+pub(crate) fn content_length(header: &str) -> Result<usize, String> {
+    let mut declared: Option<usize> = None;
+    for value in header_values(header, "content-length") {
+        let bad = || format!("bad content-length {value:?}");
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let parsed: usize = value.parse().map_err(|_| bad())?;
+        match declared {
+            Some(previous) if previous != parsed => {
+                return Err(format!(
+                    "conflicting content-lengths {previous} and {parsed}"
+                ));
+            }
+            Some(_) => {}
+            None => declared = Some(parsed),
+        }
+    }
+    Ok(declared.unwrap_or(0))
 }
 pub(crate) fn parse_request_line(header: &str) -> Result<(String, String), BridgeError> {
     let line = header.lines().next().unwrap_or_default();
@@ -289,7 +333,10 @@ pub(crate) async fn respond_file(
     };
     #[cfg(test)]
     stream_probe::record(path);
-    let length = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+    // Length from the opened handle (never a separate stat, which could
+    // disagree with what this file streams): a metadata failure is a real
+    // error, not a zero-length response followed by the body anyway.
+    let length = file.metadata().await?.len();
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     );

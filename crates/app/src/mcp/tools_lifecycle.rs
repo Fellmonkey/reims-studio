@@ -63,8 +63,10 @@ pub(crate) fn vm_stop_tool(
 /// `vm_suspend`, `vm_resume`): start the job, then either acknowledge
 /// `{job_id, status: "running"}` at once or (with `wait: true`) poll
 /// the registry until the job settles and return its outcome with the
-/// job identity merged in. There is deliberately no server-side wait
-/// timeout: the MCP client owns its request deadline.
+/// job identity merged in. The wait is bounded ([`AWAIT_JOB_TIMEOUT`]):
+/// this runs on the single stdio loop, so an unbounded wait would block
+/// every later request (no ping, no job_status, no EOF); on the deadline
+/// the tool answers with the still-running job id instead.
 pub(crate) fn async_lifecycle_tool(
     arguments: &Map<String, Value>,
     exec: &dyn Executor,
@@ -93,7 +95,13 @@ pub(crate) fn async_lifecycle_tool(
             "isError": false,
         }));
     }
-    let snapshot = await_job(exec, &job_id)?;
+    let Some(snapshot) = await_job(exec, &job_id)? else {
+        return Ok(json!({
+            "content": [{ "type": "text", "text": format!("{tool} job {job_id} is still running; poll job_status for the outcome") }],
+            "structuredContent": { "job_id": job_id, "status": "running" },
+            "isError": false,
+        }));
+    };
     match snapshot.outcome {
         Some(outcome) => match outcome.code {
             0 => Ok(tool_result_with_job(
@@ -118,16 +126,38 @@ pub(crate) fn async_lifecycle_tool(
     }
 }
 
-/// Polls `job_status` until the job leaves `running`. Used only for
-/// `wait: true`; the sleep is short because lifecycle jobs settle in
-/// whole seconds at the fastest.
-fn await_job(exec: &dyn Executor, job_id: &str) -> Result<JobSnapshot, String> {
+/// How long `wait: true` polls before answering with the still-running job
+/// id: long enough for a suspend/resume to settle, short enough that a stuck
+/// job cannot block the stdio loop forever.
+const AWAIT_JOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Poll interval while waiting: lifecycle jobs settle in whole seconds at
+/// the fastest.
+const AWAIT_JOB_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Polls `job_status` until the job leaves `running`; `None` at the
+/// deadline, so the caller can answer with the job id instead of blocking.
+fn await_job(exec: &dyn Executor, job_id: &str) -> Result<Option<JobSnapshot>, String> {
+    await_job_within(exec, job_id, AWAIT_JOB_TIMEOUT)
+}
+
+/// [`await_job`] with an explicit budget, so the deadline path is testable
+/// without waiting the production timeout.
+pub(crate) fn await_job_within(
+    exec: &dyn Executor,
+    job_id: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<JobSnapshot>, String> {
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         let snapshot = exec.job_status(job_id)?;
         if snapshot.status != "running" {
-            return Ok(snapshot);
+            return Ok(Some(snapshot));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(AWAIT_JOB_POLL.min(remaining));
     }
 }
 

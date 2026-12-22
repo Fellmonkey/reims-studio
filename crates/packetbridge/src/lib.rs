@@ -881,6 +881,10 @@ impl HubInner {
         if frame.len() < 14 {
             return;
         }
+        // The address provider calls into the OS; refresh it before taking
+        // the bridges lock so inbound delivery never holds that lock across
+        // the call.
+        self.host.refresh_addresses();
         let Ok(bridges) = self.bridges.read() else {
             return;
         };
@@ -1201,8 +1205,15 @@ impl BridgeCore {
         if self.hub.forward_host(self, frame) {
             return;
         }
-        if self.translator.outbound_accepts(frame) && self.hub.capture.write_packet(frame).is_ok() {
-            self.sent.fetch_add(1, Ordering::SeqCst);
+        if self.translator.outbound_accepts(frame) {
+            match self.hub.capture.write_packet(frame) {
+                Ok(()) => {
+                    self.sent.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => {
+                    self.dropped.fetch_add(1, Ordering::SeqCst);
+                }
+            }
         }
     }
 
@@ -1271,7 +1282,12 @@ impl Bridge {
                 return Err(err);
             }
         };
-        let _ = listener.set_nonblocking(true);
+        // The accept loop only observes `closed` between accepts, so a
+        // blocking listener would make `close` join it forever.
+        if let Err(err) = listener.set_nonblocking(true) {
+            release_hub(&hub, None);
+            return Err(Error::Io(err));
+        }
         let id = NEXT_BRIDGE_ID.fetch_add(1, Ordering::SeqCst);
         let (core, rx) = BridgeCore::new(id, cfg, Arc::clone(&hub), BRIDGE_SEND_QUEUE_SIZE);
         hub.attach(&core);

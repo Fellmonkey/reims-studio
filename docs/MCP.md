@@ -259,11 +259,13 @@ tools are asynchronous: the call returns immediately with
 a worker thread through the normal dispatch path, and `job_status`
 reports `running`, then `done` or `failed` together with the command's
 structured `outcome` and exit `code`. Passing `wait: true` to the
-starting tool blocks until the job settles and returns the outcome
-directly (with `job_id`/`status` merged in); there is no server-side
-wait timeout — the client's own request deadline governs. `vm_start`
+starting tool waits for the job up to 120 seconds and returns the outcome
+directly (with `job_id`/`status` merged in) when it settles; past that
+deadline it returns the still-running `job_id` instead, and `job_status`
+picks the result up later. `vm_start`
 and `vm_stop` are *not* jobs: they always run synchronously.
-Jobs live only in this server process's memory (at most 64 are kept);
+Jobs live only in this server process's memory (at most 64 are kept,
+finished ones pruned first);
 restarting the MCP server forgets them, and an unknown `job_id` is
 `-32602`. If the GUI instance dies while a job is running, the job
 fails with the pipe's "did not answer" outcome — check `vm_status`

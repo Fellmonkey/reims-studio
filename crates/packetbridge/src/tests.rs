@@ -127,6 +127,52 @@ impl CaptureDevice for FakeCapture {
     fn close(&self) {}
 }
 
+/// A capture whose wire writes always fail, for counter honesty tests.
+pub(crate) struct FailingCapture;
+
+impl CaptureDevice for FailingCapture {
+    fn wait_readable(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn read_packet(&self) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+    fn write_packet(&self, _frame: &[u8]) -> Result<(), Error> {
+        Err(Error::PcapSend)
+    }
+    fn write_host_packet(&self, _frame: &[u8]) -> Result<(), Error> {
+        Err(Error::PcapSend)
+    }
+    fn reopen(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn signal_close(&self) {}
+    fn close(&self) {}
+}
+
+/// A failed capture write is a dropped frame, never a sent one: both
+/// counters must tell the same story as the wire.
+#[test]
+fn failed_wire_write_counts_as_dropped_not_sent() {
+    let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+    let host = HostLink::new(host_mac, 1500, Arc::new(|| Ok(Vec::<IpAddr>::new())));
+    let hub = HubInner::new_for_test(host_mac, 1500, Arc::new(FailingCapture), host);
+    let guest = [0x52, 0x54, 0, 0, 0, 1];
+    let (bridge, _rx) = BridgeCore::new_for_test(1, guest, hub, 4);
+    let frame = guest_ipv4_frame([0xff; 6], guest);
+    bridge.handle_guest_frame(&frame);
+    assert_eq!(
+        bridge.sent.load(Ordering::SeqCst),
+        0,
+        "nothing reached the wire"
+    );
+    assert_eq!(
+        bridge.dropped.load(Ordering::SeqCst),
+        1,
+        "a failed wire write is a drop"
+    );
+}
+
 pub(crate) fn test_hub(host_mac: [u8; 6]) -> (Arc<HubInner>, Arc<FakeCapture>) {
     let fake = Arc::new(FakeCapture {
         written: Mutex::new(Vec::new()),

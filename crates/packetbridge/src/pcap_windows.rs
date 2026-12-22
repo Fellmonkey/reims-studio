@@ -517,24 +517,27 @@ pub fn open_capture(guid: &str, promiscuous: bool) -> Result<Arc<dyn CaptureDevi
 impl PcapCapture {
     #[expect(
         unsafe_code,
-        reason = "wpcap/kernel32 FFI: the pcap event is snapshot under the RX mutex and close_event is immutable until Drop, which cannot run while &self is borrowed"
+        reason = "wpcap/kernel32 FFI: the RX guard is held across the wait so pcap_close cannot free the pcap event under it, and close_event is immutable until Drop, which cannot run while &self is borrowed"
     )]
     fn wait_impl(&self) -> Result<(), Error> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::CaptureClosed);
         }
-        let event = {
-            let rx = self.rx.lock().map_err(|_| Error::CaptureClosed)?;
-            rx.event
-        };
+        // Hold the RX slot across the wait: the event handle belongs to the
+        // pcap handle, and close_impl/reopen free it under this same lock.
+        // close_impl signals close_event before taking the lock, so the wait
+        // below always wakes and releases it.
+        let rx = self.rx.lock().map_err(|_| Error::CaptureClosed)?;
+        let event = rx.event;
         if event == 0 {
             return Err(Error::CaptureClosed);
         }
         let handles = [event, self.close_event];
-        // SAFETY: `handles` outlives the call; close_event stays open for the
-        // whole duration (it is closed only in `Drop`, which needs
-        // `&mut self`). Timeout is 1s as a liveness fallback - normal
-        // wakeups come from pcap_getevent immediately.
+        // SAFETY: `handles` outlives the call and both handles stay open for
+        // its duration: `rx` keeps the pcap handle (and its event) alive, and
+        // close_event is closed only in `Drop`, which needs `&mut self`.
+        // Timeout is 1s as a liveness fallback - normal wakeups come from
+        // pcap_getevent immediately.
         let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 1000) };
         if status == WAIT_OBJECT_0 + 1 {
             return Err(Error::CaptureClosed);
@@ -862,16 +865,36 @@ mod tests {
         let capture = make_capture(event, close_event);
         let waiter_capture = Arc::clone(&capture);
         let waiter = std::thread::spawn(move || waiter_capture.wait_impl());
-        // Let the waiter snapshot the handles and enter the wait (or, if it
-        // is late, snapshot the already-closed state — either way it must
-        // come back with CaptureClosed, and only the SetEvent path returns
-        // well inside the 1s fallback timeout).
-        std::thread::sleep(Duration::from_millis(150));
+        // Wait until the waiter holds the RX slot. The regression this locks
+        // in: it keeps that slot across the wait, so `pcap_close` (which
+        // needs the same lock) cannot free the event handle while it is
+        // being waited on.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while capture.rx.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the waiter never took the RX slot"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         capture.close_impl();
         let outcome = waiter.join().expect("waiter thread");
         assert!(
             matches!(outcome, Err(Error::CaptureClosed)),
             "waiter must report closed, got {outcome:?}"
+        );
+        assert!(
+            capture.rx.try_lock().is_ok(),
+            "the RX slot is released once the waiter returned"
+        );
+        // The RX event itself is still a live, waitable handle (it would be
+        // WAIT_FAILED if the handle had been closed under the waiter).
+        // SAFETY: `event` is a live kernel event created by this test and
+        // never closed by the capture; the one-element array outlives the call.
+        let status = unsafe { WaitForMultipleObjects(1, &event, 0, 0) };
+        assert_eq!(
+            status, WAIT_TIMEOUT,
+            "the RX event must stay waitable until its waiter returns"
         );
 
         // The regression this locks in: `close_impl` must not have closed

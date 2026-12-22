@@ -111,6 +111,11 @@ fn win32_bindings_stay_in_the_platform_layer() {
     const APP_ALLOWLIST: &[&str] = &[
         "crates/app/src/console.rs",
         "crates/app/src/pipe_proto.rs",
+        // Test-only sibling of pipe_proto.rs (moved out to stay under the
+        // inline-test cap). Its Windows pipe-mode tests name `windows_sys`
+        // directly; as a separate file it is outside the inline
+        // #[cfg(test)] stripping, the same convention as bridge/tests.rs.
+        "crates/app/src/pipe_proto/tests.rs",
         "crates/app/src/pipe_server.rs",
         // Test-only: bridge/tests.rs, split out of bridge/mod.rs by
         // I5. Its locked-drop-file fixture opens the source with an
@@ -1225,10 +1230,16 @@ fn production_lines_stay_reviewable() {
         // precedent). Their size is bounded by the 2400-line backstop.
         // update/tests.rs cap rose 2184 -> 2212 with the release-channel
         // persistence and stale-result tests; cli_cmd/tests.rs 1477 -> 1583
-        // and mcp/tests.rs 1952 -> 1955 with the typed per-command options.
+        // and mcp/tests.rs 1952 -> 1955 with the typed per-command options;
+        // mcp/tests.rs 1955 -> 2021 with the bounded-stdin, panic-safe job
+        // registry and private screenshot temp-dir tests.
         ("crates/app/src/actions/update/tests.rs", 2212),
         ("crates/app/src/actions/ctl/tests.rs", 2104),
-        ("crates/app/src/mcp/tests.rs", 1955),
+        ("crates/app/src/mcp/tests.rs", 2021),
+        // vm/network.rs (2026-12-22): the generation/ownership registry,
+        // op-lock handling, platform TAP exclusivity and their docs now
+        // exceed 1000 lines. Splitting the registry out is recorded debt.
+        ("crates/app/src/vm/network.rs", 1046),
         ("crates/app/src/cli_cmd/tests.rs", 1583),
         ("crates/app/src/flow_tests/setup.rs", 1379),
         ("crates/app/src/http/tests.rs", 1328),

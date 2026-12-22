@@ -463,6 +463,16 @@ fn wait_child_until(
     }
 }
 
+/// The error when the convert consumed the whole deadline before the
+/// verifying check could start: the check never ran, so this must not be
+/// reported as a convert timeout.
+fn check_deadline_error(tr: &Translator) -> AppError {
+    tr.task_error(
+        "disk-check-run",
+        String::from("the convert used the whole deadline; no time was left to verify the image"),
+    )
+}
+
 /// Runs one `qemu-img convert -p ... <part>` rewrite plus the verifying
 /// `qemu-img check -q <part>`, driving the convert child's progress
 /// permille into `progress` — the loop disk import and disk compaction
@@ -666,7 +676,7 @@ fn convert_checked_bounded(
     }
     if check_budget.is_zero() {
         let _ = std::fs::remove_file(part);
-        return Err(timeout_error());
+        return Err(check_deadline_error(tr));
     }
     let mut check = Command::new(img);
     output::no_console_window(&mut check);
@@ -1333,5 +1343,16 @@ mod tests {
         );
         assert!(error.to_string().contains("timed out"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An exhausted check budget is reported as the check that could not
+    /// run, never as a convert timeout: the convert already succeeded.
+    #[test]
+    fn an_exhausted_check_budget_is_not_reported_as_a_convert_timeout() {
+        let error = super::check_deadline_error(&english());
+        let text = error.to_string();
+        assert!(text.contains("qemu-img check"), "{text}");
+        assert!(text.contains("no time was left"), "{text}");
+        assert!(!text.contains("convert timed out"), "{text}");
     }
 }

@@ -23,6 +23,9 @@ struct HostState {
     refresh_at: Instant,
 }
 
+/// How long one address-set refresh stays valid.
+const ADDRESS_REFRESH: Duration = Duration::from_secs(2);
+
 /// Supplies the current address set of one interface; `Err` clears the cache.
 pub type AddressProvider = Arc<dyn Fn() -> Result<Vec<IpAddr>, String> + Send + Sync>;
 
@@ -59,23 +62,47 @@ impl HostLink {
         self.mac
     }
 
+    /// Refreshes the cached address set when it is stale. The provider runs
+    /// without the state lock held: it calls into the OS and may block, and
+    /// every frame consults this link (the hub calls it while bridging).
+    /// A concurrent refresher that claimed later wins: this refresh installs
+    /// its result only while its own claim is still the current one
+    /// (double-checked swap), so a slow stale answer never overwrites a
+    /// newer one.
+    pub(crate) fn refresh_addresses(&self) {
+        let deadline = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            if now < state.refresh_at {
+                return;
+            }
+            let deadline = now + ADDRESS_REFRESH;
+            state.refresh_at = deadline;
+            deadline
+        };
+        let refreshed: HashSet<IpAddr> = match (self.provider)() {
+            Ok(addresses) => addresses.into_iter().collect(),
+            Err(_) => HashSet::new(),
+        };
+        if let Ok(mut state) = self.state.lock()
+            && state.refresh_at == deadline
+        {
+            state.addresses = refreshed;
+        }
+    }
+
     /// Whether `ip` currently belongs to this interface. The set refreshes
     /// every two seconds; a failed refresh empties it (fail closed, like Go).
     pub fn owns(&self, ip: IpAddr) -> bool {
         if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
             return false;
         }
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        if Instant::now() >= state.refresh_at {
-            state.refresh_at = Instant::now() + Duration::from_secs(2);
-            state.addresses = match (self.provider)() {
-                Ok(addrs) => addrs.into_iter().collect(),
-                Err(_) => HashSet::new(),
-            };
-        }
-        state.addresses.contains(&ip)
+        self.refresh_addresses();
+        self.state
+            .lock()
+            .is_ok_and(|state| state.addresses.contains(&ip))
     }
 
     /// Whether this frame genuinely originates from the host stack on this
@@ -947,5 +974,50 @@ pub(crate) mod tests {
         let link = HostLink::new(mac("02:00:00:00:00:f0"), 1500, provider);
         let ip: IpAddr = "192.0.2.10".parse().unwrap_or_else(|e| panic!("{e}"));
         assert!(!link.owns(ip), "failed refresh must drop stale addresses");
+    }
+
+    /// The provider may block in the OS; it must run without the state lock,
+    /// so another thread's `owns` answers from the cache instead of
+    /// queueing behind it.
+    #[test]
+    fn host_address_refresh_does_not_hold_the_state_lock_across_the_provider() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let provider: AddressProvider = Arc::new(move || {
+            entered_tx.send(()).expect("provider entered");
+            let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            Ok(vec!["192.0.2.10".parse().expect("ip")])
+        });
+        let link = Arc::new(HostLink::new(mac("02:00:00:00:00:f0"), 1500, provider));
+        let refreshing = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.owns("192.0.2.10".parse().expect("ip")))
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the provider runs");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiting = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || {
+                let _ = done_tx.send(link.owns("192.0.2.99".parse().expect("ip")));
+            })
+        };
+        let quick = done_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).expect("release the provider");
+        assert!(
+            refreshing.join().expect("refresh thread"),
+            "the refreshed address is owned"
+        );
+        waiting.join().expect("waiter thread");
+        assert!(
+            quick.is_ok(),
+            "a second owns must not wait for the provider under the state lock"
+        );
+        assert!(
+            !quick.expect("second owns result"),
+            "an unrelated address is not owned"
+        );
     }
 }

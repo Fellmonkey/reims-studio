@@ -16,6 +16,13 @@ pub(crate) fn shell_quote_str(value: &str) -> String {
 }
 
 /// Splits a shell-quoted argument string, honouring single and double quotes.
+///
+/// Escaping follows the shell it mimics: outside quotes a backslash escapes
+/// the next character; inside double quotes only `$`, `` ` ``, `"`, `\` and
+/// newline are escapable (any other backslash stays literal, so a quoted
+/// Windows path like `"C:\qemu\share"` keeps its separators); inside single
+/// quotes nothing is escaped. A quote opens a token even when it ends up
+/// empty, so `""` is one empty argument and survives the round trip.
 pub(crate) fn split_args(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -23,7 +30,8 @@ pub(crate) fn split_args(input: &str) -> Vec<String> {
     let mut in_double = false;
     let mut escaped = false;
     let mut started = false;
-    for character in input.chars() {
+    let mut characters = input.chars().peekable();
+    while let Some(character) = characters.next() {
         if escaped {
             current.push(character);
             escaped = false;
@@ -31,11 +39,39 @@ pub(crate) fn split_args(input: &str) -> Vec<String> {
             continue;
         }
         match character {
-            '\\' if !in_single => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if in_double {
+                    match characters.peek() {
+                        Some('$' | '`' | '"' | '\\') => {
+                            if let Some(escaped_character) = characters.next() {
+                                current.push(escaped_character);
+                            }
+                            started = true;
+                        }
+                        Some('\n') => {
+                            // Backslash-newline is a line continuation.
+                            characters.next();
+                        }
+                        _ => {
+                            // Not escapable inside double quotes: literal.
+                            current.push(character);
+                            started = true;
+                        }
+                    }
+                } else {
+                    escaped = true;
+                }
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                started = true;
+            }
             character if character.is_whitespace() && !in_single && !in_double => {
-                if started || !current.is_empty() {
+                if started {
                     tokens.push(std::mem::take(&mut current));
                     started = false;
                 }
@@ -46,7 +82,7 @@ pub(crate) fn split_args(input: &str) -> Vec<String> {
             }
         }
     }
-    if started || !current.is_empty() {
+    if started {
         tokens.push(current);
     }
     tokens
@@ -101,6 +137,8 @@ pub(crate) fn merge_incoming_defer(existing: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use crate::args::{join_args, merge_incoming_defer, split_args, strip_incoming_defer};
 
     #[test]
@@ -124,5 +162,56 @@ mod tests {
             ["-L", "D:/portable macOS/engines/e1/share/qemu"]
         );
         assert_eq!(split_args("-incoming defer"), ["-incoming", "defer"]);
+    }
+
+    /// Inside double quotes only `$`, `` ` ``, `"`, `\` and newline are
+    /// escapable: a Windows path keeps its backslashes (the old rule ate
+    /// them, permanently corrupting `extra_args` on a provision round trip),
+    /// while the shell-escaped forms still decode.
+    #[test]
+    fn double_quotes_keep_literal_backslashes_and_unescape_only_the_shell_set() {
+        assert_eq!(
+            split_args(r#"-L "C:\qemu\share" -m 4096"#),
+            [r"-L", r"C:\qemu\share", r"-m", r"4096"]
+        );
+        assert_eq!(
+            split_args(r#""C:\Program Files\qemu""#),
+            [r"C:\Program Files\qemu"]
+        );
+        // Escapable inside double quotes.
+        assert_eq!(split_args(r#""a\"b""#), [r#"a"b"#]);
+        assert_eq!(split_args(r#""a\\b""#), [r"a\b"]);
+        assert_eq!(split_args(r#""a\$b""#), [r"a$b"]);
+        assert_eq!(split_args(r#""a\`b""#), ["a`b"]);
+        // Backslash-newline is a line continuation inside double quotes.
+        assert_eq!(split_args("\"a\\\nb\""), ["ab"]);
+        // Outside quotes everything is escapable, as before.
+        assert_eq!(split_args(r"a\ b"), ["a b"]);
+        // Single quotes stay literal.
+        assert_eq!(split_args(r"'C:\qemu\share'"), [r"C:\qemu\share"]);
+    }
+
+    /// A quote opens a token even when it contributes no characters: `""`
+    /// is one empty argument (the old code dropped it, shifting every
+    /// later argument on a join/split round trip).
+    #[test]
+    fn empty_quoted_tokens_survive() {
+        assert_eq!(split_args(r#""""#), [""]);
+        assert_eq!(split_args("''"), [""]);
+        assert_eq!(split_args(r#"a "" b"#), ["a", "", "b"]);
+        assert_eq!(split_args(r#"a ""b"#), ["a", "b"]);
+        assert_eq!(split_args("   "), Vec::<String>::new());
+    }
+
+    proptest! {
+        /// Any token list survives join → split, including one empty token:
+        /// quoting is exactly the inverse of the splitter's rules.
+        #[test]
+        fn join_then_split_round_trips_arbitrary_tokens(
+            mut tokens in proptest::collection::vec(any::<String>(), 0..6),
+        ) {
+            tokens.insert(tokens.len() / 2, String::new());
+            prop_assert_eq!(split_args(&join_args(&tokens)), tokens);
+        }
     }
 }

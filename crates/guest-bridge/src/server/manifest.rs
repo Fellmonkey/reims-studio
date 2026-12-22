@@ -81,10 +81,43 @@ pub(super) async fn handle_manifest(
     };
     let root = mount.dir.clone();
     let mut entries: Vec<(String, u64, u64)> = Vec::new();
-    collect_manifest(&root, &root, &mut entries).await?;
+    // The whole walk runs under one deadline: every listing await is
+    // cancellation-safe, and a slow tree fails the request instead of
+    // holding the connection forever.
+    match tokio::time::timeout(MANIFEST_DEADLINE, collect_manifest(&root, &mut entries)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(ManifestWalkError::Io(error))) => return Err(error.into()),
+        Ok(Err(ManifestWalkError::TooLarge)) => {
+            return respond(
+                stream,
+                "413 Payload Too Large",
+                "text/plain",
+                b"manifest too large",
+            )
+            .await;
+        }
+        Err(_) => {
+            return respond(
+                stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"manifest walk timed out",
+            )
+            .await;
+        }
+    }
     entries.sort();
     let mut body = String::new();
     for (relative, size, mtime) in entries {
+        if body.len() >= MAX_MANIFEST_BODY_BYTES {
+            return respond(
+                stream,
+                "413 Payload Too Large",
+                "text/plain",
+                b"manifest too large",
+            )
+            .await;
+        }
         body.push_str(&format!(
             "{}\t{size}\t{mtime}\n",
             base64_encode(relative.as_bytes())
@@ -99,27 +132,60 @@ pub(super) async fn handle_manifest(
     .await
 }
 
-/// Recursively collects `(relative path, size, mtime epoch)` for every
-/// regular file below `dir`. Symlinks are skipped, never followed.
-fn collect_manifest<'a>(
-    dir: &'a Path,
-    base: &'a Path,
-    out: &'a mut Vec<(String, u64, u64)>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BridgeError>> + Send + 'a>> {
-    Box::pin(async move {
-        let mut listing = match tokio::fs::read_dir(dir).await {
+/// Longest directory chain the manifest walk descends: a shared folder is
+/// a normal tree, not an adversarial nesting bomb.
+const MAX_MANIFEST_DEPTH: usize = 64;
+/// Most files one manifest lists, and the body it may build: both keep the
+/// response bounded instead of growing with a whole (possibly adversarial)
+/// tree.
+const MAX_MANIFEST_ENTRIES: usize = 100_000;
+const MAX_MANIFEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Overall budget for one manifest walk.
+const MANIFEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why a manifest walk stopped early: an I/O failure, or a tree past the
+/// depth/entry caps (answered as `413`, not a silent truncation a diffing
+/// client could mistake for deleted files).
+enum ManifestWalkError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+impl From<std::io::Error> for ManifestWalkError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Collects `(relative path, size, mtime epoch)` for every regular file
+/// below `root` with an explicit stack: an iterative walk cannot overflow
+/// the stack on a deep tree, and the depth and entry caps keep both the
+/// walk and the response bounded. Symlinks are skipped, never followed.
+async fn collect_manifest(
+    root: &Path,
+    out: &mut Vec<(String, u64, u64)>,
+) -> Result<(), ManifestWalkError> {
+    let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    while let Some((dir, depth)) = pending.pop() {
+        let mut listing = match tokio::fs::read_dir(&dir).await {
             Ok(listing) => listing,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         while let Some(entry) = listing.next_entry().await? {
             let file_type = entry.file_type().await?;
             let path = entry.path();
             if file_type.is_dir() {
-                collect_manifest(&path, base, out).await?;
+                if depth >= MAX_MANIFEST_DEPTH {
+                    return Err(ManifestWalkError::TooLarge);
+                }
+                pending.push((path, depth + 1));
             } else if file_type.is_file() {
+                if out.len() >= MAX_MANIFEST_ENTRIES {
+                    return Err(ManifestWalkError::TooLarge);
+                }
                 let metadata = entry.metadata().await?;
-                if let Ok(relative) = path.strip_prefix(base) {
+                if let Ok(relative) = path.strip_prefix(root) {
                     let joined = relative
                         .components()
                         .map(|component| component.as_os_str().to_string_lossy().into_owned())
@@ -138,6 +204,38 @@ fn collect_manifest<'a>(
                 }
             }
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::{fixture, http_request, request};
+
+    /// A tree deeper than the walk limit is refused with a response: a
+    /// truncated manifest would read as "these files were deleted" to a
+    /// diffing client, so the walk fails loudly instead of recursing
+    /// without a bound.
+    #[tokio::test]
+    async fn manifest_refuses_a_tree_deeper_than_the_limit() {
+        let fixture = fixture().await;
+        let mut dir = fixture.share.clone();
+        for _ in 0..=super::MAX_MANIFEST_DEPTH + 1 {
+            dir.push("d");
+        }
+        tokio::fs::create_dir_all(&dir).await.expect("deep dir");
+        tokio::fs::write(dir.join("file.txt"), b"x")
+            .await
+            .expect("file");
+        let response = request(
+            fixture.address,
+            &http_request("GET", "/dav-manifest/share", b""),
+        )
+        .await;
+        assert!(
+            response.contains("413 Payload Too Large"),
+            "got: {response}"
+        );
+        assert!(response.contains("manifest too large"), "got: {response}");
+    }
 }

@@ -796,3 +796,54 @@ async fn dav_ancestor_holder_cannot_mint_an_overlapping_child_lock() {
     .await;
     assert!(response.contains("200 OK"), "got: {response}");
 }
+
+/// A trailing dot or space names the same file on Windows, so the DAV
+/// resolver refuses it on every host: it can neither bypass a lock nor
+/// overwrite the plain name under a different spelling.
+#[tokio::test]
+async fn dav_trailing_dot_and_space_segments_are_refused() {
+    let fixture = fixture().await;
+    tokio::fs::create_dir_all(&fixture.share)
+        .await
+        .expect("share");
+    tokio::fs::write(fixture.share.join("plain.txt"), b"data")
+        .await
+        .expect("file");
+    for target in ["/dav/plain.txt.", "/dav/plain.txt%20", "/dav/sub./x.txt"] {
+        let response = request(fixture.address, &http_request("PUT", target, b"evil")).await;
+        assert!(
+            response.contains("400 Bad Request"),
+            "{target}: got: {response}"
+        );
+    }
+    assert_eq!(
+        tokio::fs::read(fixture.share.join("plain.txt"))
+            .await
+            .expect("file"),
+        b"data"
+    );
+}
+
+/// A LOCK owner is display metadata: the stored and echoed owner is capped
+/// instead of keeping (up to) the whole huge request body for the lock's
+/// 24-hour lifetime.
+#[tokio::test]
+async fn dav_lock_owner_is_capped_in_the_response() {
+    let fixture = fixture().await;
+    let owner = "o".repeat(64 * 1024);
+    let body = format!(
+        "<D:lockinfo xmlns:D=\"DAV\"><D:owner><D:href>{owner}</D:href></D:owner></D:lockinfo>"
+    );
+    let response = request_bytes(
+        fixture.address,
+        &http_request_extra("LOCK", "/dav/owned.txt", "", body.as_bytes()),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert!(text.contains("200 OK"), "got: {text}");
+    assert!(!text.contains(&owner), "the whole owner must not be echoed");
+    assert!(
+        text.contains(&"o".repeat(1024)),
+        "the capped owner is echoed"
+    );
+}

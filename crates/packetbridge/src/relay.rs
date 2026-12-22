@@ -118,7 +118,7 @@ impl ManagementRelay {
             in_sock: in_sock.to_path_buf(),
             join_on_close: true,
         };
-        relay.spawn_accept_loops();
+        relay.spawn_accept_loops()?;
         Ok(relay)
     }
 
@@ -132,15 +132,19 @@ impl ManagementRelay {
         &self.in_sock
     }
 
-    fn spawn_accept_loops(&mut self) {
+    /// Starts both accept loops. The listeners must be non-blocking first:
+    /// a blocking accept would never re-check `closed`, so `close` would
+    /// join a thread stuck in `accept` forever. A failure to switch is
+    /// therefore propagated, not discarded.
+    fn spawn_accept_loops(&mut self) -> Result<(), Error> {
         let (Some(out), Some(inn)) = (
             self.out_listener.as_ref().map(Arc::clone),
             self.in_listener.as_ref().map(Arc::clone),
         ) else {
-            return;
+            return Ok(());
         };
-        let _ = out.set_nonblocking(true);
-        let _ = inn.set_nonblocking(true);
+        out.set_nonblocking(true)?;
+        inn.set_nonblocking(true)?;
         let core_out = Arc::clone(&self.core);
         self.accept_handles.push(std::thread::spawn(move || {
             accept_loop(&core_out, &out, serve_output);
@@ -149,6 +153,7 @@ impl ManagementRelay {
         self.accept_handles.push(std::thread::spawn(move || {
             accept_loop(&core_in, &inn, serve_input);
         }));
+        Ok(())
     }
 
     /// Closes listeners and connections and joins the relay threads.
@@ -344,20 +349,16 @@ fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
                 .lock()
                 .ok()
                 .and_then(|guard| guard.as_ref().map(Arc::clone));
-            if target.is_none() {
+            let Some(target) = target else {
                 if core.closed.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Ok(mut early) = core.early_frames.lock()
-                    && early.len() < MAX_EARLY_FRAMES
-                {
-                    early.push(packet);
+                if let Some((target, packet)) = park_frame(core, packet) {
+                    let _ = write_packet(core, &target, &packet);
                 }
                 continue;
-            }
-            if let Some(target) = target {
-                let _ = write_packet(core, &target, &packet);
-            }
+            };
+            let _ = write_packet(core, &target, &packet);
         }
         if core.closed.load(Ordering::SeqCst) {
             return;
@@ -371,6 +372,34 @@ fn forward(core: &Arc<RelayCore>, conn: &UnixStream) {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
             Err(_) => return,
+        }
+    }
+}
+
+/// Parks one frame for the input side, or hands it back with the target
+/// when an input peer connected in the meantime.
+///
+/// The early-buffer lock is held across the re-check: `serve_input` drains
+/// the buffer right after claiming `in_conn`, so a frame parked after that
+/// drain would sit stranded until the next input connection. Lock order
+/// here is early-buffer then `in_conn`; the serve path never holds
+/// `in_conn` while taking the early buffer, so the two cannot deadlock.
+fn park_frame(core: &RelayCore, packet: Vec<u8>) -> Option<(Arc<UnixStream>, Vec<u8>)> {
+    let Ok(mut early) = core.early_frames.lock() else {
+        return None;
+    };
+    let target = core
+        .in_conn
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(Arc::clone));
+    match target {
+        Some(target) => Some((target, packet)),
+        None => {
+            if early.len() < MAX_EARLY_FRAMES {
+                early.push(packet);
+            }
+            None
         }
     }
 }
@@ -697,6 +726,63 @@ pub(crate) mod tests {
             .unwrap_or(0);
         assert_eq!(len, MAX_EARLY_FRAMES, "early frames stay capped");
         relay.close();
+    }
+
+    fn test_core() -> Arc<RelayCore> {
+        Arc::new(RelayCore {
+            closed: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
+            authorizer: accept_any_peer(),
+            out_conn: Mutex::new(None),
+            in_conn: Mutex::new(None),
+            early_frames: Mutex::new(Vec::new()),
+            write_mu: Mutex::new(()),
+            threads: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn connected_pair(dir: &std::path::Path) -> (UnixStream, UnixStream) {
+        let path = dir.join("park.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let connect_path = path.clone();
+        let client = std::thread::spawn(move || UnixStream::connect(&connect_path))
+            .join()
+            .expect("connect thread")
+            .expect("connect");
+        let server = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    /// An input peer connecting between the "no target" check and the early
+    /// push must get the frame directly: parking it would strand it until
+    /// the next input connection.
+    #[test]
+    fn park_frame_hands_a_frame_to_a_target_that_connected_meanwhile() {
+        let core = test_core();
+        let early = core.early_frames.lock().unwrap_or_else(|e| e.into_inner());
+        let parker = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || park_frame(&core, b"frame".to_vec()))
+        };
+        // The parker sees no target and blocks on the held early lock.
+        std::thread::sleep(Duration::from_millis(100));
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (_client, server) = connected_pair(dir.path());
+        *core.in_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(server));
+        drop(early);
+        let (target, packet) = parker
+            .join()
+            .expect("parker thread")
+            .expect("the frame must go to the new target, not the buffer");
+        assert_eq!(packet, b"frame");
+        drop(target);
+        assert!(
+            core.early_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "nothing may stay stranded in the early buffer"
+        );
     }
 
     /// A DHCP option whose length runs past the payload aborts the rewrite:

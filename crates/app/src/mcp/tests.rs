@@ -1953,3 +1953,69 @@ fn mcp_root_parsing_accepts_only_portable() {
         );
     }
 }
+
+/// `wait: true` on a job that never settles returns at the deadline with the
+/// job id (the tool answers "still running"), instead of blocking the single
+/// stdio loop forever.
+#[test]
+fn wait_true_gives_up_at_the_deadline_and_reports_the_job_id() {
+    use super::await_job_within;
+    use std::time::{Duration, Instant};
+
+    let gated = GatedExecutor::new(CmdOutcome {
+        code: 0,
+        data: json!({ "suspended": true }),
+        human: String::from("VM suspended."),
+    });
+    let job_id = gated
+        .start_job(&["vm", "suspend"], Vec::new(), &Flags::default())
+        .expect("job starts");
+    let started = Instant::now();
+    let snapshot = await_job_within(&gated, &job_id, Duration::from_millis(80))
+        .expect("polling an existing job works");
+    assert!(
+        snapshot.is_none(),
+        "the gated job cannot settle, so the wait returns without an outcome"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the wait returned at its deadline, not never"
+    );
+    // The job is still addressable by the same id after the wait gave up.
+    assert_eq!(
+        gated.job_status(&job_id).expect("job exists").status,
+        "running"
+    );
+    gated.release_gate();
+}
+
+/// One oversized stdin line and one invalid-UTF-8 line are each answered
+/// with a parse error, and the server keeps serving the valid requests
+/// around them (the old read_line died on both).
+#[test]
+fn serve_caps_an_oversized_line_and_survives_invalid_utf8() {
+    use super::MAX_LINE_BYTES;
+
+    let fake = FakeExecutor::ok(json!({}), "ok");
+    let mut input: Vec<u8> = vec![b'a'; MAX_LINE_BYTES + 32];
+    input.push(b'\n');
+    input.extend_from_slice(request_line(json!(9), "ping", json!({})).as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(&[0xFF, 0xFE]);
+    input.push(b'\n');
+    input.extend_from_slice(request_line(json!(10), "ping", json!({})).as_bytes());
+    input.push(b'\n');
+
+    let mut output: Vec<u8> = Vec::new();
+    serve(Cursor::new(input), &mut output, &fake).expect("serve keeps going");
+    let text = String::from_utf8(output).expect("utf8 output");
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("reply is JSON"))
+        .collect();
+    assert_eq!(replies.len(), 4, "{text}");
+    assert_eq!(replies[0]["error"]["code"], -32700, "{text}");
+    assert_eq!(replies[1]["id"], 9, "{text}");
+    assert_eq!(replies[2]["error"]["code"], -32700, "{text}");
+    assert_eq!(replies[3]["id"], 10, "{text}");
+}
