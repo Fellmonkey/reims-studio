@@ -1,8 +1,8 @@
 //! Agent configuration and small state-file utilities: the
 //! numeric state-file reader, JSON escaping and the name/path
 //! validators, the cached clipboard [`ClipPolicy`], and
-//! [`AgentConfig`] built from the environment exactly like the
-//! shell agent. Split out of the former single-file agent
+//! [`AgentConfig`] built from the environment. Split out of the
+//! former single-file agent
 //! module for the workspace source-files line cap; the parent
 //! module (agent/mod.rs) re-exports the public surface, so
 //! every crate::agent path is unchanged.
@@ -178,7 +178,7 @@ pub(crate) fn guest_clip_name_ok(base: &str) -> bool {
 
 /// The cached clipboard policy from the bridge's `X-Clip-Policy`
 /// header. Until the first longpoll answer the defaults allow
-/// everything — exactly the shell agent's pre-policy behaviour.
+/// everything.
 #[derive(Debug, Clone)]
 pub(super) struct ClipPolicy {
     pub(super) enabled: bool,
@@ -235,13 +235,12 @@ impl ClipPolicy {
 }
 
 /// Agent configuration: bridge authority/token, the state directory
-/// and the legacy-text size cap — the shell agent's env surface
-/// (`REIMS_BRIDGE_TOKEN` required, `REIMS_BRIDGE_HOST` /
-/// `REIMS_BRIDGE_PORT` with the slirp-gateway defaults,
-/// `REIMS_CLIPBOARD_MAX_BYTES`), plus
-/// `REIMS_AGENT_STATE_DIR` overriding the default
-/// `~/.local/share/reims` state dir (the test/fixture knob; the
-/// shell agent hardcodes `$HOME/.local/share/reims`).
+/// and the legacy-text size cap. The environment surface is
+/// `REIMS_BRIDGE_TOKEN` (required), `REIMS_BRIDGE_HOST` /
+/// `REIMS_BRIDGE_PORT` (slirp-gateway defaults),
+/// `REIMS_CLIPBOARD_MAX_BYTES`, and `REIMS_AGENT_STATE_DIR`
+/// overriding the default `~/.local/share/reims` state dir (the
+/// test/fixture knob).
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub(super) authority: String,
@@ -303,8 +302,8 @@ fn derive_home_dir(state_dir: &Path) -> PathBuf {
 /// Failures of [`AgentConfig::from_env`].
 #[derive(Debug, thiserror::Error)]
 pub enum AgentConfigError {
-    /// `REIMS_BRIDGE_TOKEN` is unset or empty (the shell agent's
-    /// `${REIMS_BRIDGE_TOKEN:?...}` startup requirement).
+    /// `REIMS_BRIDGE_TOKEN` is unset or empty (the startup
+    /// requirement).
     #[error("REIMS_BRIDGE_TOKEN is required")]
     MissingToken,
 }

@@ -141,6 +141,11 @@ fn every_message() -> Vec<Message> {
         Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
         Message::TypedClipboardPosted(Ok((String::new(), 0))),
         Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged { id: 0 })),
+        Message::GuestTextWritten {
+            id: 1,
+            text: String::from("text"),
+            result: Ok(()),
+        },
         Message::GuestClipboardStats(Ok(reims_guest_bridge::ClipboardStats::default())),
         Message::GuestNetworkRead(Ok(String::from("en0=10.0.2.15"))),
         Message::GuestActiveWindowRead(Ok(String::from("{}"))),
@@ -580,6 +585,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::HostTypedClipboard(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
+        | Message::GuestTextWritten { .. }
         | Message::GuestClipboardStats(_)
         | Message::GuestNetworkRead(_)
         | Message::GuestActiveWindowRead(_)

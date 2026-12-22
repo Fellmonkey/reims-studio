@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
 use super::file_delivery::FilesDeliveryTarget;
+use super::typed_body::{TypedPayloadBody, typed_payload_len};
 
 /// Pushes host clipboard text to the guest through the loopback bridge.
 pub(crate) fn post_clipboard(
     port: u16,
     token: &str,
+    seen_id: u64,
     text: &str,
     locale: crate::i18n::Locale,
 ) -> Result<(), String> {
@@ -17,6 +19,11 @@ pub(crate) fn post_clipboard(
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("X-Reims-Clip-Origin", "host")
+        // Causal predecessor: the newest guest payload this host had
+        // consumed when the copy was made. The bridge refuses a post that
+        // predates the current slot content from the other origin.
+        .header("X-Reims-Origin", "host")
+        .header("X-Reims-Seen-Id", seen_id.to_string())
         // Legacy text carries no JSON body to stamp, so the method
         // rides this header (the bridge reads it back into the
         // payload meta): host text pushes are clipboard captures.
@@ -415,9 +422,12 @@ pub(crate) fn expected_files_fingerprint(paths: &[PathBuf], max_files_bytes: u64
 
 /// Fingerprint of an image payload, one spelling everywhere it is built
 /// (capture side stamps it onto the posted fingerprint, worker side
-/// compares against it).
-pub(crate) fn image_fingerprint(size: u64) -> String {
-    format!("image:{size}")
+/// compares against it). Keyed on the PNG content, not its length: two
+/// different images of equal size are different payloads, while the
+/// same image re-encoded to the same bytes is the echo it is meant to
+/// suppress. The length stays in front as a cheap discriminator.
+pub(crate) fn image_fingerprint(png: &[u8]) -> String {
+    format!("image:{}:{:016x}", png.len(), reims_core::units::fnv1a(png))
 }
 
 /// Reads `paths` into `(safe basename, bytes)` capture entries under
@@ -518,7 +528,7 @@ pub(crate) fn capture_typed_clipboard(
 pub(crate) fn capture_fingerprint(capture: &HostTypedCapture) -> String {
     match capture {
         HostTypedCapture::Files { entries, .. } => typed_fingerprint(entries),
-        HostTypedCapture::Image { png, .. } => image_fingerprint(png.len() as u64),
+        HostTypedCapture::Image { png, .. } => image_fingerprint(png),
         HostTypedCapture::Unchanged(_) => String::new(),
     }
 }
@@ -585,208 +595,12 @@ fn typed_payload_json(
                 "kind": reims_guest_bridge::ClipboardKind::Image.as_str(),
                 "png_base64": reims_guest_bridge::base64_encode(png),
             }),
-            image_fingerprint(png.len() as u64),
+            image_fingerprint(png),
         ),
         HostTypedCapture::Unchanged(_) => return None,
     };
     value["method"] = serde_json::Value::String(method.as_str().to_owned());
     Some((value, fingerprint))
-}
-
-/// Base64 length (standard alphabet, padded) of `bytes`, matching
-/// `reims_guest_bridge::base64_encode`.
-fn base64_wire_len(bytes: usize) -> usize {
-    bytes.div_ceil(3) * 4
-}
-
-/// File bytes encoded per streaming step: a multiple of three, so every
-/// chunk but a file's last encodes without padding and the concatenated
-/// chunks equal the whole file's encoding.
-const BASE64_CHUNK_BYTES: usize = 48 * 1024;
-
-/// A JSON string literal for `value` (quoted and escaped exactly as the
-/// serde_json materialization spells it).
-fn json_string(value: &str) -> String {
-    serde_json::Value::String(value.to_owned()).to_string()
-}
-
-const FILES_PREFIX: &str = "{\"kind\":\"files\",\"files\":[";
-const FILE_PREFIX: &str = "{\"data_base64\":\"";
-const FILE_MIDDLE: &str = "\",\"name\":";
-const FILES_SUFFIX_HEAD: &str = "],\"method\":\"";
-const IMAGE_PREFIX: &str = "{\"kind\":\"image\",\"method\":\"";
-const IMAGE_MIDDLE: &str = "\",\"png_base64\":\"";
-/// Closing `"}` of the envelope (the method or the last base64 string).
-const ENVELOPE_CLOSE: &str = "\"}";
-
-/// Exact wire length of [`TypedPayloadBody`]'s output, computed without
-/// materializing it so the request can declare `Content-Length` (the
-/// bridge parses only length-framed bodies). `None` when there is
-/// nothing to post.
-fn typed_payload_len(
-    capture: &HostTypedCapture,
-    method: reims_guest_bridge::ClipboardMethod,
-) -> Option<usize> {
-    let method = method.as_str();
-    match capture {
-        HostTypedCapture::Files { entries, .. } => {
-            let mut len = FILES_PREFIX.len();
-            for (index, (name, bytes)) in entries.iter().enumerate() {
-                if index > 0 {
-                    len += 1;
-                }
-                len += FILE_PREFIX.len()
-                    + base64_wire_len(bytes.len())
-                    + FILE_MIDDLE.len()
-                    + json_string(name).len()
-                    + 1;
-            }
-            Some(len + FILES_SUFFIX_HEAD.len() + method.len() + ENVELOPE_CLOSE.len())
-        }
-        HostTypedCapture::Image { png, .. } => Some(
-            IMAGE_PREFIX.len()
-                + method.len()
-                + IMAGE_MIDDLE.len()
-                + base64_wire_len(png.len())
-                + ENVELOPE_CLOSE.len(),
-        ),
-        HostTypedCapture::Unchanged(_) => None,
-    }
-}
-
-/// Streaming JSON request body for one typed clipboard post: the envelope
-/// and each file's base64 are produced chunk by chunk straight from the
-/// capture, so a full-cap transfer never holds the capture plus a
-/// base64 `serde_json::Value` plus its serialized text at once (the old
-/// path peaked around 0.8 GiB).
-struct TypedPayloadBody<'a> {
-    capture: &'a HostTypedCapture,
-    method: &'a str,
-    pending: Vec<u8>,
-    /// Bytes of `pending` already handed to the caller.
-    pending_at: usize,
-    state: BodyState,
-}
-
-/// Where [`TypedPayloadBody`] is in the envelope.
-enum BodyState {
-    /// Envelope prefix not written yet.
-    Prefix,
-    /// Writing file `index`'s bytes from `offset`.
-    FileData { index: usize, offset: usize },
-    /// Envelope suffix not written yet.
-    Suffix,
-    /// Everything was written.
-    Done,
-}
-
-impl<'a> TypedPayloadBody<'a> {
-    fn new(capture: &'a HostTypedCapture, method: reims_guest_bridge::ClipboardMethod) -> Self {
-        Self {
-            capture,
-            method: method.as_str(),
-            pending: Vec::new(),
-            pending_at: 0,
-            state: BodyState::Prefix,
-        }
-    }
-
-    /// Fills `pending` with the next piece of the body, advancing the state.
-    fn fill(&mut self) {
-        match &mut self.state {
-            BodyState::Prefix => {
-                match self.capture {
-                    HostTypedCapture::Files { .. } => {
-                        self.pending.extend_from_slice(FILES_PREFIX.as_bytes())
-                    }
-                    HostTypedCapture::Image { .. } => {
-                        self.pending.extend_from_slice(IMAGE_PREFIX.as_bytes());
-                        self.pending.extend_from_slice(self.method.as_bytes());
-                        self.pending.extend_from_slice(IMAGE_MIDDLE.as_bytes());
-                    }
-                    HostTypedCapture::Unchanged(_) => {}
-                }
-                self.state = BodyState::FileData {
-                    index: 0,
-                    offset: 0,
-                };
-            }
-            BodyState::FileData { index, offset } => {
-                let (name, bytes) = match self.capture {
-                    HostTypedCapture::Files { entries, .. } => {
-                        let Some((name, bytes)) = entries.get(*index) else {
-                            self.state = BodyState::Suffix;
-                            return;
-                        };
-                        (name.as_str(), bytes.as_slice())
-                    }
-                    HostTypedCapture::Image { png, .. } => ("", png.as_slice()),
-                    HostTypedCapture::Unchanged(_) => {
-                        self.state = BodyState::Done;
-                        return;
-                    }
-                };
-                if *offset == 0 && matches!(self.capture, HostTypedCapture::Files { .. }) {
-                    if *index > 0 {
-                        self.pending.push(b',');
-                    }
-                    // The object opens before its first byte, so an empty
-                    // file still carries the empty base64 field.
-                    self.pending.extend_from_slice(FILE_PREFIX.as_bytes());
-                }
-                let remaining = bytes.len().saturating_sub(*offset);
-                if remaining == 0 {
-                    // This file's bytes are done: close its object (files)
-                    // or the envelope (image), then move on.
-                    match self.capture {
-                        HostTypedCapture::Files { .. } => {
-                            self.pending.extend_from_slice(FILE_MIDDLE.as_bytes());
-                            self.pending.extend_from_slice(json_string(name).as_bytes());
-                            self.pending.push(b'}');
-                            *index += 1;
-                            *offset = 0;
-                        }
-                        HostTypedCapture::Image { .. } => self.state = BodyState::Suffix,
-                        HostTypedCapture::Unchanged(_) => self.state = BodyState::Done,
-                    }
-                    return;
-                }
-                let take = remaining.min(BASE64_CHUNK_BYTES);
-                let chunk = &bytes[*offset..*offset + take];
-                self.pending
-                    .extend_from_slice(reims_guest_bridge::base64_encode(chunk).as_bytes());
-                *offset += take;
-            }
-            BodyState::Suffix => {
-                match self.capture {
-                    HostTypedCapture::Files { .. } => {
-                        self.pending.extend_from_slice(FILES_SUFFIX_HEAD.as_bytes());
-                        self.pending.extend_from_slice(self.method.as_bytes());
-                    }
-                    HostTypedCapture::Image { .. } => {}
-                    HostTypedCapture::Unchanged(_) => {}
-                }
-                self.pending.extend_from_slice(ENVELOPE_CLOSE.as_bytes());
-                self.state = BodyState::Done;
-            }
-            BodyState::Done => {}
-        }
-    }
-}
-
-impl std::io::Read for TypedPayloadBody<'_> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        while self.pending_at == self.pending.len() && !matches!(self.state, BodyState::Done) {
-            self.pending.clear();
-            self.pending_at = 0;
-            self.fill();
-        }
-        let available = &self.pending[self.pending_at..];
-        let take = out.len().min(available.len());
-        out[..take].copy_from_slice(&available[..take]);
-        self.pending_at += take;
-        Ok(take)
-    }
 }
 
 /// At most this many typed posts run at once: the bridge buffers one whole
@@ -864,6 +678,7 @@ pub(crate) fn post_typed_clipboard(
     token: &str,
     capture: &HostTypedCapture,
     method: reims_guest_bridge::ClipboardMethod,
+    seen_id: u64,
     locale: crate::i18n::Locale,
 ) -> Result<String, String> {
     let Some(length) = typed_payload_len(capture, method) else {
@@ -884,6 +699,9 @@ pub(crate) fn post_typed_clipboard(
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("X-Reims-Clip-Origin", "host")
+        // Same causal stamps as the legacy text post (see `post_clipboard`).
+        .header("X-Reims-Origin", "host")
+        .header("X-Reims-Seen-Id", seen_id.to_string())
         .header("Content-Type", "application/json")
         // ureq honors an explicit length and frames the streamed body with
         // it instead of chunked encoding, which the bridge does not parse.
@@ -1211,8 +1029,7 @@ pub(crate) fn guest_typed_clipboard(
         }
         reims_guest_bridge::ClipboardKind::Image => {
             let size = meta.size.unwrap_or(0);
-            let fingerprint = image_fingerprint(size);
-            if id == applied_id || fingerprint == posted_fingerprint {
+            if id == applied_id {
                 post_clipboard_ack(&agent, port, token, id);
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
@@ -1232,6 +1049,13 @@ pub(crate) fn guest_typed_clipboard(
             };
             let png = read_body_bytes(image_response.body_mut(), image_limit)
                 .map_err(|error| error.to_string())?;
+            // Echo identity is content-based, so it can only be checked
+            // once the bytes are here: a different PNG of the same size is
+            // not our payload and must be applied.
+            if !posted_fingerprint.is_empty() && image_fingerprint(&png) == posted_fingerprint {
+                post_clipboard_ack(&agent, port, token, id);
+                return Ok(GuestTypedClipboard::Unchanged { id });
+            }
             // Stage before applying, exactly like the Files branch: when the
             // platform write is unavailable (neither the bundled helper
             // nor a system clipboard tool on Linux) the staged PNG is the
@@ -1292,7 +1116,7 @@ mod streaming_tests {
                     (String::from("a \"quoted\" name.txt"), b"hello".to_vec()),
                     (
                         String::from("big.bin"),
-                        vec![0xA5; super::BASE64_CHUNK_BYTES * 2 + 7],
+                        vec![0xA5; crate::bridge::typed_body::BASE64_CHUNK_BYTES * 2 + 7],
                     ),
                 ],
             },
@@ -1367,7 +1191,7 @@ mod streaming_tests {
                 (String::from("small.txt"), b"hello".to_vec()),
                 (
                     String::from("big.bin"),
-                    vec![0x5A; super::BASE64_CHUNK_BYTES * 2 + 5],
+                    vec![0x5A; crate::bridge::typed_body::BASE64_CHUNK_BYTES * 2 + 5],
                 ),
             ],
         };
@@ -1449,6 +1273,7 @@ mod streaming_tests {
             "test-token",
             &capture,
             ClipboardMethod::Copy,
+            0,
             crate::i18n::Locale::ENGLISH,
         )
         .expect("the typed post lands");

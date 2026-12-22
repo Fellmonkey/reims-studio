@@ -5,12 +5,13 @@ use reims_core::contracts::has_png_signature;
 use reims_core::contracts::ClipboardPolicy;
 
 use super::clipboard_support::{
-    base64_len_exceeds, count_policy_error, policy_snapshot, read_capped,
+    admit_or_refuse, base64_len_exceeds, count_policy_error, parse_paste_claim, policy_snapshot,
+    read_capped, wait_for_paste_done,
 };
 use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
-    BridgeError, ClipboardKind, ClipboardMethod, ClipboardPayload, PASTE_REQUEST_TIMEOUT, State,
-    cap_to_usize, is_valid_clipboard_name, portal_upload_dir,
+    BridgeError, ClipOrigin, ClipboardKind, ClipboardMethod, ClipboardPayload, State, cap_to_usize,
+    is_valid_clipboard_name, parse_seen_id, portal_upload_dir,
 };
 
 use std::borrow::Cow;
@@ -81,39 +82,6 @@ fn clipboard_meta_body(payload: &ClipboardPayload) -> String {
     body
 }
 
-/// Parses a claim/done body of the form `<seq>:<token>`: a positive
-/// sequence and a non-empty opaque claim token (the presser's own
-/// credential for this attempt; see `PasteState`). Anything else —
-/// including the tokenless seq-only form the pre-token wire used — is
-/// rejected.
-fn parse_paste_claim(body: &[u8]) -> Option<(u64, String)> {
-    let text = String::from_utf8_lossy(body).trim().to_owned();
-    let (seq, token) = text.split_once(':')?;
-    let seq: u64 = seq.trim().parse().ok()?;
-    let token = token.trim();
-    if seq == 0 || token.is_empty() {
-        return None;
-    }
-    Some((seq, token.to_owned()))
-}
-
-/// Waits until the host confirms paste sequence `seq` (or the wait budget
-/// expires). Polls the paste state on a short cadence: the confirmation
-/// arrives through a separate connection, and the launcher notices the
-/// pending paste on its own periodic tick.
-async fn wait_for_paste_done(state: &State, seq: u64) -> bool {
-    let deadline = tokio::time::Instant::now() + PASTE_REQUEST_TIMEOUT;
-    loop {
-        if state.paste.lock().await.done_seq == seq {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
 /// `503` for a disabled clipboard policy, with `Retry-After: 5` so
 /// pollers back off instead of hammering, plus the policy header the
 /// agent caches (`enabled=0;…`).
@@ -168,15 +136,18 @@ async fn ensure_write_allowed(
     state: &State,
     request_header: &str,
     kind: ClipboardKind,
-) -> Result<Option<(ClipboardPolicy, bool)>, BridgeError> {
+) -> Result<Option<(ClipboardPolicy, ClipOrigin)>, BridgeError> {
     // The master gate is `ensure_enabled`'s: one policy snapshot, the
     // disabled `503` (with its error counter) and the revoke of a
     // kind switched off entirely all come from there.
     let Some(policy) = ensure_enabled(stream, state).await? else {
         return Ok(None);
     };
-    let host_origin = header_value(request_header, "x-reims-clip-origin").is_some();
-    let allowed = if host_origin {
+    let origin = ClipOrigin::from_headers(request_header);
+    if !admit_or_refuse(stream, state, origin, parse_seen_id(request_header)).await? {
+        return Ok(None);
+    }
+    let allowed = if origin.is_host() {
         policy.allows_host_to_guest(kind.core_kind())
     } else {
         policy.allows_guest_to_host(kind.core_kind())
@@ -192,7 +163,7 @@ async fn ensure_write_allowed(
         .await?;
         return Ok(None);
     }
-    Ok(Some((policy, host_origin)))
+    Ok(Some((policy, origin)))
 }
 
 /// Parses a longpoll query (`since=<id>&wait=<secs>`) for the meta/json
@@ -258,7 +229,7 @@ pub(super) async fn handle_clipboard_post(
     body: &[u8],
     request_header: &str,
 ) -> Result<(), BridgeError> {
-    let Some((policy, host_origin)) =
+    let Some((policy, origin)) =
         ensure_write_allowed(stream, state, request_header, ClipboardKind::Text).await?
     else {
         return Ok(());
@@ -276,8 +247,8 @@ pub(super) async fn handle_clipboard_post(
         .clipboard
         .lock()
         .await
-        .set_text_with_method(text, method);
-    count_accepted_post(state, host_origin, ClipboardKind::Text).await;
+        .set_text_with_method(text, method, origin);
+    count_accepted_post(state, origin.is_host(), ClipboardKind::Text).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
@@ -448,8 +419,7 @@ pub(super) async fn handle_clipboard_json_post(
         }
     };
     let kind = post.kind;
-    let Some((policy, host_origin)) =
-        ensure_write_allowed(stream, state, request_header, kind).await?
+    let Some((policy, origin)) = ensure_write_allowed(stream, state, request_header, kind).await?
     else {
         return Ok(());
     };
@@ -479,7 +449,7 @@ pub(super) async fn handle_clipboard_json_post(
                 .clipboard
                 .lock()
                 .await
-                .set_text_with_method(text, method);
+                .set_text_with_method(text, method, origin);
         }
         ClipboardKind::Files => {
             let Some(files) = post.files.as_deref() else {
@@ -531,7 +501,7 @@ pub(super) async fn handle_clipboard_json_post(
                 .clipboard
                 .lock()
                 .await
-                .set_files_with_method(entries, method);
+                .set_files_with_method(entries, method, origin);
         }
         ClipboardKind::Image => {
             let Some(png_base64) = post.png_base64.as_deref() else {
@@ -556,10 +526,10 @@ pub(super) async fn handle_clipboard_json_post(
                 .clipboard
                 .lock()
                 .await
-                .set_image_with_method(png, method);
+                .set_image_with_method(png, method, origin);
         }
     }
-    count_accepted_post(state, host_origin, kind).await;
+    count_accepted_post(state, origin.is_host(), kind).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
@@ -643,10 +613,11 @@ pub(super) async fn handle_paste(
         } else {
             paste.pending = Some(seq);
             paste.claimed = None;
-            // A fresh staging supersedes the previous completion: the
-            // `done:<seq>` marker must not survive into the new paste's
-            // lifetime (see `last_done_seq`).
-            paste.last_done_seq = None;
+            // A fresh staging supersedes the previous completion: neither
+            // the confirm-retry match nor the `done:<seq>` marker may
+            // survive into the new paste's lifetime, or a recycled
+            // sequence would be confirmed instantly without a press.
+            paste.done = None;
             false
         }
     };
@@ -688,8 +659,9 @@ pub(super) async fn handle_paste_pending(
     // - `<seq>` — a paste is staged and waiting for a presser to claim
     //   it. The GUI tick parses this as `u64` and claims.
     // - `done:<seq>` — nothing is pending and the most recent staged
-    //   paste (`last_done_seq`, cleared by every new staging and every
-    //   newly queued `/input/type`) was already pressed and confirmed.
+    //   paste (`PasteDone::announced`, cleared by every new staging and
+    //   every newly queued `/input/type`) was already pressed and
+    //   confirmed.
     //   This is deliberately non-numeric: the GUI tick's `u64` parse
     //   fails into its no-claim branch, while a CLI waiter that started
     //   polling after its own `/input/type` POST reads it as the other
@@ -701,8 +673,10 @@ pub(super) async fn handle_paste_pending(
     let body = match paste.pending {
         Some(seq) => seq.to_string(),
         None => paste
-            .last_done_seq
-            .map_or_else(String::new, |seq| format!("done:{seq}")),
+            .done
+            .as_ref()
+            .filter(|done| done.announced)
+            .map_or_else(String::new, |done| format!("done:{}", done.seq)),
     };
     respond(
         stream,
@@ -768,13 +742,15 @@ pub(super) async fn handle_paste_done(
         if paste.pending == Some(seq) && paste.claimed.as_ref() == Some(&mine) {
             paste.pending = None;
             paste.claimed = None;
-            paste.done_seq = seq;
-            paste.done_token = Some(claim_token);
-            paste.last_done_seq = Some(seq);
+            paste.done = Some(crate::PasteDone {
+                seq,
+                token: claim_token,
+                announced: true,
+            });
             DoneDecision::Done
-        } else if paste.done_seq == seq {
-            if paste.done_token.as_deref() == Some(claim_token.as_str()) {
-                paste.last_done_seq = Some(seq);
+        } else if let Some(done) = paste.done.as_mut().filter(|done| done.seq == seq) {
+            if done.token == claim_token {
+                done.announced = true;
                 DoneDecision::Done
             } else {
                 DoneDecision::TokenMismatch
@@ -822,7 +798,7 @@ pub(super) async fn handle_clipboard_image_post(
     body: &[u8],
     request_header: &str,
 ) -> Result<(), BridgeError> {
-    let Some((policy, host_origin)) =
+    let Some((policy, origin)) =
         ensure_write_allowed(stream, state, request_header, ClipboardKind::Image).await?
     else {
         return Ok(());
@@ -833,8 +809,8 @@ pub(super) async fn handle_clipboard_image_post(
     if !has_png_signature(body) {
         return respond(stream, "400 Bad Request", "text/plain", b"not a png").await;
     }
-    state.clipboard.lock().await.set_image(body);
-    count_accepted_post(state, host_origin, ClipboardKind::Image).await;
+    state.clipboard.lock().await.set_image(body, origin);
+    count_accepted_post(state, origin.is_host(), ClipboardKind::Image).await;
     respond(stream, "204 No Content", "text/plain", b"").await
 }
 
@@ -861,7 +837,7 @@ pub(super) async fn handle_clipboard_from_files(
     body: &[u8],
     request_header: &str,
 ) -> Result<(), BridgeError> {
-    let Some((policy, host_origin)) =
+    let Some((policy, origin)) =
         ensure_write_allowed(stream, state, request_header, ClipboardKind::Files).await?
     else {
         return Ok(());
@@ -979,11 +955,11 @@ pub(super) async fn handle_clipboard_from_files(
     // Guest uploads are clipboard copies by construction (the user
     // copied the files in the guest), so the payload carries `copy`
     // for any reader of its meta.
-    let assigned_id = state
-        .clipboard
-        .lock()
-        .await
-        .set_files_with_method(entries, Some(ClipboardMethod::Copy));
+    let assigned_id = state.clipboard.lock().await.set_files_with_method(
+        entries,
+        Some(ClipboardMethod::Copy),
+        origin,
+    );
     // The payload now owns the bytes in memory (downloadable by id);
     // the isolated portal staging copy of this batch has served its
     // purpose. Best-effort: a leftover dir is harmless — the next
@@ -999,7 +975,7 @@ pub(super) async fn handle_clipboard_from_files(
             let _ = tokio::fs::remove_dir(parent).await;
         }
     }
-    count_accepted_post(state, host_origin, ClipboardKind::Files).await;
+    count_accepted_post(state, origin.is_host(), ClipboardKind::Files).await;
     respond(
         stream,
         "200 OK",

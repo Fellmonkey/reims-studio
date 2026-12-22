@@ -494,6 +494,18 @@ pub(crate) enum Message {
     GuestPasteSent(crate::bridge::PasteSendResult),
     /// The guest clipboard text was written to the host clipboard.
     ClipboardWritten,
+    /// The OS clipboard write of a guest text payload finished: `id` is the
+    /// bridge payload it came from, `text` what was written and `result`
+    /// the platform outcome. The payload counts as applied and the echo
+    /// guards are stamped only on `Ok`.
+    GuestTextWritten {
+        /// Bridge payload id the text came from.
+        id: u64,
+        /// The text that was written (the guards are stamped with it).
+        text: String,
+        /// The platform write result.
+        result: Result<(), String>,
+    },
     /// Reinstall the guest agent for an outdated/legacy install: refresh
     /// the embedded binaries in `share/`, copy the bootstrap command to
     /// the host clipboard and tell the user to paste it into the guest

@@ -62,7 +62,7 @@ fn bridge_ready_studio(root: &Path, port: u16, policy: ClipboardPolicy) -> Studi
 /// wraps in `spawn_blocking`).
 async fn post_host_text(port: u16, text: &'static str) {
     tokio::task::spawn_blocking(move || {
-        crate::bridge::post_clipboard(port, BRIDGE_TOKEN, text, crate::i18n::Locale::ENGLISH)
+        crate::bridge::post_clipboard(port, BRIDGE_TOKEN, 0, text, crate::i18n::Locale::ENGLISH)
     })
     .await
     .expect("post task")
@@ -247,7 +247,9 @@ async fn clipboard_loop_round_trips_through_a_real_bridge() {
         panic!("the guest's text comes back as text");
     };
     assert_eq!((id, text.as_str()), (2, "guest text"));
-    // ...and applying it is a real OS write task with the guards updated.
+    // ...and applying it is a real OS write task; the guards stamp only
+    // once the write confirms (GuestTextWritten).
+    let written = text.clone();
     let applied = update(
         &mut studio,
         Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Text { id, text })),
@@ -255,6 +257,18 @@ async fn clipboard_loop_round_trips_through_a_real_bridge() {
     assert!(
         applied.units() > 0,
         "new guest text writes the host clipboard"
+    );
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 1,
+        "not consumed before the write confirms"
+    );
+    let _ = update(
+        &mut studio,
+        Message::GuestTextWritten {
+            id,
+            text: written,
+            result: Ok(()),
+        },
     );
     assert_eq!(studio.bridge.clipboard_applied_id, 2);
     assert_eq!(studio.bridge.clipboard_guest_since, 2);
@@ -292,6 +306,7 @@ async fn typed_host_files_reach_the_bridge_with_the_method_stamp() {
             BRIDGE_TOKEN,
             &capture,
             ClipboardMethod::Drag,
+            0,
             crate::i18n::Locale::ENGLISH,
         )
     })
@@ -327,6 +342,7 @@ async fn typed_host_files_reach_the_bridge_with_the_method_stamp() {
             BRIDGE_TOKEN,
             &capture,
             ClipboardMethod::Copy,
+            0,
             crate::i18n::Locale::ENGLISH,
         )
     })

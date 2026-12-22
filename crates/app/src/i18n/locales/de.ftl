@@ -1018,6 +1018,8 @@ act-clipboard-files-applied-log =
     })
 act-clipboard-files-staged = Dateien des Gasts gespeichert unter { $path }
 act-clipboard-files-not-applied = Die Dateien des Gasts konnten nicht in die Zwischenablage des Wirtssystems übernommen werden; es wird erneut versucht (gespeichert unter { $path })
+act-clipboard-text-not-applied = Der Text des Gasts konnte nicht in die Zwischenablage des Wirtssystems übernommen werden; es wird erneut versucht ({ $error })
+act-clipboard-text-skipped = Der Text des Gasts konnte nach { $attempts } Versuchen nicht in die Zwischenablage des Wirtssystems übernommen werden; er wird übersprungen, damit die nächste Nutzlast weiterkommt
 act-clipboard-image-applied-log = Das Bild aus der Zwischenablage des Gasts wurde in die Zwischenablage des Wirtsystems übernommen
 act-clipboard-image-not-applied = Das Bild des Gasts konnte nicht in die Zwischenablage des Wirtsystems übernommen werden
 act-clipboard-image-staged = Gastbild gespeichert unter { $path } (Bilder können hier nicht in die Zwischenablage des Wirtsystems übernommen werden)

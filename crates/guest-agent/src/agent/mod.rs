@@ -1,31 +1,27 @@
-//! Phases 2a/2b guest agent loop: the shell agent's 1 s tick with
-//! its legacy text path (2a) and its typed files/image sync in both
-//! directions (2b), ported behind the crate's [`Pasteboard`] trait.
+//! Guest agent loop: the 1 s tick with its legacy text path (2a)
+//! and its typed files/image sync in both directions (2b), over the
+//! crate's [`Pasteboard`] trait.
 //!
-//! The tick order, markers, state files, counters and overlay channel
-//! mirror the former shell agent (`guest-agent/clip-agent.sh`, deleted
-//! in phase 4) exactly:
+//! The tick order, markers, state files, counters and overlay
+//! channel:
 //! foreground longpoll -> cadence jobs -> guest detection and upload
 //! (`sync_guest_typed`: files win over image) -> legacy host text
 //! apply -> legacy guest text upload -> typed apply (text, files,
 //! image with background `.part` downloads, size verification,
 //! ~250 ms overlay progress and mid-transfer cancel) ->
 //! queued-input drain with the staged-paste machine (phase 2c:
-//! snapshot/manifest/staged-cc protocol, paste signal, hold,
+//! snapshot + manifest/staged-cc protocol, paste signal, hold,
 //! restore, wedge quarantine, keystroke fallback) -> share-sync
 //! cadence -> overlay state publish. Transfers publish the
 //! schema-v1 `transfer` section while they run and consume the
-//! overlay cancel token, as the shell `transfer_wait_bg` loop does.
-//! Phase 2d (`agent::share`) fills the mount-tick and share-sync
-//! cadences: roots layout behind canonical symlinks, the bounded
-//! mount probe/`mount_webdav`/unmount machine with mode flips, and
-//! the manifest-diff HTTP sync worker, all under `flock` locks on
-//! the shell's `sync.lock`/`mount.lock` files. Phase 2e
+//! overlay cancel token. Phase 2d (`agent::share`) fills the
+//! mount-tick and share-sync cadences: roots layout behind canonical
+//! symlinks, the bounded mount probe/`mount_webdav`/unmount machine
+//! with mode flips, and the manifest-diff HTTP sync worker, all
+//! under `flock` locks on `sync.lock`/`mount.lock`. Phase 2e
 //! (`agent::supervision`) fills the last stubs: the frontmost
 //! identity report, the wingeom FIFO lifecycle, overlayd
-//! supervision, and signal-driven graceful shutdown. The
-//! production switch (install/plist) is phase 4; nothing here is
-//! deployed yet.
+//! supervision, and signal-driven graceful shutdown.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -33,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod change_gate;
+mod clip_echo;
 mod config;
 mod finder;
 mod journal;
@@ -71,9 +68,25 @@ use crate::bridge::{
     is_safe_download_name, macos_copy_name, percent_encode_segment, unique_macos_name,
 };
 
-/// Default legacy-text size cap in bytes (the shell agent's
-/// `REIMS_CLIPBOARD_MAX_BYTES` default).
+/// Default legacy-text size cap in bytes
+/// (`REIMS_CLIPBOARD_MAX_BYTES`).
 pub const DEFAULT_MAX_BYTES: usize = 1_048_576;
+
+/// Backoff after a clipboard transfer failure, in seconds: one gate for
+/// host applies and guest uploads alike.
+const RETRY_BACKOFF_SECS: u64 = 60;
+
+/// Splits one retry record (`<signature> <deadline-epoch-secs>`): the
+/// signature may itself contain a space (the guest-files cksum line), so
+/// the deadline is what follows the LAST space. A record without a
+/// numeric deadline returns `None` for it; readers treat that as "no
+/// backoff" / "due now".
+fn parse_retry_record(contents: &str) -> (&str, Option<u64>) {
+    match contents.rsplit_once(' ') {
+        Some((sig, until)) => (sig, until.trim().parse().ok()),
+        None => (contents, None),
+    }
+}
 
 /// Bridge clipboard files cap mirrored guest-side
 /// (`MAX_CLIPBOARD_FILES_BYTES`): a guest batch over this is refused
@@ -310,7 +323,7 @@ pub struct Agent {
     /// and kept across 304 ticks so a failed apply retries from it.
     lp_meta: Option<ClipboardMetaWire>,
     /// Last queued-typing outcome tag, reloaded from the persisted
-    /// `input-last-error` file at startup like the shell agent.
+    /// `input-last-error` file at startup.
     input_last_error: String,
     /// The staged-paste hold override (tests record the requested
     /// durations and act during the hold instead of really waiting);
@@ -515,58 +528,40 @@ impl Agent {
         bump_counter_in(self.config.state_dir(), name, "main");
     }
 
-    /// Records a 60 s retry-after deadline for `sig` in `retry_file`
-    /// (the shell `record_retry_after`):
-    /// `"<sig> <now+60>\n"`. The signature may itself contain a
-    /// space (the guest-files cksum line), so readers split on the
-    /// LAST space.
+    /// Records a retry-after deadline for `sig` in `retry_file`:
+    /// `"<sig> <now+RETRY_BACKOFF_SECS>\n"`. The signature may itself
+    /// contain a space (the guest-files cksum line), so readers split
+    /// on the LAST space (see [`parse_retry_record`]).
     fn record_retry_after(&self, retry_file: &str, sig: &str) {
-        let deadline = epoch_secs().saturating_add(60);
+        let deadline = epoch_secs().saturating_add(RETRY_BACKOFF_SECS);
         let _ = fs::write(self.state_path(retry_file), format!("{sig} {deadline}\n"));
     }
 
     /// True while `retry_file`'s record names `sig` with a deadline
-    /// still in the future (the shell `retry_backed_off`).
+    /// still in the future.
     fn retry_backed_off(&self, retry_file: &str, sig: &str) -> bool {
         let contents = read_state_text(&self.state_path(retry_file));
         if contents.is_empty() {
             return false;
         }
-        let (recorded_sig, until_text) = match contents.rsplit_once(' ') {
-            Some((sig_part, until_part)) => (sig_part, until_part),
-            None => (contents.as_str(), contents.as_str()),
-        };
-        if recorded_sig != sig
-            || until_text.is_empty()
-            || !until_text.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return false;
-        }
-        let Ok(until) = until_text.parse::<u64>() else {
-            return false;
-        };
-        epoch_secs() < until
+        let (recorded_sig, until) = parse_retry_record(&contents);
+        recorded_sig == sig && until.is_some_and(|until| epoch_secs() < until)
     }
 
-    /// Removes `retry_file`'s record, but only when it names `sig`
-    /// (the shell `clear_retry_record`).
+    /// Removes `retry_file`'s record, but only when it names `sig`.
     fn clear_retry_record(&self, retry_file: &str, sig: &str) {
         let path = self.state_path(retry_file);
         let contents = read_state_text(&path);
-        let recorded_sig = contents
-            .rsplit_once(' ')
-            .map_or(contents.as_str(), |(sig_part, _)| sig_part);
-        if recorded_sig == sig {
+        if parse_retry_record(&contents).0 == sig {
             let _ = fs::remove_file(&path);
         }
     }
 
-    /// The host-apply gate (the shell `retry_gate`): false while
-    /// backed off; otherwise records the 60 s deadline first and
-    /// returns true. Host applies pre-record because they clobber
-    /// the pasteboard and must not re-run every tick after a
-    /// crash/timeout; guest uploads instead record only on failure
-    /// (see their call sites).
+    /// The host-apply gate: false while backed off; otherwise records
+    /// the retry deadline first and returns true. Host applies
+    /// pre-record because they clobber the pasteboard and must not
+    /// re-run every tick after a crash/timeout; guest uploads instead
+    /// record only on failure (see their call sites).
     fn retry_gate(&self, retry_file: &str, sig: &str) -> bool {
         if self.retry_backed_off(retry_file, sig) {
             return false;
@@ -1053,23 +1048,21 @@ impl Agent {
             self.report_frontmost().await;
         }
 
-        // 3. Sample the local clipboard, then guest detection BEFORE
-        // any host apply can overwrite the pasteboard — the user's
-        // copy is captured (and `clip_has_files` is this tick's flag).
+        // 3. Sample the local clipboard (the user's copy is captured here).
         let mut local_clip = self.pbpaste_safe();
         self.sync_guest_typed().await;
         outcome.clip_has_files = self.clip_has_files;
 
-        // 4. Legacy host text apply (gated on the longpoll tick).
-        if clipboard_block_ok {
+        // 4. Guest text upload first: a fresh copy must survive host applies.
+        outcome.legacy_guest_uploaded = self.legacy_guest_text_upload(&local_clip).await;
+
+        // 5. Host text apply (longpoll-gated), skipped when the copy just went out.
+        if clipboard_block_ok && !outcome.legacy_guest_uploaded {
             outcome.legacy_host_applied = self.legacy_host_text_apply(&mut local_clip).await;
         }
 
-        // 5. Legacy guest text upload (every tick; self-gating).
-        outcome.legacy_guest_uploaded = self.legacy_guest_text_upload(&local_clip).await;
-
         // 6. Typed apply over the longpoll snapshot (gated likewise).
-        if clipboard_block_ok {
+        if clipboard_block_ok && !outcome.legacy_guest_uploaded {
             self.apply_typed_from_host().await;
         }
 

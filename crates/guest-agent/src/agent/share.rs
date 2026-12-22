@@ -1,28 +1,23 @@
 //! Shared-folder roots, the mount tick and the HTTP share sync
-//! (phase 2d): the shell agent's `~/ReimsShare[-id]` symlink layout,
-//! the wedged-mount probe/flip machine and the manifest-diff sync
-//! fallback, ported line-by-line from `guest-agent/clip-agent.sh`
-//! (the source of truth). State formats are byte-identical to the
-//! shell forms so the sh/Rust switch stays reversible mid-flight:
+//! (phase 2d): the `~/ReimsShare[-id]` symlink layout, the
+//! wedged-mount probe/flip machine and the manifest-diff sync
+//! fallback. State formats:
 //! `mount-mode-<id>` (`webdav`|`sync`, no newline), the
 //! `sync-<id>.state` TSV (`b64rel<TAB>local_mtime<TAB>local_size
 //! <TAB>remote_mtime<TAB>remote_size`), `mount-probe-<id>.count`,
 //! `mount-attempt-<id>` and the per-source `<name>.count.sync` /
 //! `.count.mount` counter files.
 //!
-//! The hardlink-lock + mkdir-mutex + trash protocol (~400 lines of
-//! shell) collapses to `flock` (or the platform byte-range lock) on
-//! the same lock files (`sync.lock` / `mount.lock`): one agent runs
-//! at a time during the transition and the lock dies with its
-//! holder, so there are no stale-lock takeovers to reason about.
-//! Lock files are never deleted — unlinking a locked path would let
-//! a second opener lock a fresh inode underneath the holder.
-//! Subprocesses the mount machine needs (`mount` listing, `ls`
-//! probe, `mount_webdav` with its fd-3 credential descriptor,
-//! `umount`/`diskutil`) all go through the crate's bounded runner
-//! (the shell `run_bounded` shape) behind the [`MountBackend`]
-//! seam, so tests drive the whole tick against a fake and never
-//! touch a real mount.
+//! Concurrency is `flock` (or the platform byte-range lock) on the
+//! `sync.lock` / `mount.lock` files: one agent runs at a time and
+//! the lock dies with its holder, so there are no stale-lock
+//! takeovers to reason about. Lock files are never deleted —
+//! unlinking a locked path would let a second opener lock a fresh
+//! inode underneath the holder. Subprocesses the mount machine needs
+//! (`mount` listing, `ls` probe, `mount_webdav` with its fd-3
+//! credential descriptor, `umount`/`diskutil`) all go through the
+//! crate's bounded runner behind the [`MountBackend`] seam, so tests
+//! drive the whole tick against a fake and never touch a real mount.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -114,9 +109,9 @@ pub(super) fn terminate_child_grace(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Waits for an already-spawned child under the shell `run_bounded`
-/// budget: poll until `timeout`, then TERM + 1 s grace + KILL and
-/// reap, reporting `timed_out` (the shell's rc 124). When
+/// Waits for an already-spawned child under the bounded-run budget:
+/// poll until `timeout`, then TERM + 1 s grace + KILL and reap,
+/// reporting `timed_out` (the timeout verdict). When
 /// `capture_stdout` is set the child's piped stdout is drained on a
 /// reader thread (so a chatty child cannot deadlock on a full pipe)
 /// and collected through a channel drained with `recv_timeout`
@@ -196,11 +191,10 @@ pub(super) fn wait_bounded_child(
     }
 }
 
-/// Runs one command under the shell `run_bounded` budget (staged
-/// keystroke style): spawn with stdin/stderr nulled, poll, then
-/// TERM + grace + KILL on timeout. A missing binary reads as a
-/// failed run (`code: None`), never a panic — every caller treats
-/// that like the shell's non-zero captures.
+/// Runs one command under the bounded-run budget (staged keystroke
+/// style): spawn with stdin/stderr nulled, poll, then TERM + grace +
+/// KILL on timeout. A missing binary reads as a failed run
+/// (`code: None`), never a panic.
 pub(super) fn run_bounded(
     program: &str,
     args: &[&OsStr],
@@ -361,10 +355,9 @@ pub(crate) fn run_bounded_with_stdin(
 
 /// The POSIX `cksum` CRC of `bytes` (poly `0x04C11DB7`, table driven,
 /// byte length folded in low byte first, final complement) — the
-/// exact algorithm of the system `cksum` the shell agent hashes
-/// signatures with, so the signature and image-hash state files stay
-/// byte-identical across the sh/Rust switch (golden-tested against
-/// the real `cksum` in `posix_cksum_matches_the_system_tool`).
+/// algorithm of the system `cksum`, which the signature and
+/// image-hash state files are keyed on (golden-tested against the
+/// real tool in `posix_cksum_matches_the_system_tool`).
 #[must_use]
 pub fn posix_cksum(bytes: &[u8]) -> u32 {
     let mut table = [0_u32; 256];
@@ -448,7 +441,7 @@ const MOUNT_SRC: &str = "mount";
 // with our own valid descriptors.
 unsafe extern "C" {
     /// `dup2(2)`: installs the credential descriptor on fd 3 in the
-    /// `mount_webdav` child (the shell's `exec 3<>` inheritance).
+    /// `mount_webdav` child.
     fn dup2(old_fd: i32, new_fd: i32) -> i32;
     /// `flock(2)`: the whole-process mutual exclusion primitive
     /// (LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8).
@@ -693,13 +686,12 @@ pub(super) fn cred_bytes(token: &str) -> Option<Vec<u8>> {
     Some(blob)
 }
 
-/// The mount-machine subprocess seam (the shell's `mount` listing
-/// and `run_bounded` spawns): production runs the real macOS tools
-/// ([`RealMountBackend`]); tests inject a fake so no test ever
+/// The mount-machine subprocess seam: production runs the real macOS
+/// tools ([`RealMountBackend`]); tests inject a fake so no test ever
 /// touches a real mount.
 pub trait MountBackend: Send + Sync {
     /// The `mount` listing text (empty when the tool is missing or
-    /// timed out — the shell's `2>/dev/null` capture shape).
+    /// timed out).
     fn listing(&self) -> String;
 
     /// True when a directory listing of the mount node completes
@@ -1140,9 +1132,8 @@ fn base64_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-/// Decodes one manifest base64 relative path the way the shell's
-/// `base64 -d` consumer does: any failure reads as empty (the
-/// caller bumps `sync_errors` and skips the entry).
+/// Decodes one manifest base64 relative path: any failure reads as
+/// empty (the caller bumps `sync_errors` and skips the entry).
 fn base64_decode_rel(rel_b64: &str) -> Option<String> {
     let bytes = base64_decode_line(rel_b64.as_bytes())?;
     String::from_utf8(bytes).ok()
@@ -1191,9 +1182,9 @@ fn local_stat(path: &Path) -> Option<LocalStat> {
     })
 }
 
-/// One parsed `sync-<id>.state` line (fields kept as the shell's
-/// strings from the TSV; the raw line rides along for verbatim
-/// preservation on retry paths).
+/// One parsed `sync-<id>.state` line (fields kept as strings from the
+/// TSV; the raw line rides along for verbatim preservation on retry
+/// paths).
 #[derive(Debug, Clone)]
 struct StateLine {
     raw: String,
@@ -1203,8 +1194,8 @@ struct StateLine {
     remote_size: String,
 }
 
-/// The first state line for `rel_b64` (the shell's
-/// `grep "^<rel_b64><TAB>" | head -1`), if any.
+/// The first state line for `rel_b64` (its `rel_b64<TAB>` prefix), if
+/// any.
 fn find_state_line(state_contents: &str, rel_b64: &str) -> Option<StateLine> {
     let prefix = format!("{rel_b64}\t");
     for line in state_contents.lines() {
@@ -1290,7 +1281,7 @@ fn decide_sync_action(
 /// The owned runtime the two background share workers (mount tick
 /// and HTTP sync) share: everything they need cloned out of the
 /// agent so they can run on spawned tasks while the 1 s tick keeps
-/// pacing the clipboard loop (the shell's background subshells).
+/// pacing the clipboard loop.
 #[derive(Clone)]
 struct ShareRuntime {
     config: super::AgentConfig,

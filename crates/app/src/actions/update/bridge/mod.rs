@@ -44,6 +44,7 @@ fn group(message: &Message) -> Option<BridgeGroup> {
         | Message::HostTypedClipboard(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
+        | Message::GuestTextWritten { .. }
         | Message::ClipboardPosted(_) => BridgeGroup::Clipboard,
         Message::GuestClipboardStats(_)
         | Message::GuestNetworkRead(_)

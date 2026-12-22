@@ -7,6 +7,7 @@ mod file_delivery;
 mod headless;
 mod ime;
 mod tasks;
+mod typed_body;
 mod typing;
 
 pub(crate) use headless::{HeadlessBridge, start_headless};
@@ -17,7 +18,8 @@ pub(crate) use ime::{
 
 pub(crate) use clipboard_sync::{
     ClipboardWrite, FilesDelivery, GuestTypedClipboard, HostTypedCapture, claim_paste,
-    confirm_paste_done, method_for_capture, new_paste_claim_token, post_clipboard,
+    confirm_paste_done, expected_files_fingerprint, image_fingerprint, method_for_capture,
+    new_paste_claim_token, post_clipboard,
 };
 pub(crate) use dns::dns_test_task;
 #[cfg(test)]
@@ -52,8 +54,7 @@ pub(crate) fn staged_drop(files: Vec<std::path::PathBuf>) -> StagedDrop {
 use clipboard_sync::safe_clipboard_name;
 #[cfg(test)]
 pub(crate) use clipboard_sync::{
-    PlatformHostClipboard, expected_files_fingerprint, guest_typed_clipboard, post_typed_clipboard,
-    typed_fingerprint,
+    PlatformHostClipboard, guest_typed_clipboard, post_typed_clipboard, typed_fingerprint,
 };
 #[cfg(test)]
 use drop_files::{
@@ -358,6 +359,7 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.active_window_pending = false;
     studio.bridge.clipboard_sequence = 0;
     studio.bridge.clipboard_applied_id = 0;
+    studio.bridge.clipboard_text_retry = None;
     studio.bridge.clipboard_posted_fingerprint.clear();
     studio.bridge.clipboard_pending_text = None;
     studio.bridge.paste_fetch_pending = false;
@@ -453,6 +455,7 @@ mod reset_tests {
         studio.bridge.active_window_pending = true;
         studio.bridge.clipboard_sequence = 13;
         studio.bridge.clipboard_applied_id = 17;
+        studio.bridge.clipboard_text_retry = Some((17, 2));
         studio.bridge.clipboard_posted_fingerprint = String::from("notes.txt:5");
         studio.bridge.clipboard_pending_text = Some(String::from("deferred"));
         studio.bridge.paste_fetch_pending = true;
@@ -508,6 +511,10 @@ mod reset_tests {
         assert_eq!(
             studio.bridge.clipboard_applied_id, 0,
             "the applied id is the echo cursor: a stale one skips the guest's first payload"
+        );
+        assert_eq!(
+            studio.bridge.clipboard_text_retry, None,
+            "a retry budget from the old session must not consume the new session's payloads"
         );
         assert!(studio.bridge.clipboard_posted_fingerprint.is_empty());
         assert_eq!(studio.bridge.clipboard_pending_text, None);

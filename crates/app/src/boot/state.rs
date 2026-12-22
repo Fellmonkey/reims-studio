@@ -436,6 +436,7 @@ pub(super) fn boot_from_with_probe(
             clipboard_sequence: 0,
             clipboard_posted_fingerprint: String::new(),
             clipboard_applied_id: 0,
+            clipboard_text_retry: None,
             clipboard_pending_text: None,
             agent_active: false,
             ime_hook: None,

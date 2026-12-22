@@ -1,16 +1,12 @@
 //! Finder-targeted delivery for host-to-guest files payloads: when
 //! Finder is the frontmost application at apply time, downloaded
 //! files are copied straight into the folder of Finder's front
-//! window (or the Desktop when Finder has no window) instead of
-//! being published to the pasteboard as staging-dir references for
-//! a follow-up Cmd+V to paste. The drop point's folder is then
-//! where the files land — the pasteboard round-trip it replaces
-//! could only ever paste into whatever held focus when the chord
-//! fired, which is how drops onto a specific Finder window ended
-//! up in the staging folder or on the desktop instead. Every
-//! failure here (not Finder frontmost, folder unresolvable, copy
-//! error) degrades to the pasteboard delivery, never to a lost
-//! payload.
+//! window instead of being published to the pasteboard as staging-dir
+//! references for a follow-up Cmd+V to paste. The Desktop is never a
+//! target, even when Finder reports it as its front window: without a
+//! paste the files must not appear there. Every failure here (not
+//! Finder frontmost, folder unresolvable or the Desktop, copy error)
+//! degrades to the pasteboard delivery, never to a lost payload.
 
 use super::*;
 
@@ -34,19 +30,30 @@ pub(super) fn finder_target_folder(pasteboard: &dyn Pasteboard) -> Option<PathBu
 
 /// The folder a launcher-sent files payload (dashboard send or file
 /// picker, never a host drop: those keep the pasteboard for the
-/// host's pre-click) should land in, in preference order: Finder's
-/// front window folder (or the Desktop when Finder reports no
-/// window) while Finder is frontmost; otherwise the user's Desktop,
-/// which is where a desktop session expects dropped files. `None`
-/// when neither resolves: the caller keeps the pasteboard delivery,
-/// and only a failed pasteboard write falls back to the shared
-/// folder (see `apply_typed_files_from_host`).
+/// host's pre-click) should land in: Finder's front window folder
+/// while Finder is frontmost. The Desktop is never a target (Finder
+/// reports it when no window is open, and the user's Desktop is not an
+/// implicit destination), and neither is any other frontmost app: the
+/// pasteboard delivery handles those natively. `None` keeps the
+/// pasteboard delivery, and only a failed pasteboard write falls back
+/// to the shared folder (see `apply_typed_files_from_host`).
 pub(super) fn delivery_target_folder(pasteboard: &dyn Pasteboard, home: &Path) -> Option<PathBuf> {
-    if let Some(folder) = finder_target_folder(pasteboard) {
-        return Some(folder);
+    let folder = finder_target_folder(pasteboard)?;
+    if same_folder(&folder, &home.join("Desktop")) {
+        return None;
     }
-    let desktop = home.join("Desktop");
-    desktop.is_dir().then_some(desktop)
+    Some(folder)
+}
+
+/// Whether two spellings name the same folder. APFS is case-insensitive
+/// by default and the Finder answer may differ in case or symlinks, so
+/// an exact miss is re-checked on the canonical spellings.
+fn same_folder(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!(
+            (left.canonicalize(), right.canonicalize()),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 /// The mounted shared folder (`~/ReimsShare`), when it exists: the
@@ -128,28 +135,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delivery_target_prefers_finder_then_desktop() {
+    fn delivery_target_is_a_finder_window_never_the_desktop() {
         let dir = tempfile::tempdir().expect("temp dir");
         let home = dir.path().join("home");
         let finder_folder = dir.path().join("finder-window");
         let desktop = home.join("Desktop");
         let fake = crate::FakePasteboard::new();
-        fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
-        fake.set_finder_folder(Some(finder_folder.clone()));
-
-        // Finder frontmost with a resolved front window: that folder
-        // wins over the Desktop.
         fs::create_dir_all(&finder_folder).expect("finder folder");
         fs::create_dir_all(&desktop).expect("desktop");
+
+        // Finder frontmost with a resolved front window: that folder.
+        fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
+        fake.set_finder_folder(Some(finder_folder.clone()));
         assert_eq!(delivery_target_folder(&fake, &home), Some(finder_folder));
 
-        // Finder not frontmost: the Desktop is the next target.
-        fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
-        assert_eq!(delivery_target_folder(&fake, &home), Some(desktop.clone()));
+        // Finder frontmost with no window: the platform answer is the
+        // Desktop, which is never an implicit destination.
+        fake.set_finder_folder(Some(desktop));
+        assert_eq!(delivery_target_folder(&fake, &home), None);
 
-        // No desktop session (no Desktop folder): the caller keeps the
-        // pasteboard (and only a failed write falls back to the share).
-        fs::remove_dir(&desktop).expect("remove desktop");
+        // Finder not frontmost: no target either (the pasteboard
+        // delivery handles the copy natively).
+        fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
+        assert_eq!(delivery_target_folder(&fake, &home), None);
+
+        // No frontmost answer at all.
+        fake.set_frontmost_bundle_id(None);
         assert_eq!(delivery_target_folder(&fake, &home), None);
     }
 

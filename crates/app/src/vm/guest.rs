@@ -147,8 +147,7 @@ pub(crate) fn xml_escape(value: &str) -> String {
 /// `ProgramArguments`
 /// binary path keeps the `/usr/local/bin/guest-agent` placeholder: the
 /// guest home is unknown on the host, so the install script rewrites it
-/// to the absolute `$HOME/.local/share/reims/guest-agent` (the same
-/// sed mechanic the shell agent used).
+/// to the absolute `$HOME/.local/share/reims/guest-agent` with `sed`.
 pub(crate) fn render_guest_plist(
     token: &str,
     bridge_port: u16,

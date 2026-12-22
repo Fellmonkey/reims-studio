@@ -19,6 +19,7 @@
 //! ```
 
 mod clipboard_meta;
+mod clipboard_state;
 mod dav;
 mod dav_propfind;
 mod host_drop;
@@ -35,6 +36,7 @@ mod host_drop_tests;
 mod tests;
 
 pub use clipboard_meta::{ClipboardFileMeta, ClipboardMeta};
+pub(crate) use clipboard_state::{ClipOrigin, ClipboardPayload, ClipboardState, parse_seen_id};
 pub use dav::percent_encode_segment;
 pub use host_drop::{DropEvent, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_PATHS, MAX_HOST_DROP_QUEUE};
 pub use http::base64_encode;
@@ -592,6 +594,10 @@ pub struct ClipboardStats {
     /// Clipboard requests refused by policy (503 disabled / 403 kind or
     /// direction), the only failures these counters include.
     pub errors: u64,
+    /// Posts refused by slot arbitration: a stale cross-origin post that
+    /// would have superseded a newer payload from the other side (409).
+    #[serde(default)]
+    pub refused: u64,
 }
 
 impl ClipboardStats {
@@ -622,272 +628,6 @@ impl ClipboardStats {
         self.g2h_text
             .saturating_add(self.g2h_files)
             .saturating_add(self.g2h_image)
-    }
-}
-
-/// The current typed clipboard payload. File entries are
-/// `(safe basename, bytes)` pairs, already validated against the caps.
-/// The byte and text fields sit behind `Arc` so a reader can clone the
-/// payload out of the clipboard lock in O(1) and serialize it outside
-/// the critical section: the payload bytes are shared, never copied
-/// under the lock.
-#[derive(Debug, Clone)]
-pub(crate) enum ClipboardPayload {
-    /// Plain text, mirrored to the legacy `/clipboard` endpoint.
-    Text {
-        /// Monotonic payload id (0 only for the never-changed initial value).
-        id: u64,
-        /// The text itself.
-        text: Arc<str>,
-        /// How the payload arrived, when the poster named one.
-        method: Option<ClipboardMethod>,
-    },
-    /// One or more files copied as files.
-    Files {
-        /// Monotonic payload id.
-        id: u64,
-        /// `(safe basename, decoded bytes)` pairs, at most the posting
-        /// policy's files cap in total (the default is
-        /// [`MAX_CLIPBOARD_FILES_BYTES`]).
-        entries: Vec<(String, Arc<[u8]>)>,
-        /// How the payload arrived, when the poster named one.
-        method: Option<ClipboardMethod>,
-    },
-    /// A PNG image.
-    Image {
-        /// Monotonic payload id.
-        id: u64,
-        /// PNG bytes (signature already checked), at most the posting
-        /// policy's image cap (the default is
-        /// [`MAX_CLIPBOARD_IMAGE_BYTES`]).
-        png: Arc<[u8]>,
-        /// How the payload arrived, when the poster named one.
-        method: Option<ClipboardMethod>,
-    },
-}
-
-impl ClipboardPayload {
-    pub(crate) fn id(&self) -> u64 {
-        match self {
-            Self::Text { id, .. } | Self::Files { id, .. } | Self::Image { id, .. } => *id,
-        }
-    }
-
-    /// How this payload arrived, when the poster named one (`None`
-    /// for payloads posted by peers that predate the method field).
-    pub(crate) fn method(&self) -> Option<ClipboardMethod> {
-        match self {
-            Self::Text { method, .. } | Self::Files { method, .. } | Self::Image { method, .. } => {
-                *method
-            }
-        }
-    }
-
-    /// True only for the never-changed initial slot: empty text with
-    /// id 0. The invariant making `id == 0` mean "never set" is that
-    /// [`ClipboardState::default`] starts `next_id` at 1 and every
-    /// `set_*` assigns through `assign_id`, and
-    /// even a revoke assigns a fresh id — so id 0 can never reappear
-    /// once anything has been posted, and a deliberately posted empty
-    /// text carries id ≥ 1 and is NOT this slot. Longpoll treats the
-    /// initial slot as "unchanged" for every `since` (see
-    /// `handle_clipboard_meta_like`), never as a payload to deliver.
-    pub(crate) fn is_initial_empty(&self) -> bool {
-        matches!(self, Self::Text { id: 0, text, .. } if text.is_empty())
-    }
-
-    pub(crate) fn kind(&self) -> ClipboardKind {
-        match self {
-            Self::Text { .. } => ClipboardKind::Text,
-            Self::Files { .. } => ClipboardKind::Files,
-            Self::Image { .. } => ClipboardKind::Image,
-        }
-    }
-
-    /// The wire metadata for this payload (`GET /clipboard.json`).
-    pub(crate) fn meta(&self) -> ClipboardMeta {
-        match self {
-            Self::Text { id, text, method } => ClipboardMeta {
-                kind: self.kind(),
-                id: *id,
-                text: Some(text.to_string()),
-                files: Vec::new(),
-                size: None,
-                mime: None,
-                method: *method,
-            },
-            Self::Files {
-                id,
-                entries,
-                method,
-            } => ClipboardMeta {
-                kind: self.kind(),
-                id: *id,
-                text: None,
-                files: entries
-                    .iter()
-                    .map(|(name, bytes)| ClipboardFileMeta {
-                        name: name.clone(),
-                        size: bytes.len() as u64,
-                    })
-                    .collect(),
-                size: None,
-                mime: None,
-                method: *method,
-            },
-            Self::Image { id, png, method } => ClipboardMeta {
-                kind: self.kind(),
-                id: *id,
-                text: None,
-                files: Vec::new(),
-                size: Some(png.len() as u64),
-                mime: Some(String::from("image/png")),
-                method: *method,
-            },
-        }
-    }
-}
-
-/// Clipboard payload plus its bookkeeping: the next monotonic id to assign
-/// (starting at 1, so the first change made through any endpoint gets id 1)
-/// and the last id the guest reported as applied via `/clipboard/ack`.
-#[derive(Debug)]
-pub(crate) struct ClipboardState {
-    payload: ClipboardPayload,
-    next_id: u64,
-    last_acked_id: u64,
-    /// Current payload id, broadcast on every `set_*` (and every revoke)
-    /// while the state lock is held, so longpoll waiters wake under the
-    /// same critical section that changed the payload.
-    changed: tokio::sync::watch::Sender<u64>,
-}
-
-impl Default for ClipboardState {
-    fn default() -> Self {
-        let (changed, _initial) = tokio::sync::watch::channel(0);
-        Self {
-            payload: ClipboardPayload::Text {
-                id: 0,
-                text: Arc::from(""),
-                method: None,
-            },
-            next_id: 1,
-            last_acked_id: 0,
-            changed,
-        }
-    }
-}
-
-impl ClipboardState {
-    fn assign_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        id
-    }
-
-    pub(crate) fn payload(&self) -> &ClipboardPayload {
-        &self.payload
-    }
-
-    pub(crate) fn last_acked_id(&self) -> u64 {
-        self.last_acked_id
-    }
-
-    pub(crate) fn set_last_acked_id(&mut self, id: u64) {
-        self.last_acked_id = id;
-    }
-
-    /// A receiver on the payload-id watch, for longpoll waits. Subscribe
-    /// before checking the current id so no change slips between the
-    /// check and the wait.
-    pub(crate) fn subscribe_changed(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.changed.subscribe()
-    }
-
-    /// Revoke-analog: when the current payload's kind is switched off in
-    /// `policy` entirely (its sync toggle is false), replace the slot
-    /// with empty text under a fresh id. A kind allowed in at least one
-    /// direction is left alone — reads are not direction-gated, and the
-    /// payload may legitimately be in flight toward the allowed side.
-    pub(crate) fn revoke_if_forbidden(&mut self, policy: &ClipboardPolicy) {
-        let forbidden = match self.payload {
-            ClipboardPayload::Text { .. } => !policy.sync_text,
-            ClipboardPayload::Files { .. } => !policy.sync_files,
-            ClipboardPayload::Image { .. } => !policy.sync_images,
-        };
-        if forbidden {
-            let id = self.assign_id();
-            self.payload = ClipboardPayload::Text {
-                id,
-                text: Arc::from(""),
-                method: None,
-            };
-            let _ = self.changed.send(id);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_text(&mut self, text: String) -> u64 {
-        self.set_text_with_method(text, None)
-    }
-
-    /// [`Self::set_text`] keeping the poster's transfer method for
-    /// the meta the guest overlay renders.
-    pub(crate) fn set_text_with_method(
-        &mut self,
-        text: impl Into<Arc<str>>,
-        method: Option<ClipboardMethod>,
-    ) -> u64 {
-        let id = self.assign_id();
-        self.payload = ClipboardPayload::Text {
-            id,
-            text: text.into(),
-            method,
-        };
-        let _ = self.changed.send(id);
-        id
-    }
-
-    /// Sets a files payload under a fresh monotonic id. The id is
-    /// always server-assigned (including for `/clipboard/from-files`
-    /// guest uploads, whose caller-chosen id line is accepted for wire
-    /// compatibility but ignored): guest-chosen ids lived in the same
-    /// space as the monotonic counter, so a collision made the host
-    /// mistake a fresh payload for an already-applied echo.
-    /// Sets a files payload keeping the poster's transfer method.
-    pub(crate) fn set_files_with_method(
-        &mut self,
-        entries: Vec<(String, Arc<[u8]>)>,
-        method: Option<ClipboardMethod>,
-    ) -> u64 {
-        let id = self.assign_id();
-        self.payload = ClipboardPayload::Files {
-            id,
-            entries,
-            method,
-        };
-        let _ = self.changed.send(id);
-        id
-    }
-
-    pub(crate) fn set_image(&mut self, png: impl Into<Arc<[u8]>>) -> u64 {
-        self.set_image_with_method(png, None)
-    }
-
-    /// [`Self::set_image`] keeping the poster's transfer method.
-    pub(crate) fn set_image_with_method(
-        &mut self,
-        png: impl Into<Arc<[u8]>>,
-        method: Option<ClipboardMethod>,
-    ) -> u64 {
-        let id = self.assign_id();
-        self.payload = ClipboardPayload::Image {
-            id,
-            png: png.into(),
-            method,
-        };
-        let _ = self.changed.send(id);
-        id
     }
 }
 
@@ -973,8 +713,28 @@ impl State {
     }
 }
 
+/// The most recently confirmed paste: the one record owning every
+/// completion fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PasteDone {
+    /// Sequence the host confirmed by pressing the paste chord.
+    pub(crate) seq: u64,
+    /// Claim token that confirmed it, so a retried
+    /// `/input/paste-done` from the same presser stays idempotent while
+    /// a different token is refused even after the claim itself
+    /// cleared.
+    pub(crate) token: String,
+    /// Whether `GET /input/paste-pending` may still serve this as the
+    /// `done:<seq>` completion marker. Cleared by every newly staged
+    /// paste and every newly queued `/input/type`, so a waiter that
+    /// starts polling after its own queue-the-text POST can never
+    /// mistake a previous paste's completion for its own; the record
+    /// itself survives for the confirm-retry idempotency.
+    pub(crate) announced: bool,
+}
+
 /// Bookkeeping for the staged-paste handshake: the sequence the agent is
-/// currently waiting on, and the last sequence the host confirmed.
+/// currently waiting on, and the last paste the host confirmed.
 ///
 /// The host-side claim is token-bound: each press attempt generates an
 /// opaque claim token and presents it as `<seq>:<token>` to both
@@ -991,21 +751,8 @@ pub(crate) struct PasteState {
     /// `(seq, claim token)` a host-side presser claimed (GUI tick or CLI
     /// invocation); only that exact pair may press and confirm.
     pub(crate) claimed: Option<(u64, String)>,
-    /// Last sequence the host confirmed by pressing the paste chord.
-    /// Kept for the agent's wait loop and the idempotent confirm retry;
-    /// unlike [`Self::last_done_seq`] it is not cleared by new work.
-    pub(crate) done_seq: u64,
-    /// Claim token of the last confirmed paste, so a retried
-    /// `/input/paste-done` from the same presser stays idempotent while a
-    /// different token is refused even after the claim itself cleared.
-    pub(crate) done_token: Option<String>,
-    /// Sequence of the most recently completed paste, served by
-    /// `GET /input/paste-pending` as the `done:<seq>` completion marker
-    /// while nothing is pending. Separate from `done_seq` so it can be
-    /// cleared aggressively without disturbing the agent wait or the
-    /// confirm-retry idempotency: a newly staged paste and a newly
-    /// queued `/input/type` both clear it, so a waiter that starts
-    /// polling after its own queue-the-text POST can never mistake a
-    /// previous paste's completion for its own.
-    pub(crate) last_done_seq: Option<u64>,
+    /// The last confirmed paste; `None` until the first confirmation and
+    /// again as soon as a new paste is staged (a completion must never
+    /// confirm a later paste that reuses its sequence).
+    pub(crate) done: Option<PasteDone>,
 }

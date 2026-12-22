@@ -100,6 +100,7 @@ pub(crate) fn typed_clipboard_post_task(
     token: String,
     capture: HostTypedCapture,
     method: reims_guest_bridge::ClipboardMethod,
+    seen_id: u64,
     locale: crate::i18n::Locale,
 ) -> Task<Message> {
     // The sequence travels with the post result: the caller stamps it
@@ -115,7 +116,7 @@ pub(crate) fn typed_clipboard_post_task(
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                post_typed_clipboard(port, &token, &capture, method, locale)
+                post_typed_clipboard(port, &token, &capture, method, seen_id, locale)
                     .map(|fingerprint| (fingerprint, sequence))
             })
             .await
@@ -141,7 +142,7 @@ pub(crate) fn guest_typed_clipboard_task(
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                let delivery = || Some(super::file_delivery::host_files_delivery_target(&root));
+                let delivery = super::file_delivery::host_files_delivery_target;
                 guest_typed_clipboard(
                     port,
                     &token,
@@ -233,9 +234,9 @@ pub(crate) enum GuestAgentState {
         /// The version the guest reported, trimmed.
         reported: String,
     },
-    /// A report exists but does not prove a versioned Rust agent: the
-    /// legacy shell agent (`agent_impl` absent or not `rust`), or a Rust
-    /// report whose version is missing/empty. The Rust agent emits
+    /// A report exists but does not prove a versioned Rust agent:
+    /// `agent_impl` absent or not `rust`, or a Rust report whose
+    /// version is missing/empty. The Rust agent emits
     /// `agent_impl=rust` and `agent_version=<crate version>`
     /// unconditionally, so a versionless report can only be a pre-version
     /// build or a malformed one — either way it names no version an
@@ -770,8 +771,8 @@ mod tests {
 
     #[test]
     fn guest_agent_state_without_rust_identity_is_legacy() {
-        // The legacy shell agent's report shape: counters and addresses,
-        // no implementation identity at all.
+        // An old report shape: counters and addresses, no
+        // implementation identity at all.
         assert_eq!(
             guest_agent_state(Some("en0=10.0.2.15\ngateway=10.0.2.2\n"), "0.5.2"),
             GuestAgentState::Legacy

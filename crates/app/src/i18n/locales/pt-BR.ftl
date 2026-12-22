@@ -1018,6 +1018,8 @@ act-clipboard-files-applied-log =
     })
 act-clipboard-files-staged = Arquivos do convidado salvos em { $path }
 act-clipboard-files-not-applied = Não foi possível copiar os arquivos do convidado para a área de transferência do anfitrião; haverá nova tentativa (salvos em { $path })
+act-clipboard-text-not-applied = Não foi possível copiar o texto do convidado para a área de transferência do anfitrião; haverá nova tentativa ({ $error })
+act-clipboard-text-skipped = O texto do convidado não pôde ser colocado na área de transferência do anfitrião após { $attempts } tentativas; ele é ignorado para o próximo conteúdo prosseguir
 act-clipboard-image-applied-log = Imagem da área de transferência do convidado copiada para a área de transferência do anfitrião
 act-clipboard-image-not-applied = Não foi possível copiar a imagem do convidado para a área de transferência do anfitrião
 act-clipboard-image-staged = Imagem do convidado salva em { $path } (copiar imagens para a área de transferência do anfitrião está indisponível aqui)

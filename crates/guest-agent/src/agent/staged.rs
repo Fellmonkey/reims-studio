@@ -6,11 +6,10 @@
 
 use super::*;
 
-/// The staged-paste hold for a frontmost bundle id (the shell stage
-/// snippet's table): terminals and busy apps read the pasteboard
-/// later than idle text fields, so they hold 1.2 s instead of the
-/// default 1.0 s. The lookup is best-effort — no frontmost app
-/// reads as the default hold.
+/// The staged-paste hold for a frontmost bundle id: terminals and busy
+/// apps read the pasteboard later than idle text fields, so they hold
+/// 1.2 s instead of the default 1.0 s. The lookup is best-effort — no
+/// frontmost app reads as the default hold.
 pub(super) fn paste_hold_for_bundle(bundle_id: Option<&str>) -> Duration {
     const TERMINAL_BUNDLE_IDS: [&str; 8] = [
         "com.apple.Terminal",
@@ -29,13 +28,11 @@ pub(super) fn paste_hold_for_bundle(bundle_id: Option<&str>) -> Duration {
     }
 }
 
-/// Parses a persisted staged changeCount exactly like the shell
-/// validators: non-empty and digits only, else the value is treated
-/// as unseen (falling back to the next cc source, or to an
-/// unconditional restore). Delegates to the canonical
-/// `config::parse_digits_option` — identical on the `read_state_text`
-/// inputs used here (that reader already strips the trailing CR/LF
-/// run the shared parser also tolerates).
+/// Parses a persisted staged changeCount: non-empty and digits only,
+/// else the value is treated as unseen (an unconditional restore).
+/// Delegates to the canonical `config::parse_digits_option` on the
+/// `read_state_text` input (that reader already strips the trailing
+/// CR/LF run the shared parser also tolerates).
 fn parse_cc_text(text: &str) -> Option<u64> {
     parse_digits_option(text)
 }
@@ -52,9 +49,8 @@ fn base64_value(byte: u8) -> Option<u32> {
     }
 }
 
-/// Decodes one `/input/drain` base64 line the way the shell's
-/// `base64 -d` consumer does: standard alphabet, padding optional.
-/// `None` for any byte outside the alphabet.
+/// Decodes one `/input/drain` base64 line: standard alphabet, padding
+/// optional. `None` for any byte outside the alphabet.
 pub(super) fn base64_decode_line(line: &[u8]) -> Option<Vec<u8>> {
     let values: Vec<u32> = line
         .iter()
@@ -80,9 +76,8 @@ pub(super) fn base64_decode_line(line: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Writes `bytes` to `dest` atomically (temp beside the destination
-/// plus rename, like the shell's `mv` publishes and the AppleScript
-/// `writeToFile:atomically:`): a torn write never reads as a
-/// complete file. False when either step fails.
+/// plus rename): a torn write never reads as a complete file. False
+/// when either step fails.
 fn write_atomic(dest: &Path, bytes: &[u8]) -> bool {
     let tmp = tmp_path(dest);
     if fs::write(&tmp, bytes).is_err() {
@@ -96,24 +91,21 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> bool {
 }
 
 /// The keystroke-fallback AppleScript snippet (plan variant (a):
-/// the thin snippet stays, CGEvent is not used), byte-identical to
-/// the shell agent's queued-input fallback snippet. It compiles
-/// under the `check-applescripts` workflow's osacompile gate
+/// the thin snippet stays, CGEvent is not used). It compiles under
+/// the `check-applescripts` workflow's osacompile gate
 /// (`crates/guest-agent/src/keystroke.applescript`).
 pub(super) const KEYSTROKE_SNIPPET: &str = include_str!("../keystroke.applescript");
 
-/// The bounded-runner budget of the shell keystroke fallback
-/// (`run_osascript_bounded 10`).
+/// The bounded-runner budget of the keystroke fallback.
 const KEYSTROKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs the keystroke fallback snippet through `osascript` on stdin
-/// (`osascript - <text path>`, exactly the shell's argv shape) and
-/// reports whether it answered `ok` — a denied keystroke (missing
-/// Accessibility) must surface as failure so `input_failed` counts
-/// it instead of looking typed. The run is bounded like the shell
-/// `run_bounded` (10 s, then the child is killed) through the shared
-/// channel-drained runner, so a descendant holding stdout open
-/// after `osascript` exits cannot stall the drain past the budget.
+/// (`osascript - <text path>`) and reports whether it answered `ok` —
+/// a denied keystroke (missing Accessibility) must surface as failure
+/// so `input_failed` counts it instead of looking typed. The run is
+/// bounded (10 s, then the child is killed) through the shared
+/// channel-drained runner, so a descendant holding stdout open after
+/// `osascript` exits cannot stall the drain past the budget.
 fn run_keystroke_snippet(text_path: &Path) -> bool {
     let args = crate::osascript_stdin_argv([text_path.as_os_str()]);
     let run = run_bounded_with_stdin(
@@ -127,10 +119,9 @@ fn run_keystroke_snippet(text_path: &Path) -> bool {
             .is_ok_and(|output| output.trim_end_matches(['\r', '\n']) == "ok")
 }
 
-/// One successful staged-paste stage: the pasteboard changeCount
-/// the staged text landed under (persisted as `staged-cc` and the
-/// shell `manifest` cc) and the hold the frontmost bundle id
-/// selects.
+/// One successful staged-paste stage: the pasteboard changeCount the
+/// staged text landed under (persisted as `staged-cc`) and the hold
+/// the frontmost bundle id selects.
 struct StagedPaste {
     change_count: i64,
     hold: Duration,
@@ -145,12 +136,11 @@ enum RestoreOutcome {
     KeptUserCopy,
 }
 
-/// Sleeps one staged-paste hold (the shell `sleep "$hold_secs"` after
-/// a confirmed paste signal): the injected test sleeper runs
-/// synchronously (deterministic tests observe the hold without
-/// waiting), otherwise the hold awaits the tokio timer so the
-/// current-thread agent runtime keeps serving the bridge and pasteboard
-/// work while it waits.
+/// Sleeps one staged-paste hold after a confirmed paste signal: the
+/// injected test sleeper runs synchronously (deterministic tests
+/// observe the hold without waiting), otherwise the hold awaits the
+/// tokio timer so the current-thread agent runtime keeps serving the
+/// bridge and pasteboard work while it waits.
 async fn sleep_paste_hold(sleeper: Option<&mut HoldSleeper>, hold: Duration) {
     if let Some(sleeper) = sleeper {
         sleeper(hold);
@@ -160,10 +150,6 @@ async fn sleep_paste_hold(sleeper: Option<&mut HoldSleeper>, hold: Duration) {
 }
 
 impl Agent {
-    /// Records a queued-typing outcome tag (the shell
-    /// `set_input_last_error`): sanitized to `[a-z0-9-]`, empty reads
-    /// as `none`, persisted best-effort to `input-last-error` (no
-    /// trailing newline, like the shell `printf`).
     /// Journals one queued-typing outcome (host-to-guest text the
     /// agent typed itself, never a pasteboard capture): the event's
     /// method is `typing`, its destination the frontmost app at
@@ -176,6 +162,9 @@ impl Agent {
         );
     }
 
+    /// Records a queued-typing outcome tag: sanitized to `[a-z0-9-]`,
+    /// empty reads as `none`, persisted best-effort to
+    /// `input-last-error` (no trailing newline).
     fn set_input_last_error(&mut self, tag: &str) {
         let mut sanitized = sanitize_tag(tag);
         if sanitized.is_empty() {
@@ -190,22 +179,30 @@ impl Agent {
         self.state_path("paste-snap")
     }
 
-    /// Removes the retained snapshot directory tree (the shell
-    /// `rm -rf "$paste_snap_dir" || true`): best effort, failures
-    /// never break the relay.
+    /// Removes the retained snapshot directory tree: best effort,
+    /// failures never break the relay.
     fn remove_paste_snap(&self) {
         let _ = fs::remove_dir_all(self.paste_snap_dir());
     }
 
-    /// Stages one queued text (the shell `stage_paste_snapshot`):
-    /// snapshot every capturable flavour to `snap-<item>-<n>.bin`
-    /// files, persist `manifest.txt` atomically BEFORE the clear,
-    /// write the text at pasteboard level with read-back
-    /// verification and the stealth markers, persist `staged-cc`,
-    /// and pick the hold from the frontmost bundle id. Any failure
-    /// is a plain `Err(())` — the caller branches on the on-disk
-    /// pre-clear markers (`manifest.txt` / `staged-cc`) exactly like
-    /// the shell does.
+    /// Stages one queued text: snapshot every capturable flavour to
+    /// `snap-<item>-<n>.bin` files, persist `manifest.txt` atomically
+    /// BEFORE the clear, write the text at pasteboard level with
+    /// read-back verification and the stealth markers, persist
+    /// `staged-cc`, and pick the hold from the frontmost bundle id.
+    ///
+    /// The `paste-snap` protocol has exactly two files, and which one
+    /// exists says how far a stage got:
+    /// - `manifest.txt` — `item<TAB>type<TAB>file` lines, written
+    ///   before the pasteboard is cleared; its presence means the
+    ///   previous clipboard is the only copy left on disk.
+    /// - `staged-cc` — the pasteboard changeCount of the staged text,
+    ///   written after every stage check passed; restoring while the
+    ///   pasteboard still has this count puts the snapshot back, a
+    ///   different count means the user copied something newer.
+    ///
+    /// Any failure is a plain `Err(())`; the caller branches on which
+    /// of the two files exists.
     fn stage_paste_snapshot(&self, snap_dir: &Path, text: &str) -> Result<StagedPaste, ()> {
         let cc_start = self
             .pasteboard
@@ -265,11 +262,11 @@ impl Agent {
             return Err(());
         }
         // Stage the text pasteboard-level (never an item +
-        // writeObjects, which silently produced unreadable staged
-        // content in the shell agent's history): plain write, strict
-        // read-back, then the stealth markers (empty strings the
-        // clipboard managers skip), then the final read-back guard
-        // that re-writes the string when a marker disturbed it.
+        // writeObjects, which can silently produce unreadable staged
+        // content): plain write, strict read-back, then the stealth
+        // markers (empty strings the clipboard managers skip), then
+        // the final read-back guard that re-writes the string when a
+        // marker disturbed it.
         // No `staged-cc` exists until every check passed, so a
         // failure here retains the snapshot for a later restore.
         self.pasteboard.write_text(text, false).map_err(|_| ())?;
@@ -316,13 +313,11 @@ impl Agent {
         })
     }
 
-    /// Restores a retained snapshot (the shell
-    /// `restore_paste_snapshot`): `Some(cc)` restores only while the
-    /// pasteboard still holds exactly the staged content,
-    /// `None` restores unconditionally (the failure-only retained
-    /// path, where the snap files are the only copy left). A
-    /// manifest group whose bin files all vanished contributes no
-    /// flavour here (the shell created an empty item for it).
+    /// Restores a retained snapshot: `Some(cc)` restores only while
+    /// the pasteboard still holds exactly the staged content, `None`
+    /// restores unconditionally (the failure-only retained path,
+    /// where the snap files are the only copy left). A manifest group
+    /// whose bin files all vanished contributes no flavour.
     fn restore_paste_snapshot(
         &self,
         staged_cc: Option<u64>,
@@ -341,9 +336,7 @@ impl Agent {
         let manifest_text = fs::read_to_string(snap_dir.join("manifest.txt")).unwrap_or_default();
         // One bin at a time: each manifest line's bytes are handed to
         // the backend before the next line is read, so the restore
-        // never holds the whole snapshot. The on-disk format is the
-        // shell's (`item\ttype\tfile`), so snapshots written by older
-        // agents restore unchanged.
+        // never holds the whole snapshot.
         let mut lines = manifest_text.lines();
         let mut next = move || -> Option<crate::SnapshotFlavor> {
             for line in lines.by_ref() {
@@ -376,9 +369,8 @@ impl Agent {
         Ok(RestoreOutcome::Restored)
     }
 
-    /// Quarantines a wedged retained snapshot (the shell
-    /// `quarantine_wedged_paste_snap`): renames `paste-snap` aside
-    /// to `paste-snap.wedged.<unix-ts>` (with `-1`, `-2`, … suffixes
+    /// Quarantines a wedged retained snapshot: renames `paste-snap`
+    /// aside to `paste-snap.wedged.<unix-ts>` (with `-1`, `-2`, … suffixes
     /// on same-second collisions) so a snapshot whose restore keeps
     /// failing stops blocking every later inject. The wedged dir is
     /// the only copy of that previous clipboard: preserved for
@@ -425,30 +417,26 @@ impl Agent {
         true
     }
 
-    /// Injects one queued text through the staged-paste machine
-    /// (the shell `inject_text_paste`, branch for branch): retained
-    /// snapshot restore-or-quarantine first, fresh stage, shell cc
-    /// persist, `POST /input/paste` signal, hold, conditional
-    /// restore. True only when the signal confirmed — a failed
-    /// post-paste restore does not un-confirm a landed paste (the
-    /// caller must not retry it with the keystroke fallback).
+    /// Injects one queued text through the staged-paste machine:
+    /// retained snapshot restore-or-quarantine first, fresh stage,
+    /// `POST /input/paste` signal, hold, conditional restore. True
+    /// only when the signal confirmed — a failed post-paste restore
+    /// does not un-confirm a landed paste (the caller must not retry
+    /// it with the keystroke fallback).
     async fn inject_text_paste(&mut self, paste_seq: u64, text: &str) -> bool {
         let snap_dir = self.paste_snap_dir();
         let manifest_txt = snap_dir.join("manifest.txt");
         let staged_cc_path = snap_dir.join("staged-cc");
         // Retention is keyed on the pre-clear markers only.
         if manifest_txt.exists() || staged_cc_path.exists() {
-            // Persisted cc: the shell `manifest` wins when valid,
-            // else the AS `staged-cc`; no valid cc anywhere means the
-            // unconditional restore.
-            let manifest_cc_path = snap_dir.join("manifest");
-            let mut persisted_cc: Option<u64> = None;
-            if manifest_cc_path.exists() {
-                persisted_cc = parse_cc_text(&read_state_text(&manifest_cc_path));
-            }
-            if persisted_cc.is_none() && staged_cc_path.exists() {
-                persisted_cc = parse_cc_text(&read_state_text(&staged_cc_path));
-            }
+            // Persisted cc: `staged-cc` is the staged changeCount; a
+            // snapshot without it (killed between the clear and the
+            // staging checks) restores unconditionally.
+            let persisted_cc: Option<u64> = if staged_cc_path.exists() {
+                parse_cc_text(&read_state_text(&staged_cc_path))
+            } else {
+                None
+            };
             if manifest_txt.exists() {
                 match self.restore_paste_snapshot(persisted_cc, &snap_dir) {
                     Ok(_) => {
@@ -517,47 +505,9 @@ impl Agent {
             }
             return false;
         };
-        // The shell cc persist (`manifest`, temp + rename inside the
-        // snap dir) plus the manifest.txt existence verify run
-        // BEFORE the signal: on any failure, restore immediately
-        // this cycle and never signal.
-        let mut persist_failed = !manifest_txt.exists();
-        if !persist_failed {
-            let tmp = snap_dir.join(format!("manifest.tmp-{}", std::process::id()));
-            let persisted = fs::write(&tmp, staged_cc.to_string()).is_ok()
-                && fs::rename(&tmp, snap_dir.join("manifest")).is_ok();
-            if !persisted {
-                persist_failed = true;
-                let _ = fs::remove_file(&tmp);
-            }
-        }
-        if persist_failed {
-            self.bump_counter("input_failed");
-            self.set_input_last_error("persist-failed");
-            if manifest_txt.exists()
-                && matches!(
-                    self.restore_paste_snapshot(Some(staged_cc), &snap_dir),
-                    Ok(RestoreOutcome::Restored | RestoreOutcome::KeptUserCopy)
-                )
-            {
-                self.remove_paste_snap();
-            }
-            return false;
-        }
         // The paste signal: the bridge holds the request until the
-        // host presses the paste chord and confirms. The status
-        // file carries the final attempt's HTTP code (000 on a
-        // transport failure), like the shell's `-w` capture.
-        let status_path = self.state_path("paste-signal.status");
-        let _ = fs::write(&status_path, "");
+        // host presses the paste chord and confirms.
         let signal_result = self.client.post_paste_signal(paste_seq).await;
-        let signal_status = match &signal_result {
-            Ok(()) => String::from("200"),
-            Err(error) => error
-                .status()
-                .map_or_else(|| String::from("000"), |code| code.to_string()),
-        };
-        let _ = fs::write(&status_path, &signal_status);
         let signal_ok = signal_result.is_ok();
         if signal_ok {
             sleep_paste_hold(self.hold_sleeper.as_mut(), staged.hold).await;
@@ -630,17 +580,14 @@ impl Agent {
         }
     }
 
-    /// Drains and types the queued host input (the shell
-    /// `type_queued_input`, at its exact tick position after all
-    /// clipboard work): one base64 line per queued text, staged
-    /// inject per element, keystroke fallback when the inject did
-    /// not confirm. An unreachable bridge or an empty drain is a
-    /// no-op.
+    /// Drains and types the queued host input (after all clipboard
+    /// work): one base64 line per queued text, staged inject per
+    /// element, keystroke fallback when the inject did not confirm.
+    /// An unreachable bridge or an empty drain is a no-op.
     pub(super) async fn type_queued_input(&mut self) {
         let Ok(body) = self.client.drain_input().await else {
             return;
         };
-        let _ = fs::write(self.state_path("input-drain.txt"), &body);
         if body.is_empty() {
             return;
         }
@@ -666,9 +613,8 @@ impl Agent {
             }
             let Ok(text) = String::from_utf8(decoded) else {
                 // Unreachable through the real bridge (its queue is
-                // UTF-8 text); the shell stages it and both the
-                // stage and the fallback fail on the undecodable
-                // bytes instead.
+                // UTF-8 text); undecodable bytes fail both the stage
+                // and the fallback.
                 self.bump_counter("input_failed");
                 self.set_input_last_error("decode-failed");
                 self.note_typing_event(decoded_len, "failed", "decode-failed");

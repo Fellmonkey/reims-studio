@@ -1014,6 +1014,8 @@ act-clipboard-files-applied-log =
     })
 act-clipboard-files-staged = Guest files saved to { $path }
 act-clipboard-files-not-applied = Guest files could not be placed on the host clipboard; they will be retried (saved in { $path })
+act-clipboard-text-not-applied = Guest text could not be placed on the host clipboard; it will be retried ({ $error })
+act-clipboard-text-skipped = Guest text could not be placed on the host clipboard after { $attempts } attempts; skipping it so the next payload can proceed
 act-clipboard-image-applied-log = Guest clipboard image applied to the host clipboard
 act-clipboard-image-not-applied = Guest image could not be placed on the host clipboard
 act-clipboard-image-staged = Guest image saved to { $path } (placing images on the host clipboard is unavailable here)

@@ -188,11 +188,25 @@ async fn guest_clipboard_round_trips_to_the_host() {
     assert_eq!(id, 1);
     assert_eq!(text, "copied in the guest");
 
-    // The handler is the host-apply step (its OS clipboard write is a
-    // task, dropped unrun in tests).
+    // The handler is the host-apply step: it dispatches the OS write and
+    // stamps nothing until that write confirms (GuestTextWritten).
     let mut studio = boot_with_root(directory.path());
     studio.bridge.clipboard_guest_pending = true;
-    let _ = update(&mut studio, Message::GuestTypedClipboard(Ok(outcome)));
+    let write = update(&mut studio, Message::GuestTypedClipboard(Ok(outcome)));
+    assert!(write.units() > 0, "the OS write is dispatched");
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 0,
+        "not consumed before the write confirms"
+    );
+    assert!(studio.bridge.clipboard_capture_pending);
+    let _ = update(
+        &mut studio,
+        Message::GuestTextWritten {
+            id,
+            text: text.clone(),
+            result: Ok(()),
+        },
+    );
     assert_eq!(studio.bridge.clipboard_applied_id, id);
     assert_eq!(studio.bridge.clipboard_guest_since, id);
     assert_eq!(studio.bridge.clipboard_remote, "copied in the guest");
@@ -454,6 +468,163 @@ fn guest_typed_clipboard_skips_a_policy_forbidden_kind_without_applying() {
     );
     assert_eq!(studio.bridge.clipboard_local, "", "never written locally");
     assert!(!studio.bridge.agent_active);
+}
+
+/// A guest text payload is not marked applied and does not stamp the echo
+/// guards before the OS clipboard write confirms: until then the host
+/// clipboard still holds the old text, and an optimistic stamp let the
+/// capture contour repost that old text as a newer host copy (the "host
+/// copy survives a guest copy" bug). A failed write keeps the payload for
+/// the next longpoll instead of consuming it.
+#[test]
+fn guest_text_is_marked_applied_only_after_the_confirmed_host_write() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge.clipboard_guest_since = 5;
+    studio.bridge.clipboard_applied_id = 5;
+    studio.bridge.clipboard_local = String::from("old-host");
+    studio.bridge.clipboard_remote = String::from("old-host");
+
+    let write = update(
+        &mut studio,
+        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Text {
+            id: 7,
+            text: String::from("guest-new"),
+        })),
+    );
+    assert_eq!(write.units(), 1, "the OS write is dispatched");
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 5,
+        "the payload is not consumed before the write confirms"
+    );
+    assert_eq!(studio.bridge.clipboard_applied_id, 5);
+    assert_eq!(
+        studio.bridge.clipboard_local, "old-host",
+        "the guards are not stamped optimistically"
+    );
+    assert_eq!(studio.bridge.clipboard_remote, "old-host");
+    assert!(
+        studio.bridge.clipboard_capture_pending,
+        "the capture contour is held while the write is in flight"
+    );
+
+    // A failed write keeps the payload for the next longpoll.
+    let _ = update(
+        &mut studio,
+        Message::GuestTextWritten {
+            id: 7,
+            text: String::from("guest-new"),
+            result: Err(String::from("clipboard locked")),
+        },
+    );
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 5,
+        "a failed write is retried, not consumed"
+    );
+    assert_eq!(studio.bridge.clipboard_local, "old-host");
+    assert!(!studio.bridge.clipboard_capture_pending);
+
+    // The retried write confirms: the payload is consumed, the guards are
+    // stamped and the sequence probe holds the capture slot until it
+    // answers.
+    let _ = update(
+        &mut studio,
+        Message::GuestTextWritten {
+            id: 7,
+            text: String::from("guest-new"),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(studio.bridge.clipboard_guest_since, 7);
+    assert_eq!(studio.bridge.clipboard_applied_id, 7);
+    assert_eq!(studio.bridge.clipboard_local, "guest-new");
+    assert_eq!(studio.bridge.clipboard_remote, "guest-new");
+    assert!(
+        studio.bridge.clipboard_capture_pending,
+        "the probe holds the capture slot until it stamps the sequence"
+    );
+}
+
+/// A permanently failing host OS write is retried a bounded number of
+/// times for one payload, then the id is consumed so the next payload can
+/// proceed instead of the same one retrying at tick speed forever.
+#[test]
+fn a_failing_guest_text_write_is_retried_three_times_then_consumed() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge.clipboard_guest_since = 5;
+    studio.bridge.clipboard_applied_id = 5;
+
+    for attempt in 1..=3 {
+        let _ = update(
+            &mut studio,
+            Message::GuestTextWritten {
+                id: 9,
+                text: String::from("guest-text"),
+                result: Err(String::from("clipboard locked")),
+            },
+        );
+        if attempt < 3 {
+            assert_eq!(
+                studio.bridge.clipboard_guest_since, 5,
+                "attempt {attempt} keeps the payload for a retry"
+            );
+            assert_eq!(studio.bridge.clipboard_text_retry, Some((9, attempt)));
+            assert_eq!(studio.bridge.clipboard_applied_id, 5);
+        }
+    }
+    assert_eq!(
+        studio.bridge.clipboard_guest_since, 9,
+        "the id is consumed once the retry budget is spent"
+    );
+    assert_eq!(studio.bridge.clipboard_applied_id, 9);
+    assert_eq!(studio.bridge.clipboard_text_retry, None);
+
+    // A different payload starts with a fresh budget.
+    let _ = update(
+        &mut studio,
+        Message::GuestTextWritten {
+            id: 10,
+            text: String::from("next-text"),
+            result: Err(String::from("clipboard locked")),
+        },
+    );
+    assert_eq!(studio.bridge.clipboard_text_retry, Some((10, 1)));
+    assert_eq!(studio.bridge.clipboard_guest_since, 9);
+}
+
+/// A guest files payload that lands on the OS clipboard stamps its echo
+/// fingerprint: the capture contour then recognises the same files as its
+/// own write instead of reposting them back to the guest (the echo that
+/// used to dump the guest's own file into a Desktop folder).
+#[test]
+fn a_guest_file_apply_stamps_the_echo_fingerprint() {
+    use reims_core::prelude::ClipboardPolicy;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    studio.form.clipboard = ClipboardPolicy {
+        sync_files: true,
+        ..ClipboardPolicy::default()
+    };
+    let staged = directory.path().join("clipboard-guest").join("7");
+    std::fs::create_dir_all(&staged).expect("staging dir");
+    std::fs::write(staged.join("a.txt"), b"payload").expect("staged file");
+    let _ = update(
+        &mut studio,
+        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Files {
+            id: 7,
+            dir: staged,
+            delivery: crate::bridge::FilesDelivery::Clipboard(
+                crate::bridge::ClipboardWrite::Applied,
+            ),
+        })),
+    );
+    assert_eq!(studio.bridge.clipboard_applied_id, 7);
+    assert_eq!(
+        studio.bridge.clipboard_posted_fingerprint, "a.txt:7",
+        "the capture contour sees our own write as an echo"
+    );
 }
 
 /// An ambiguous Explorer tab still delivers (here: to the Desktop), but

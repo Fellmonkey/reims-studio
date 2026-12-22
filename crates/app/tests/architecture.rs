@@ -1248,7 +1248,6 @@ fn production_lines_stay_reviewable() {
         // agent/mod.rs 1044 -> 1141 (2026-12-22): the off-runtime network
         // probe seam and its render split.
         ("crates/guest-agent/src/agent/mod.rs", 1141),
-        ("crates/guest-bridge/src/server/clipboard_http.rs", 1016),
         // Test-only sibling files: behind #[cfg(test)] in the parent,
         // so stripping cannot see their test regions and the whole
         // file counts as production (the flow_tests/engine.rs spawn
@@ -1282,9 +1281,6 @@ fn production_lines_stay_reviewable() {
         // semaphore pushed it past 1000 lines; splitting the encoder out is
         // recorded debt.
         ("crates/app/src/bridge/clipboard_sync.rs", 1255),
-        // Test-only sibling of the guest-bridge HTTP tests (counted whole,
-        // see the note above): 1003 after the framing and header-scan tests.
-        ("crates/guest-bridge/src/tests/http_units.rs", 1003),
         // vm/tests.rs 1294 -> 1295 (2026-12-21): the resolution proptest is
         // ignored under Miri (isolation has no cwd for proptest's failure
         // persistence), which costs one attribute line.

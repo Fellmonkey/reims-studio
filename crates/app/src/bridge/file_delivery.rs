@@ -1,73 +1,80 @@
-//! Direct destinations for guest-to-host files: the frontmost Explorer
-//! folder, the Desktop, or the share's `incoming` as the explicit
-//! fallback, with Finder-style collision names and a rollback that never
-//! loses a staged payload.
+//! Direct destinations for guest-to-host files: only a real frontmost
+//! Explorer folder window is a direct destination. The Desktop is never
+//! one: a guest copy must not materialize files there without a paste.
 //!
 //! The clipboard longpoll downloads a guest files payload into
 //! `clipboard-guest/<id>/` first; this module then decides whether it can
-//! hand the files to a real folder instead of parking them on the OS
-//! clipboard. A folder delivery is a move: every file copies beside its
-//! destination as `<dest>.part`, is size-verified, renames into place under
-//! a collision-free name, and only a fully delivered batch removes the
-//! staging originals. Any failure rolls back and reports `false`, leaving
-//! the staging files intact for the clipboard path.
+//! hand the files to a folder the user is actually looking at instead of
+//! parking them on the OS clipboard. A folder delivery is a move: every
+//! file copies beside its destination as `<dest>.part`, is size-verified,
+//! renames into place under a collision-free name, and only a fully
+//! delivered batch removes the staging originals. Any failure rolls back
+//! and reports `false`, leaving the staging files intact for the
+//! clipboard path.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use reims_platform::FrontmostExplorer;
 
-/// The chosen direct destination for a guest files payload, plus whether
-/// the frontmost-Explorer hint was ambiguous. `ambiguous` means an
-/// Explorer window was frontmost but its active tab could not be named,
-/// so `folder` is the Desktop fallback and the user is told about it.
+/// The chosen direct destination for a guest files payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FilesDeliveryTarget {
     /// Folder the payload is delivered into.
     pub(crate) folder: PathBuf,
-    /// Whether the Explorer hint was ambiguous (warn the user).
+    /// Whether the Explorer hint was ambiguous. Kept for the warning
+    /// plumbing; a direct delivery is never ambiguous any more (an
+    /// unnamable tab is no target).
     pub(crate) ambiguous: bool,
 }
 
+/// Whether two spellings name the same folder. Case is folded through
+/// canonicalization when both paths exist (Windows is case-insensitive,
+/// and the shell probe may spell the Desktop differently).
+fn same_folder(left: &Path, right: Option<&Path>) -> bool {
+    let Some(right) = right else {
+        return false;
+    };
+    left == right
+        || matches!(
+            (left.canonicalize(), right.canonicalize()),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 /// The folder a guest files payload is delivered into directly: the
-/// frontmost Explorer folder when it still resolves to a directory, else
-/// the Desktop when it exists, else `incoming` (the share's explicit
-/// fallback folder, created on delivery). Pure so the preference order is
-/// testable without a live shell. The ambiguous flag is carried through
-/// but never changes the choice: an unresolvable tab still prefers the
-/// Desktop over guessing one.
+/// frontmost Explorer folder when it still resolves to a directory and
+/// is not the Desktop, else `None` (the payload stays staged and goes to
+/// the OS clipboard, where a real paste puts it wherever the user
+/// wants). Pure so the policy is testable without a live shell.
 pub(crate) fn files_delivery_target(
     frontmost: FrontmostExplorer,
     desktop: Option<PathBuf>,
-    incoming: &Path,
-) -> FilesDeliveryTarget {
-    let desktop = desktop.filter(|path| path.is_dir());
-    let fallback = |ambiguous| FilesDeliveryTarget {
-        folder: desktop.clone().unwrap_or_else(|| incoming.to_path_buf()),
-        ambiguous,
-    };
+) -> Option<FilesDeliveryTarget> {
     match frontmost {
-        FrontmostExplorer::Folder(path) if path.is_dir() => FilesDeliveryTarget {
-            folder: path,
-            ambiguous: false,
-        },
-        // A tab closed between the shell query and the delivery: the stale
-        // hint falls back silently, exactly like no Explorer at all.
-        FrontmostExplorer::Folder(_) | FrontmostExplorer::NoExplorer => fallback(false),
-        FrontmostExplorer::Ambiguous => fallback(true),
+        FrontmostExplorer::Folder(path)
+            if path.is_dir() && !same_folder(&path, desktop.as_deref()) =>
+        {
+            Some(FilesDeliveryTarget {
+                folder: path,
+                ambiguous: false,
+            })
+        }
+        // A closed tab, no Explorer at all, an unnamed tab or the Desktop
+        // itself: no direct destination, the clipboard path delivers.
+        FrontmostExplorer::Folder(_)
+        | FrontmostExplorer::NoExplorer
+        | FrontmostExplorer::Ambiguous => None,
     }
 }
 
-/// The live direct destination for one guest files payload under the
-/// portable root `root`: the frontmost Explorer window's folder, else the
-/// Desktop, else `<root>/share/incoming`. The Desktop fallback is flagged
-/// when the active Explorer tab could not be determined. Blocking (the
-/// shell probes are); call on a worker.
-pub(crate) fn host_files_delivery_target(root: &Path) -> FilesDeliveryTarget {
+/// The live direct destination for one guest files payload: the
+/// frontmost Explorer window's folder unless it is the Desktop. Blocking
+/// (the shell probes are); call on a worker.
+pub(crate) fn host_files_delivery_target() -> Option<FilesDeliveryTarget> {
     files_delivery_target(
         reims_platform::frontmost_explorer(),
         reims_platform::desktop_folder(),
-        &root.join("share").join("incoming"),
     )
 }
 
@@ -209,71 +216,51 @@ mod tests {
     }
 
     #[test]
-    fn target_prefers_frontmost_then_desktop_then_incoming() {
+    fn target_is_only_a_real_explorer_folder_never_the_desktop() {
         let directory = tempfile::tempdir().expect("temp dir");
         let frontmost = directory.path().join("frontmost");
         let desktop = directory.path().join("Desktop");
-        let incoming = directory.path().join("share/incoming");
-
-        // Nothing exists and no Explorer is frontmost: the incoming
-        // fallback is still a target, with nothing to warn about.
-        assert_eq!(
-            files_delivery_target(FrontmostExplorer::NoExplorer, None, &incoming),
-            at(incoming.clone(), false)
-        );
-
         std::fs::create_dir_all(&desktop).expect("desktop");
-        // No Explorer frontmost: the Desktop is the expected, silent
-        // destination.
+
+        // No Explorer, a tab closed between the query and the delivery,
+        // an unnamable tab: no direct destination, the clipboard path
+        // delivers and nothing is materialized behind the user's back.
+        assert_eq!(
+            files_delivery_target(FrontmostExplorer::NoExplorer, Some(desktop.clone())),
+            None
+        );
         assert_eq!(
             files_delivery_target(
-                FrontmostExplorer::NoExplorer,
-                Some(desktop.clone()),
-                &incoming
+                FrontmostExplorer::Folder(directory.path().join("closed")),
+                Some(desktop.clone())
             ),
-            at(desktop.clone(), false)
+            None
         );
-        // Ambiguous tab: still the Desktop, but flagged so the user is
-        // told the tab could not be identified.
         assert_eq!(
-            files_delivery_target(
-                FrontmostExplorer::Ambiguous,
-                Some(desktop.clone()),
-                &incoming
-            ),
-            at(desktop.clone(), true)
+            files_delivery_target(FrontmostExplorer::Ambiguous, Some(desktop.clone())),
+            None
         );
-        // Ambiguous without an existing Desktop: incoming, still flagged.
+        // The Desktop itself is never a target, even when the shell names
+        // it as the frontmost folder: a guest copy must not dump files on
+        // the Desktop without a paste.
         assert_eq!(
-            files_delivery_target(FrontmostExplorer::Ambiguous, None, &incoming),
-            at(incoming.clone(), true)
+            files_delivery_target(FrontmostExplorer::Folder(desktop.clone()), Some(desktop)),
+            None
         );
 
+        // A real Explorer folder window is the direct destination.
         std::fs::create_dir_all(&frontmost).expect("frontmost");
         assert_eq!(
             files_delivery_target(
                 FrontmostExplorer::Folder(frontmost.clone()),
-                Some(desktop.clone()),
-                &incoming
+                Some(directory.path().join("Desktop"))
             ),
-            at(frontmost, false),
-            "the frontmost Explorer folder wins and never warns"
+            Some(at(frontmost.clone(), false))
         );
-        // A tab closed between the shell query and the delivery: the
-        // stale path falls back to the Desktop silently.
-        let stale = directory.path().join("closed");
+        // Without a desktop probe the folder is still a target.
         assert_eq!(
-            files_delivery_target(
-                FrontmostExplorer::Folder(stale),
-                Some(desktop.clone()),
-                &incoming
-            ),
-            at(desktop, false)
-        );
-        // No probes at all (headless shell): incoming.
-        assert_eq!(
-            files_delivery_target(FrontmostExplorer::NoExplorer, None, &incoming),
-            at(incoming, false)
+            files_delivery_target(FrontmostExplorer::Folder(frontmost.clone()), None),
+            Some(at(frontmost, false))
         );
     }
 

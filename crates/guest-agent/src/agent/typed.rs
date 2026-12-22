@@ -336,7 +336,18 @@ impl Agent {
                 // This payload originated here; record the
                 // bridge-assigned id as already applied so the
                 // host-to-guest step does not download the same
-                // files back.
+                // files back. The echo ledger keeps the full identity
+                // too: a later upload advances the marker past this
+                // id while a retained longpoll meta can still name
+                // it, and only the id+fingerprint pair recognizes it
+                // then (see `clip_echo`).
+                clip_echo::record_upload(
+                    &self.state_path(clip_echo::SENT_STATE),
+                    server_id,
+                    uploads
+                        .iter()
+                        .map(|entry| (entry.upload_name.as_str(), entry.size)),
+                );
                 write_marker(
                     self.state_path("clipboard-host-last-id"),
                     server_id.to_string(),
@@ -364,13 +375,19 @@ impl Agent {
 
     /// Shared typed-apply pre-checks for files/image (the head of
     /// each shell branch): policy gate, the once-per-id dedup
-    /// against `clipboard-host-last-id`, the user-cancelled marker
-    /// (a cancelled payload is not silently re-downloaded; a new
-    /// host post is), and the 60 s retry gate — which records the
-    /// attempt before any download, so a failed/wedged apply cannot
-    /// re-run every tick.
-    fn typed_apply_precheck(&self, kind: &str, meta_id: u64, typed_last_id: u64) -> bool {
-        if !self.policy.host_apply_allowed(kind) || meta_id == typed_last_id {
+    /// against `clipboard-host-last-id`, the echo ledger (a files
+    /// payload that is one of our own uploads is never applied back,
+    /// whatever the marker says - see `clip_echo`), the
+    /// user-cancelled marker (a cancelled payload is not silently
+    /// re-downloaded; a new host post is), and the 60 s retry gate —
+    /// which records the attempt before any download, so a
+    /// failed/wedged apply cannot re-run every tick.
+    fn typed_apply_precheck(&self, meta: &ClipboardMetaWire, typed_last_id: u64) -> bool {
+        let meta_id = meta.id;
+        if !self.policy.host_apply_allowed(&meta.kind) || meta_id == typed_last_id {
+            return false;
+        }
+        if clip_echo::is_own_payload(&self.state_path(clip_echo::SENT_STATE), meta) {
             return false;
         }
         if read_state_text(&self.state_path("clipboard-host-cancelled")) == meta_id.to_string() {
@@ -401,7 +418,7 @@ impl Agent {
         typed_last_id: u64,
     ) {
         let meta_id = meta.id;
-        if !self.typed_apply_precheck("files", meta_id, typed_last_id) {
+        if !self.typed_apply_precheck(meta, typed_last_id) {
             return;
         }
         let method = journal::meta_method(meta);
@@ -699,7 +716,7 @@ impl Agent {
         typed_last_id: u64,
     ) {
         let meta_id = meta.id;
-        if !self.typed_apply_precheck("image", meta_id, typed_last_id) {
+        if !self.typed_apply_precheck(meta, typed_last_id) {
             return;
         }
         let method = journal::meta_method(meta);

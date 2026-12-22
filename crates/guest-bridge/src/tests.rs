@@ -10,6 +10,7 @@ mod fixture;
 mod http_units;
 mod limits;
 mod longpoll;
+mod slot_arbitration;
 
 pub(crate) use fixture::{
     Fixture, fixture, fixture_with_policy, http_request, request, response_body,

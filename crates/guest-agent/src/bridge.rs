@@ -2,15 +2,14 @@
 //! functions the phase-1 spike exercises.
 //!
 //! One request per TCP connection (the bridge answers with
-//! `Connection: close` and a `Content-Length` body), mirroring the
-//! shell agent's curl calls. Only the endpoints the spike needs are
-//! implemented: longpoll/immediate meta, ack get/post, clipboard
+//! `Connection: close` and a `Content-Length` body). The endpoints
+//! cover longpoll/immediate meta, ack get/post, clipboard
 //! file/image downloads, typed text and raw image guest uploads,
 //! the `/files` portal upload and `/clipboard/from-files`
-//! registration. Phase 2 grows this into the full agent loop.
+//! registration.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -19,7 +18,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::agent::guest_clip_name_ok;
-use crate::{Pasteboard, PasteboardError, has_png_signature};
+use crate::{PasteboardError, has_png_signature};
 
 /// Overall per-request budget (a 128 MiB download on a good link is
 /// far under this; the server-side request timeout is 10 s per read
@@ -300,10 +299,10 @@ impl ExchangeError {
 }
 
 #[derive(Debug)]
-struct HttpResponse {
+pub(crate) struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl HttpResponse {
@@ -314,7 +313,7 @@ impl HttpResponse {
             .map(|(_, value)| value.as_str())
     }
 
-    fn ensure_success(&self) -> Result<(), ExchangeError> {
+    pub(crate) fn ensure_success(&self) -> Result<(), ExchangeError> {
         if (200..300).contains(&self.status) {
             Ok(())
         } else {
@@ -417,10 +416,9 @@ pub fn percent_encode_path(path: &str) -> String {
 }
 
 /// Parses an HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`, the
-/// `getlastmodified` spelling the bridge emits and the shell parses
-/// with `date -j -f "%a, %d %b %Y %H:%M:%S GMT"`) into epoch seconds.
-/// The weekday token is not validated (the shell's date parse reads
-/// it structurally only); any malformed field reads as `None`.
+/// `getlastmodified` spelling the bridge emits) into epoch seconds.
+/// The weekday token is not validated (it is structural only); any
+/// malformed field reads as `None`.
 #[must_use]
 pub fn parse_http_date_epoch(text: &str) -> Option<u64> {
     let mut fields = text.split_whitespace();
@@ -589,6 +587,13 @@ impl RetryClass {
 pub struct BridgeClient {
     authority: String,
     token: String,
+    /// Highest clipboard payload id this client has seen from the host
+    /// slot (longpoll answers), stamped as `X-Reims-Seen-Id` on every
+    /// clipboard slot write together with `X-Reims-Origin: guest`: the
+    /// bridge refuses a post that predates the current slot content from
+    /// the other origin (see `ClipboardState::admit_post`). Shared
+    /// across clones.
+    clipboard_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl BridgeClient {
@@ -599,7 +604,15 @@ impl BridgeClient {
         Self {
             authority: authority.into(),
             token: token.into(),
+            clipboard_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Records the newest host payload id this guest has consumed;
+    /// later clipboard writes declare it as their causal predecessor.
+    pub fn set_clipboard_seen(&self, id: u64) {
+        self.clipboard_seen
+            .fetch_max(id, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Creates a client for a loopback `addr` (tests and fixtures).
@@ -608,7 +621,7 @@ impl BridgeClient {
         Self::new(addr.to_string(), token)
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: &str,
         path: &str,
@@ -646,8 +659,30 @@ impl BridgeClient {
         for (name, value) in extra_headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
+        // Clipboard slot writes declare who wrote them and the newest id
+        // they had consumed, so the bridge can refuse a stale retry that
+        // would supersede a newer copy from the other origin.
+        if Self::is_clipboard_write(method, path) {
+            head.push_str("X-Reims-Origin: guest\r\n");
+            head.push_str(&format!(
+                "X-Reims-Seen-Id: {}\r\n",
+                self.clipboard_seen
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            ));
+        }
         head.push_str("\r\n");
         head
+    }
+
+    /// Whether this request writes the clipboard slot (the only requests
+    /// carrying the origin/seen stamps): the ack is bookkeeping and the
+    /// portal uploads are not slot writes.
+    fn is_clipboard_write(method: &str, path: &str) -> bool {
+        method == "POST"
+            && matches!(
+                path,
+                "/clipboard" | "/clipboard.json" | "/clipboard/image" | "/clipboard/from-files"
+            )
     }
 
     /// One request with the shell helpers' connect/total timeout split:
@@ -704,6 +739,7 @@ impl BridgeClient {
     /// agent tick consumes the policy and the status itself; the spike
     /// exchange API keeps surfacing it as an error status.
     fn meta_from_response(
+        &self,
         response: HttpResponse,
         allow_disabled: bool,
     ) -> Result<MetaResponse, ExchangeError> {
@@ -717,12 +753,18 @@ impl BridgeClient {
                 meta: None,
                 policy,
             }),
-            200 => Ok(MetaResponse {
-                status: response.status,
-                unchanged: false,
-                meta: Some(parse_meta_body(&response.body)?),
-                policy,
-            }),
+            200 => {
+                let meta = parse_meta_body(&response.body)?;
+                // A delivered payload id is the newest this guest has
+                // seen: later writes declare it as their predecessor.
+                self.set_clipboard_seen(meta.id);
+                Ok(MetaResponse {
+                    status: response.status,
+                    unchanged: false,
+                    meta: Some(meta),
+                    policy,
+                })
+            }
             503 if allow_disabled => Ok(MetaResponse {
                 status: response.status,
                 unchanged: false,
@@ -746,7 +788,7 @@ impl BridgeClient {
         wait_secs: u64,
     ) -> Result<MetaResponse, ExchangeError> {
         let response = self.longpoll_http(since, wait_secs).await?;
-        Self::meta_from_response(response, false)
+        self.meta_from_response(response, false)
     }
 
     /// The agent tick's longpoll: like [`Self::longpoll_meta`], but a
@@ -762,7 +804,7 @@ impl BridgeClient {
         wait_secs: u64,
     ) -> Result<MetaResponse, ExchangeError> {
         let response = self.longpoll_http(since, wait_secs).await?;
-        Self::meta_from_response(response, true)
+        self.meta_from_response(response, true)
     }
 
     /// The immediate meta read (`GET /clipboard/meta`, no query):
@@ -944,14 +986,12 @@ impl BridgeClient {
 
     /// Signals a staged paste (`POST /input/paste` with the paste
     /// sequence as the body) and holds until the host confirms it or
-    /// the wait expires. Mirrors the shell `bridge_post_paste_signal`
-    /// retrying poster: connect 3 s, max 10 s per attempt, 3 attempts
-    /// with a 1 s pause — but only transport failures and the
-    /// bridge's 504 (paste never confirmed) are retried, where the
-    /// shell's curl `--retry 2` retries exactly the transient set.
-    /// Other HTTP statuses (400 bad seq, 409 another paste pending)
-    /// return at once. The caller classifies `504`/`Timeout` as the
-    /// signal-timeout tag, like the shell's status-file check.
+    /// the wait expires. The retrying poster: connect 3 s, max 10 s
+    /// per attempt, 3 attempts with a 1 s pause — only transport
+    /// failures and the bridge's 504 (paste never confirmed) are
+    /// retried. Other HTTP statuses (400 bad seq, 409 another paste
+    /// pending) return at once. The caller classifies
+    /// `504`/`Timeout` as the signal-timeout tag.
     pub async fn post_paste_signal(&self, seq: u64) -> Result<(), ExchangeError> {
         let seq_text = seq.to_string();
         self.request_retrying(
@@ -1055,8 +1095,7 @@ impl BridgeClient {
     /// (`POST /clipboard/from-files`) and returns the
     /// server-assigned payload id from the response body. The
     /// requested id line is sent for wire compatibility with older
-    /// bridges/agents and ignored by the server, exactly as the
-    /// shell agent sends it.
+    /// bridges/agents and ignored by the server.
     pub async fn register_from_files(&self, names: &[String]) -> Result<u64, ExchangeError> {
         if names.is_empty() {
             return Err(ExchangeError::BadResponse(String::from(
@@ -1074,13 +1113,12 @@ impl BridgeClient {
             .map_err(|_| ExchangeError::BadResponse(String::from("bad from-files id")))
     }
 
-    /// Registers portal files under an explicit requested id (the
-    /// shell agent's `bridge_post_stdin_body`: connect 3 s, max 10 s
-    /// per attempt, 3 attempts with a 1 s pause), returning the
-    /// bridge-assigned id parsed from the response body the shell
-    /// way: keep only ASCII digits, take the first twenty, and fall
-    /// back to `requested_id` (our own counter) when nothing parses —
-    /// an older bridge answers 204 with an empty body.
+    /// Registers portal files under an explicit requested id
+    /// (connect 3 s, max 10 s per attempt, 3 attempts with a 1 s
+    /// pause), returning the bridge-assigned id parsed from the
+    /// response body: keep only ASCII digits, take the first twenty,
+    /// and fall back to `requested_id` (our own counter) when nothing
+    /// parses — an older bridge answers 204 with an empty body.
     pub async fn register_from_files_with_requested_id(
         &self,
         names: &[String],
@@ -1452,7 +1490,7 @@ impl BridgeClient {
     /// connect 3 s, max 10 s). `Ok(None)` when the bridge answers
     /// without the property or the date does not parse — the share
     /// sync preserves the previous state line in that case rather
-    /// than inventing remote fields (the shell's sharp edge).
+    /// than inventing remote fields.
     pub async fn dav_remote_mtime(&self, path: &str) -> Result<Option<u64>, ExchangeError> {
         let response = self
             .request_timed(
@@ -1485,203 +1523,6 @@ impl BridgeClient {
 /// name refuses the payload before any path is joined.
 pub(crate) fn is_safe_download_name(name: &str) -> bool {
     guest_clip_name_ok(name)
-}
-
-/// One longpoll tick of the exchange: poll, and when the host posted
-/// a new payload, download and size-verify it, write it to the
-/// pasteboard, then ack and record its id. A download whose bytes
-/// contradict the meta is refused before any pasteboard write and
-/// never acked. `None` means "nothing new" (304, or the defensive
-/// echo guard when the meta id already equals `host_last_id`).
-pub async fn poll_and_apply(
-    client: &BridgeClient,
-    pasteboard: &dyn Pasteboard,
-    state: &mut GuestExchangeState,
-    download_dir: &Path,
-    wait_secs: u64,
-) -> Result<Option<ApplyOutcome>, ExchangeError> {
-    let response = client.longpoll_meta(state.host_last_id, wait_secs).await?;
-    if response.unchanged {
-        return Ok(None);
-    }
-    let meta = response
-        .meta
-        .ok_or_else(|| ExchangeError::BadResponse(String::from("changed without meta")))?;
-    if meta.id == state.host_last_id && state.host_last_id != 0 {
-        // Echo guard: this payload is already recorded as ours or
-        // already applied — never write it to the pasteboard again.
-        return Ok(None);
-    }
-    match meta.kind.as_str() {
-        "text" => {
-            // The line-form meta carries no text; fetch the typed
-            // JSON form for the payload itself.
-            let text = fetch_meta_text(client, meta.id).await?;
-            pasteboard.write_text(&text, false)?;
-        }
-        "files" => {
-            let expected: Vec<(String, u64)> = meta
-                .files
-                .iter()
-                .map(|file| (file.name.clone(), file.size))
-                .collect();
-            apply_files_with_expected(client, pasteboard, download_dir, meta.id, &expected).await?;
-        }
-        "image" => {
-            let png = client.download_image(meta.size).await?;
-            pasteboard.write_image_png(&png)?;
-        }
-        other => {
-            return Err(ExchangeError::BadResponse(format!(
-                "unknown clipboard kind {other}"
-            )));
-        }
-    }
-    client.ack(meta.id).await?;
-    state.host_last_id = meta.id;
-    Ok(Some(ApplyOutcome::Applied { id: meta.id }))
-}
-
-/// Fetches the text of the current payload through the JSON meta
-/// endpoint, re-checking that it is still the payload `id` (a host
-/// post racing the poll must not apply the wrong text under `id`).
-async fn fetch_meta_text(client: &BridgeClient, id: u64) -> Result<String, ExchangeError> {
-    let response = client.request("GET", "/clipboard.json", b"", &[]).await?;
-    response.ensure_success()?;
-    let meta: ClipboardMetaWire = serde_json::from_slice(&response.body)
-        .map_err(|error| ExchangeError::BadResponse(error.to_string()))?;
-    if meta.id != id || meta.kind != "text" {
-        return Err(ExchangeError::BadResponse(format!(
-            "payload changed during apply: meta id {id}, fetched {} id {}",
-            meta.kind, meta.id
-        )));
-    }
-    meta.text
-        .ok_or_else(|| ExchangeError::BadResponse(String::from("text meta without text")))
-}
-
-/// Downloads one files payload by explicit expectation, writes the
-/// files under `download_dir/clip-<id>/`, then publishes their paths
-/// to the pasteboard. Every size is verified before the pasteboard
-/// write; any mismatch (or unsafe name, or download failure) leaves
-/// the pasteboard untouched.
-pub async fn apply_files_with_expected(
-    client: &BridgeClient,
-    pasteboard: &dyn Pasteboard,
-    download_dir: &Path,
-    id: u64,
-    expected: &[(String, u64)],
-) -> Result<(), ExchangeError> {
-    if expected.is_empty() {
-        return Err(ExchangeError::BadResponse(String::from(
-            "files meta without files",
-        )));
-    }
-    let mut downloads: Vec<(String, Vec<u8>)> = Vec::with_capacity(expected.len());
-    for (name, size) in expected {
-        if !is_safe_download_name(name) {
-            return Err(ExchangeError::BadResponse(format!(
-                "unsafe clipboard file name {name:?}"
-            )));
-        }
-        let bytes = client.download_clipboard_file(id, name, *size).await?;
-        downloads.push((name.clone(), bytes));
-    }
-    let dir = download_dir.join(format!("clip-{id}"));
-    tokio::fs::create_dir_all(&dir).await?;
-    let mut paths: Vec<PathBuf> = Vec::with_capacity(downloads.len());
-    for (name, bytes) in &downloads {
-        let path = dir.join(name);
-        // Defense in depth behind `is_safe_download_name`: the joined
-        // path must stay inside the per-payload directory (a Windows
-        // drive-relative name would replace it).
-        if !path.starts_with(&dir) {
-            return Err(ExchangeError::BadResponse(format!(
-                "clipboard file name {name:?} escapes the download directory"
-            )));
-        }
-        tokio::fs::write(&path, bytes).await?;
-        paths.push(path);
-    }
-    pasteboard.write_files(&paths)?;
-    Ok(())
-}
-
-/// Uploads the pasteboard text guest-to-host and records the
-/// server-assigned payload id in `state.host_last_id`, so the next
-/// poll reads the echo as already-seen (echo suppression).
-pub async fn upload_guest_text(
-    client: &BridgeClient,
-    pasteboard: &dyn Pasteboard,
-    state: &mut GuestExchangeState,
-) -> Result<u64, ExchangeError> {
-    let text = pasteboard
-        .text()?
-        .ok_or_else(|| ExchangeError::BadResponse(String::from("no text on the pasteboard")))?;
-    client.post_text(&text).await?;
-    let id = client.fetch_meta().await?.id;
-    state.host_last_id = id;
-    Ok(id)
-}
-
-/// Uploads the pasteboard PNG guest-to-host and records the
-/// server-assigned payload id (echo suppression, as
-/// [`upload_guest_text`]).
-pub async fn upload_guest_image(
-    client: &BridgeClient,
-    pasteboard: &dyn Pasteboard,
-    state: &mut GuestExchangeState,
-) -> Result<u64, ExchangeError> {
-    let png = pasteboard.image_png()?.ok_or_else(|| {
-        ExchangeError::BadResponse(String::from("no PNG image on the pasteboard"))
-    })?;
-    client.post_image(&png).await?;
-    let id = client.fetch_meta().await?.id;
-    state.host_last_id = id;
-    Ok(id)
-}
-
-/// Uploads local files guest-to-host: each file's bytes go to the
-/// `/files` portal under its original basename (same-basename files
-/// in one batch take the macOS ` copy` names, never a stamped prefix),
-/// staged bridge-side under one upload-batch id, then one
-/// `/clipboard/from-files` registration — carrying the same batch id
-/// — publishes them as a files payload under a server-assigned id,
-/// which is recorded for echo suppression.
-pub async fn upload_guest_files(
-    client: &BridgeClient,
-    paths: &[PathBuf],
-    state: &mut GuestExchangeState,
-) -> Result<u64, ExchangeError> {
-    if paths.is_empty() {
-        return Err(ExchangeError::BadResponse(String::from(
-            "no files to upload",
-        )));
-    }
-    // The batch id only keys the bridge-side staging directory (and
-    // rides the registration's `id=` line, which the bridge otherwise
-    // ignores for payload-id assignment): derive it from the last
-    // server id this guest saw so consecutive batches never share a
-    // staging dir.
-    let upload_id = state.host_last_id.saturating_add(1).max(1);
-    let mut names: Vec<String> = Vec::with_capacity(paths.len());
-    for path in paths {
-        let base = path
-            .file_name()
-            .ok_or_else(|| ExchangeError::BadResponse(format!("no file name in {path:?}")))?
-            .to_string_lossy()
-            .into_owned();
-        let name = unique_macos_name(&base, &mut names);
-        let bytes = tokio::fs::read(path).await?;
-        client
-            .upload_portal_file_with_upload_id(&name, &bytes, Some(upload_id))
-            .await?;
-    }
-    let id = client
-        .register_from_files_with_requested_id(&names, upload_id)
-        .await?;
-    state.host_last_id = id;
-    Ok(id)
 }
 
 #[cfg(test)]

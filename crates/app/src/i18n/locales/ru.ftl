@@ -1045,6 +1045,8 @@ act-clipboard-files-applied-log =
     })
 act-clipboard-files-staged = Файлы гостя сохранены в { $path }
 act-clipboard-files-not-applied = Не удалось поместить файлы гостя в буфер обмена хоста; повтор будет выполнен (сохранены в { $path })
+act-clipboard-text-not-applied = Не удалось поместить текст гостя в буфер обмена хоста; повтор будет выполнен ({ $error })
+act-clipboard-text-skipped = Не удалось поместить текст гостя в буфер обмена хоста после { $attempts } попыток; пропускаю, чтобы следующий пакет мог продолжить
 act-clipboard-image-applied-log = Изображение из буфера обмена гостя помещено в буфер обмена хоста
 act-clipboard-image-not-applied = Не удалось поместить изображение гостя в буфер обмена хоста
 act-clipboard-image-staged = Изображение гостя сохранено в { $path } (помещение изображений в буфер обмена хоста здесь недоступно)

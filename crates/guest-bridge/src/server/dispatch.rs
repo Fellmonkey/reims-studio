@@ -127,7 +127,9 @@ pub(super) async fn dispatch(
                 // this text, which can be seconds later) as its own
                 // success. The marker reappears only when a paste
                 // staged after this queue entry completes.
-                state.paste.lock().await.last_done_seq = None;
+                if let Some(done) = &mut state.paste.lock().await.done {
+                    done.announced = false;
+                }
             }
             if queued {
                 respond(stream, "204 No Content", "text/plain", b"").await

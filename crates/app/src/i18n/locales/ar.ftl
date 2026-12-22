@@ -1102,6 +1102,8 @@ act-clipboard-files-applied-log =
     })
 act-clipboard-files-staged = تم حفظ ملفات الضيف في { $path }
 act-clipboard-files-not-applied = تعذّر نسخ ملفات الضيف إلى حافظة المضيف؛ ستُعاد المحاولة (محفوظة في { $path })
+act-clipboard-text-not-applied = تعذّر نسخ نص الضيف إلى حافظة المضيف؛ ستُعاد المحاولة ({ $error })
+act-clipboard-text-skipped = تعذّر وضع نص الضيف في حافظة المضيف بعد { $attempts } محاولات؛ سيتم تخطيه ليتابع المحتوى التالي
 act-clipboard-image-applied-log = نُسخت صورة حافظة الضيف إلى حافظة المضيف
 act-clipboard-image-not-applied = تعذّر نسخ صورة الضيف إلى حافظة المضيف
 act-clipboard-image-staged = تم حفظ صورة الضيف في { $path } (نسخ الصور إلى حافظة المضيف غير متاح هنا)

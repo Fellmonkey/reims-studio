@@ -2,13 +2,13 @@
     clippy::expect_used,
     reason = "integration fixture failures must fail loudly with the step named"
 )]
-//! Phase-2a tick-loop equivalence against the real `reims-guest-bridge`
+//! Phase-2a tick-loop behaviour against the real `reims-guest-bridge`
 //! server: the agent ([`Agent`]) runs over a shared [`FakePasteboard`]
 //! (through a delegating wrapper, so the test can keep copying as the
 //! "user" after the agent takes ownership) on an ephemeral loopback
-//! bridge port, and every scenario pins the shell agent's observable
-//! behaviour — tick order, markers, state files, counters, overlay
-//! channel, and the network report.
+//! bridge port, and every scenario pins the observable contract —
+//! tick order, markers, state files, counters, overlay channel, and
+//! the network report.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -798,6 +798,36 @@ async fn guest_text_uploads_once_in_cyrillic_and_is_not_resent() {
     assert_eq!(bridge_text(&fixture).await, "привет, гость");
 }
 
+/// A fresh guest copy wins over an older host text sitting in the bridge
+/// slot: the host apply used to run before the upload in the same tick and
+/// overwrite (lose) the user's copy. The copy is uploaded instead.
+#[tokio::test]
+async fn a_fresh_guest_copy_wins_over_an_older_host_text_apply() {
+    let fixture = fixture().await;
+    host_post_text(&fixture, "host old").await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    fake.user_copy_text("guest new");
+
+    let outcome = agent.tick().await;
+    assert!(outcome.clipboard_block_ok);
+    assert!(
+        outcome.legacy_guest_uploaded,
+        "the fresh guest copy is uploaded"
+    );
+    assert!(
+        !outcome.legacy_host_applied,
+        "the older host text is not applied over the fresh copy"
+    );
+    assert_eq!(
+        fake.text().expect("text").as_deref(),
+        Some("guest new"),
+        "the guest copy survives the tick"
+    );
+    assert_eq!(bridge_text(&fixture).await, "guest new");
+    assert_eq!(agent.last_text(), "guest new");
+}
+
 #[tokio::test]
 async fn empty_slot_waits_out_the_longpoll_and_never_acks() {
     let fixture = fixture().await;
@@ -1500,6 +1530,78 @@ async fn g2h_multifile_dir_rejected_others_upload_and_recopy_resends() {
     assert_eq!(meta.files[0].name, "first.txt");
 }
 
+/// The guest's own upload must never come back as a host-to-guest apply.
+/// A retained longpoll meta can still name an older upload id after a
+/// newer upload advanced `clipboard-host-last-id`: the id-equality guard
+/// misses, and only the echo ledger's `(id, fingerprint)` pair recognizes
+/// the payload. The race reproduced here: upload F (id 1), let the next
+/// longpoll deliver F, then copy G - whose upload registers id 2 - and
+/// assert F is not downloaded back over the fresh copy.
+#[tokio::test]
+async fn a_guest_files_upload_is_never_applied_back_from_a_retained_meta() {
+    let fixture = fixture().await;
+    let scratch = fixture_home(&fixture).join("guest-files");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let first = scratch.join("first.txt");
+    std::fs::write(&first, b"first-bytes").expect("first");
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    let first_path = first.to_string_lossy().into_owned();
+    fake.user_copy_files_filenames(std::slice::from_ref(&first_path));
+
+    // Tick 1: the empty slot longpolls to 304, then our upload registers
+    // as payload id 1 and records it.
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(outcome.lp_status, "304");
+    assert_eq!(agent.counter_sum("guest_files_uploaded"), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
+
+    // Tick 2: the longpoll delivers our own payload id 1; the marker
+    // equality guard already skips it.
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+
+    // The user copies a new file: tick 3 uploads it as id 2 while the
+    // retained meta still names id 1. The old upload must not be applied
+    // back over the fresh copy.
+    let second = scratch.join("second.txt");
+    std::fs::write(&second, b"second-bytes").expect("second");
+    let second_path = second.to_string_lossy().into_owned();
+    fake.user_copy_files_filenames(std::slice::from_ref(&second_path));
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(agent.counter_sum("guest_files_uploaded"), 2);
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [second_path],
+        "the fresh copy stays on the pasteboard"
+    );
+    assert_eq!(
+        agent.counter_sum("typed_files_applied"),
+        0,
+        "the guest's own upload is not applied back"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "2"
+    );
+    let h2g: Vec<serde_json::Value> = event_lines(&fixture.state_dir)
+        .into_iter()
+        .filter(|event| event["dir"] == "h2g")
+        .collect();
+    assert!(
+        h2g.is_empty(),
+        "no h2g event for the guest's own upload: {h2g:?}"
+    );
+    assert_eq!(bridge_stats(&fixture).await["g2h_files"], 2);
+}
+
 #[tokio::test]
 async fn g2h_intra_batch_same_basename_takes_macos_copy_names() {
     let fixture = fixture().await;
@@ -1699,13 +1801,14 @@ async fn h2g_docx_delivers_into_finder_front_window_folder() {
 }
 
 #[tokio::test]
-async fn h2g_files_deliver_to_desktop_when_finder_has_no_window() {
+async fn h2g_files_stay_on_the_pasteboard_when_finder_has_no_window() {
     let fixture = fixture().await;
     let bytes = docx_fixture_bytes();
     let name = "desktop-drop.docx";
     host_post_files(&fixture, &[(name, &bytes)]).await;
 
-    // The snippet's zero-window answer is the Desktop folder itself.
+    // The snippet's zero-window answer is the Desktop folder itself:
+    // never an implicit destination, the files stay on the pasteboard.
     let desktop = fixture_home(&fixture).join("Desktop");
     std::fs::create_dir_all(&desktop).expect("desktop dir");
     let fake = Arc::new(FakePasteboard::new());
@@ -1715,13 +1818,15 @@ async fn h2g_files_deliver_to_desktop_when_finder_has_no_window() {
 
     let outcome = tick_until_200(&mut agent).await;
     assert_eq!(outcome.lp_status, "200");
-    assert_eq!(
-        std::fs::read(desktop.join(name)).expect("delivered onto the Desktop"),
-        bytes
-    );
     assert!(
-        fake.probe().expect("probe").file_paths().is_empty(),
-        "no staging references left for a Cmd+V to paste"
+        !desktop.join(name).exists(),
+        "nothing materializes on the Desktop without a paste"
+    );
+    let staged = fixture_home(&fixture).join("ReimsClipboard-1").join(name);
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged.to_string_lossy().into_owned()],
+        "the files stay on the pasteboard for Cmd+V"
     );
     assert_eq!(agent.counter_sum("typed_files_applied"), 1);
 }
@@ -1766,7 +1871,7 @@ async fn h2g_drag_drop_keeps_the_pasteboard_for_the_restored_pre_click() {
 }
 
 #[tokio::test]
-async fn h2g_copy_files_deliver_to_desktop_when_finder_is_not_frontmost() {
+async fn h2g_copy_files_stay_on_the_pasteboard_when_finder_is_not_frontmost() {
     let fixture = fixture().await;
     let bytes = docx_fixture_bytes();
     let name = "picked.docx";
@@ -1780,14 +1885,15 @@ async fn h2g_copy_files_deliver_to_desktop_when_finder_is_not_frontmost() {
 
     let outcome = tick_until_200(&mut agent).await;
     assert_eq!(outcome.lp_status, "200");
-    assert_eq!(
-        std::fs::read(desktop.join(name)).expect("delivered onto the Desktop"),
-        bytes,
-        "a launcher send lands on the guest Desktop whatever app is frontmost"
-    );
     assert!(
-        fake.probe().expect("probe").file_paths().is_empty(),
-        "pasteboard cleared so the follow-up Cmd+V cannot duplicate it"
+        !desktop.join(name).exists(),
+        "a launcher send never lands on the Desktop without a paste"
+    );
+    let staged = fixture_home(&fixture).join("ReimsClipboard-1").join(name);
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged.to_string_lossy().into_owned()],
+        "the files stay on the pasteboard for the follow-up Cmd+V"
     );
     assert_eq!(agent.counter_sum("typed_files_applied"), 1);
 }
@@ -2680,6 +2786,41 @@ async fn wedged_snapshot_is_quarantined_and_the_next_inject_proceeds() {
         Some("first typed"),
         "the retained snapshot restored before the third stage"
     );
+    drop(presser);
+}
+
+/// The retained snapshot's changeCount lives in `staged-cc` only: a stray
+/// `manifest` file (the removed compatibility layout) must not override it
+/// and suppress the restore of the previous clipboard.
+#[tokio::test]
+async fn a_stray_manifest_cc_does_not_override_staged_cc() {
+    let fixture = fixture().await;
+    let fake = Arc::new(FakePasteboard::new());
+    fake.user_copy_text("saved buffer");
+    let mut agent = agent_no_hold(&fixture, &fake);
+    let presser = spawn_presser(&fixture, None);
+    let snap_dir = fixture.state_dir.join("paste-snap");
+    std::fs::create_dir_all(&snap_dir).expect("snap dir");
+    std::fs::write(
+        snap_dir.join("manifest.txt"),
+        format!("0\t{}\tbin0\n", reims_guest_agent::TYPE_STRING),
+    )
+    .expect("manifest");
+    std::fs::write(snap_dir.join("bin0"), b"saved buffer").expect("bin");
+    let cc = fake.probe().expect("probe").change_count;
+    std::fs::write(snap_dir.join("staged-cc"), cc.to_string()).expect("staged cc");
+    // The shell-era cc file: valid but stale (the pasteboard did not move).
+    std::fs::write(snap_dir.join("manifest"), (cc + 1).to_string()).expect("legacy cc");
+
+    host_queue_input(&fixture, "next typed").await;
+    let _ = agent.tick().await;
+
+    assert_eq!(
+        fake.text().expect("text").as_deref(),
+        Some("saved buffer"),
+        "staged-cc restores the retained snapshot; a stray manifest cc must not suppress it"
+    );
+    assert!(!snap_dir.exists(), "a restored snapshot is retired");
     drop(presser);
 }
 

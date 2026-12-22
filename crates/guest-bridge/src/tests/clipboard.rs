@@ -5,7 +5,7 @@
 
 use super::fixture::{
     fixture, fixture_with_policy, http_request, http_request_extra, request, request_bytes,
-    response_body,
+    response_body, wait_for_pending,
 };
 use crate::MAX_CLIPBOARD_IMAGE_BYTES;
 use crate::MAX_CLIPBOARD_TEXT_BYTES;
@@ -847,4 +847,59 @@ async fn clipboard_from_files_reads_share_dir_files() {
     )
     .await;
     assert_eq!(response_body(&response), b"unicode");
+}
+
+/// A confirmed paste must not confirm a later one that reuses its
+/// sequence (the agent's persisted counter can restart): staging clears
+/// the completion record, so the new `/input/paste` waits for a real
+/// press instead of returning `200` instantly.
+#[tokio::test]
+async fn a_new_staged_paste_does_not_inherit_the_previous_completion() {
+    let fixture = fixture().await;
+    // Complete seq 7 once.
+    let address = fixture.address;
+    let first =
+        tokio::spawn(
+            async move { request(address, &http_request("POST", "/input/paste", b"7")).await },
+        );
+    wait_for_pending(fixture.address, b"7").await;
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-claim", b"7:presser-a"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-done", b"7:presser-a"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    assert!(first.await.expect("first paste task").contains("200 OK"));
+
+    // Stage 7 again: the old completion must not confirm it.
+    let address = fixture.address;
+    let second =
+        tokio::spawn(
+            async move { request(address, &http_request("POST", "/input/paste", b"7")).await },
+        );
+    wait_for_pending(fixture.address, b"7").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !second.is_finished(),
+        "a recycled sequence must wait for a new press"
+    );
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-claim", b"7:presser-b"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    let response = request(
+        fixture.address,
+        &http_request("POST", "/input/paste-done", b"7:presser-b"),
+    )
+    .await;
+    assert!(response.contains("204 No Content"), "got: {response}");
+    assert!(second.await.expect("second paste task").contains("200 OK"));
 }

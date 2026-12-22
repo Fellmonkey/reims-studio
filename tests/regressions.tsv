@@ -324,3 +324,14 @@ local/323	A resume issued right after a suspend raced the dying source QEMU and 
 local/324	Path-looking snapshot tags (../evil) were written into the qcow2 metadata	snapshot_names_are_trimmed_and_bounded
 local/325	vm set without a name refused even though --vm is optional	vm_set_without_a_name_targets_the_default_vm
 local/326	A second start surfaced a bare lock error instead of naming the live pid	starting_a_running_vm_names_the_live_pid_instead_of_a_lock_error
+local/327	Guest text was marked applied and the echo guards stamped before the host OS clipboard write confirmed, so the old host text could be reposted as a newer copy	guest_text_is_marked_applied_only_after_the_confirmed_host_write
+local/328	A fresh guest copy was overwritten by an older host text apply in the same tick before it was uploaded	a_fresh_guest_copy_wins_over_an_older_host_text_apply
+local/329	Guest-to-host clipboard files were auto-delivered to the Desktop without a paste	target_is_only_a_real_explorer_folder_never_the_desktop
+local/330	Host-to-guest clipboard files were auto-delivered to the guest Desktop without a paste	delivery_target_is_a_finder_window_never_the_desktop
+local/331	Applying a guest files payload to the host clipboard did not stamp its echo fingerprint, so the capture reposted it and the guest applied its own copy into a Desktop folder	a_guest_file_apply_stamps_the_echo_fingerprint
+local/332	A retained longpoll meta re-delivered the guest's own files upload after a newer upload advanced the applied-id marker, so the guest downloaded and applied its own payload back over the fresh copy	a_guest_files_upload_is_never_applied_back_from_a_retained_meta
+local/333	A permanently failing host OS write of guest text was retried at tick speed forever, blocking every later payload; it is now retried three times and then consumed	a_failing_guest_text_write_is_retried_three_times_then_consumed
+local/334	One clipboard slot let a stale post from one origin supersede a newer payload from the other; posts now carry origin and causal seen id and stale cross-origin ones are refused	a_stale_cross_origin_post_is_refused
+local/335	A newly staged paste inherited the previous completion, so a recycled sequence was confirmed without a press	a_new_staged_paste_does_not_inherit_the_previous_completion
+local/336	Image echo suppression keyed on byte length only, so a different PNG of the same size was dropped as an echo	same_size_different_image_is_not_an_echo
+local/337	A stray legacy manifest cc overrode staged-cc and suppressed restoring the previous clipboard	a_stray_manifest_cc_does_not_override_staged_cc

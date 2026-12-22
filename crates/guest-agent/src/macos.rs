@@ -179,9 +179,8 @@ fn write_objects(
     }
 }
 
-/// Re-encodes TIFF bytes as PNG through `NSBitmapImageRep` (the
-/// in-process equivalent of the shell agent's `sips` conversion for
-/// TIFF-only pasteboards). The re-encode is lossless over the same
+/// Re-encodes TIFF bytes as PNG through `NSBitmapImageRep` for
+/// TIFF-only pasteboards. The re-encode is lossless over the same
 /// bitmap rep, so the pixels are preserved by construction; only the
 /// container bytes change. `None` when the TIFF cannot be decoded as
 /// a bitmap rep or the PNG encode fails.
@@ -326,8 +325,7 @@ impl Pasteboard for MacPasteboard {
             return Ok(Some(data.to_vec()));
         }
         // TIFF-only pasteboard: AppKit sources often publish only
-        // TIFF (the shell agent falls back to TIFF + `sips` the same
-        // way). Convert in-process; a conversion failure reads as no
+        // TIFF. Convert in-process; a conversion failure reads as no
         // PNG, while `image_tiff` still exposes the raw TIFF.
         let Some(tiff) = pasteboard.dataForType(&tiff_type()) else {
             return Ok(None);

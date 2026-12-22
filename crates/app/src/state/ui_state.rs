@@ -163,6 +163,10 @@ pub(crate) struct BridgeUiState {
     pub(crate) clipboard_posted_fingerprint: String,
     /// Id of the last typed payload applied from the guest.
     pub(crate) clipboard_applied_id: u64,
+    /// Failed host OS writes of one guest text payload: `(payload id,
+    /// attempts)`. The payload is retried a bounded number of times, then
+    /// consumed so a permanently failing write cannot block the next one.
+    pub(crate) clipboard_text_retry: Option<(u64, u32)>,
     /// Host text read in the same tick as a typed capture; the text
     /// decision is deferred until the capture answers.
     pub(crate) clipboard_pending_text: Option<String>,

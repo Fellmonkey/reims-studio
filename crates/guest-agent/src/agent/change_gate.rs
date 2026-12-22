@@ -8,8 +8,8 @@
 //! `NSPasteboard` on macOS, bumped by every write in any process), so a
 //! copy made by another application is still detected. A tick whose
 //! count equals the last handled one is skipped, except when a
-//! guest-upload retry record's 60 s backoff has expired: that retry must
-//! run even though the clipboard bytes did not change.
+//! guest-upload retry record's backoff has expired: that retry must run
+//! even though the clipboard bytes did not change.
 
 use std::fs;
 use std::path::Path;
@@ -100,10 +100,7 @@ fn due_retry(state_dir: &Path) -> Option<u64> {
         .iter()
         .filter_map(|name| {
             let contents = fs::read_to_string(state_dir.join(name)).ok()?;
-            match contents
-                .rsplit_once(' ')
-                .and_then(|(_, until)| until.trim().parse::<u64>().ok())
-            {
+            match super::parse_retry_record(&contents).1 {
                 Some(until) if now >= until => Some(until),
                 Some(_) => None,
                 None => Some(0),

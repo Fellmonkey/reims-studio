@@ -176,6 +176,25 @@ pub(crate) fn response_body(response: &[u8]) -> &[u8] {
         .map_or(response, |position| &response[position + 4..])
 }
 
+/// Polls `GET /input/paste-pending` until its body equals `expected`, so a
+/// test waits only as long as staging takes instead of a fixed sleep. The
+/// deadline keeps a genuine regression failing loudly instead of spinning.
+pub(crate) async fn wait_for_pending(address: SocketAddr, expected: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let response =
+            request_bytes(address, &http_request("GET", "/input/paste-pending", b"")).await;
+        if response_body(&response) == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pending paste did not reach {expected:?} within the deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// One authenticated request with extra headers and a body.
 pub(crate) fn http_request_extra(
     method: &str,

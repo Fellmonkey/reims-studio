@@ -75,8 +75,8 @@ fn updater_from(config: &AgentConfig) -> Option<Updater> {
 }
 
 /// `--agent`: build the loop from the environment and run it until
-/// Ctrl-C. A missing bridge token is a startup failure (exit 1),
-/// mirroring the shell agent's required-variable abort. Before the loop
+/// Ctrl-C. A missing bridge token is a startup failure (exit 1).
+/// Before the loop
 /// (and on a slow interval inside it) the agent checks the version the
 /// launcher serves and swaps itself in, exiting so launchd's KeepAlive
 /// starts the new binary.

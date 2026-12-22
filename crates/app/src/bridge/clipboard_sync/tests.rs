@@ -458,6 +458,7 @@ async fn seed_files_payload(port: u16) -> u64 {
             BRIDGE_TOKEN,
             &capture,
             ClipboardMethod::Copy,
+            0,
             crate::i18n::Locale::ENGLISH,
         )
     })
@@ -486,6 +487,7 @@ async fn seed_image_payload(port: u16) -> u64 {
             BRIDGE_TOKEN,
             &capture,
             ClipboardMethod::Copy,
+            0,
             crate::i18n::Locale::ENGLISH,
         )
     })
@@ -497,22 +499,24 @@ async fn seed_image_payload(port: u16) -> u64 {
     meta.id
 }
 
-/// The guest-to-host longpoll with `host`, exactly as the clipboard
-/// task runs it.
-async fn poll_guest(
+/// The guest-to-host longpoll with `host` and the host's last posted
+/// payload fingerprint, exactly as the clipboard task runs it.
+async fn poll_guest_with_fingerprint(
     root: &Path,
     port: u16,
     since: u64,
     host: Arc<FakeHostClipboard>,
+    posted_fingerprint: &str,
 ) -> GuestTypedClipboard {
     let root = root.to_path_buf();
+    let posted = posted_fingerprint.to_owned();
     tokio::task::spawn_blocking(move || {
         guest_typed_clipboard(
             port,
             BRIDGE_TOKEN,
             &root,
             &|| None,
-            "",
+            &posted,
             since,
             &files_policy(),
             &*host,
@@ -521,6 +525,16 @@ async fn poll_guest(
     .await
     .expect("guest poll task")
     .expect("guest poll")
+}
+
+/// [`poll_guest_with_fingerprint`] with nothing posted by the host.
+async fn poll_guest(
+    root: &Path,
+    port: u16,
+    since: u64,
+    host: Arc<FakeHostClipboard>,
+) -> GuestTypedClipboard {
+    poll_guest_with_fingerprint(root, port, since, host, "").await
 }
 
 /// The files apply outcome table over the host's (supported, applied)
@@ -704,6 +718,64 @@ fn meta_body_limit_covers_the_policy_text_cap_after_escaping() {
         meta_body_limit(&raised),
         16 * 1024 * 1024 * 6 + reims_guest_bridge::MAX_BODY_BYTES as u64
     );
+}
+
+/// Image echo identity is content-based: a different PNG of the same
+/// length as the host's last post is a real guest payload (applied and
+/// acked), while the identical PNG is suppressed as echo (acked without
+/// a second write).
+#[tokio::test]
+async fn same_size_different_image_is_not_an_echo() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (port, server) = spawn_bridge(directory.path()).await;
+    let id = seed_image_payload(port).await;
+    let host = Arc::new(FakeHostClipboard::new(true, true, port));
+
+    // The host last posted a different image that happens to have the
+    // same byte length.
+    let mut other = IMAGE_PNG.to_vec();
+    other[IMAGE_PNG.len() - 1] ^= 0xFF;
+    assert_eq!(other.len(), IMAGE_PNG.len());
+    let outcome = poll_guest_with_fingerprint(
+        directory.path(),
+        port,
+        0,
+        host.clone(),
+        &super::image_fingerprint(&other),
+    )
+    .await;
+    let GuestTypedClipboard::Image {
+        id: polled, write, ..
+    } = outcome
+    else {
+        panic!("an image payload must come back as an image: {outcome:?}");
+    };
+    assert_eq!(polled, id);
+    assert_eq!(
+        write,
+        ClipboardWrite::Applied,
+        "a same-size different image is not the host's echo"
+    );
+    assert_eq!(host.writes().len(), 1, "the image was written once");
+    assert_eq!(bridge_ack(port).await, id, "the applied image acks");
+
+    // The identical image is the echo: suppressed and acked, no write.
+    let outcome = poll_guest_with_fingerprint(
+        directory.path(),
+        port,
+        0,
+        host.clone(),
+        &super::image_fingerprint(IMAGE_PNG),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        GuestTypedClipboard::Unchanged { id },
+        "the identical image is suppressed as echo"
+    );
+    assert_eq!(host.writes().len(), 1, "the echo is never written again");
+    assert_eq!(bridge_ack(port).await, id, "the echo is still acked");
+    server.abort();
 }
 
 /// The image mirror of the files retry test: a failed PNG write is recorded

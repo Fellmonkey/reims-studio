@@ -1014,6 +1014,8 @@ act-clipboard-files-applied-log =
     })
 act-clipboard-files-staged = Archivos del invitado guardados en { $path }
 act-clipboard-files-not-applied = No se pudieron copiar los archivos del invitado al portapapeles del equipo anfitrión; se reintentará (guardados en { $path })
+act-clipboard-text-not-applied = No se pudo copiar el texto del invitado al portapapeles del equipo anfitrión; se reintentará ({ $error })
+act-clipboard-text-skipped = No se pudo colocar el texto del invitado en el portapapeles del anfitrión tras { $attempts } intentos; se omite para que el siguiente contenido continúe
 act-clipboard-image-applied-log = La imagen del portapapeles del invitado se copió en el portapapeles del equipo anfitrión
 act-clipboard-image-not-applied = No se pudo copiar la imagen del invitado al portapapeles del equipo anfitrión
 act-clipboard-image-staged = Imagen del invitado guardada en { $path } (pegar imágenes en el portapapeles del equipo no está disponible aquí)

@@ -1,27 +1,22 @@
 //! Phase 2e: the frontmost identity report, the wingeom helper
 //! lifecycle (per-generation FIFO + reader), overlayd supervision
-//! and signal-driven graceful shutdown — the last phase-2 pieces,
-//! ported from `clip-agent.sh` (`report_frontmost`,
-//! `maybe_start_wingeom`, `maybe_start_overlay`,
-//! `cleanup_on_signal`) and split out of `agent.rs` for the
-//! workspace source-files line cap. This module owns every spawn
-//! of the resident helpers; it is on the architecture allowlist
-//! deliberately.
+//! and signal-driven graceful shutdown. Split out of `agent.rs` for
+//! the workspace source-files line cap. This module owns every
+//! spawn of the resident helpers; it is on the architecture
+//! allowlist deliberately.
 //!
 //! The helper binaries are the operator-installed ones in the
-//! state dir (`wingeom` / `overlayd` beside the agent state, as in
-//! the shell agent): absent or non-executable means the feature is
-//! silently skipped, exactly like the shell's `[ -x ... ]` gates.
+//! state dir (`wingeom` / `overlayd` beside the agent state):
+//! absent or non-executable means the feature is silently skipped.
 //! The guest is macOS-only, so the FIFO/`ps`/`kill -0` lifecycle
 //! is `cfg(unix)`; off unix the starters are no-ops (the identity
 //! report still runs, which is what the non-macOS tests exercise).
 //!
-//! `mkfifo` goes through the external `mkfifo` command (the same
-//! tool the shell agent calls) rather than a libc `extern`:
-//! `std` has no FIFO creation, and the libc signature's mode type
-//! differs per OS (u16 on Darwin, u32 on Linux), so the subprocess
-//! keeps this module free of unsafe FFI for one short spawn per
-//! helper generation.
+//! `mkfifo` goes through the external `mkfifo` command rather than a
+//! libc `extern`: `std` has no FIFO creation, and the libc
+//! signature's mode type differs per OS (u16 on Darwin, u32 on
+//! Linux), so the subprocess keeps this module free of unsafe FFI
+//! for one short spawn per helper generation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,34 +84,31 @@ fn reap_child(slot: &mut Option<std::process::Child>) -> bool {
     }
 }
 
-/// Reads a pidfile the shell way: the file's digits only (one
-/// trailing CR/LF pair tolerated), else `None` (the shell's
-/// `''|*[!0-9]*` case on the captured contents). Delegates the
-/// digits parse to the canonical `config::parse_digits_option`,
-/// narrowed to the `u32` pid range here (overflow above `u32`
-/// reads as absent, like the shell's non-numeric cases).
+/// Reads a pidfile: the file's digits only (one trailing CR/LF pair
+/// tolerated), else `None`. Delegates the digits parse to the canonical
+/// `config::parse_digits_option`, narrowed to the `u32` pid range here
+/// (overflow above `u32` reads as absent).
 #[cfg(unix)]
 fn read_pidfile(path: &Path) -> Option<u32> {
     let text = fs::read_to_string(path).ok()?;
     u32::try_from(parse_digits_option(&text)?).ok()
 }
 
-/// Writes a pidfile best-effort in the shell form: digits, no
-/// newline (the starter's `printf '%s' "$pid" > pidfile`).
+/// Writes a pidfile best-effort: digits, no newline.
 #[cfg(unix)]
 fn write_pidfile(path: &Path, pid: u32) {
     let _ = fs::write(path, pid.to_string());
 }
 
-/// True when `path` is an executable regular file (the shell's
-/// `[ -x ... ]` gate on the helper binaries).
+/// True when `path` is an executable regular file (the gate on the
+/// helper binaries).
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-/// The `kill -0` liveness probe (the shell's `kill -0 "$pid"`).
+/// The `kill -0` liveness probe.
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     #[expect(
@@ -146,8 +138,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 /// The `ps -ww -p <pid> -o command=` output for `pid`, trimmed
-/// (the shell's command capture: command substitution drops the
-/// trailing newline).
+/// (the trailing newline is dropped).
 #[cfg(unix)]
 fn ps_command(pid: u32) -> Option<String> {
     let pid_text = pid.to_string();
@@ -450,8 +441,7 @@ impl Agent {
         self.state_path("wingeom")
     }
 
-    /// The overlayd binary path in the state dir (the shell
-    /// `overlay_bin`).
+    /// The overlayd binary path in the state dir.
     #[cfg(unix)]
     fn overlay_bin(&self) -> PathBuf {
         self.state_path("overlayd")
@@ -459,10 +449,10 @@ impl Agent {
 
     /// True when the wingeom helper/reader pair is running: for a
     /// helper this agent spawned, the owned child handle (reaped
-    /// by the probe) plus the reader thread; otherwise the shell's
-    /// pidfile + `kill -0` + exact `ps` match plus the reader
-    /// pidfile probe, so a helper surviving a previous agent life
-    /// is neither duplicated nor trusted blindly.
+    /// by the probe) plus the reader thread; otherwise the pidfile
+    /// probe with `kill -0` and an exact `ps` match, plus the reader
+    /// pidfile probe, so a helper surviving a previous agent life is
+    /// neither duplicated nor trusted blindly.
     #[cfg(unix)]
     pub(super) fn wingeom_alive(&mut self) -> bool {
         enum Probe {
@@ -526,7 +516,7 @@ impl Agent {
 
     /// True when overlayd is running: for a helper this agent
     /// spawned, the owned child handle plus its pidfile; otherwise
-    /// the shell's pidfile + `kill -0` + exact `ps` match.
+    /// the pidfile + `kill -0` + exact `ps` match.
     #[cfg(unix)]
     pub(super) fn overlay_alive(&mut self) -> bool {
         enum Probe {
@@ -553,21 +543,17 @@ impl Agent {
         }
     }
 
-    /// Starts the wingeom geometry helper once (the shell
-    /// `maybe_start_wingeom`, called on the mount cadence): when
-    /// the binary is absent or the pair already runs, a silent
-    /// no-op. Otherwise stale FIFOs/pidfiles are swept, a fresh
-    /// per-generation FIFO (`wingeom.fifo-<agent>-<agent>-<gen>`,
-    /// the shell's `$$-$self_pid` pair — both segments are the
-    /// agent pid here) is created, the reader thread is started
-    /// (its pidfile is written by this starter holding the agent
-    /// pid: the reader is an in-process thread with no child pid,
-    /// and the file keeps the shell's shape for the fallback
-    /// probe), and the helper is spawned onto the FIFO with
-    /// `REIMS_AGENT_PID` set, its pidfile written from the child
-    /// pid. Owned remnants of a previous pair are terminated
-    /// first (the shell instead relied on the helper dying of
-    /// SIGPIPE/EOF once its reader endpoint closed).
+    /// Starts the wingeom geometry helper once (called on the mount
+    /// cadence): when the binary is absent or the pair already runs,
+    /// a silent no-op. Otherwise stale FIFOs/pidfiles are swept, a
+    /// fresh per-generation FIFO
+    /// (`wingeom.fifo-<agent>-<agent>-<gen>`) is created, the reader
+    /// thread is started (its pidfile is written by this starter
+    /// holding the agent pid: the reader is an in-process thread with
+    /// no child pid, and the file keeps the pidfile shape for the
+    /// fallback probe), and the helper is spawned onto the FIFO with
+    /// `REIMS_AGENT_PID` set, its pidfile written from the child pid.
+    /// Owned remnants of a previous pair are terminated first.
     pub fn maybe_start_wingeom(&mut self) {
         #[cfg(unix)]
         self.start_wingeom_unix();
@@ -634,7 +620,7 @@ impl Agent {
         write_pidfile(&state_dir.join("wingeom-reader.pid"), agent_pid);
         // Opening the write end rendezvouses with the reader
         // thread's open; the helper then inherits the descriptor
-        // as its stdout (the shell's `> "$wingeom_gen_fifo"`).
+        // as its stdout.
         let Ok(write_end) = OpenOptions::new().write(true).open(&fifo) else {
             return;
         };
