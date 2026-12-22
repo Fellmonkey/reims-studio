@@ -87,8 +87,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         |engine| format!("{} · {}", engine.engine_id, engine.channel),
     );
     // The copied text ends up in public issue threads: scrub host paths
-    // from it the same way the exported bundle is scrubbed.
-    let diagnostics = crate::diagnostics::redact_text(
+    // from it the same way the exported bundle is scrubbed. Memoized: the
+    // redaction runs once per changed payload, not once per frame.
+    let diagnostics = crate::ui::format::memoized_redaction(
         &tr.tr_args(
             "about-diagnostics",
             &crate::i18n::make_args([

@@ -270,12 +270,24 @@ pub fn has_png_signature(bytes: &[u8]) -> bool {
     bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
 }
 
+/// Whether `character` is a bidirectional format control: the marks,
+/// embeddings, overrides and isolates that reorder how a name renders (a
+/// right-to-left override can display `evil.exe` as `exe.live`). The emoji
+/// joiner (ZWJ, U+200D) is not a bidi control and stays allowed.
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Returns true when `value` is a safe single path component.
 ///
 /// A safe name is non-empty, at most 255 bytes long, is neither `.` nor `..`,
 /// does not start with `.`, and contains no `/`, `\`, NUL or other control
-/// character. It never contains a path separator, so it names exactly one
-/// component.
+/// character. Bidirectional format controls are refused too: they render a
+/// name differently than it is stored, so an extension could be spoofed.
+/// It never contains a path separator, so it names exactly one component.
 ///
 /// It is not a Windows drive check: `:` is legal in macOS/Linux file names,
 /// so `C:foo` passes here, yet `PathBuf::push` on Windows treats it as
@@ -299,18 +311,19 @@ pub fn is_safe_name(value: &str) -> bool {
         && !value.starts_with('.')
         && !value
             .chars()
-            .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control())
+            .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control() || is_bidi_control(c))
 }
 
 /// Whether `value` is a usable clipboard file name: 1..=255 bytes, not
 /// `.` or `..`, no leading/trailing space or trailing dot, and no
-/// control or reserved (`/ \ : * ? " < > |`) characters. Unicode
-/// letters, brackets, `+`, `#` and internal spaces are welcome — real
-/// guest file names must round-trip, so the name is validated against
-/// the characters invalid on both filesystems rather than restricted
-/// to an ASCII set. This is the bridge's gatekeeper predicate, shared
-/// here so the bridge, the launcher-side revalidation, and (by mirror)
-/// the guest agent cannot drift apart.
+/// control, bidi-control or reserved (`/ \ : * ? " < > |`) characters.
+/// Unicode letters, brackets, `+`, `#`, emoji (ZWJ sequences included) and
+/// internal spaces are welcome — real guest file names must round-trip,
+/// so the name is validated against the characters invalid on both
+/// filesystems rather than restricted to an ASCII set. This is the
+/// bridge's gatekeeper predicate, shared here so the bridge, the
+/// launcher-side revalidation, and (by mirror) the guest agent cannot
+/// drift apart.
 #[must_use]
 pub fn is_valid_clipboard_name(value: &str) -> bool {
     !value.is_empty()
@@ -322,6 +335,7 @@ pub fn is_valid_clipboard_name(value: &str) -> bool {
         && !value.ends_with('.')
         && value.chars().all(|character| {
             !character.is_control()
+                && !is_bidi_control(character)
                 && !matches!(
                     character,
                     '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
@@ -378,7 +392,9 @@ pub enum MacAddressError {
 
 /// Parses a MAC address (`52:54:00:11:22:33` or `52-54-00-11-22-33`):
 /// surrounding whitespace is trimmed, `-` separators fold to `:`, and
-/// each of the six parts must be one or two hexadecimal digits.
+/// each of the six parts must be one or two ASCII hexadecimal digits --
+/// the same alphabet [`is_mac_address`] requires, so a signed spelling
+/// such as `+5` (which integer parsing would accept) is refused.
 ///
 /// # Errors
 ///
@@ -392,7 +408,7 @@ pub fn parse_mac_address(value: &str) -> Result<[u8; 6], MacAddressError> {
     }
     let mut mac = [0u8; 6];
     for (slot, part) in mac.iter_mut().zip(parts.iter()) {
-        if part.is_empty() || part.len() > 2 {
+        if part.is_empty() || part.len() > 2 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(MacAddressError::Invalid);
         }
         *slot = u8::from_str_radix(part, 16).map_err(|_| MacAddressError::Invalid)?;
@@ -568,6 +584,10 @@ mod tests {
             "zz:54:00:11:22:33",
             "052:54:00:11:22:33",
             "52::00:11:22:33",
+            // Integer parsing would take a sign; the parser must not.
+            "+5:54:00:11:22:33",
+            "52:+4:00:11:22:33",
+            "52:-4:00:11:22:33",
             "",
         ] {
             assert_eq!(
@@ -576,6 +596,22 @@ mod tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    /// The two MAC spellings agree on what a byte part is: one or two
+    /// hex digits, never a signed integer spelling.
+    #[test]
+    fn mac_address_parsers_agree_on_hex_parts() {
+        assert!(is_mac_address("52:54:00:11:22:33"));
+        assert_eq!(
+            parse_mac_address("52:54:00:11:22:33"),
+            Ok([0x52, 0x54, 0, 0x11, 0x22, 0x33])
+        );
+        assert!(!is_mac_address("+2:54:00:11:22:33"));
+        assert_eq!(
+            parse_mac_address("+2:54:00:11:22:33"),
+            Err(MacAddressError::Invalid)
+        );
     }
 
     #[test]
@@ -632,11 +668,17 @@ mod tests {
             "a\0b",
             "bell\u{7}",
             "new\nline",
+            // Bidi format controls reorder the rendered name.
+            "evil\u{202E}exe.txt",
+            "\u{2066}spoof\u{2069}.txt",
+            "mark\u{200F}.txt",
             too_long.as_str(),
             long_unicode.as_str(),
         ] {
             assert!(!is_safe_name(name), "{name:?} should be unsafe");
         }
+        // The emoji joiner is not a bidi control: family emoji stay safe.
+        assert!(is_safe_name("family 👨‍👩‍👧‍👦.txt"));
     }
 
     #[test]
@@ -666,6 +708,7 @@ mod tests {
             "file name.txt",
             "ВМ-1 + notes [draft].txt",
             ".hidden",
+            "family 👨‍👩‍👧‍👦.txt",
             longest.as_str(),
         ] {
             assert!(is_valid_clipboard_name(name), "{name:?} should be valid");
@@ -680,6 +723,9 @@ mod tests {
             "trailing.",
             "a\u{7}b",
             "a\nb",
+            // Bidi controls can display a different extension than stored.
+            "evil\u{202E}exe.txt",
+            "\u{2066}spoof\u{2069}.txt",
             too_long.as_str(),
         ]
         .iter()
@@ -708,6 +754,34 @@ mod tests {
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
             );
             prop_assert!(is_mac_address(&text));
+        }
+
+        /// The validating and parsing spellings agree on what a part is:
+        /// `is_mac_address` accepts exactly two hex digits, the parser one
+        /// or two, and whatever the parser accepts re-spells as a canonical
+        /// address the validator accepts (no signed `+5` part survives).
+        #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
+        #[test]
+        fn mac_address_parse_agrees_with_validation_on_generated_parts(parts in prop::array::uniform6("[0-9a-f+]{1,3}")) {
+            let text = parts.join(":");
+            let hex = |part: &str| part.bytes().all(|byte| byte.is_ascii_hexdigit());
+            prop_assert_eq!(
+                is_mac_address(&text),
+                parts.iter().all(|part| part.len() == 2 && hex(part))
+            );
+            prop_assert_eq!(
+                parse_mac_address(&text).is_ok(),
+                parts.iter().all(|part| (1..=2).contains(&part.len()) && hex(part))
+            );
+            if let Ok(bytes) = parse_mac_address(&text) {
+                let canonical = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                prop_assert!(is_mac_address(&canonical));
+                prop_assert_eq!(parse_mac_address(&canonical), Ok(bytes));
+            }
         }
 
         #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]

@@ -140,8 +140,10 @@ enum Frame {
 /// next frame starts at a line boundary. `None` is EOF.
 fn read_frame<R: BufRead>(input: &mut R) -> std::io::Result<Option<Frame>> {
     let mut bytes = Vec::new();
-    let read = std::io::Read::take(&mut *input, MAX_LINE_BYTES as u64 + 1)
-        .read_until(b'\n', &mut bytes)?;
+    let read = {
+        let mut limited = std::io::Read::take(&mut *input, MAX_LINE_BYTES as u64 + 1);
+        limited.read_until(b'\n', &mut bytes)?
+    };
     if read == 0 {
         return Ok(None);
     }
@@ -150,12 +152,30 @@ fn read_frame<R: BufRead>(input: &mut R) -> std::io::Result<Option<Frame>> {
     let complete_at_cap = bytes.len() == MAX_LINE_BYTES + 1 && bytes.last() == Some(&b'\n');
     if bytes.len() > MAX_LINE_BYTES && !complete_at_cap {
         if bytes.last() != Some(&b'\n') {
-            let mut rest = Vec::new();
-            input.read_until(b'\n', &mut rest)?;
+            drain_line(input)?;
         }
         return Ok(Some(Frame::TooLarge));
     }
     Ok(Some(Frame::Line(bytes)))
+}
+
+/// Discards the rest of an oversized line through the reader's own
+/// buffer: at most one buffered chunk is held at a time, so a 1 GB line
+/// costs no more memory than a short one (reading the remainder into a
+/// fresh `Vec` buffered the whole line).
+fn drain_line<R: BufRead>(input: &mut R) -> std::io::Result<()> {
+    loop {
+        let buffered = input.fill_buf()?;
+        if buffered.is_empty() {
+            return Ok(());
+        }
+        let newline = buffered.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(buffered.len(), |newline| newline + 1);
+        input.consume(consumed);
+        if newline.is_some() {
+            return Ok(());
+        }
+    }
 }
 
 /// Writes one JSON-RPC reply line and flushes it.
@@ -361,4 +381,60 @@ fn initialize_result(params: Option<&Value>) -> Value {
             reims_engine_mgr::DEFAULT_VM
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, MAX_LINE_BYTES, read_frame};
+    use std::io::Cursor;
+
+    /// A line far past the cap is drained to its newline through a fixed
+    /// buffer, so the next frame is the valid request that follows it, not
+    /// a tail of the oversized line.
+    #[test]
+    fn a_line_far_past_the_cap_is_drained_and_the_next_request_parses() {
+        let valid = br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let mut input = vec![b'a'; MAX_LINE_BYTES * 3 + 17];
+        input.push(b'\n');
+        input.extend_from_slice(valid);
+        input.push(b'\n');
+        let mut reader = Cursor::new(input);
+
+        let first = read_frame(&mut reader)
+            .expect("first frame reads")
+            .expect("not EOF");
+        assert!(
+            matches!(first, Frame::TooLarge),
+            "the oversized line is refused"
+        );
+
+        let second = read_frame(&mut reader)
+            .expect("second frame reads")
+            .expect("not EOF");
+        let Frame::Line(line) = second else {
+            panic!("the valid request after the oversized line must be the next frame");
+        };
+        assert_eq!(line, [valid.as_slice(), b"\n"].concat());
+
+        assert!(
+            read_frame(&mut reader).expect("eof reads").is_none(),
+            "the input ends at the second newline"
+        );
+    }
+
+    /// The drain also ends at EOF: an oversized final line without a
+    /// newline consumes the rest of the input instead of leaving a tail
+    /// to be misread as another frame.
+    #[test]
+    fn an_oversized_final_line_without_a_newline_drains_to_eof() {
+        let input = vec![b'a'; MAX_LINE_BYTES * 2 + 5];
+        assert_ne!(input.last(), Some(&b'\n'));
+        let mut reader = Cursor::new(input);
+
+        let frame = read_frame(&mut reader)
+            .expect("frame reads")
+            .expect("not EOF");
+        assert!(matches!(frame, Frame::TooLarge));
+        assert!(read_frame(&mut reader).expect("eof reads").is_none());
+    }
 }

@@ -52,27 +52,21 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     };
     let detail: Ui<'a> = match selected(studio) {
         Some(engine) => {
-            let entries = engine
-                .changelog
-                .as_deref()
-                .map(catalog::parse_changelog)
-                .unwrap_or_default();
-            let summary_view = engine
-                .changelog
-                .as_deref()
-                .and_then(catalog::changelog_summary)
-                .map(|summary| {
-                    column![
-                        t::badge(tr.tr("engine-ai-summary"), Tone::Success),
-                        container(t::scroll_box_dir(
-                            rtl,
-                            text(summary).size(12.0).width(Length::Fill)
-                        ))
-                        .height(tokens::LOG_VIEW_H),
-                    ]
-                    .spacing(tokens::GAP_XS)
-                    ._boxed()
-                });
+            let changelog = crate::ui::engine_cache::changelog(engine);
+            let entries = &changelog.entries;
+            let summary_view = changelog.summary.as_deref().map(|summary| {
+                let summary = summary.to_owned();
+                column![
+                    t::badge(tr.tr("engine-ai-summary"), Tone::Success),
+                    container(t::scroll_box_dir(
+                        rtl,
+                        text(summary).size(12.0).width(Length::Fill)
+                    ))
+                    .height(tokens::LOG_VIEW_H),
+                ]
+                .spacing(tokens::GAP_XS)
+                ._boxed()
+            });
             let changelog_view: Ui<'a> = if entries.is_empty() {
                 match engine.changelog.as_deref() {
                     Some(changelog) => container(t::scroll_box_dir(
@@ -86,7 +80,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 }
             } else {
                 let mut accordion = shadcn_iced::accordion::accordion().bordered(true);
-                for entry in entries {
+                for entry in entries.iter() {
                     accordion = accordion.item(
                         format!(
                             "{} · {}",
@@ -94,8 +88,8 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                             catalog::human_date(&entry.date, &tr.translator)
                         ),
                         column![
-                            text(entry.subject).size(13.0).width(Length::Fill),
-                            text(entry.body).size(12.0).width(Length::Fill)
+                            text(entry.subject.clone()).size(13.0).width(Length::Fill),
+                            text(entry.body.clone()).size(12.0).width(Length::Fill)
                         ]
                         .spacing(tokens::GAP_XS),
                     );
@@ -211,7 +205,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
 /// retry after a failure, an installed badge, or the download button.
 fn install_control<'a>(studio: &'a Studio, theme: &'a Theme, engine: &EngineRelease) -> Ui<'a> {
     let tr = &studio.locale;
-    let installed = catalog::engine_is_installed(&studio.portable_root, engine);
+    let installed = crate::ui::engine_cache::is_installed(&studio.portable_root, &engine.engine_id);
     if studio.engine_install.installing {
         let downloaded = studio.engine_install.downloaded;
         let total = studio.engine_install.total;

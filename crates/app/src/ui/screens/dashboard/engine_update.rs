@@ -128,11 +128,10 @@ pub(super) fn engine_update_banner<'a>(studio: &'a Studio, theme: &'a Theme) -> 
                 )
             })),
             format::maybe(
-                candidate
-                    .changelog
+                crate::ui::engine_cache::changelog(candidate)
+                    .summary
                     .as_deref()
-                    .and_then(catalog::changelog_summary)
-                    .map(|summary| t::muted(theme, summary))
+                    .map(|summary| t::muted(theme, summary.to_owned()))
             ),
             format::maybe(wait_note.map(|note| t::muted(theme, note))),
             row(buttons).spacing(tokens::GAP_SM).wrap()._boxed(),

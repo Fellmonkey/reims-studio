@@ -90,6 +90,14 @@ fn active_state() -> &'static Arc<State> {
     })
 }
 
+/// Records one intercepted `VK_PACKET` on the probe: atomics only,
+/// because this runs inside the low-level hook callback, which must
+/// return well inside the hook timeout (the coalescer thread owns the
+/// probe-line file I/O).
+fn note_packet(state: &State) {
+    state.probe.vk_packet_seen.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Pid of the foreground window, or 0 when there is none.
 fn foreground_pid() -> u32 {
     // SAFETY: `GetForegroundWindow` takes no arguments; the returned
@@ -130,12 +138,10 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARA
                 if vk == VK_PACKET {
                     let state = active_state();
                     if state.installed.load(Ordering::Relaxed) {
-                        state.probe.vk_packet_seen.fetch_add(1, Ordering::Relaxed);
-                        // First `VK_PACKET` after launch writes a
-                        // probe line right away (still throttled to
-                        // one per 2 s inside), so the file appears
-                        // without waiting for a coalescer flush.
-                        state.probe.maybe_write();
+                        // Atomics only: the callback must never take a
+                        // lock or touch the filesystem. The coalescer
+                        // thread writes the probe line.
+                        note_packet(state);
                         if state.enabled.load(Ordering::Relaxed)
                             && state.agent_active.load(Ordering::Relaxed)
                         {
@@ -231,6 +237,10 @@ fn hook_thread(ready: Sender<Result<u32, String>>) {
     }
 }
 
+/// The process-wide hook slot: the keyboard callback has no instance
+/// parameter, so exactly one `PlatformHook` may own the shared state.
+static HOOK_SLOT: AtomicBool = AtomicBool::new(false);
+
 /// The Windows hook: thread-plus-worker owner (see the facade in
 /// `ime_hook.rs` for the shared API).
 pub(super) struct PlatformHook {
@@ -238,10 +248,30 @@ pub(super) struct PlatformHook {
     hook_join: Option<std::thread::JoinHandle<()>>,
     coalescer_join: Option<std::thread::JoinHandle<()>>,
     thread_id: u32,
+    /// Holds the process-wide hook slot until this hook is dropped.
+    _instance: crate::proc::SingleInstance,
+}
+
+/// Stops the coalescer after the hook thread failed to start: clearing
+/// the shared sender disconnects the channel, and joining waits for the
+/// worker's drain plus final flush. Returns the spawn error text so the
+/// caller can report it unchanged.
+fn abandon_coalescer(
+    state: &State,
+    coalescer: std::thread::JoinHandle<()>,
+    error: std::io::Error,
+) -> String {
+    *lock_unpoisoned(&state.tx) = None;
+    let _ = coalescer.join();
+    error.to_string()
 }
 
 impl PlatformHook {
     pub(super) fn start(out: Sender<ImeHookEvent>) -> Result<Self, String> {
+        // A second hook would overwrite the first's callback state, and the
+        // older Drop would then disarm the newer one: refuse instead.
+        let instance = crate::proc::SingleInstance::acquire(&HOOK_SLOT)
+            .ok_or_else(|| String::from("an IME hook is already running"))?;
         let state = active_state().clone();
         state.enabled.store(false, Ordering::Relaxed);
         state.target_pid.store(0, Ordering::Relaxed);
@@ -261,10 +291,15 @@ impl PlatformHook {
             .spawn(move || coalesce_loop(unit_rx, out, probe))
             .map_err(|error| error.to_string())?;
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
-        let hook_join = std::thread::Builder::new()
+        let hook_join = match std::thread::Builder::new()
             .name(String::from("reims-ime-hook"))
             .spawn(move || hook_thread(ready_tx))
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(join) => join,
+            // No hook thread will ever consume the channel: stop the
+            // coalescer before reporting, or it would run forever.
+            Err(error) => return Err(abandon_coalescer(&state, coalescer_join, error)),
+        };
         match ready_rx.recv() {
             Ok(Ok(thread_id)) => {
                 state.installed.store(true, Ordering::Relaxed);
@@ -279,6 +314,7 @@ impl PlatformHook {
                     hook_join: Some(hook_join),
                     coalescer_join: Some(coalescer_join),
                     thread_id,
+                    _instance: instance,
                 })
             }
             Ok(Err(error)) => {
@@ -369,6 +405,26 @@ impl Drop for PlatformHook {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{State, abandon_coalescer, note_packet};
+    use crate::ime_hook::{ImeHookEvent, ImeProbeCounters, coalesce_loop};
+
+    /// A `State` with no installed hook, for the callback and cleanup tests.
+    fn test_state(tx: Option<std::sync::mpsc::SyncSender<ImeHookEvent>>) -> State {
+        State {
+            enabled: AtomicBool::new(true),
+            target_pid: AtomicU32::new(0),
+            agent_active: AtomicBool::new(true),
+            installed: AtomicBool::new(true),
+            tx: Mutex::new(tx),
+            probe: Arc::new(ImeProbeCounters::new()),
+        }
+    }
+
     #[test]
     fn ll_hook_message_constants_match_the_documented_values() {
         // Pin the imported `windows-sys` constants the callback's
@@ -378,5 +434,49 @@ mod tests {
         // constants in this module — only the imports above.
         assert_eq!(super::WM_KEYDOWN, 0x0100);
         assert_eq!(super::WM_SYSKEYDOWN, 0x0104);
+    }
+
+    /// The hook callback must stay inside its timeout: it only bumps
+    /// atomics. The probe line (mutex + file I/O) belongs to the coalescer
+    /// thread, so the callback's counter helper leaves the write throttle
+    /// untouched.
+    #[test]
+    fn the_hook_callback_records_packets_without_writing_the_probe() {
+        let state = test_state(None);
+        let sentinel = Instant::now();
+        *crate::proc::lock_unpoisoned(&state.probe.last_write) = Some(sentinel);
+        note_packet(&state);
+        assert_eq!(state.probe.vk_packet_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *crate::proc::lock_unpoisoned(&state.probe.last_write),
+            Some(sentinel),
+            "the callback must not write the probe line; the coalescer thread owns that"
+        );
+    }
+
+    /// A failed hook-thread spawn disconnects the coalescer and joins it:
+    /// leaving it running would leak a thread for the whole process.
+    #[test]
+    fn a_failed_hook_thread_spawn_stops_the_coalescer() {
+        let (unit_tx, unit_rx) = std::sync::mpsc::sync_channel(1);
+        let (out_tx, _out_rx) = std::sync::mpsc::channel();
+        let coalescer = std::thread::spawn(move || {
+            coalesce_loop(unit_rx, out_tx, Arc::new(ImeProbeCounters::new()))
+        });
+        let state = test_state(Some(unit_tx));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            let text = abandon_coalescer(&state, coalescer, std::io::Error::other("spawn failed"));
+            let sender_gone = crate::proc::lock_unpoisoned(&state.tx).is_none();
+            let _ = done_tx.send((text, sender_gone));
+        });
+        // Bounded: a regression that left the coalescer connected would
+        // block its join forever and fail here instead of hanging.
+        let (text, sender_gone) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the coalescer is stopped and joined");
+        assert_eq!(text, "spawn failed");
+        assert!(sender_gone, "the shared sender is withdrawn");
+        helper.join().expect("cleanup helper");
     }
 }

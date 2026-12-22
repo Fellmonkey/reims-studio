@@ -599,6 +599,7 @@ pub async fn run(config: DnsProxyConfig) -> Result<(), DnsProxyError> {
 
     let udp_state = Arc::clone(&state);
     let udp_semaphore = Arc::clone(&semaphore);
+    let udp = Arc::new(udp);
     tokio::spawn(async move {
         let mut buffer = vec![0_u8; 65535];
         loop {
@@ -606,16 +607,25 @@ pub async fn run(config: DnsProxyConfig) -> Result<(), DnsProxyError> {
                 continue;
             };
             let query = buffer[..len].to_vec();
-            let permit = udp_semaphore.clone().try_acquire_owned();
-            let response = match permit {
-                Ok(permit) => {
-                    let answer = forward(&udp_state, &query, false).await;
-                    drop(permit);
-                    answer
+            let permit = match udp_semaphore.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    // Over the concurrency budget: answer SERVFAIL locally
+                    // and keep the receive loop free.
+                    let _ = udp.send_to(&servfail_response(&query), peer).await;
+                    continue;
                 }
-                Err(_) => servfail_response(&query),
             };
-            let _ = udp.send_to(&response, peer).await;
+            let sender = Arc::clone(&udp);
+            let state = Arc::clone(&udp_state);
+            tokio::spawn(async move {
+                // Forward on a spawned task: a slow upstream must not
+                // stall the receive loop — the semaphore really caps
+                // concurrent forwards instead of serializing them.
+                let response = forward(&state, &query, false).await;
+                drop(permit);
+                let _ = sender.send_to(&response, peer).await;
+            });
         }
     });
 

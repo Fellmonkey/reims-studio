@@ -201,9 +201,9 @@ fn toggle_row_with_note_enabled<'a>(
 /// on engines that cannot report drops. Read from the bundle manifest
 /// at render, like the suspend capability read at boot.
 fn host_drop_supported(studio: &Studio) -> bool {
-    studio
-        .engine_id()
-        .is_some_and(|engine_id| crate::engine_supports_host_drop(&studio.portable_root, engine_id))
+    studio.engine_id().is_some_and(|engine_id| {
+        crate::ui::engine_cache::has_capability(&studio.portable_root, engine_id, "host-drop")
+    })
 }
 
 /// The host-drop row's note: the plain explanation plus, on an engine
@@ -246,7 +246,11 @@ fn ime_bridge_note(studio: &Studio) -> String {
 /// no engine path to honor it.
 fn win32_native_aio_supported(studio: &Studio) -> bool {
     studio.engine_id().is_some_and(|engine_id| {
-        crate::vm::engine_supports_win32_native_aio(&studio.portable_root, engine_id)
+        crate::ui::engine_cache::has_capability(
+            &studio.portable_root,
+            engine_id,
+            "win32-native-aio",
+        )
     })
 }
 
@@ -323,7 +327,7 @@ fn engine_summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         |engine| catalog::line(engine, &tr.translator),
     );
     let active = selected(studio).is_some_and(|engine| {
-        crate::catalog::engine_is_installed(&studio.portable_root, engine)
+        crate::ui::engine_cache::is_installed(&studio.portable_root, &engine.engine_id)
             && studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str())
     });
     t::card_headed(

@@ -11,7 +11,6 @@ use crate::engine_ready;
 use crate::fsutil;
 use crate::selected;
 use crate::vm::vm_config;
-use crate::warning_signature;
 use reims_core::prelude::HostOs;
 use reims_core::prelude::Settings as StudioSettings;
 use reims_core::prelude::Validate;
@@ -87,17 +86,96 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
 /// the continue gate all read the report through this one filter so they can
 /// never disagree (an unfiltered signature would demand an ack for a
 /// checkbox the step never shows). The stored report itself is untouched.
-pub(crate) fn doctor_report_for_setup(
+///
+/// Borrows the report when no finding is filtered; the filtered copy is
+/// memoized per report fingerprint so a frame never re-runs the filter.
+pub(crate) fn doctor_report_for_setup<'a>(
+    studio: &Studio,
+    report: &'a reims_platform::PreflightReport,
+) -> std::borrow::Cow<'a, reims_platform::PreflightReport> {
+    if studio.installed_engine_id.is_some() {
+        return std::borrow::Cow::Borrowed(report);
+    }
+    let fingerprint = setup_report_fingerprint(studio, report);
+    SETUP_REPORT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let fresh = cache
+            .as_ref()
+            .is_some_and(|(cached, _, _)| *cached == fingerprint);
+        if !fresh {
+            let shown = setup_shown(studio, report);
+            let signature = crate::warning_signature(&shown);
+            *cache = Some((fingerprint, shown.into_owned(), signature));
+        }
+        match cache.as_ref() {
+            Some((_, shown, _)) => std::borrow::Cow::Owned(shown.clone()),
+            None => std::borrow::Cow::Borrowed(report),
+        }
+    })
+}
+
+/// The report as the setup views show it: the engine-bundle noise finding
+/// removed while no engine is installed yet, borrowed otherwise.
+fn setup_shown<'a>(
+    studio: &Studio,
+    report: &'a reims_platform::PreflightReport,
+) -> std::borrow::Cow<'a, reims_platform::PreflightReport> {
+    if studio.installed_engine_id.is_some() {
+        return std::borrow::Cow::Borrowed(report);
+    }
+    let mut shown = report.clone();
+    shown
+        .findings
+        .retain(|finding| !(finding.code == "engine" && finding.message.contains("manifest")));
+    std::borrow::Cow::Owned(shown)
+}
+
+/// Content fingerprint of everything the setup views derive from a Doctor
+/// report: the findings' full text and the engine filter's input. Hashing is
+/// allocation-free, unlike the filter's clone and the signature's sort.
+fn setup_report_fingerprint(studio: &Studio, report: &reims_platform::PreflightReport) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    studio.installed_engine_id.is_none().hash(&mut hasher);
+    report.findings.len().hash(&mut hasher);
+    for finding in &report.findings {
+        finding.code.hash(&mut hasher);
+        finding.level.label().hash(&mut hasher);
+        finding.variant.hash(&mut hasher);
+        finding.message.hash(&mut hasher);
+        finding.params.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+thread_local! {
+    /// Last derived setup report view, by [`setup_report_fingerprint`]:
+    /// the engine-filtered report and its warning signature.
+    static SETUP_REPORT: std::cell::RefCell<
+        Option<(u64, reims_platform::PreflightReport, Option<String>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// [`crate::warning_signature`] of the setup view of `report`, memoized per
+/// report fingerprint: the Doctor step asks for it several times per frame
+/// and it sorts every finding's formatted code and message.
+pub(crate) fn setup_warning_signature(
     studio: &Studio,
     report: &reims_platform::PreflightReport,
-) -> reims_platform::PreflightReport {
-    let mut shown = report.clone();
-    if studio.installed_engine_id.is_none() {
-        shown
-            .findings
-            .retain(|finding| !(finding.code == "engine" && finding.message.contains("manifest")));
-    }
-    shown
+) -> Option<String> {
+    let fingerprint = setup_report_fingerprint(studio, report);
+    SETUP_REPORT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, _, signature)) = cache.as_ref()
+            && *cached == fingerprint
+        {
+            return signature.clone();
+        }
+        let shown = setup_shown(studio, report);
+        let signature = crate::warning_signature(&shown);
+        *cache = Some((fingerprint, shown.into_owned(), signature.clone()));
+        signature
+    })
 }
 
 /// Returns whether a setup step may advance and why it may not.
@@ -120,7 +198,7 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                 if shown.has_blocker() {
                     (false, tr("continue-doctor-blockers"))
                 } else {
-                    match warning_signature(&shown) {
+                    match setup_warning_signature(studio, shown.as_ref()) {
                         Some(signature)
                             if studio.doctor.warning_signature.as_deref()
                                 != Some(signature.as_str()) =>
@@ -311,7 +389,103 @@ pub(crate) fn save_settings(studio: &Studio) -> AppResult<()> {
     settings.qmp_port = ports.qmp;
     settings.gpu_select = studio.gpu.select.trim().to_owned();
     settings.validate()?;
-    fsutil::write_toml(&studio.portable_root.join("settings.toml"), &settings)
+    write_settings(&studio.portable_root.join("settings.toml"), &settings)
+}
+
+/// Read-modify-writes `settings.toml`: every key this launcher knows takes
+/// the new value, while unknown keys (a newer launcher's field, a
+/// hand-written extra) stay in the document instead of being dropped by the
+/// round trip through `Settings`.
+fn write_settings(path: &std::path::Path, settings: &StudioSettings) -> AppResult<()> {
+    let mut document: toml::Table = match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(AppError::io(error)),
+    };
+    match toml::Value::try_from(settings)? {
+        toml::Value::Table(known) => {
+            for (key, value) in known {
+                document.insert(key, value);
+            }
+        }
+        other => {
+            return Err(AppError::Task(format!(
+                "settings serialized to {}, not a table",
+                other.type_str()
+            )));
+        }
+    }
+    fsutil::write_toml(path, &document)
+}
+
+/// Reads, migrates and validates `settings.toml`.
+///
+/// Unknown keys are ignored here (and kept in the file by
+/// [`save_settings`]); a document from an older schema is migrated; a
+/// document from a newer launcher is read best-effort and left untouched on
+/// disk, so a downgrade does not destroy its fields.
+///
+/// # Errors
+///
+/// Returns the I/O, TOML, contract or validation failure as text; the caller
+/// decides whether to back the file up and recreate it.
+pub(crate) fn load_settings(root: &std::path::Path) -> Result<StudioSettings, String> {
+    let path = root.join("settings.toml");
+    let raw = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let mut document: toml::Table = toml::from_str(&raw).map_err(|error| error.to_string())?;
+    let current = reims_core::contracts::SETTINGS_SCHEMA_VERSION;
+    let version = document
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+        .and_then(|version| u32::try_from(version).ok())
+        .unwrap_or(0);
+    if version < current {
+        migrate_settings(&mut document, version);
+    } else if version > current {
+        // A newer launcher wrote this file: read what this build
+        // understands, keep every other key, and leave the file's own
+        // version alone (the in-memory stamp satisfies the contract).
+        document.insert(
+            String::from("schema_version"),
+            toml::Value::Integer(i64::from(current)),
+        );
+    }
+    let known = known_settings_keys();
+    document.retain(|key, _| known.contains_key(key));
+    let settings: StudioSettings = toml::Value::Table(document)
+        .try_into()
+        .map_err(|error: toml::de::Error| error.to_string())?;
+    settings.validate().map_err(|error| error.to_string())?;
+    Ok(settings)
+}
+
+/// Every key `Settings` understands, derived from the contract itself: a
+/// probe value keeps `skip_serializing_if` fields (`gpu_select`) in the
+/// table, so a new contract field cannot be forgotten here.
+fn known_settings_keys() -> toml::Table {
+    let probe = StudioSettings {
+        gpu_select: String::from("probe"),
+        ..StudioSettings::for_host(HostOs::current())
+    };
+    match toml::Value::try_from(probe) {
+        Ok(toml::Value::Table(table)) => table,
+        _ => toml::Table::new(),
+    }
+}
+
+/// Migrates a settings document up to the current schema version.
+///
+/// v1 is the first versioned schema, so no field has moved yet: an
+/// unversioned file is treated as v1 and stamped with the current version.
+/// A future bump adds one arm per old version here.
+fn migrate_settings(document: &mut toml::Table, _from: u32) {
+    // v1 is the first versioned schema: no field has moved yet. A future
+    // bump matches on `_from` here, one arm per old version, before the
+    // document is stamped with the current version.
+    document.insert(
+        String::from("schema_version"),
+        toml::Value::Integer(i64::from(reims_core::contracts::SETTINGS_SCHEMA_VERSION)),
+    );
 }
 
 /// Human progress line for a toast, e.g. `42% · 1 MiB / 3 MiB`.
@@ -459,6 +633,135 @@ mod tests {
                 .all(|toast| toast.action.is_none()),
             "matching ports owe no warning: {:?}",
             studio.toasts.items()
+        );
+    }
+
+    /// An unknown key (a newer launcher's field) must not look like
+    /// corruption: the file is not renamed `.bak` nor reset to defaults,
+    /// and a later save keeps the key.
+    #[test]
+    fn unknown_settings_keys_are_kept_instead_of_resetting_the_file() {
+        use crate::test_support::boot_with_root;
+        use reims_core::prelude::Channel;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "schema_version = 1\nchannel = \"development\"\nbridge_port = 9090\nqmp_port = 4444\ngpu_select = \"10de:2204\"\nfuture_key = \"kept\"\n",
+        )
+        .expect("settings fixture");
+        let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let (settings, notice) = crate::bootstrap_settings(root, &english);
+        assert!(
+            notice.is_none(),
+            "an unknown key is not corruption: {notice:?}"
+        );
+        assert_eq!(settings.channel, Channel::Development);
+        assert_eq!(settings.bridge_port, 9090);
+        assert_eq!(settings.gpu_select, "10de:2204");
+        assert!(!root.join("settings.toml.bak").exists());
+
+        let mut studio = boot_with_root(root);
+        studio.form.bridge_port = String::from("18080");
+        super::save_settings(&studio).expect("saves");
+        let raw = std::fs::read_to_string(root.join("settings.toml")).expect("saved settings");
+        assert!(raw.contains("future_key = \"kept\""), "{raw}");
+        assert!(raw.contains("bridge_port = 18080"), "{raw}");
+    }
+
+    /// An unversioned (pre-schema) file migrates instead of resetting: its
+    /// channel and ports survive.
+    #[test]
+    fn an_unversioned_settings_file_is_migrated_with_its_values() {
+        use reims_core::prelude::Channel;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        std::fs::write(
+            root.join("settings.toml"),
+            "channel = \"development\"\nbridge_port = 9090\nqmp_port = 4444\n",
+        )
+        .expect("settings fixture");
+        let loaded = super::load_settings(root).expect("migrates");
+        assert_eq!(
+            loaded.schema_version,
+            reims_core::contracts::SETTINGS_SCHEMA_VERSION
+        );
+        assert_eq!(loaded.channel, Channel::Development);
+        assert_eq!(loaded.bridge_port, 9090);
+        assert_eq!(loaded.qmp_port, 4444);
+    }
+
+    /// A file from a newer launcher is read best-effort and left exactly as
+    /// written: a downgrade must not destroy fields it does not know.
+    #[test]
+    fn a_newer_settings_schema_is_read_without_rewriting_the_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let raw = "schema_version = 99\nchannel = \"patched\"\nbridge_port = 9091\nqmp_port = 4445\nfuture_key = 7\n";
+        std::fs::write(root.join("settings.toml"), raw).expect("settings fixture");
+        let loaded = super::load_settings(root).expect("read best-effort");
+        assert_eq!(loaded.bridge_port, 9091);
+        assert_eq!(loaded.qmp_port, 4445);
+        assert_eq!(
+            std::fs::read_to_string(root.join("settings.toml")).expect("file kept"),
+            raw
+        );
+    }
+
+    /// The setup report view and its warning signature are memoized by the
+    /// report's content: an unchanged report never re-filters or re-sorts,
+    /// and a changed one recomputes.
+    #[test]
+    fn the_setup_report_view_is_memoized_by_report_content() {
+        use reims_platform::{Finding, Level, PreflightReport};
+
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        studio.installed_engine_id = None;
+        let finding = |code: &'static str, level: Level, message: &str| Finding {
+            code,
+            level,
+            variant: "",
+            params: Vec::new(),
+            message: message.to_owned(),
+        };
+        let mut report = PreflightReport {
+            findings: vec![finding("advisory", Level::Warning, "advisory finding")],
+            disable_video_decode: false,
+            allow_wgpu: false,
+            gpu_selection: reims_platform::GpuSelection::Default,
+        };
+        let first = super::setup_warning_signature(&studio, &report);
+        assert!(first.is_some());
+        assert_eq!(super::setup_warning_signature(&studio, &report), first);
+
+        report.findings[0].message = String::from("changed finding");
+        let changed = super::setup_warning_signature(&studio, &report);
+        assert_ne!(changed, first, "a changed report recomputes");
+
+        // The engine-bundle noise finding is filtered on a fresh install,
+        // in the signature and in the panel's report view alike.
+        report.findings.push(finding(
+            "engine",
+            Level::Blocker,
+            "cannot read manifest.json",
+        ));
+        assert_eq!(super::setup_warning_signature(&studio, &report), changed);
+        assert_eq!(
+            super::doctor_report_for_setup(&studio, &report)
+                .findings
+                .len(),
+            1
+        );
+
+        // With an engine recorded nothing is filtered.
+        studio.installed_engine_id = Some(String::from("eng"));
+        assert_eq!(
+            super::doctor_report_for_setup(&studio, &report)
+                .findings
+                .len(),
+            2
         );
     }
 }

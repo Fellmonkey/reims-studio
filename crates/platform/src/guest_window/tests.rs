@@ -352,6 +352,65 @@ fn null_and_zero_handles_are_rejected() {
     );
 }
 
+/// `GetGeometry` is parent-relative on X11; the translated root origin is
+/// what makes a screen rectangle (and what the monitor lookup must see).
+/// The table pins the combination without an X server.
+#[test]
+fn geometry_and_translated_origin_combine_into_a_screen_rect() {
+    use super::{WindowRect, geometry_screen_rect};
+
+    struct Case {
+        geometry: (i16, i16, u16, u16),
+        root_origin: (i16, i16),
+        expected: WindowRect,
+    }
+    let cases = [
+        // A decorated window: parent-relative (10, 20), but its root
+        // origin is (500, 600) - the screen rect must use the latter.
+        Case {
+            geometry: (10, 20, 300, 200),
+            root_origin: (500, 600),
+            expected: WindowRect {
+                left: 500,
+                top: 600,
+                right: 800,
+                bottom: 800,
+            },
+        },
+        // A direct root child: the translation equals the geometry.
+        Case {
+            geometry: (10, 20, 300, 200),
+            root_origin: (10, 20),
+            expected: WindowRect {
+                left: 10,
+                top: 20,
+                right: 310,
+                bottom: 220,
+            },
+        },
+        // Negative origins (a monitor left of the root corner) stay signed.
+        Case {
+            geometry: (0, 0, 1920, 1080),
+            root_origin: (-1920, 0),
+            expected: WindowRect {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+        },
+    ];
+    for case in cases {
+        assert_eq!(
+            geometry_screen_rect(case.geometry, case.root_origin),
+            case.expected,
+            "geometry={:?} origin={:?}",
+            case.geometry,
+            case.root_origin
+        );
+    }
+}
+
 /// Live probe for the guest-window helpers against a real window owned by
 /// another process (a PowerShell WinForms form created just for this).
 ///

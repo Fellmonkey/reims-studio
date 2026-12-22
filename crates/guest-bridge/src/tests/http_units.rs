@@ -17,6 +17,25 @@ use crate::is_valid_clipboard_name;
 use reims_core::contracts::is_safe_name;
 use std::net::SocketAddr;
 
+/// Polls `GET /input/paste-pending` until its body equals `expected`, so a
+/// test waits only as long as staging takes instead of a fixed sleep. The
+/// deadline keeps a genuine regression failing loudly instead of spinning.
+async fn wait_for_pending(address: SocketAddr, expected: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let response =
+            request_bytes(address, &http_request("GET", "/input/paste-pending", b"")).await;
+        if response_body(&response) == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pending paste did not reach {expected:?} within the deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn health_is_public() {
     let fixture = fixture().await;
@@ -645,13 +664,7 @@ async fn staged_paste_waits_for_host_confirmation() {
         tokio::spawn(
             async move { request(address, &http_request("POST", "/input/paste", b"7")).await },
         );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let response = request_bytes(
-        fixture.address,
-        &http_request("GET", "/input/paste-pending", b""),
-    )
-    .await;
-    assert_eq!(response_body(&response), b"7");
+    wait_for_pending(fixture.address, b"7").await;
 
     // Exactly one presser may claim the paste: claims carry an opaque
     // per-attempt token (`<seq>:<token>`). A wrong sequence is refused,
@@ -752,8 +765,7 @@ async fn paste_pending_done_marker_lifecycle() {
         tokio::spawn(
             async move { request(address, &http_request("POST", "/input/paste", b"7")).await },
         );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(pending_body(fixture.address).await, b"7");
+    wait_for_pending(fixture.address, b"7").await;
     let response = request(
         fixture.address,
         &http_request("POST", "/input/paste-claim", b"7:presser-a"),
@@ -793,8 +805,7 @@ async fn paste_pending_done_marker_lifecycle() {
         tokio::spawn(
             async move { request(address, &http_request("POST", "/input/paste", b"8")).await },
         );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(pending_body(fixture.address).await, b"8");
+    wait_for_pending(fixture.address, b"8").await;
     let response = request(
         fixture.address,
         &http_request("POST", "/input/paste-claim", b"8:presser-b"),

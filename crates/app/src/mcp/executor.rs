@@ -148,19 +148,58 @@ pub(crate) struct JobSnapshot {
     pub(crate) outcome: Option<CmdOutcome>,
 }
 
-/// Maximum asynchronous jobs kept in the production registry; older
-/// finished jobs stay addressable until this many accumulate, then a
-/// new start is refused with an honest error instead of unbounded
-/// growth in a long-lived server process.
+/// Maximum asynchronous jobs running at once in the production registry:
+/// a start past it is refused with an honest error instead of unbounded
+/// thread growth in a long-lived server process. Finished jobs do not
+/// count against it.
 const MAX_JOBS: usize = 64;
+
+/// How many finished jobs stay addressable after completion, oldest
+/// dropped first. `job_status` may poll a job after it finished, so its
+/// outcome is kept for a bounded retention window ([`MAX_JOBS`] bounds the
+/// running jobs, this bounds the finished history) instead of vanishing
+/// the moment the job ends.
+const FINISHED_JOBS_RETAINED: usize = 64;
 
 /// The production async-job registry: job id → state, plus the spawn
 /// helper shared by the production executor (and the gated test fake,
 /// which needs the same running→done transition under a channel gate).
 #[derive(Debug, Default)]
 pub(crate) struct JobRegistry {
-    jobs: Mutex<HashMap<String, JobSnapshot>>,
+    jobs: Mutex<JobTable>,
     seq: AtomicU64,
+}
+
+/// One registry table: the live snapshots plus the completion order the
+/// retention prunes from.
+#[derive(Debug, Default)]
+struct JobTable {
+    snapshots: HashMap<String, JobSnapshot>,
+    /// Finished job ids, oldest first: a finished job stays addressable
+    /// until [`FINISHED_JOBS_RETAINED`] newer ones push it out.
+    finished: std::collections::VecDeque<String>,
+}
+
+impl JobTable {
+    /// How many jobs are still running: only they count against
+    /// [`MAX_JOBS`].
+    fn running(&self) -> usize {
+        self.snapshots
+            .values()
+            .filter(|job| job.status == "running")
+            .count()
+    }
+
+    /// Drops the oldest finished jobs beyond the retention window;
+    /// running jobs are never dropped.
+    fn prune_finished(&mut self) {
+        while self.finished.len() > FINISHED_JOBS_RETAINED {
+            let Some(oldest) = self.finished.pop_front() else {
+                break;
+            };
+            self.snapshots.remove(&oldest);
+        }
+    }
 }
 
 impl JobRegistry {
@@ -169,7 +208,8 @@ impl JobRegistry {
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        jobs.get(job_id)
+        jobs.snapshots
+            .get(job_id)
             .cloned()
             .ok_or_else(|| format!("unknown job: {job_id}"))
     }
@@ -188,18 +228,12 @@ impl JobRegistry {
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if jobs.len() >= MAX_JOBS {
-                // Finished jobs stay addressable only until the cap
-                // matters: pruning them keeps a long-lived server
-                // accepting new work instead of refusing forever.
-                prune_finished(&mut jobs);
-            }
-            if jobs.len() >= MAX_JOBS {
+            if jobs.running() >= MAX_JOBS {
                 return Err(format!(
-                    "too many jobs in flight ({MAX_JOBS} kept); wait for one to finish before starting another"
+                    "too many jobs in flight ({MAX_JOBS} running); wait for one to finish before starting another"
                 ));
             }
-            jobs.insert(
+            jobs.snapshots.insert(
                 job_id.clone(),
                 JobSnapshot {
                     status: String::from("running"),
@@ -226,16 +260,11 @@ impl JobRegistry {
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            jobs.remove(&job_id);
+            jobs.snapshots.remove(&job_id);
             return Err(String::from("cannot start the job thread"));
         }
         Ok(job_id)
     }
-}
-
-/// Drops every finished job; running jobs still count against [`MAX_JOBS`].
-fn prune_finished(jobs: &mut HashMap<String, JobSnapshot>) {
-    jobs.retain(|_, job| job.status == "running");
 }
 
 /// Records one job's terminal state exactly once: the normal path calls
@@ -259,10 +288,16 @@ impl JobFinishGuard {
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(record) = self.job_id.as_ref().and_then(|job_id| jobs.get_mut(job_id)) {
-            record.status = String::from(status);
-            record.outcome = Some(outcome);
-        }
+        let Some(job_id) = self.job_id.as_ref() else {
+            return;
+        };
+        let Some(record) = jobs.snapshots.get_mut(job_id) else {
+            return;
+        };
+        record.status = String::from(status);
+        record.outcome = Some(outcome);
+        jobs.finished.push_back(job_id.clone());
+        jobs.prune_finished();
     }
 }
 
@@ -371,10 +406,11 @@ impl Executor for ProdExecutor {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    use super::{JobRegistry, JobSnapshot, MAX_JOBS, prune_finished, screenshot_temp_dir};
+    use super::{
+        FINISHED_JOBS_RETAINED, JobRegistry, JobSnapshot, JobTable, MAX_JOBS, screenshot_temp_dir,
+    };
     use crate::cli_cmd::CmdOutcome;
 
     fn snapshot(status: &str) -> JobSnapshot {
@@ -384,19 +420,43 @@ mod tests {
         }
     }
 
-    /// Only running jobs count against the registry cap: finished ones are
-    /// pruned first, so a long-lived server keeps accepting work.
+    /// Finished jobs stay addressable after a prune: it drops the oldest
+    /// ones beyond the retention window, never a running job, and running
+    /// jobs are what the MAX_JOBS cap counts.
     #[test]
-    fn finished_jobs_are_pruned_before_the_cap_refuses_new_work() {
-        let mut jobs = HashMap::new();
-        jobs.insert(String::from("running"), snapshot("running"));
-        jobs.insert(String::from("done"), snapshot("done"));
-        jobs.insert(String::from("failed"), snapshot("failed"));
-        prune_finished(&mut jobs);
-        assert_eq!(
-            jobs.keys().collect::<Vec<_>>(),
-            ["running"],
-            "finished jobs must not count against the cap"
+    fn finished_jobs_are_retained_fifo_up_to_the_retention_window() {
+        let mut jobs = JobTable::default();
+        jobs.snapshots
+            .insert(String::from("running"), snapshot("running"));
+        for index in 0..FINISHED_JOBS_RETAINED {
+            let id = format!("done-{index}");
+            jobs.snapshots.insert(id.clone(), snapshot("done"));
+            jobs.finished.push_back(id);
+        }
+        jobs.snapshots
+            .insert(String::from("newest"), snapshot("done"));
+        jobs.finished.push_back(String::from("newest"));
+        assert_eq!(jobs.running(), 1);
+
+        jobs.prune_finished();
+
+        assert_eq!(jobs.finished.len(), FINISHED_JOBS_RETAINED);
+        assert!(
+            jobs.snapshots.contains_key("running"),
+            "a running job is never pruned"
+        );
+        assert!(
+            !jobs.snapshots.contains_key("done-0"),
+            "the oldest finished job is dropped first"
+        );
+        assert!(
+            jobs.snapshots.contains_key("newest"),
+            "the newest finished job stays addressable"
+        );
+        assert!(
+            jobs.snapshots
+                .contains_key(&format!("done-{}", FINISHED_JOBS_RETAINED - 1)),
+            "everything inside the retention window stays addressable"
         );
     }
 
@@ -428,8 +488,9 @@ mod tests {
         }
     }
 
-    /// With the registry full of finished jobs, a new start succeeds (the
-    /// prune runs before the refusal).
+    /// With the registry full of finished jobs, a new start succeeds (only
+    /// running jobs count against the cap) and the earlier finished ones
+    /// stay addressable.
     #[test]
     fn a_registry_full_of_finished_jobs_accepts_a_new_job() {
         let registry = std::sync::Arc::new(JobRegistry::default());
@@ -453,7 +514,11 @@ mod tests {
         }
         registry
             .start(|| CmdOutcome::ok(serde_json::Value::Null, String::new()))
-            .expect("finished jobs are pruned, so a new job fits");
+            .expect("finished jobs do not count against the cap, so a new job fits");
+        assert!(
+            registry.status(&ids[0]).is_ok(),
+            "a finished job stays addressable instead of vanishing at the cap"
+        );
     }
 
     /// The screenshot directory is unique per capture (no predictable name

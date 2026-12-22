@@ -49,6 +49,12 @@ impl Validate for Settings {
         )?;
         ContractError::require_port("bridge_port", self.bridge_port)?;
         ContractError::require_port("qmp_port", self.qmp_port)?;
+        // Both listeners bind 127.0.0.1: one port cannot serve both.
+        ContractError::require(
+            self.bridge_port != self.qmp_port,
+            "qmp_port",
+            "must differ from bridge_port (both listen on 127.0.0.1)",
+        )?;
         if !self.gpu_select.is_empty() {
             let valid = self
                 .gpu_select
@@ -104,6 +110,21 @@ mod tests {
 
         settings.qmp_port = 4444;
         settings.validate().expect("non-zero ports are valid");
+    }
+
+    #[test]
+    fn settings_rejects_the_same_port_for_both_local_listeners() {
+        let mut settings = Settings::for_host(HostOs::Windows);
+        settings.bridge_port = 4444;
+        settings.qmp_port = 4444;
+        assert_invalid(
+            settings.validate(),
+            "qmp_port",
+            "must differ from bridge_port (both listen on 127.0.0.1)",
+        );
+
+        settings.qmp_port = 4445;
+        settings.validate().expect("distinct ports are valid");
     }
 
     #[test]

@@ -40,8 +40,12 @@ pub const VK_ERROR_INITIALIZATION_FAILED: i32 = -3;
 /// Vulkan loader interface version implemented by this layer.
 pub const LOADER_LAYER_INTERFACE_VERSION: u32 = 2;
 
-const VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 42;
-const VK_LAYER_FUNCTION_LINK: i32 = 1;
+/// `VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO` from `vk_layer.h`:
+/// the `sType` of the loader's instance-creation chain nodes.
+const VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47;
+/// `VK_LAYER_LINK_INFO`: the `VkLayerFunction` value of the node that
+/// carries the next layer's proc-addr table.
+const VK_LAYER_LINK_INFO: i32 = 0;
 
 const CREATE_INSTANCE: &[u8] = b"vkCreateInstance\0";
 const ENUMERATE_PHYSICAL_DEVICES: &[u8] = b"vkEnumeratePhysicalDevices\0";
@@ -68,9 +72,13 @@ static NEXT_GET_INSTANCE_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr:
 /// array because the layer deliberately does not link the loader's headers.
 const VK_PROPERTIES_MAX_BYTES: usize = 2048;
 
+/// `VkNegotiateLayerInterface` from `vk_layer.h`: `sType`/`pNext`, the
+/// interface version and the three proc-addr entry points. The loader
+/// owns `sType` and `pNext`; the layer only lowers the version and fills
+/// the entry points.
 #[repr(C)]
 struct VkNegotiateLayerInterface {
-    function: i32,
+    structure_type: i32,
     next: *mut c_void,
     loader_layer_interface_version: u32,
     get_instance_proc_addr: Option<PfnGetInstanceProcAddr>,
@@ -84,18 +92,31 @@ struct VkInstanceCreateInfoPrefix {
     next: *const c_void,
 }
 
+/// `VkLayerInstanceLink` from `vk_layer.h`: the next layer's proc-addr
+/// table, owned by the loader for the duration of `vkCreateInstance`.
 #[repr(C)]
-union VkLayerInstanceLink {
+struct VkLayerInstanceLink {
+    next: *mut VkLayerInstanceLink,
     next_get_instance_proc_addr: Option<PfnGetInstanceProcAddr>,
     next_get_physical_device_proc_addr: Option<PfnVoid>,
 }
 
+/// The union of `VkLayerInstanceCreateInfo`; only the link member is
+/// read, the others are pointer-sized callbacks.
+#[repr(C)]
+union VkLayerInstanceCreateInfoUnion {
+    /// `pLayerInfo` for a `VK_LAYER_LINK_INFO` node.
+    layer_info: *mut VkLayerInstanceLink,
+}
+
+/// `VkLayerInstanceCreateInfo` from `vk_layer.h`: a chain node the
+/// loader splices into `VkInstanceCreateInfo::pNext`.
 #[repr(C)]
 struct VkLayerInstanceCreateInfo {
     function_type: i32,
     next: *const c_void,
     function: i32,
-    link: VkLayerInstanceLink,
+    u: VkLayerInstanceCreateInfoUnion,
 }
 
 #[repr(C)]
@@ -202,6 +223,44 @@ fn prefer_device(
     }
 }
 
+/// Reads the lower layer's `vkGetInstanceProcAddr` from the loader's
+/// `VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO` /
+/// `VK_LAYER_LINK_INFO` node in the `VkInstanceCreateInfo` chain.
+///
+/// `None` when `create_info` is null, when no link node exists, or when
+/// its `pLayerInfo` pointer is null: the caller then keeps whatever it
+/// had, never a guessed function pointer.
+unsafe fn next_proc_addr_from_chain(create_info: *const c_void) -> Option<PfnGetInstanceProcAddr> {
+    if create_info.is_null() {
+        return None;
+    }
+    // SAFETY: the loader passes a valid VkInstanceCreateInfo; the prefix
+    // reads only its sType/pNext head.
+    let info = unsafe { &*create_info.cast::<VkInstanceCreateInfoPrefix>() };
+    let mut cursor = info.next;
+    while !cursor.is_null() {
+        // SAFETY: every pNext node is a Vulkan structure with sType and
+        // pNext first; a loader-created node has the full
+        // VkLayerInstanceCreateInfo layout.
+        let node = unsafe { &*cursor.cast::<VkLayerInstanceCreateInfo>() };
+        if node.function_type == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO
+            && node.function == VK_LAYER_LINK_INFO
+        {
+            // SAFETY: a LINK_INFO node's union carries `pLayerInfo`, a
+            // pointer to the loader-owned link table.
+            let link = unsafe { node.u.layer_info };
+            if link.is_null() {
+                return None;
+            }
+            // SAFETY: the loader keeps the link table alive for the whole
+            // vkCreateInstance call, and this runs inside it.
+            return unsafe { (*link).next_get_instance_proc_addr };
+        }
+        cursor = node.next;
+    }
+    None
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(
     interface: *mut VkNegotiateLayerInterface,
@@ -213,7 +272,9 @@ extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(
     unsafe {
         // A loader version of 0 was never negotiated, so the layer cannot
         // know which interface to provide. Newer loaders are negotiated down
-        // to the highest version this layer implements.
+        // to the highest version this layer implements. `sType`/`pNext`
+        // belong to the loader: only the version and the entry points are
+        // written back.
         let loader_version = (*interface).loader_layer_interface_version;
         if loader_version == 0 {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -222,8 +283,6 @@ extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(
         if let Some(next) = next {
             store_next_proc_addr(next);
         }
-        (*interface).function = 0;
-        (*interface).next = std::ptr::null_mut();
         (*interface).loader_layer_interface_version =
             loader_version.min(LOADER_LAYER_INTERFACE_VERSION);
         (*interface).get_instance_proc_addr = Some(vkGetInstanceProcAddr);
@@ -277,25 +336,10 @@ unsafe extern "system" fn vkCreateInstance(
     allocator: *const c_void,
     instance: *mut VkInstance,
 ) -> i32 {
-    if !create_info.is_null() {
-        // SAFETY: the loader passes a valid VkInstanceCreateInfo.
-        let info = unsafe { &*create_info.cast::<VkInstanceCreateInfoPrefix>() };
-        let mut cursor = info.next;
-        while !cursor.is_null() {
-            // SAFETY: every pNext node is a Vulkan structure with sType and
-            // pNext as its first two fields.
-            let node = unsafe { &*cursor.cast::<VkLayerInstanceCreateInfo>() };
-            if node.function_type == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO
-                && node.function == VK_LAYER_FUNCTION_LINK
-            {
-                // SAFETY: LINK nodes carry the lower layer GetInstanceProcAddr
-                // in this union member.
-                if let Some(next) = unsafe { node.link.next_get_instance_proc_addr } {
-                    store_next_proc_addr(next);
-                }
-            }
-            cursor = node.next;
-        }
+    // SAFETY: the loader passes a valid VkInstanceCreateInfo or null for
+    // a global lookup; the chain reader validates every node it walks.
+    if let Some(next) = unsafe { next_proc_addr_from_chain(create_info) } {
+        store_next_proc_addr(next);
     }
     // SAFETY: `create_info` was validated by the loader and may be null for
     // a global lookup; `delegate` forwards both arguments unchanged.
@@ -357,11 +401,14 @@ mod tests {
     use std::ffi::{c_char, c_void};
 
     use crate::{
-        DEVICE_SELECT_VARIABLE, LOADER_LAYER_INTERFACE_VERSION, PfnVoid,
-        VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, VkInstance, VkNegotiateLayerInterface,
-        VkPhysicalDevice, VkPhysicalDevicePropertiesPrefix, parse_device_select, prefer_device,
-        selected_ids_from, selected_index, store_next_proc_addr, vkGetInstanceProcAddr,
-        vkNegotiateLoaderLayerInterfaceVersion,
+        DEVICE_SELECT_VARIABLE, LOADER_LAYER_INTERFACE_VERSION, PfnGetInstanceProcAddr, PfnVoid,
+        VK_ERROR_INITIALIZATION_FAILED, VK_LAYER_LINK_INFO,
+        VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, VK_SUCCESS, VkInstance,
+        VkInstanceCreateInfoPrefix, VkLayerInstanceCreateInfo, VkLayerInstanceCreateInfoUnion,
+        VkLayerInstanceLink, VkNegotiateLayerInterface, VkPhysicalDevice,
+        VkPhysicalDevicePropertiesPrefix, next_proc_addr_from_chain, parse_device_select,
+        prefer_device, selected_ids_from, selected_index, store_next_proc_addr,
+        vkGetInstanceProcAddr, vkNegotiateLoaderLayerInterfaceVersion,
     };
 
     #[test]
@@ -397,7 +444,7 @@ mod tests {
 
     fn negotiate(version: u32) -> (i32, u32) {
         let mut interface = VkNegotiateLayerInterface {
-            function: 0,
+            structure_type: 0x1234,
             next: std::ptr::null_mut(),
             loader_layer_interface_version: version,
             get_instance_proc_addr: None,
@@ -405,7 +452,128 @@ mod tests {
             get_physical_device_proc_addr: None,
         };
         let result = vkNegotiateLoaderLayerInterfaceVersion(&mut interface);
+        // The loader owns sType/pNext: the layer must leave them exactly
+        // as handed over.
+        assert_eq!(interface.structure_type, 0x1234);
+        assert!(interface.next.is_null());
         (result, interface.loader_layer_interface_version)
+    }
+
+    /// The hand-declared FFI mirror must match `vk_layer.h` exactly: the
+    /// numeric constants and the field offsets/sizes of the two loader
+    /// structures the layer walks. A wrong union shape (an inline function
+    /// pointer where the header has a struct pointer) passes a type check
+    /// but stores a data pointer as a function pointer at run time.
+    #[test]
+    fn loader_abi_constants_and_layouts_match_vk_layer_h() {
+        use std::mem::{offset_of, size_of};
+
+        // vk_layer.h: VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO is 47
+        // and VK_LAYER_LINK_INFO is the first VkLayerFunction (0).
+        assert_eq!(VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, 47);
+        assert_eq!(VK_LAYER_LINK_INFO, 0);
+
+        let word = size_of::<usize>();
+        // VkLayerInstanceLink { pNext; pfnNextGetInstanceProcAddr;
+        //                       pfnNextGetPhysicalDeviceProcAddr; }
+        assert_eq!(offset_of!(VkLayerInstanceLink, next), 0);
+        assert_eq!(
+            offset_of!(VkLayerInstanceLink, next_get_instance_proc_addr),
+            word
+        );
+        assert_eq!(
+            offset_of!(VkLayerInstanceLink, next_get_physical_device_proc_addr),
+            2 * word
+        );
+        assert_eq!(size_of::<VkLayerInstanceLink>(), 3 * word);
+
+        // VkLayerInstanceCreateInfo { VkStructureType sType; const void
+        //   *pNext; VkLayerFunction function; union { ... } u; }
+        assert_eq!(offset_of!(VkLayerInstanceCreateInfo, function_type), 0);
+        assert_eq!(offset_of!(VkLayerInstanceCreateInfo, next), word);
+        assert_eq!(offset_of!(VkLayerInstanceCreateInfo, function), 2 * word);
+        assert_eq!(offset_of!(VkLayerInstanceCreateInfo, u), 3 * word);
+        assert_eq!(size_of::<VkLayerInstanceCreateInfo>(), 4 * word);
+        // The union member is one pointer (pLayerInfo), not an inline
+        // struct: its size is exactly one word.
+        assert_eq!(size_of::<VkLayerInstanceCreateInfoUnion>(), word);
+    }
+
+    #[test]
+    fn the_link_info_node_yields_the_next_proc_addr_through_its_pointer() {
+        let mut link = VkLayerInstanceLink {
+            next: std::ptr::null_mut(),
+            next_get_instance_proc_addr: Some(fake_proc_addr),
+            next_get_physical_device_proc_addr: None,
+        };
+        let node = VkLayerInstanceCreateInfo {
+            function_type: VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO,
+            next: std::ptr::null(),
+            function: VK_LAYER_LINK_INFO,
+            u: VkLayerInstanceCreateInfoUnion {
+                layer_info: &raw mut link,
+            },
+        };
+        let create_info = VkInstanceCreateInfoPrefix {
+            function: 0,
+            next: (&raw const node).cast(),
+        };
+        // SAFETY: the chain is fully initialized on this stack frame and
+        // outlives the call; the prefix head is a VkInstanceCreateInfo's.
+        let got = unsafe { next_proc_addr_from_chain((&raw const create_info).cast()) };
+        // Function pointer addresses are not unique for `==`: compare
+        // through the pointer-aware helper instead.
+        assert!(got.is_some_and(|function| std::ptr::fn_addr_eq(
+            function,
+            fake_proc_addr as PfnGetInstanceProcAddr
+        )));
+        // A null pLayerInfo is "no link", never a dereference.
+        let mut null_link = node;
+        // Writing a union field is safe; only reads need the unsafe block.
+        null_link.u.layer_info = std::ptr::null_mut();
+        let create_info = VkInstanceCreateInfoPrefix {
+            function: 0,
+            next: (&raw const null_link).cast(),
+        };
+        // SAFETY: as above; the node's link pointer is null.
+        let got = unsafe { next_proc_addr_from_chain((&raw const create_info).cast()) };
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn unrelated_chain_nodes_are_skipped() {
+        let mut link = VkLayerInstanceLink {
+            next: std::ptr::null_mut(),
+            next_get_instance_proc_addr: Some(fake_proc_addr),
+            next_get_physical_device_proc_addr: None,
+        };
+        // Right function, wrong sType; then right sType, wrong function.
+        for (function_type, function) in [
+            (0, VK_LAYER_LINK_INFO),
+            (VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, 1),
+        ] {
+            let node = VkLayerInstanceCreateInfo {
+                function_type,
+                next: std::ptr::null(),
+                function,
+                u: VkLayerInstanceCreateInfoUnion {
+                    layer_info: &raw mut link,
+                },
+            };
+            let create_info = VkInstanceCreateInfoPrefix {
+                function: 0,
+                next: (&raw const node).cast(),
+            };
+            // SAFETY: the chain is fully initialized on this stack frame.
+            let got = unsafe { next_proc_addr_from_chain((&raw const create_info).cast()) };
+            assert!(
+                got.is_none(),
+                "sType={function_type} function={function} is not a link node"
+            );
+        }
+        // SAFETY: a null create-info pointer is the loader's global-query shape.
+        let got = unsafe { next_proc_addr_from_chain(std::ptr::null()) };
+        assert!(got.is_none());
     }
 
     #[test]

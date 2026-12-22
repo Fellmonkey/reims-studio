@@ -252,6 +252,9 @@ pub(crate) fn coalesce_loop(
         match rx.recv_timeout(COALESCE_FLUSH_DELAY) {
             Ok(ImeHookEvent::Unit(pid, unit)) => {
                 emit(coalescer.push(pid, unit), &out, &probe);
+                // The hook callback only bumps atomics; this thread owns
+                // the throttled probe-line write (throttled inside).
+                probe.maybe_write();
             }
             // Phrases are produced here, never received.
             Ok(ImeHookEvent::Phrase(_)) => {}
@@ -531,5 +534,13 @@ mod tests {
         handle.set_target(0);
         handle.set_enabled(false);
         assert!(!handle.is_active());
+        // The process-wide hook state admits one owner: a second live
+        // handle would overwrite the first's state and its Drop would
+        // disarm the first.
+        #[cfg(windows)]
+        assert!(
+            super::ImeHookHandle::start(std::sync::mpsc::channel().0).is_err(),
+            "a second hook must be refused while the first is alive"
+        );
     }
 }

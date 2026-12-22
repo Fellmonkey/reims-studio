@@ -19,8 +19,15 @@ use std::sync::{Mutex, MutexGuard};
 /// any regular file counts (Windows executable resolution by extension
 /// is left to the OS loader, matching the previous `which` helper).
 pub fn find_executable(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    find_executable_in(names, std::env::var_os("PATH").as_deref())
+}
+
+/// [`find_executable`] over an explicit `PATH` value: the pure core, so the
+/// name-major lookup is tested against stub directories without mutating
+/// the process-global environment (which would race every parallel test
+/// that reads `PATH`).
+fn find_executable_in(names: &[&str], path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_var?).collect();
     for name in names {
         for dir in &dirs {
             let candidate = dir.join(name);
@@ -52,6 +59,36 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Claims a process-wide slot for the lifetime of the guard: `None` when
+/// another owner already holds it.
+///
+/// Some Win32 hooks (the keyboard hooks here) are process-wide callbacks
+/// with no instance parameter, so the state they read is global by
+/// necessity: exactly one owner at a time keeps a second service instance
+/// from overwriting the first's state (and the older `Drop` from disarming
+/// the newer hook). Dropping the guard releases the slot for the next
+/// owner.
+#[cfg(any(windows, test))]
+pub(crate) struct SingleInstance(&'static std::sync::atomic::AtomicBool);
+
+#[cfg(any(windows, test))]
+impl SingleInstance {
+    /// Takes `slot` if it is free; the slot stays held until the guard's
+    /// `Drop`.
+    pub(crate) fn acquire(slot: &'static std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+
+        (!slot.swap(true, Ordering::AcqRel)).then_some(Self(slot))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Single-quotes `value` for PowerShell: embedded single quotes are
@@ -468,8 +505,8 @@ pub(crate) fn run_read_bounded(
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundedToolError, find_executable, is_executable_file, run_bounded,
-        run_bounded_output_command, run_read_bounded,
+        BoundedToolError, is_executable_file, run_bounded, run_bounded_output_command,
+        run_read_bounded,
     };
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -533,16 +570,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The name-major PATH lookup over an injected PATH value: no test
+    /// mutates the process environment, so parallel tests reading `PATH`
+    /// can never observe a stub one.
     #[test]
-    #[expect(
-        unsafe_code,
-        reason = "edition 2024 makes env mutation unsafe; PATH is restored before assertions"
-    )]
     fn find_executable_searches_name_major_over_path() {
-        // Serializes against any other env-mutating test in this
-        // binary: PATH is process-global, so a parallel test must
-        // never observe (or restore over) this test's stub PATH.
-        let _env_lock = reims_testkit::lock_for_test();
+        use super::find_executable_in;
+
         // `beta` sits in the FIRST PATH entry, `alpha` only in the second:
         // name-major order means `alpha` (names[0]) still wins when both
         // are asked for.
@@ -550,46 +584,40 @@ mod tests {
         let second_dir = stub_dir("path-second");
         let beta = write_stub(&first_dir, "beta");
         let alpha = write_stub(&second_dir, "alpha");
-
-        let old_path = std::env::var_os("PATH");
-        let mut entries = vec![first_dir.clone(), second_dir.clone()];
-        if let Some(old) = &old_path {
-            entries.extend(std::env::split_paths(old));
-        }
-        // SAFETY: edition 2024 makes env mutation unsafe; PATH is restored
-        // below before any assertion can panic, and the stub names are
-        // unique to this test so no other probe can match them.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "PATH must be overridden to exercise the real executable lookup, and it is restored below"
-        )]
-        unsafe {
-            std::env::set_var("PATH", std::env::join_paths(&entries).expect("join PATH"));
-        }
-        let alpha_first = find_executable(&["alpha", "beta"]);
-        let beta_only = find_executable(&["beta"]);
-        let missing = find_executable(&["reims-proc-no-such-tool"]);
-        // SAFETY: see the set_var above; PATH is restored here.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "restores the PATH captured above, completing the scoped override"
-        )]
-        unsafe {
-            match old_path {
-                Some(old) => std::env::set_var("PATH", old),
-                None => std::env::remove_var("PATH"),
-            }
-        }
+        let path_var =
+            std::env::join_paths([first_dir.clone(), second_dir.clone()]).expect("join PATH");
 
         assert_eq!(
-            alpha_first,
+            find_executable_in(&["alpha", "beta"], Some(&path_var)),
             Some(alpha),
             "names[0] anywhere beats names[1] first"
         );
-        assert_eq!(beta_only, Some(beta));
-        assert_eq!(missing, None);
+        assert_eq!(find_executable_in(&["beta"], Some(&path_var)), Some(beta));
+        assert_eq!(
+            find_executable_in(&["reims-proc-no-such-tool"], Some(&path_var)),
+            None
+        );
+        // No PATH value at all: nothing to search, no spawn.
+        assert_eq!(find_executable_in(&["alpha"], None), None);
         let _ = std::fs::remove_dir_all(&first_dir);
         let _ = std::fs::remove_dir_all(&second_dir);
+    }
+
+    /// The process-wide hook slot has exactly one owner; dropping the guard
+    /// hands it to the next one.
+    #[test]
+    fn the_single_instance_guard_admits_one_owner_and_releases_on_drop() {
+        use super::SingleInstance;
+
+        static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let first = SingleInstance::acquire(&SLOT).expect("first owner");
+        assert!(
+            SingleInstance::acquire(&SLOT).is_none(),
+            "a second owner must be refused, not overwrite the first"
+        );
+        drop(first);
+        let next = SingleInstance::acquire(&SLOT).expect("slot released");
+        drop(next);
     }
 
     #[test]

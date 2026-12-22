@@ -476,3 +476,67 @@ fn link_root_flips_the_canonical_symlink_atomically() {
     assert!(!runtime.link_root("extra", &sync_dir));
     assert!(extra_link.is_dir() && !extra_link.is_symlink());
 }
+
+#[test]
+fn move_replace_replaces_an_existing_destination() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    std::fs::write(&src, b"new").expect("src");
+    std::fs::write(&dst, b"old").expect("dst");
+    assert!(move_replace(&src, &dst));
+    assert_eq!(std::fs::read(&dst).expect("read dst"), b"new");
+    assert!(!src.exists(), "source is moved, not copied");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("list").count(),
+        1,
+        "only dst survives a successful replace"
+    );
+}
+
+#[test]
+fn move_replace_restores_the_destination_when_installation_fails() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let missing_src = dir.path().join("missing.src");
+    let dst = dir.path().join("dst");
+    std::fs::write(&dst, b"precious").expect("dst");
+    assert!(!move_replace(&missing_src, &dst));
+    assert_eq!(
+        std::fs::read(&dst).expect("read dst"),
+        b"precious",
+        "the original destination is restored, never lost"
+    );
+    let leftover: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name.to_string_lossy().contains("aside"))
+        .collect();
+    assert!(leftover.is_empty(), "no aside file is left behind");
+}
+
+#[test]
+fn ttl_cache_serves_fresh_values_and_refreshes_after_expiry() {
+    let cache = super::TtlCache::new(Duration::from_millis(50));
+    let mut refreshes = 0;
+    let value = cache.get_or_refresh(|| {
+        refreshes += 1;
+        String::from("first")
+    });
+    assert_eq!(value, "first");
+    assert_eq!(refreshes, 1);
+    // Fresh: served from the cache without re-running the refresh.
+    let value = cache.get_or_refresh(|| {
+        refreshes += 1;
+        String::from("second")
+    });
+    assert_eq!(value, "first", "fresh cache value is served");
+    assert_eq!(refreshes, 1, "no refresh while fresh");
+    // Expire and confirm exactly one refresh happens.
+    std::thread::sleep(Duration::from_millis(80));
+    let value = cache.get_or_refresh(|| {
+        refreshes += 1;
+        String::from("third")
+    });
+    assert_eq!(value, "third");
+    assert_eq!(refreshes, 2);
+}

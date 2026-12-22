@@ -518,7 +518,15 @@ fn run(rules: &[Rule], input: &PreflightInput, context: &mut CheckContext) {
 }
 
 impl PreflightDoctor {
-    /// Evaluates `input` without touching the host.
+    /// Evaluates `input` and returns the report.
+    ///
+    /// Mostly pure over the injected facts, but two rules fall back to a
+    /// live host probe when their input field is `None`: the CPU topology
+    /// ([`HostInput::hybrid_cpu`]) and the `WinHvPlatform.dll` export check
+    /// ([`HostInput::whpx_reset_partition`]). Callers that need a host-free
+    /// evaluation fill both fields; callers that leave them `None` must run
+    /// this off the UI thread (the app does: it is called inside
+    /// `spawn_blocking`).
     pub fn check(&self, input: &PreflightInput) -> PreflightReport {
         let mut context = CheckContext::new(input);
         for phase in PHASES {

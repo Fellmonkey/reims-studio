@@ -6,7 +6,11 @@
 //!
 //! - ids are `local/NNN` and exactly `local/001..=local/<row count>`;
 //! - every mapped name is defined as a real test (`#[test]`,
-//!   `#[tokio::test]`, ...) somewhere under `crates/`;
+//!   `#[tokio::test]`, ...) somewhere under `crates/`, exactly once (two
+//!   definitions would merge their scopes);
+//! - when `REIMS_NEXTEST_LIST` is set (CI), every mapped name that is active
+//!   on this host also appears in `cargo nextest list --run-ignored all`, so a
+//!   test in an unreachable module cannot satisfy the registry;
 //! - the whole attribute stack directly above the definition is read, so a
 //!   multi-line `#[expect(...)]` cannot hide `#[ignore]` or an OS or
 //!   architecture `cfg`;
@@ -745,100 +749,105 @@ struct OsScopedGuard {
     /// build. The validator compares it to the evaluated predicate, so a
     /// changed gate cannot drift from this declaration.
     active_on: &'static [Os],
-    /// Human note naming the CI legs that actually execute it.
-    ci_legs: &'static str,
+    /// Workflow runner labels that actually execute the test. Every label
+    /// must appear in .github/workflows, so a renamed or removed leg fails the
+    /// validator instead of leaving a guard that nothing runs.
+    legs: &'static [&'static str],
 }
 
 const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
     OsScopedGuard {
         test: "tray_icon_renders_the_monitor_svg_at_32px",
         active_on: &[Os::Windows, Os::Linux],
-        ci_legs: "Windows and Linux PR gates",
+        legs: &["ubuntu-22.04", "windows-latest"],
     },
     OsScopedGuard {
         test: "dropped_symlinks_are_skipped_not_followed",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        // The macOS job compiles host crates and runs guest-agent tests, not
+        // the app suite this test belongs to.
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "windows_client_times_out_waiting_for_a_silent_server",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates and nightly",
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "linux_clipboard_sequence_tracks_stub_content",
         active_on: &[Os::Linux],
-        ci_legs: "Linux PR gates and nightly",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "resolve_share_path_refuses_windows_push_replacement",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates and nightly",
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "run_bounded_grandchild_holding_stdout_still_returns",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates and nightly (macOS compiles guest-agent only)",
+        // guest-agent tests run natively in the macOS check job.
+        legs: &["ubuntu-22.04", "macos-latest"],
     },
     OsScopedGuard {
         test: "overlapped_matches_the_win32_layout",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates and nightly",
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "tap_probe_guid_skips_absent_and_blank_values",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates and nightly",
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "prepare_writes_token_bearing_share_files_owner_only",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "a_hung_reims_ctl_is_killed_at_the_deadline",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "reap_killed_does_not_drain_a_grandchild_held_pipe",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "a_hung_registration_cleanup_is_reported_not_swallowed",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "a_start_timeout_stops_the_qemu_the_killed_tool_left_behind",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "the_check_shares_the_convert_deadline",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates (macOS compiles guest-agent only, not app tests)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "close_waits_for_an_in_flight_reopen_and_reaps_its_reader",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates and nightly",
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "close_signals_without_closing_the_event_a_waiter_may_hold",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates and nightly",
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "read_only_directory_modes_do_not_wedge_extraction_or_the_next_install",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates and nightly (engine-mgr ships Windows and Linux only)",
+        legs: &["ubuntu-22.04"],
     },
     OsScopedGuard {
         test: "plain_unpack_does_not_follow_a_preexisting_symlink",
         active_on: &[Os::Linux, Os::Macos],
-        ci_legs: "Linux PR gates and nightly (engine-mgr ships Windows and Linux only)",
+        legs: &["ubuntu-22.04"],
     },
 ];
 
@@ -918,6 +927,7 @@ fn shared_guard_violations(
 fn os_scope_violations(
     scopes: &BTreeMap<String, BTreeSet<Os>>,
     allowlist: &[OsScopedGuard],
+    workflows: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     let all: BTreeSet<Os> = Os::ALL.into_iter().collect();
@@ -946,21 +956,18 @@ fn os_scope_violations(
                             os_names(active)
                         ));
                     }
-                    if guard.ci_legs.trim().is_empty() {
+                    if guard.legs.is_empty() {
                         violations.push(format!(
                             "OS_SCOPED_TESTS entry `{test}` must name the CI legs that run it"
                         ));
-                    } else if !guard
-                        .active_on
-                        .iter()
-                        .any(|os| guard.ci_legs.to_ascii_lowercase().contains(os.name()))
-                    {
-                        violations.push(format!(
-                            "OS_SCOPED_TESTS entry `{test}` claims CI legs `{}`, \
-                             which name none of its active OSes ({})",
-                            guard.ci_legs,
-                            os_names(active)
-                        ));
+                    }
+                    for &leg in guard.legs {
+                        if !workflows.contains(leg) {
+                            violations.push(format!(
+                                "OS_SCOPED_TESTS entry `{test}` names CI leg `{leg}`, \
+                                 which no workflow uses"
+                            ));
+                        }
                     }
                 }
             }
@@ -1122,6 +1129,99 @@ fn is_rust_identifier(name: &str) -> bool {
             .all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
+/// The single test definition behind a registry row.
+///
+/// More than one definition with the mapped name is rejected instead of
+/// merged: an OS-gated and an ungated copy would union to "every OS" and hide
+/// that one copy never runs on a leg.
+fn single_test_definition<'a>(
+    definitions: &'a BTreeMap<String, Vec<Definition>>,
+    id: &str,
+    test: &str,
+) -> &'a Definition {
+    let found: Vec<&Definition> = definitions
+        .get(test)
+        .unwrap_or_else(|| {
+            panic!("regression {id} maps to `{test}`, but no `fn {test}` exists under crates/")
+        })
+        .iter()
+        .filter(|definition| definition.is_test())
+        .collect();
+    assert!(
+        !found.is_empty(),
+        "regression {id} maps to `{test}`, but no definition carries a test attribute \
+         (#[test], #[tokio::test], ...)"
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "regression {id} maps to `{test}`, which is defined as a test {} times ({}); \
+         merging their cfg scopes would hide a gate - rename the copies or map distinct names",
+        found.len(),
+        found
+            .iter()
+            .map(|definition| definition.location())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    found[0]
+}
+
+/// Every problem with the nextest listing, as human-readable lines.
+///
+/// `listing` is `cargo nextest list --workspace --run-ignored all
+/// --message-format oneline` output, one `<binary-id> <test-name>` per line.
+/// The source scan only proves an attribute exists somewhere; a test inside a
+/// module that never compiles still satisfies it. nextest lists what the
+/// compiler actually produced, so a mapped name missing from it would be a
+/// registry row that runs nothing. Names gated to another OS or architecture
+/// are not expected on this host.
+fn listing_violations(
+    mapped: &BTreeSet<String>,
+    scopes: &BTreeMap<String, BTreeSet<Os>>,
+    arch_scopes: &BTreeMap<String, BTreeSet<Arch>>,
+    host_os: Os,
+    host_arch: Arch,
+    listing: &str,
+) -> Vec<String> {
+    let listed: BTreeSet<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .map(|name| name.rsplit("::").next().unwrap_or(name))
+        .collect();
+    let mut violations = Vec::new();
+    for test in mapped {
+        let active_here = scopes.get(test).is_some_and(|set| set.contains(&host_os))
+            && arch_scopes
+                .get(test)
+                .is_some_and(|set| set.contains(&host_arch));
+        if active_here && !listed.contains(test.as_str()) {
+            violations.push(format!(
+                "`{test}` is mapped in tests/regressions.tsv but cargo nextest list does not \
+                 list it on this host; it is inside a module that never compiles (or was renamed)"
+            ));
+        }
+    }
+    violations
+}
+
+fn host_os() -> Os {
+    match std::env::consts::OS {
+        "windows" => Os::Windows,
+        "linux" => Os::Linux,
+        "macos" => Os::Macos,
+        other => panic!("this validator does not model host OS `{other}`"),
+    }
+}
+
+fn host_arch() -> Arch {
+    match std::env::consts::ARCH {
+        "x86_64" => Arch::X86_64,
+        "aarch64" => Arch::Aarch64,
+        other => panic!("this validator does not model host architecture `{other}`"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The registry check
 // ---------------------------------------------------------------------------
@@ -1188,49 +1288,34 @@ fn every_entry_has_a_matching_test() {
             is_rust_identifier(test),
             "regression {id} maps to `{test}`, which is not a Rust test name"
         );
-        let definitions_for_test = definitions.get(test).unwrap_or_else(|| {
-            panic!("regression {id} maps to `{test}`, but no `fn {test}` exists under crates/")
-        });
-        let test_definitions: Vec<&Definition> = definitions_for_test
-            .iter()
-            .filter(|definition| definition.is_test())
-            .collect();
-        assert!(
-            !test_definitions.is_empty(),
-            "regression {id} maps to `{test}`, but no definition carries a test attribute \
-             (#[test], #[tokio::test], ...)"
-        );
+        let definition = single_test_definition(&definitions, id, test);
         mapped.insert(test.clone());
         rows_per_test
             .entry(test.clone())
             .or_default()
             .push(id.clone());
 
-        let mut active = BTreeSet::new();
-        let mut active_arch = BTreeSet::new();
-        for definition in test_definitions {
-            if definition.is_ignored() {
-                ignored.insert(test.clone());
-            }
-            match definition.active_os() {
-                Ok(set) => active.extend(set),
-                Err(cfg) => panic!(
-                    "regression {id} maps to `{test}` at {}, whose cfg `{cfg}` is not understood \
-                     by this validator; extend the cfg evaluator in crates/core/tests/regressions.rs",
-                    definition.location()
-                ),
-            }
-            match definition.active_arch() {
-                Ok(set) => active_arch.extend(set),
-                Err(cfg) => panic!(
-                    "regression {id} maps to `{test}` at {}, whose cfg `{cfg}` is not understood \
-                     by this validator; extend the cfg evaluator in crates/core/tests/regressions.rs",
-                    definition.location()
-                ),
-            }
+        if definition.is_ignored() {
+            ignored.insert(test.clone());
         }
-        scopes.entry(test.clone()).or_insert(active);
-        arch_scopes.entry(test.clone()).or_insert(active_arch);
+        let active = match definition.active_os() {
+            Ok(set) => set,
+            Err(cfg) => panic!(
+                "regression {id} maps to `{test}` at {}, whose cfg `{cfg}` is not understood \
+                 by this validator; extend the cfg evaluator in crates/core/tests/regressions.rs",
+                definition.location()
+            ),
+        };
+        let active_arch = match definition.active_arch() {
+            Ok(set) => set,
+            Err(cfg) => panic!(
+                "regression {id} maps to `{test}` at {}, whose cfg `{cfg}` is not understood \
+                 by this validator; extend the cfg evaluator in crates/core/tests/regressions.rs",
+                definition.location()
+            ),
+        };
+        scopes.insert(test.clone(), active);
+        arch_scopes.insert(test.clone(), active_arch);
     }
 
     for (name, definitions_for_name) in &definitions {
@@ -1248,7 +1333,7 @@ fn every_entry_has_a_matching_test() {
         &rows_per_test,
         SHARED_GUARD_ALLOWLIST,
     ));
-    violations.extend(os_scope_violations(&scopes, OS_SCOPED_TESTS));
+    violations.extend(os_scope_violations(&scopes, OS_SCOPED_TESTS, &workflows));
     violations.extend(arch_scope_violations(
         &arch_scopes,
         ARCH_SCOPED_TESTS,
@@ -1259,6 +1344,21 @@ fn every_entry_has_a_matching_test() {
         IGNORED_TEST_ALLOWLIST,
         &workflows,
     ));
+    // CI dumps `cargo nextest list` into this file (rust-gates action); local
+    // runs skip the check because nextest may not be installed.
+    if let Ok(list_path) = std::env::var("REIMS_NEXTEST_LIST") {
+        let path = root.join(&list_path);
+        let listing = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read nextest list {}: {error}", path.display()));
+        violations.extend(listing_violations(
+            &mapped,
+            &scopes,
+            &arch_scopes,
+            host_os(),
+            host_arch(),
+            &listing,
+        ));
+    }
     assert!(
         violations.is_empty(),
         "regression registry violations:\n{}",
@@ -1590,25 +1690,38 @@ fn os_scope_allowlist_must_match_the_cfg_predicate() {
         ("fixture_windows".to_owned(), BTreeSet::from([Os::Windows])),
         ("fixture_all".to_owned(), BTreeSet::from(Os::ALL)),
     ]);
+    let workflows = "runs-on: windows-latest";
     let allowlist = [OsScopedGuard {
         test: "fixture_windows",
         active_on: &[Os::Windows],
-        ci_legs: "Windows PR gates",
+        legs: &["windows-latest"],
     }];
-    assert!(os_scope_violations(&scopes, &allowlist).is_empty());
-    assert!(!os_scope_violations(&scopes, &[]).is_empty());
+    assert!(os_scope_violations(&scopes, &allowlist, workflows).is_empty());
+    assert!(!os_scope_violations(&scopes, &[], workflows).is_empty());
     let wrong = [OsScopedGuard {
         test: "fixture_windows",
         active_on: &[Os::Linux],
-        ci_legs: "Linux PR gates",
+        legs: &["ubuntu-22.04"],
     }];
-    assert!(!os_scope_violations(&scopes, &wrong).is_empty());
+    assert!(!os_scope_violations(&scopes, &wrong, workflows).is_empty());
+    let unknown_leg = [OsScopedGuard {
+        test: "fixture_windows",
+        active_on: &[Os::Windows],
+        legs: &["windows-2019"],
+    }];
+    assert!(!os_scope_violations(&scopes, &unknown_leg, workflows).is_empty());
+    let no_leg = [OsScopedGuard {
+        test: "fixture_windows",
+        active_on: &[Os::Windows],
+        legs: &[],
+    }];
+    assert!(!os_scope_violations(&scopes, &no_leg, workflows).is_empty());
     let stale = [OsScopedGuard {
         test: "fixture_all",
         active_on: &[Os::Linux],
-        ci_legs: "Linux PR gates",
+        legs: &["ubuntu-22.04"],
     }];
-    assert!(!os_scope_violations(&scopes, &stale).is_empty());
+    assert!(!os_scope_violations(&scopes, &stale, workflows).is_empty());
 }
 
 #[test]
@@ -1679,4 +1792,62 @@ fn ignored_guard_allowlist_requires_a_reason_and_a_workflow_step() {
         ci_step: "fixture_other",
     }];
     assert!(!ignored_guard_violations(&ignored, &no_step, workflows).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "defined as a test 2 times")]
+fn merged_definitions_are_rejected_instead_of_their_scopes_unioned() {
+    let text = "\
+#[test]
+fn fixture_merged() {}
+
+#[cfg(windows)]
+#[test]
+fn fixture_merged() {}
+";
+    let sources = vec![Source {
+        path: PathBuf::from("fixture.rs"),
+        text: text.to_owned(),
+    }];
+    let definitions = index_definitions(&sources);
+    let _ = single_test_definition(&definitions, "local/999", "fixture_merged");
+}
+
+#[test]
+fn nextest_listing_must_name_every_mapped_test_active_on_this_host() {
+    let mapped = BTreeSet::from(["fixture_listed".to_owned(), "fixture_missing".to_owned()]);
+    let scopes = BTreeMap::from([
+        ("fixture_listed".to_owned(), BTreeSet::from([Os::Linux])),
+        ("fixture_missing".to_owned(), BTreeSet::from([Os::Linux])),
+    ]);
+    let arch_scopes = BTreeMap::from([
+        ("fixture_listed".to_owned(), BTreeSet::from([Arch::X86_64])),
+        ("fixture_missing".to_owned(), BTreeSet::from([Arch::X86_64])),
+    ]);
+    let listing = "probe tests::fixture_listed\nprobe tests::other\n";
+    let violations = listing_violations(
+        &mapped,
+        &scopes,
+        &arch_scopes,
+        Os::Linux,
+        Arch::X86_64,
+        listing,
+    );
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].contains("fixture_missing"));
+
+    // A test gated to another host is not expected in this listing.
+    let windows_only =
+        BTreeMap::from([("fixture_missing".to_owned(), BTreeSet::from([Os::Windows]))]);
+    assert!(
+        listing_violations(
+            &mapped,
+            &windows_only,
+            &arch_scopes,
+            Os::Linux,
+            Arch::X86_64,
+            listing,
+        )
+        .is_empty()
+    );
 }

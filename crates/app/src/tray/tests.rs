@@ -1,7 +1,9 @@
 use crate::Message;
 use crate::test_support::{suspended_info, test_studio};
 use crate::tray::TrayInit;
+#[cfg(any(windows, target_os = "linux"))]
 use crate::tray::icon::TRAY_ICON_SIZE;
+#[cfg(any(windows, target_os = "linux"))]
 use crate::tray::icon::tray_icon_rgba;
 use crate::tray::model::CloseAction;
 use crate::tray::model::TrayEvent;

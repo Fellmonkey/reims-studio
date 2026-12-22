@@ -555,6 +555,11 @@ pub(crate) fn method_for_capture(
 /// into its meta for the guest overlay journal (`"drag"` for a host
 /// drop, `"copy"` for a clipboard capture); older bridges ignore
 /// the unknown field.
+///
+/// Test-only since the post streams its body ([`TypedPayloadBody`]):
+/// kept as the reference materialization the streaming body is checked
+/// against, never built in production.
+#[cfg(test)]
 fn typed_payload_json(
     capture: &HostTypedCapture,
     method: reims_guest_bridge::ClipboardMethod,
@@ -588,9 +593,272 @@ fn typed_payload_json(
     Some((value, fingerprint))
 }
 
+/// Base64 length (standard alphabet, padded) of `bytes`, matching
+/// `reims_guest_bridge::base64_encode`.
+fn base64_wire_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
+
+/// File bytes encoded per streaming step: a multiple of three, so every
+/// chunk but a file's last encodes without padding and the concatenated
+/// chunks equal the whole file's encoding.
+const BASE64_CHUNK_BYTES: usize = 48 * 1024;
+
+/// A JSON string literal for `value` (quoted and escaped exactly as the
+/// serde_json materialization spells it).
+fn json_string(value: &str) -> String {
+    serde_json::Value::String(value.to_owned()).to_string()
+}
+
+const FILES_PREFIX: &str = "{\"kind\":\"files\",\"files\":[";
+const FILE_PREFIX: &str = "{\"data_base64\":\"";
+const FILE_MIDDLE: &str = "\",\"name\":";
+const FILES_SUFFIX_HEAD: &str = "],\"method\":\"";
+const IMAGE_PREFIX: &str = "{\"kind\":\"image\",\"method\":\"";
+const IMAGE_MIDDLE: &str = "\",\"png_base64\":\"";
+/// Closing `"}` of the envelope (the method or the last base64 string).
+const ENVELOPE_CLOSE: &str = "\"}";
+
+/// Exact wire length of [`TypedPayloadBody`]'s output, computed without
+/// materializing it so the request can declare `Content-Length` (the
+/// bridge parses only length-framed bodies). `None` when there is
+/// nothing to post.
+fn typed_payload_len(
+    capture: &HostTypedCapture,
+    method: reims_guest_bridge::ClipboardMethod,
+) -> Option<usize> {
+    let method = method.as_str();
+    match capture {
+        HostTypedCapture::Files { entries, .. } => {
+            let mut len = FILES_PREFIX.len();
+            for (index, (name, bytes)) in entries.iter().enumerate() {
+                if index > 0 {
+                    len += 1;
+                }
+                len += FILE_PREFIX.len()
+                    + base64_wire_len(bytes.len())
+                    + FILE_MIDDLE.len()
+                    + json_string(name).len()
+                    + 1;
+            }
+            Some(len + FILES_SUFFIX_HEAD.len() + method.len() + ENVELOPE_CLOSE.len())
+        }
+        HostTypedCapture::Image { png, .. } => Some(
+            IMAGE_PREFIX.len()
+                + method.len()
+                + IMAGE_MIDDLE.len()
+                + base64_wire_len(png.len())
+                + ENVELOPE_CLOSE.len(),
+        ),
+        HostTypedCapture::Unchanged(_) => None,
+    }
+}
+
+/// Streaming JSON request body for one typed clipboard post: the envelope
+/// and each file's base64 are produced chunk by chunk straight from the
+/// capture, so a full-cap transfer never holds the capture plus a
+/// base64 `serde_json::Value` plus its serialized text at once (the old
+/// path peaked around 0.8 GiB).
+struct TypedPayloadBody<'a> {
+    capture: &'a HostTypedCapture,
+    method: &'a str,
+    pending: Vec<u8>,
+    /// Bytes of `pending` already handed to the caller.
+    pending_at: usize,
+    state: BodyState,
+}
+
+/// Where [`TypedPayloadBody`] is in the envelope.
+enum BodyState {
+    /// Envelope prefix not written yet.
+    Prefix,
+    /// Writing file `index`'s bytes from `offset`.
+    FileData { index: usize, offset: usize },
+    /// Envelope suffix not written yet.
+    Suffix,
+    /// Everything was written.
+    Done,
+}
+
+impl<'a> TypedPayloadBody<'a> {
+    fn new(capture: &'a HostTypedCapture, method: reims_guest_bridge::ClipboardMethod) -> Self {
+        Self {
+            capture,
+            method: method.as_str(),
+            pending: Vec::new(),
+            pending_at: 0,
+            state: BodyState::Prefix,
+        }
+    }
+
+    /// Fills `pending` with the next piece of the body, advancing the state.
+    fn fill(&mut self) {
+        match &mut self.state {
+            BodyState::Prefix => {
+                match self.capture {
+                    HostTypedCapture::Files { .. } => {
+                        self.pending.extend_from_slice(FILES_PREFIX.as_bytes())
+                    }
+                    HostTypedCapture::Image { .. } => {
+                        self.pending.extend_from_slice(IMAGE_PREFIX.as_bytes());
+                        self.pending.extend_from_slice(self.method.as_bytes());
+                        self.pending.extend_from_slice(IMAGE_MIDDLE.as_bytes());
+                    }
+                    HostTypedCapture::Unchanged(_) => {}
+                }
+                self.state = BodyState::FileData {
+                    index: 0,
+                    offset: 0,
+                };
+            }
+            BodyState::FileData { index, offset } => {
+                let (name, bytes) = match self.capture {
+                    HostTypedCapture::Files { entries, .. } => {
+                        let Some((name, bytes)) = entries.get(*index) else {
+                            self.state = BodyState::Suffix;
+                            return;
+                        };
+                        (name.as_str(), bytes.as_slice())
+                    }
+                    HostTypedCapture::Image { png, .. } => ("", png.as_slice()),
+                    HostTypedCapture::Unchanged(_) => {
+                        self.state = BodyState::Done;
+                        return;
+                    }
+                };
+                if *offset == 0 && matches!(self.capture, HostTypedCapture::Files { .. }) {
+                    if *index > 0 {
+                        self.pending.push(b',');
+                    }
+                    // The object opens before its first byte, so an empty
+                    // file still carries the empty base64 field.
+                    self.pending.extend_from_slice(FILE_PREFIX.as_bytes());
+                }
+                let remaining = bytes.len().saturating_sub(*offset);
+                if remaining == 0 {
+                    // This file's bytes are done: close its object (files)
+                    // or the envelope (image), then move on.
+                    match self.capture {
+                        HostTypedCapture::Files { .. } => {
+                            self.pending.extend_from_slice(FILE_MIDDLE.as_bytes());
+                            self.pending.extend_from_slice(json_string(name).as_bytes());
+                            self.pending.push(b'}');
+                            *index += 1;
+                            *offset = 0;
+                        }
+                        HostTypedCapture::Image { .. } => self.state = BodyState::Suffix,
+                        HostTypedCapture::Unchanged(_) => self.state = BodyState::Done,
+                    }
+                    return;
+                }
+                let take = remaining.min(BASE64_CHUNK_BYTES);
+                let chunk = &bytes[*offset..*offset + take];
+                self.pending
+                    .extend_from_slice(reims_guest_bridge::base64_encode(chunk).as_bytes());
+                *offset += take;
+            }
+            BodyState::Suffix => {
+                match self.capture {
+                    HostTypedCapture::Files { .. } => {
+                        self.pending.extend_from_slice(FILES_SUFFIX_HEAD.as_bytes());
+                        self.pending.extend_from_slice(self.method.as_bytes());
+                    }
+                    HostTypedCapture::Image { .. } => {}
+                    HostTypedCapture::Unchanged(_) => {}
+                }
+                self.pending.extend_from_slice(ENVELOPE_CLOSE.as_bytes());
+                self.state = BodyState::Done;
+            }
+            BodyState::Done => {}
+        }
+    }
+}
+
+impl std::io::Read for TypedPayloadBody<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pending_at == self.pending.len() && !matches!(self.state, BodyState::Done) {
+            self.pending.clear();
+            self.pending_at = 0;
+            self.fill();
+        }
+        let available = &self.pending[self.pending_at..];
+        let take = out.len().min(available.len());
+        out[..take].copy_from_slice(&available[..take]);
+        self.pending_at += take;
+        Ok(take)
+    }
+}
+
+/// At most this many typed posts run at once: the bridge buffers one whole
+/// request body per connection ([`reims_guest_bridge::MAX_BODY_BYTES`]),
+/// so concurrency, not one payload, is what multiplies peak memory.
+const MAX_CONCURRENT_TYPED_POSTS: usize = 2;
+
+/// Slot pool capping concurrent typed posts (see
+/// [`MAX_CONCURRENT_TYPED_POSTS`]).
+struct TypedPostSlots {
+    free: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+impl TypedPostSlots {
+    fn new() -> Self {
+        Self {
+            free: std::sync::Mutex::new(MAX_CONCURRENT_TYPED_POSTS),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Waits for one free slot and returns its RAII permit.
+    fn acquire(&'static self) -> TypedPostPermit {
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *free == 0 {
+            free = self
+                .ready
+                .wait(free)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *free -= 1;
+        TypedPostPermit(self)
+    }
+
+    fn release(&self) {
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *free += 1;
+        self.ready.notify_one();
+    }
+}
+
+/// One held typed-post slot; dropping it wakes the next waiter.
+struct TypedPostPermit(&'static TypedPostSlots);
+
+impl Drop for TypedPostPermit {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Waits for a typed-post slot (see [`MAX_CONCURRENT_TYPED_POSTS`]).
+fn acquire_typed_post_slot() -> TypedPostPermit {
+    static SLOTS: std::sync::OnceLock<TypedPostSlots> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(TypedPostSlots::new).acquire()
+}
+
 /// Posts a typed payload to the bridge as JSON. Blocking. On success the
 /// `Ok` carries the payload fingerprint, so the caller stamps its echo
 /// guard only once the post actually landed.
+///
+/// The body is streamed ([`TypedPayloadBody`]) with an explicit
+/// `Content-Length`, and the number of concurrent posts is capped
+/// ([`MAX_CONCURRENT_TYPED_POSTS`]): the bridge buffers each body whole,
+/// so both the per-transfer copies and the number of transfers in flight
+/// are bounded.
 pub(crate) fn post_typed_clipboard(
     port: u16,
     token: &str,
@@ -598,9 +866,11 @@ pub(crate) fn post_typed_clipboard(
     method: reims_guest_bridge::ClipboardMethod,
     locale: crate::i18n::Locale,
 ) -> Result<String, String> {
-    let Some((value, fingerprint)) = typed_payload_json(capture, method) else {
+    let Some(length) = typed_payload_len(capture, method) else {
         return Ok(String::new());
     };
+    let fingerprint = capture_fingerprint(capture);
+    let _slot = acquire_typed_post_slot();
     // The body can legitimately reach the bridge's encoded cap
     // (~171 MiB of base64 for a full-cap files payload), so the post
     // gets the long-transfer budget instead of the 10 s probe budget:
@@ -609,12 +879,16 @@ pub(crate) fn post_typed_clipboard(
     // meanwhile, so no second post spawns over it.
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(120));
     let url = format!("http://127.0.0.1:{port}/clipboard.json");
+    let mut body = TypedPayloadBody::new(capture, method);
     agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("X-Reims-Clip-Origin", "host")
         .header("Content-Type", "application/json")
-        .send(value.to_string())
+        // ureq honors an explicit length and frames the streamed body with
+        // it instead of chunked encoding, which the bridge does not parse.
+        .header("Content-Length", length.to_string())
+        .send(ureq::SendBody::from_reader(&mut body))
         .map(|_| fingerprint)
         .map_err(|error| {
             // Only a failed post needs the bundle.
@@ -977,6 +1251,100 @@ pub(crate) fn guest_typed_clipboard(
             cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
             Ok(GuestTypedClipboard::Image { id, dir, write })
         }
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::{HostTypedCapture, TypedPayloadBody, typed_payload_json, typed_payload_len};
+    use reims_guest_bridge::ClipboardMethod;
+    use std::io::Read;
+
+    /// Reads the streamed body in small chunks (exercising partial reads).
+    fn collect(capture: &HostTypedCapture, method: ClipboardMethod) -> String {
+        let mut body = TypedPayloadBody::new(capture, method);
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 7];
+        loop {
+            let read = body.read(&mut chunk).expect("stream body");
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8(bytes).expect("utf-8 body")
+    }
+
+    /// The streamed body carries exactly the reference JSON - same declared
+    /// length, same values - for empty, quoted-name, empty-file and
+    /// multi-chunk payloads (where chunked base64 could corrupt padding).
+    #[test]
+    fn streamed_typed_body_matches_the_reference_json() {
+        let captures = [
+            HostTypedCapture::Files {
+                sequence: 1,
+                entries: Vec::new(),
+            },
+            HostTypedCapture::Files {
+                sequence: 2,
+                entries: vec![
+                    (String::from("empty.txt"), Vec::new()),
+                    (String::from("a \"quoted\" name.txt"), b"hello".to_vec()),
+                    (
+                        String::from("big.bin"),
+                        vec![0xA5; super::BASE64_CHUNK_BYTES * 2 + 7],
+                    ),
+                ],
+            },
+            HostTypedCapture::Image {
+                sequence: 3,
+                png: b"\x89PNG".to_vec(),
+            },
+        ];
+        for capture in &captures {
+            for method in [ClipboardMethod::Copy, ClipboardMethod::Drag] {
+                let text = collect(capture, method);
+                let declared = typed_payload_len(capture, method).expect("payload");
+                assert_eq!(
+                    text.len(),
+                    declared,
+                    "the declared Content-Length matches the stream for {capture:?}"
+                );
+                let streamed: serde_json::Value =
+                    serde_json::from_str(&text).expect("streamed JSON");
+                let (reference, _) = typed_payload_json(capture, method).expect("reference");
+                assert_eq!(streamed, reference, "same values for {capture:?}");
+            }
+        }
+    }
+
+    /// The permit pool caps concurrent typed posts and a dropped permit
+    /// wakes the next waiter (a lost slot would wedge a clipboard worker).
+    #[test]
+    fn typed_post_slots_cap_concurrency_and_release_on_drop() {
+        use super::TypedPostSlots;
+        use std::time::Duration;
+
+        // A private pool: the process-wide one is shared with parallel tests.
+        let slots: &'static TypedPostSlots = Box::leak(Box::new(TypedPostSlots::new()));
+        let first = slots.acquire();
+        let second = slots.acquire();
+        let (woke, woken) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let third = slots.acquire();
+            woke.send(()).expect("waiter reports");
+            drop(third);
+        });
+        assert!(
+            woken.recv_timeout(Duration::from_millis(100)).is_err(),
+            "a third post waits for a free slot"
+        );
+        drop(first);
+        woken
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a released slot wakes the waiter");
+        drop(second);
+        waiter.join().expect("waiter thread");
     }
 }
 

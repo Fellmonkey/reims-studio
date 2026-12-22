@@ -266,7 +266,8 @@ pub fn greeting(locale: Locale) -> &'static str {
 /// Applied to finished renderings of locales whose numeral system is not
 /// ASCII, so counts formatted by Fluent and numbers embedded in bundle
 /// literals (ports, sizes, thresholds) all follow the locale. Technical
-/// strings that bypass the translator (paths, commands) keep ASCII digits.
+/// strings that bypass the translator (paths, commands) keep ASCII digits,
+/// and so do digits inside text arguments (see [`format_args`]).
 #[must_use]
 pub fn localize_digits(text: &str) -> String {
     text.chars()
@@ -275,6 +276,57 @@ pub fn localize_digits(text: &str) -> String {
             _ => ch,
         })
         .collect()
+}
+
+/// First private-use codepoint of the ten that park a text argument's ASCII
+/// digits while the rest of the rendering is localized.
+const DIGIT_GUARD_BASE: u32 = 0xE000;
+
+/// Parks every ASCII digit of a text argument in a private-use codepoint, so
+/// [`localize_digits`] leaves argument text alone; [`restore_text_digits`]
+/// puts them back.
+fn guard_text_digits(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '0'..='9' => char::from_u32(DIGIT_GUARD_BASE + ch as u32 - '0' as u32).unwrap_or(ch),
+            _ => ch,
+        })
+        .collect()
+}
+
+/// Inverse of [`guard_text_digits`].
+fn restore_text_digits(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if (DIGIT_GUARD_BASE..DIGIT_GUARD_BASE + 10).contains(&code) {
+                char::from_u32('0' as u32 + code - DIGIT_GUARD_BASE).unwrap_or(ch)
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// [`FluentArgs`] with every text value's digits guarded: numeric values stay
+/// numbers (their plural category and localized rendering are Fluent's job),
+/// strings keep their digits verbatim after localization. The result owns
+/// all its values (`'static`), so it can stand in for any argument set.
+fn guarded_args(args: &FluentArgs<'_>) -> FluentArgs<'static> {
+    let mut guarded = FluentArgs::new();
+    for (name, value) in args.iter() {
+        let value: FluentValue<'static> = match value {
+            FluentValue::String(text) => {
+                FluentValue::String(std::borrow::Cow::Owned(guard_text_digits(text)))
+            }
+            FluentValue::Number(number) => FluentValue::Number(number.clone()),
+            FluentValue::Custom(custom) => FluentValue::Custom(custom.duplicate()),
+            FluentValue::None => FluentValue::None,
+            FluentValue::Error => FluentValue::Error,
+        };
+        guarded.set(name.to_owned(), value);
+    }
+    guarded
 }
 
 /// Formats messages for one locale, falling back to English per key.
@@ -337,9 +389,24 @@ impl Translator {
     }
 
     /// Formats `key` with `{ $arg }` placeables.
+    ///
+    /// A bundle that fails to format (a malformed pattern, a bad reference)
+    /// falls back to the next bundle instead of rendering a partial string;
+    /// a missing argument is the call site's omission, not a broken bundle,
+    /// and keeps the ordinary partial rendering.
     #[must_use]
     pub fn format_args(&self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
-        for bundle in &self.bundles {
+        let local_digits = self.locale.uses_local_digits();
+        // Digits inside text arguments are data (paths, engine ids, error
+        // text), not numbers to localize: park them while the rendering's
+        // own digits become the locale's numerals.
+        let guarded = if local_digits {
+            args.map(guarded_args)
+        } else {
+            None
+        };
+        let args = guarded.as_ref().or(args);
+        for (position, bundle) in self.bundles.iter().enumerate() {
             let Some(message) = bundle.get_message(key) else {
                 continue;
             };
@@ -349,8 +416,18 @@ impl Translator {
             let mut errors = Vec::new();
             let rendered = bundle.format_pattern(pattern, args, &mut errors);
             let rendered = rendered.into_owned();
-            return if self.locale.uses_local_digits() {
-                localize_digits(&rendered)
+            let has_fallback = position + 1 < self.bundles.len();
+            let unexpected = errors.iter().any(|error| !is_missing_argument(error));
+            debug_assert!(
+                !unexpected || has_fallback,
+                "locale {}: formatting {key} failed: {errors:?}",
+                self.locale.tag()
+            );
+            if unexpected && has_fallback {
+                continue;
+            }
+            return if local_digits {
+                restore_text_digits(&localize_digits(&rendered))
             } else {
                 rendered
             };
@@ -383,6 +460,21 @@ impl Translator {
     pub(crate) fn task_error(&self, key: &str, error: impl std::fmt::Display) -> crate::AppError {
         crate::AppError::Task(self.format_error(key, error))
     }
+}
+
+/// Whether a format error is only a missing argument (the call site did not
+/// pass every `{ $arg }` the pattern names), not a broken bundle. Such an
+/// error renders a visible placeholder and would render the same in every
+/// fallback bundle, so it is not worth falling back for.
+fn is_missing_argument(error: &fluent_bundle::FluentError) -> bool {
+    matches!(
+        error,
+        fluent_bundle::FluentError::ResolverError(
+            fluent_bundle::resolver::errors::ResolverError::Reference(
+                fluent_bundle::resolver::errors::ReferenceKind::Variable { .. }
+            )
+        )
+    )
 }
 
 /// One parsed bundle. A malformed embedded source yields an empty bundle
@@ -637,5 +729,52 @@ mod tests {
             assert!(!tag.is_empty());
             let _ = Locale::match_tag(&tag);
         }
+    }
+
+    /// Arabic localizes numbers and literal digits, but a text argument's
+    /// digits are data (a size, a path, an id) and stay ASCII.
+    #[test]
+    fn arabic_localizes_numbers_but_not_digits_inside_text_arguments() {
+        let arabic = Translator::new(Locale::from_tag("ar").expect("arabic registered"));
+        let rendered = arabic.format_args(
+            "act-progress-line",
+            Some(&make_args([
+                ("pct", num_arg(42)),
+                ("done", owned_arg(String::from("1234 KiB"))),
+                ("total", owned_arg(String::from("5678 KiB"))),
+            ])),
+        );
+        assert!(rendered.contains("٤٢"), "{rendered}");
+        assert!(rendered.contains("1234 KiB"), "{rendered}");
+        assert!(rendered.contains("5678 KiB"), "{rendered}");
+    }
+
+    /// A bundle whose pattern cannot be formatted falls through to the next
+    /// bundle instead of rendering its partial text.
+    #[test]
+    fn a_broken_bundle_falls_back_to_the_next_one() {
+        let mut broken =
+            fluent_bundle::FluentBundle::new(vec!["ru".parse().expect("valid langid")]);
+        broken
+            .add_resource(
+                fluent_bundle::FluentResource::try_new(String::from(
+                    "k = Broken { missing-message }",
+                ))
+                .expect("resource parses"),
+            )
+            .expect("resource loads");
+        let mut english =
+            fluent_bundle::FluentBundle::new(vec!["en".parse().expect("valid langid")]);
+        english
+            .add_resource(
+                fluent_bundle::FluentResource::try_new(String::from("k = English fallback"))
+                    .expect("resource parses"),
+            )
+            .expect("resource loads");
+        let translator = Translator {
+            locale: Locale::RUSSIAN,
+            bundles: vec![broken, english],
+        };
+        assert_eq!(translator.format("k"), "English fallback");
     }
 }

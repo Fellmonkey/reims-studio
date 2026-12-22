@@ -44,12 +44,33 @@ pub(crate) fn download_agent(timeout: Duration) -> ureq::Agent {
 ///
 /// Release downloads are HTTPS-only; the bridge is a local HTTP service and
 /// must not inherit that policy.
+///
+/// The agent is shared per timeout class instead of rebuilt per call: a
+/// ureq Agent owns its connection pool, and the bridge polls (clipboard
+/// longpoll, paste, host-drop, active window) run on every tick. A fresh
+/// agent per poll threw the pool away and opened a new loopback TCP
+/// connection each time, accumulating TIME_WAIT sockets until the
+/// ephemeral-port pool ran out. Clones share the pool, so every caller
+/// asking for the same timeout now shares one agent.
 pub(crate) fn loopback_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .https_only(false)
-        .build()
-        .into()
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static AGENTS: OnceLock<Mutex<HashMap<Duration, ureq::Agent>>> = OnceLock::new();
+    let agents = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut agents = agents
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    agents
+        .entry(timeout)
+        .or_insert_with(|| {
+            ureq::Agent::config_builder()
+                .timeout_global(Some(timeout))
+                .https_only(false)
+                .build()
+                .into()
+        })
+        .clone()
 }
 
 /// Error text used when a body grows past the size the caller expected.
@@ -714,3 +735,58 @@ pub(crate) fn download_resumable_verified(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shared_agent_tests {
+    use super::loopback_agent;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Two polls with the same timeout reuse one keep-alive connection:
+    /// the shared agent keeps its pooled socket instead of dialing a fresh
+    /// loopback connection per poll (the TIME_WAIT accumulation this
+    /// guards against).
+    #[test]
+    fn loopback_agent_reuses_one_connection_across_polls() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let server_accepted = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            server_accepted.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut chunk = [0_u8; 1024];
+            for _ in 0..2 {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    assert!(read > 0, "the client closed before the second poll");
+                    head.extend_from_slice(&chunk[..read]);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                    )
+                    .expect("write response");
+            }
+        });
+        let agent = loopback_agent(Duration::from_secs(2));
+        let url = format!("http://{address}/poll");
+        for _ in 0..2 {
+            let mut response = agent.get(&url).call().expect("poll");
+            response.body_mut().read_to_string().expect("poll body");
+        }
+        server.join().expect("server thread");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the second poll must reuse the pooled connection"
+        );
+    }
+}

@@ -75,6 +75,15 @@ fn linux_bridge_missing_pieces(
     missing
 }
 
+/// Linux bridge-prerequisite probe, run once per process: the `ip` command
+/// and the TUN device node do not appear between frames (installing them is
+/// a Doctor fix, and the panel re-reads after the app restarts).
+fn linux_prerequisites() -> reims_packetbridge::LinuxBridgePrerequisites {
+    static CACHED: std::sync::OnceLock<reims_packetbridge::LinuxBridgePrerequisites> =
+        std::sync::OnceLock::new();
+    *CACHED.get_or_init(reims_packetbridge::linux_prerequisites)
+}
+
 /// The Linux bridge-prerequisite callout text, when Doctor has run
 /// and a prerequisite is missing: the `bridge-linux` finding's own
 /// localized sentence when that finding fired (it already names the
@@ -106,7 +115,7 @@ fn linux_bridge_callout_text(studio: &Studio) -> Option<String> {
         .fixes
         .iter()
         .any(|fix| fix.code == "bridge-prepare" && !fix.done);
-    let prerequisites = reims_packetbridge::linux_prerequisites();
+    let prerequisites = linux_prerequisites();
     let missing = linux_bridge_missing_pieces(
         prerequisites.iproute2,
         prerequisites.tun_device,

@@ -141,21 +141,113 @@ fn compile_excludes_with(
 
 /// Rejects regular-expression text that compiles but can never behave as
 /// intended: an empty pattern (it matches every line) and a bare uppercase
-/// ASCII literal (log text is lowercased before matching, so it can never
-/// match). Escaped characters are regex syntax, not literals, so `\S`/`\D`/
-/// `\W` class shorthands stay allowed, as does any uppercase spelling once
-/// an inline `(?i)` makes matching case-insensitive.
+/// ASCII literal that is outside a character class while case-insensitive
+/// matching is not in effect (log text is lowercased before matching, so it
+/// can never match). Escapes are regex syntax, not literals (`\S`, `\D`,
+/// `\p{L}`), a class may still match lowercase text (`[^A]`), and an inline
+/// `(?i)` flag -- scoped `(?i:...)` included -- makes uppercase meaningful
+/// again for exactly the text it covers.
 fn validate_pattern_text(field: &'static str, pattern: &str) -> Result<(), ContractError> {
     ContractError::require(!pattern.is_empty(), field, "must not be empty")?;
-    let case_insensitive = pattern.contains("(?i");
-    let mut escaped = false;
-    for character in pattern.chars() {
-        if escaped {
-            escaped = false;
+    let mut characters = pattern.chars().peekable();
+    let mut case_insensitive = false;
+    // The case-insensitivity in effect when each open group started,
+    // restored at its closing `)`.
+    let mut saved: Vec<bool> = Vec::new();
+    let mut in_class = false;
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => {
+                // Skip the escaped character, and the braced body of a
+                // Unicode property (`\p{L}`, `\P{Lu}`) or hex escape
+                // (`\x{41}`, `\u{7F}`): those names are not literals.
+                if let Some(escaped) = characters.next()
+                    && matches!(escaped, 'p' | 'P' | 'x' | 'u')
+                    && characters.peek() == Some(&'{')
+                {
+                    for skipped in characters.by_ref() {
+                        if skipped == '}' {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            '[' if !in_class => {
+                in_class = true;
+                continue;
+            }
+            ']' if in_class => {
+                in_class = false;
+                continue;
+            }
+            _ => {}
+        }
+        if in_class {
             continue;
         }
         match character {
-            '\\' => escaped = true,
+            '(' => {
+                saved.push(case_insensitive);
+                if characters.peek() != Some(&'?') {
+                    continue;
+                }
+                characters.next();
+                // Named groups carry their name before the body; the name
+                // is not matched text, so skip it whole.
+                if characters.peek() == Some(&'P') {
+                    characters.next();
+                }
+                if characters.peek() == Some(&'<') {
+                    characters.next();
+                    if !matches!(characters.peek(), Some('=' | '!')) {
+                        for skipped in characters.by_ref() {
+                            if skipped == '>' {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let mut flags = String::new();
+                while let Some(&next) = characters.peek()
+                    && matches!(next, 'i' | 'm' | 's' | 'x' | 'U' | 'u' | '-')
+                {
+                    flags.push(next);
+                    characters.next();
+                }
+                if flags.is_empty() {
+                    continue;
+                }
+                let (mut enable, mut disable) = (false, false);
+                let mut negated = false;
+                for flag in flags.chars() {
+                    match flag {
+                        '-' => negated = true,
+                        'i' if negated => disable = true,
+                        'i' => enable = true,
+                        _ => {}
+                    }
+                }
+                if enable {
+                    case_insensitive = true;
+                }
+                if disable {
+                    case_insensitive = false;
+                }
+                // A bare flag group `(?i)` ends here and applies to the
+                // rest of its enclosing group, so its own saved state is
+                // dropped; a scoped `(?i:...)` keeps it for its `)`.
+                if characters.peek() == Some(&')') {
+                    characters.next();
+                    saved.pop();
+                }
+            }
+            ')' => {
+                if let Some(previous) = saved.pop() {
+                    case_insensitive = previous;
+                }
+            }
             'A'..='Z' if !case_insensitive => {
                 return Err(ContractError::Invalid {
                     field,
@@ -282,12 +374,20 @@ impl CompiledSignature {
     }
 
     /// Whether `text` matches the pattern and no exclusion.
+    ///
+    /// The pattern is applied exactly as written: a pattern that is
+    /// case-sensitive by design expects `text` already lowercased (the
+    /// diagnostics scanners lowercase log text before matching, which is
+    /// why catalog validation refuses uppercase literals).
     #[must_use]
     pub fn matches(&self, text: &str) -> bool {
         self.pattern.is_match(text) && !self.excludes.is_match(text)
     }
 
     /// Byte offset of the first pattern match in `text`, if any.
+    ///
+    /// Pattern-only: the exclusions are not consulted. Use [`Self::matches`]
+    /// for the full match decision.
     #[must_use]
     pub fn find(&self, text: &str) -> Option<usize> {
         self.pattern.find(text).map(|found| found.start())
@@ -426,6 +526,44 @@ mod tests {
         validate_one(signature("classes", r"error[\s\S]*failed")).expect("escapes are allowed");
         // An inline case-insensitive flag makes uppercase meaningful again.
         validate_one(signature("folded", "(?i)VK_DEVICE_LOST")).expect("(?i) is allowed");
+    }
+
+    /// The uppercase heuristic reads regex structure, not raw characters:
+    /// property names, negated classes and flag groups are not uppercase
+    /// literals, and a `(?i` inside a class or an escaped `\(\?i` does not
+    /// switch matching to case-insensitive.
+    #[test]
+    fn uppercase_heuristic_reads_structure_not_raw_text() {
+        for pattern in [
+            r"\p{L}+ error",
+            r"\P{Lu}+ error",
+            r"\x{4A} error",
+            r"error[^A]",
+            r"(?i:VK) device",
+            r"(?i-m)UPPER",
+            r"(?P<MyId>a)",
+            r"(?<MyId>a)",
+            r"[(?i]letter",
+        ] {
+            validate_one(signature("structured", pattern))
+                .unwrap_or_else(|error| panic!("{pattern:?} should be allowed: {error}"));
+        }
+        for pattern in [
+            // The scoped flag ends with its group.
+            r"(?i:VK)DEVICE",
+            // "(?i" inside a class is class content, not a flag.
+            r"[(?i]B",
+            // An escaped "(?i" is literal text.
+            r"\(\?i\)B",
+            // An escaped backslash does not escape the uppercase after it.
+            r"\\A",
+        ] {
+            assert_invalid(
+                validate_one(signature("bare", pattern)),
+                "pattern",
+                "lowercase",
+            );
+        }
     }
 
     #[test]

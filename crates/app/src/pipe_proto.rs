@@ -405,10 +405,9 @@ pub(crate) fn endpoint_for_root(root: &Path) -> String {
     #[cfg(not(windows))]
     {
         let temp = std::env::temp_dir();
-        let base = socket_base_dir(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), &temp);
-        // A dedicated subdirectory: the server makes it 0700, which it can
-        // never do to the shared base (the /tmp fallback) itself.
-        base.join("reims-studio")
+        let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let user = std::env::var("USER").ok();
+        socket_dir(xdg.as_deref(), &temp, current_uid(), user.as_deref())
             .join(format!("{short}.sock"))
             .to_string_lossy()
             .into_owned()
@@ -426,6 +425,62 @@ fn socket_base_dir(
     fallback: &Path,
 ) -> std::path::PathBuf {
     crate::fsutil::xdg_runtime_dir(xdg_runtime_dir, fallback)
+}
+
+/// The directory the Unix endpoint socket lives in: `reims-studio` under a
+/// usable `XDG_RUNTIME_DIR` (already per-user), else a per-user
+/// `reims-studio-<tag>` under the temp fallback. The fallback is shared by
+/// every user of the host, and two users can run the same portable copy: a
+/// fixed name there would let the first user own it and every other user's
+/// bind fail with EACCES forever.
+#[cfg(not(windows))]
+fn socket_dir(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    fallback: &Path,
+    home_uid: Option<u32>,
+    user: Option<&str>,
+) -> std::path::PathBuf {
+    let base = socket_base_dir(xdg_runtime_dir, fallback);
+    if base == fallback {
+        base.join(format!("reims-studio-{}", user_tag(home_uid, user)))
+    } else {
+        base.join("reims-studio")
+    }
+}
+
+/// The per-user tag of the fallback socket directory: the uid owning
+/// `$HOME` when readable, else the sanitized `$USER`, so two users never
+/// share one directory.
+#[cfg(not(windows))]
+fn user_tag(home_uid: Option<u32>, user: Option<&str>) -> String {
+    if let Some(uid) = home_uid {
+        return format!("uid-{uid}");
+    }
+    let sanitized: String = user
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        .collect();
+    if sanitized.is_empty() {
+        String::from("unknown")
+    } else {
+        sanitized
+    }
+}
+
+/// This process's user id: the owner of `$HOME`, read from its metadata
+/// (no libc dependency). `None` when `$HOME` is unset or unreadable;
+/// [`socket_dir`] then tags the fallback with the user name instead, and
+/// the pipe server refuses a directory owned by another user before
+/// making it owner-only.
+#[cfg(not(windows))]
+pub(crate) fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = std::env::var_os("HOME")?;
+    std::fs::metadata(Path::new(&home))
+        .ok()
+        .map(|metadata| metadata.uid())
 }
 
 /// One client attempt against the single-instance endpoint.
@@ -925,3 +980,55 @@ pub(crate) fn connect(endpoint: &str) -> Option<std::os::unix::net::UnixStream> 
 
 #[cfg(test)]
 mod tests;
+
+/// Inline tests for the per-user endpoint directory: the main suite lives
+/// in `tests.rs`, these pin the fallback split (the shared temp directory
+/// must never be used as-is).
+#[cfg(all(test, not(windows)))]
+mod socket_dir_tests {
+    use super::socket_dir;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    /// With a usable `XDG_RUNTIME_DIR` the endpoint stays in the existing
+    /// per-user runtime dir; with the temp fallback the directory name is
+    /// per-user, so two users (or two users running one portable copy)
+    /// never collide on one `0700` directory.
+    #[test]
+    fn the_temp_fallback_socket_dir_is_per_user() {
+        let fallback = Path::new("/tmp");
+
+        assert_eq!(
+            socket_dir(
+                Some(OsStr::new("/run/user/1000")),
+                fallback,
+                Some(1000),
+                None
+            ),
+            Path::new("/run/user/1000/reims-studio")
+        );
+
+        let alice = socket_dir(None, fallback, Some(1000), None);
+        let bob = socket_dir(None, fallback, Some(1001), None);
+        assert_eq!(alice, Path::new("/tmp/reims-studio-uid-1000"));
+        assert_ne!(
+            alice, bob,
+            "two users must not share the fallback directory"
+        );
+
+        // No home metadata: the sanitized user name keeps it per-user, and
+        // a hostile name cannot escape the directory.
+        assert_eq!(
+            socket_dir(None, fallback, None, Some("alice")),
+            Path::new("/tmp/reims-studio-alice")
+        );
+        assert_eq!(
+            socket_dir(None, fallback, None, Some("../bob")),
+            Path::new("/tmp/reims-studio-bob")
+        );
+        assert_eq!(
+            socket_dir(None, fallback, None, None),
+            Path::new("/tmp/reims-studio-unknown")
+        );
+    }
+}

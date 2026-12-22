@@ -135,9 +135,10 @@ pub(super) async fn handle_manifest(
 /// Longest directory chain the manifest walk descends: a shared folder is
 /// a normal tree, not an adversarial nesting bomb.
 const MAX_MANIFEST_DEPTH: usize = 64;
-/// Most files one manifest lists, and the body it may build: both keep the
-/// response bounded instead of growing with a whole (possibly adversarial)
-/// tree.
+/// Most entries (files *and* directories) one manifest visits, and the body
+/// it may build: both keep the response bounded instead of growing with a
+/// whole (possibly adversarial) tree. Counting directories too keeps a tree
+/// of empty directories from growing the `pending` walk stack unbounded.
 const MAX_MANIFEST_ENTRIES: usize = 100_000;
 const MAX_MANIFEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Overall budget for one manifest walk.
@@ -165,7 +166,21 @@ async fn collect_manifest(
     root: &Path,
     out: &mut Vec<(String, u64, u64)>,
 ) -> Result<(), ManifestWalkError> {
+    collect_manifest_limited(root, out, MAX_MANIFEST_ENTRIES).await
+}
+
+/// The walk behind [`collect_manifest`], with the entry limit as an explicit
+/// parameter so the production cap and the tests exercise the same code.
+async fn collect_manifest_limited(
+    root: &Path,
+    out: &mut Vec<(String, u64, u64)>,
+    max_entries: usize,
+) -> Result<(), ManifestWalkError> {
     let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    // Every visited entry — directories included — counts toward the cap. A
+    // file-only cap would let a tree of millions of empty directories grow
+    // the `pending` stack (and the walk) unbounded within the deadline.
+    let mut visited = 0_usize;
     while let Some((dir, depth)) = pending.pop() {
         let mut listing = match tokio::fs::read_dir(&dir).await {
             Ok(listing) => listing,
@@ -173,6 +188,10 @@ async fn collect_manifest(
             Err(error) => return Err(error.into()),
         };
         while let Some(entry) = listing.next_entry().await? {
+            visited += 1;
+            if visited > max_entries {
+                return Err(ManifestWalkError::TooLarge);
+            }
             let file_type = entry.file_type().await?;
             let path = entry.path();
             if file_type.is_dir() {
@@ -181,7 +200,7 @@ async fn collect_manifest(
                 }
                 pending.push((path, depth + 1));
             } else if file_type.is_file() {
-                if out.len() >= MAX_MANIFEST_ENTRIES {
+                if out.len() >= max_entries {
                     return Err(ManifestWalkError::TooLarge);
                 }
                 let metadata = entry.metadata().await?;
@@ -237,5 +256,25 @@ mod tests {
             "got: {response}"
         );
         assert!(response.contains("manifest too large"), "got: {response}");
+    }
+
+    /// A wide tree of empty directories must not grow the walk stack
+    /// unbounded: directories count toward the entry cap, so too many empty
+    /// dirs are refused instead of being walked (and buffered) forever. The
+    /// limit is injected small so the test stays fast yet exercises the
+    /// production cap path.
+    #[tokio::test]
+    async fn manifest_bounds_a_tree_of_empty_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("share");
+        std::fs::create_dir_all(&root).expect("root");
+        for index in 0..=8 {
+            std::fs::create_dir_all(root.join(format!("d{index}"))).expect("empty dir");
+        }
+        let mut out = Vec::new();
+        assert!(matches!(
+            super::collect_manifest_limited(&root, &mut out, 8).await,
+            Err(super::ManifestWalkError::TooLarge)
+        ));
     }
 }

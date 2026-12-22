@@ -7,7 +7,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::guest_window::{
     GuestWindowHandle, SavedTable, clamp_i16, clamp_u16, corrected_outer_size, encode_motif_hints,
-    geometry_size, motif_hints, select_largest, select_window_by_pid, window_id,
+    geometry_screen_rect, geometry_size, motif_hints, select_largest, select_window_by_pid,
+    window_id,
 };
 use crate::x11::{connect, intern};
 
@@ -432,17 +433,22 @@ pub(super) fn resize_preserving_aspect(
 /// without the other's entry.
 static SAVED_FULLSCREEN: SavedTable<u32, SavedBorderless> = SavedTable::new();
 
-/// Screen rectangle via `GetGeometry`; see the public wrapper.
+/// Screen rectangle: `GetGeometry` plus a coordinate translation to the
+/// root window, because `GetGeometry` alone is parent-relative (see the
+/// public wrapper).
 pub(super) fn window_rect(handle: &GuestWindowHandle) -> Option<crate::fullscreen::WindowRect> {
     let window = window_id(handle)?;
-    let (conn, _root) = connect()?;
-    let (x, y, width, height) = window_geometry(&conn, window)?;
-    Some(crate::fullscreen::WindowRect {
-        left: i32::from(x),
-        top: i32::from(y),
-        right: i32::from(x) + i32::from(width),
-        bottom: i32::from(y) + i32::from(height),
-    })
+    let (conn, root) = connect()?;
+    let geometry = window_geometry(&conn, window)?;
+    let translated = conn
+        .translate_coordinates(window, root, 0, 0)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(geometry_screen_rect(
+        geometry,
+        (translated.dst_x, translated.dst_y),
+    ))
 }
 
 /// Whether `_NET_WM_STATE` on `window` carries the fullscreen atom.

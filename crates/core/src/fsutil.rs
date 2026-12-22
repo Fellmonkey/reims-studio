@@ -32,6 +32,14 @@ const TEMPORARY_ATTEMPTS: usize = 8;
 static LIVE_TEMPORARIES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// `(parent, name)` targets already swept this process run: the stale-temp
+/// sweep runs once per target on its first use instead of only after
+/// [`TEMPORARY_ATTEMPTS`] collisions, so a crashed predecessor's same-pid
+/// leftover is reclaimed promptly rather than lingering until eight name
+/// collisions force a sweep.
+static SWEPT_SWEEP_TARGETS: LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
 /// The unique sibling temporary of one publish attempt:
 /// `.{name}.{pid}.{sequence}.tmp`.
 fn temporary_path(path: &Path, name: &str, sequence: u64) -> PathBuf {
@@ -98,16 +106,31 @@ fn sweep_stale_temporaries(path: &Path, name: &str) {
 }
 
 /// Opens a fresh temporary next to `path` with `create_new`, which never
-/// truncates an existing file and never follows a symlink. A collision (a
-/// stale temporary from a crashed process whose id was reused, or a wrapped
-/// sequence) is retried under a new name; after [`TEMPORARY_ATTEMPTS`]
-/// collisions the stale same-pid leftovers are swept and one final attempt
-/// decides between success and the error.
+/// truncates an existing file and never follows a symlink. On the first use
+/// for each target the stale same-pid leftovers (a crashed process whose id
+/// was reused) are swept at once, so the leftover is reclaimed immediately.
+/// A collision (a stale temporary that appeared after the sweep, or a
+/// wrapped sequence) is retried under a new name; after
+/// [`TEMPORARY_ATTEMPTS`] collisions the sweep is repeated and one final
+/// attempt decides between success and the error.
 fn create_temporary(
     path: &Path,
     name: &str,
     options: &std::fs::OpenOptions,
 ) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    {
+        let mut swept = SWEPT_SWEEP_TARGETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if swept.insert((registered(parent), name.to_owned())) {
+            drop(swept);
+            sweep_stale_temporaries(path, name);
+        }
+    }
     for _ in 0..TEMPORARY_ATTEMPTS {
         let candidate = temporary_path(
             path,
@@ -510,6 +533,34 @@ mod tests {
             "another target's temporary is out of scope"
         );
         super::release_temporary(&live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A same-pid leftover must be reclaimed on the first write to its
+    /// target — without needing `TEMPORARY_ATTEMPTS` collisions to trigger
+    /// the sweep (the crash-predecessor case).
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
+    #[test]
+    fn stale_same_pid_temporary_is_reclaimed_on_first_use() {
+        let dir = temp_dir("first-use");
+        let target = dir.join("settings.toml");
+        let pid = std::process::id();
+        let stale = dir.join(format!(".settings.toml.{pid}.3.tmp"));
+        std::fs::write(&stale, b"planted").expect("plant");
+        write_atomic(&target, b"fresh").expect("first write");
+        assert!(
+            !stale.exists(),
+            "stale same-pid temporary is reclaimed on first use"
+        );
+        assert_eq!(std::fs::read(&target).expect("read back"), b"fresh");
+        assert_eq!(
+            directory_names(&dir),
+            ["settings.toml".to_owned()],
+            "no temporary survives the first use"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

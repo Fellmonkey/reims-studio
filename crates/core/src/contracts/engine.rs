@@ -212,6 +212,33 @@ pub struct EngineManifest {
     pub min_launcher_version: Option<String>,
 }
 
+/// Longest accepted manifest name, in bytes (the same component limit
+/// every stored file name uses).
+const MANIFEST_NAME_MAX: usize = 255;
+
+/// Whether `value` is a QEMU device property name: ASCII letters, digits,
+/// `_` and `-`, at least one character, no leading `-`. The name is
+/// appended after a comma into the `-device` option string, so it must
+/// not read as another option or smuggle extra options in.
+fn is_property_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MANIFEST_NAME_MAX
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Whether `value` is a single-line driver name (a `LIBVA_DRIVER_NAME`
+/// value): ASCII letters, digits, `-`, `_` and `.`, at most 255 bytes.
+fn is_driver_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MANIFEST_NAME_MAX
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 impl EngineManifest {
     /// Returns true when this bundle targets `os` and `arch`.
     ///
@@ -251,7 +278,11 @@ impl Validate for EngineManifest {
             ROM_FILENAME_REASON,
         )?;
         if let Some(prop) = &self.video_prop_name {
-            ContractError::require(!prop.is_empty(), "video_prop_name", "must not be empty")?;
+            ContractError::require(
+                is_property_name(prop),
+                "video_prop_name",
+                "must be a property name ([A-Za-z0-9_-]+, no leading '-')",
+            )?;
         }
         ContractError::require(
             self.ovmf_code_size != 0,
@@ -268,6 +299,24 @@ impl Validate for EngineManifest {
             "va_driver_name",
             "va_driver_name and va_drivers_relpath must be both set or both absent",
         )?;
+        // Both values are handed to the engine process: the name becomes
+        // LIBVA_DRIVER_NAME and the path is joined under the engine folder
+        // for LIBVA_DRIVERS_PATH, so an unvalidated `..` or an absolute
+        // path would point the loader outside the bundle.
+        if let Some(name) = &self.va_driver_name {
+            ContractError::require(
+                is_driver_name(name),
+                "va_driver_name",
+                "must be a single-line name ([A-Za-z0-9._-]+, at most 255 bytes)",
+            )?;
+        }
+        if let Some(relpath) = &self.va_drivers_relpath {
+            ContractError::require(
+                is_safe_relative_path(relpath),
+                "va_drivers_relpath",
+                "must be a relative path inside the bundle",
+            )?;
+        }
         // Each loop tests its predicate first: the reason (which names the
         // offending entry) is formatted only on the failing path.
         for (path, digest) in &self.files {
@@ -542,6 +591,62 @@ mod tests {
         let mut manifest = fixture_manifest();
         manifest.va_driver_name = Some(String::from("nvidia"));
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_an_unsafe_va_driver_path_or_name() {
+        let mut manifest = fixture_manifest();
+        manifest.va_driver_name = Some(String::from("nvidia"));
+        manifest.va_drivers_relpath = Some(String::from("vaapi/lib/dri"));
+        manifest
+            .validate()
+            .expect("a relative driver path is valid");
+
+        for relpath in ["../escape", "/abs", "C:/abs", "a/../b", "a//b", ""] {
+            manifest.va_drivers_relpath = Some(String::from(relpath));
+            assert!(
+                manifest.validate().is_err(),
+                "{relpath:?} must be rejected as a driver path"
+            );
+        }
+        manifest.va_drivers_relpath = Some(String::from("vaapi"));
+        for name in ["", "nvidia\n", "nvi dia", "nvidia;rm", "nv\"idia"] {
+            manifest.va_driver_name = Some(String::from(name));
+            assert!(
+                manifest.validate().is_err(),
+                "{name:?} must be rejected as a driver name"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_a_video_property_that_is_not_a_name() {
+        let mut manifest = fixture_manifest();
+        for prop in [
+            "",
+            "-video-disable",
+            "video disable",
+            "video=off",
+            "video,disable",
+            "video\ndisable",
+        ] {
+            manifest.video_prop_name = Some(String::from(prop));
+            assert!(
+                manifest.validate().is_err(),
+                "{prop:?} must be rejected as a property"
+            );
+        }
+        for prop in ["video-disable", "video_disable", "x-video-disable2"] {
+            manifest.video_prop_name = Some(String::from(prop));
+            manifest
+                .validate()
+                .unwrap_or_else(|error| panic!("{prop:?} should be a property name: {error}"));
+        }
+        manifest.video_prop_name = Some("a".repeat(256));
+        assert!(
+            manifest.validate().is_err(),
+            "a property name is bounded like every stored name"
+        );
     }
 
     #[test]

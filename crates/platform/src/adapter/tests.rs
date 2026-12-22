@@ -670,6 +670,77 @@ fn off_mode_renders_only_the_management_pair() {
     );
 }
 
+/// Every path interpolated into a QEMU option value is comma-escaped: a
+/// comma separates options, and VM names, engine ids and host paths
+/// legally contain one. One assertion per interpolation site.
+#[test]
+fn option_values_double_embedded_commas() {
+    use reims_core::contracts::{DiskKind, NetworkConfig, NetworkMode};
+
+    let adapter = EngineAdapter::for_abi(1).expect("adapter");
+    let mut input = spec(HostOs::Windows, GraphicsMode::Reims);
+    input.engine_id = String::from("linux64,master");
+    input.installer_image = Some(String::from("Base,System.img"));
+    input.provision_image = Some(String::from("prov,img"));
+    input.vm.set_network_config(NetworkConfig {
+        mode: NetworkMode::Bridge,
+        uplink_guid: Some(String::from("eth0")),
+        uplink_name: Some(String::from("eth0")),
+        mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+    });
+    input.bridge_socket = Some(String::from("/tmp/vm/bri,dge.sock"));
+    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt,out.sock"));
+    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt,in.sock"));
+    input.vm.disk_kind = DiskKind::Raw;
+    input.vm.raw_disk_path = Some(String::from("/dev/disk,by-id/x"));
+    let command = adapter.build(&input).expect("comma command");
+
+    for expected in [
+        // Engine id inside the pflash firmware path.
+        "readonly=on,file=../../engines/linux64,,master/firmware/OVMF_CODE.fd",
+        // Engine id inside the graphics romfile.
+        "romfile=../../engines/linux64,,master/firmware/Custom.rom",
+        // Installer image.
+        "if=none,id=installer,format=raw,snapshot=on,file=Base,,System.img",
+        // Raw passthrough device.
+        "format=host_device,file=/dev/disk,,by-id/x,",
+        // Bridge stream socket.
+        "stream,id=reimsbridge0,addr.type=unix,addr.path=/tmp/vm/bri,,dge.sock",
+        // Management relay chardevs.
+        "socket,id=reimstools-out-chardev,path=/tmp/vm/mgmt,,out.sock",
+        "socket,id=reimstools-in-chardev,path=/tmp/vm/mgmt,,in.sock",
+        // REIMSPROV image.
+        "id=reimsprov,if=none,format=raw,readonly=on,file=prov,,img",
+    ] {
+        assert!(
+            has_arg(&command, expected),
+            "missing {expected:?} in {:?}",
+            command.args
+        );
+    }
+
+    // The kernel TAP ifname is an option value too.
+    let mut tap = spec(HostOs::Linux, GraphicsMode::Reims);
+    tap.vm.set_network_config(NetworkConfig {
+        mode: NetworkMode::Bridge,
+        uplink_guid: Some(String::from("eth0")),
+        uplink_name: Some(String::from("eth0")),
+        mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
+    });
+    tap.tap_ifname = Some(String::from("tap,0"));
+    tap.mgmt_out_socket = Some(String::from("/tmp/mgmt-out.sock"));
+    tap.mgmt_in_socket = Some(String::from("/tmp/mgmt-in.sock"));
+    let command = adapter.build(&tap).expect("tap command");
+    assert!(
+        has_arg(
+            &command,
+            "tap,ifname=tap,,0,script=no,downscript=no,id=reimsbridge0"
+        ),
+        "{:?}",
+        command.args
+    );
+}
+
 /// The relay's role in the rendered command: the two management
 /// chardevs are endpoints only. No `filter-redirector` (or any other
 /// QEMU object) references them, so the relay forwards no frames; the

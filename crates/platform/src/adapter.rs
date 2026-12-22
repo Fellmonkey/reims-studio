@@ -294,7 +294,10 @@ impl EngineAdapter {
         pair(
             &mut args,
             "-drive",
-            format!("if=pflash,format=raw,readonly=on,file={engine}/firmware/OVMF_CODE.fd"),
+            format!(
+                "if=pflash,format=raw,readonly=on,file={}",
+                qemu_opt_value(&format!("{engine}/firmware/OVMF_CODE.fd"))
+            ),
         );
         pair(
             &mut args,
@@ -317,7 +320,10 @@ impl EngineAdapter {
             pair(
                 &mut args,
                 "-drive",
-                format!("if=none,id=installer,format=raw,snapshot=on,file={image}"),
+                format!(
+                    "if=none,id=installer,format=raw,snapshot=on,file={}",
+                    qemu_opt_value(image)
+                ),
             );
             pair(&mut args, "-device", "ide-hd,bus=sata.1,drive=installer");
         }
@@ -434,7 +440,7 @@ impl EngineAdapter {
 /// merged extra args use, so the two can never drift.
 #[must_use]
 pub fn provision_usb_args(path: &str) -> Vec<String> {
-    let escaped = path.replace('\\', "/").replace(',', ",,");
+    let escaped = qemu_opt_value(&path.replace('\\', "/"));
     vec![
         String::from("-drive"),
         format!("id=reimsprov,if=none,format=raw,readonly=on,file={escaped}"),
@@ -501,7 +507,10 @@ fn network_socket_args(
             Some(tap_ifname) => {
                 pairs.push((
                     "-netdev",
-                    format!("tap,ifname={tap_ifname},script=no,downscript=no,id=reimsbridge0"),
+                    format!(
+                        "tap,ifname={},script=no,downscript=no,id=reimsbridge0",
+                        qemu_opt_value(tap_ifname)
+                    ),
                 ));
             }
             None => {
@@ -520,7 +529,10 @@ fn network_socket_args(
                 // listener before start, so QEMU connects as a client.
                 pairs.push((
                     "-netdev",
-                    format!("stream,id=reimsbridge0,addr.type=unix,addr.path={bridge_socket}"),
+                    format!(
+                        "stream,id=reimsbridge0,addr.type=unix,addr.path={}",
+                        qemu_opt_value(bridge_socket)
+                    ),
                 ));
             }
         }
@@ -538,11 +550,17 @@ fn network_socket_args(
     }
     pairs.push((
         "-chardev",
-        format!("socket,id=reimstools-out-chardev,path={mgmt_out}"),
+        format!(
+            "socket,id=reimstools-out-chardev,path={}",
+            qemu_opt_value(mgmt_out)
+        ),
     ));
     pairs.push((
         "-chardev",
-        format!("socket,id=reimstools-in-chardev,path={mgmt_in}"),
+        format!(
+            "socket,id=reimstools-in-chardev,path={}",
+            qemu_opt_value(mgmt_in)
+        ),
     ));
     // The management SLIRP network lives on its own subnet
     // (10.222.0.0/24, host alias 10.222.0.2): the guest reaches the
@@ -593,7 +611,7 @@ fn network_socket_args(
 fn system_drive_arg(vm: &VmConfig) -> String {
     let cache = vm.disk_cache.qemu_value();
     if vm.disk_kind == reims_core::contracts::DiskKind::Raw {
-        let device = vm.raw_disk_path.as_deref().unwrap_or_default();
+        let device = qemu_opt_value(vm.raw_disk_path.as_deref().unwrap_or_default());
         format!(
             "if=none,id=disk0,format=host_device,file={device},discard=unmap,\
              detect-zeroes=unmap,aio=threads,cache={cache}"
@@ -609,6 +627,15 @@ fn system_drive_arg(vm: &VmConfig) -> String {
 fn pair(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
     args.push(String::from(flag));
     args.push(value.into());
+}
+
+/// Escapes one value for a comma-separated QEMU option string: a comma
+/// separates options, so a literal comma (legal in VM names, engine ids and
+/// host paths) is doubled. Every interpolation of a path or name into an
+/// option value goes through this; plain argument values (program paths,
+/// environment) are not QEMU option syntax and stay unescaped.
+fn qemu_opt_value(value: &str) -> String {
+    value.replace(',', ",,")
 }
 
 fn env_set(env: &mut BTreeMap<String, String>, key: &str, value: impl Into<String>) {
@@ -675,9 +702,9 @@ fn graphics_device(spec: &VmSpec, engine: &str) -> String {
         (String::new(), resolution)
     };
     let mut device = format!(
-        "reims-graphics-pci,addr=0x3,romfile={engine}/firmware/{romfile}{displays},\
+        "reims-graphics-pci,addr=0x3,romfile={}{displays},\
          resolution={resolution}",
-        romfile = spec.manifest.rom_filename,
+        qemu_opt_value(&format!("{engine}/firmware/{}", spec.manifest.rom_filename)),
     );
     if spec.vm.hidpi == HiDpi::TwoX {
         device.push_str(",hidpi=2x");

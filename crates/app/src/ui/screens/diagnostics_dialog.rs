@@ -75,7 +75,7 @@ pub(crate) fn view<'a>(page: Ui<'a>, studio: &Studio, theme: &'a Theme) -> Ui<'a
 
     let copy_summary = |studio: &Studio| {
         data.map(|data| {
-            Message::CopyText(crate::diagnostics::summary_for_clipboard(
+            Message::CopyText(format::memoized_redaction(
                 &data.outcome.summary_text,
                 &crate::diagnostics::default_roots(&studio.portable_root),
             ))

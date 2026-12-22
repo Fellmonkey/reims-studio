@@ -18,8 +18,8 @@ use crate::{Message, Studio};
 /// The Esc-to-exit hook rides the same service but is independent of
 /// the chord preference: while fullscreen is verified applied the
 /// service is kept alive and armed via `set_fullscreen_active` (the
-/// pid comes from guest-window discovery, with the same direct
-/// `find_qemu_pid` fallback `sync_ime_hook` uses), even when the
+/// pid comes from guest-window discovery's cached `window_pid`; no
+/// fresh process-table scan runs on this UI thread), even when the
 /// hotkey itself is off — that is the anti-trap exit when a fullscreen
 /// guest covers the only monitor. Its `FullscreenEsc` events drain
 /// into the same `ToggleFullscreen` path, guarded by `fullscreen_on`
@@ -67,11 +67,7 @@ pub(super) fn sync_fullscreen_hotkey(studio: &mut Studio, tasks: &mut Vec<Task<M
     }
     let saved_chord = studio.fullscreen_hotkey.saved_chord.clone();
     let guest_pid = if fullscreen_active {
-        studio
-            .vm
-            .window_pid
-            .or_else(reims_platform::find_qemu_pid)
-            .unwrap_or(0)
+        super::window::cached_guest_pid(studio.vm.window_pid)
     } else {
         0
     };

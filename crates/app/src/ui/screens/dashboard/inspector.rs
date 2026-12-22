@@ -115,6 +115,14 @@ pub(super) fn inspector_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
     )
 }
 
+/// The pager's prev/next enabled states (`at_first`, `at_last`) for the raw
+/// page index: `page_slice` clamps the page to the last one, so the edges are
+/// judged from that same clamped value.
+fn pager_edges(raw_page: usize, pages: usize) -> (bool, bool) {
+    let page = raw_page.min(pages.saturating_sub(1));
+    (page == 0, pages == 0 || page + 1 >= pages)
+}
+
 /// The launcher log is a troubleshooting tool, not home-screen content: it
 /// stays collapsed to one line until the user asks for the full panel.
 /// Expanded it offers App/QEMU/Serial tabs, search with an errors-only
@@ -197,8 +205,10 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         if !ui.query.trim().is_empty() {
             let page_size = visible_page_size(ui.height_px);
             let pages = crate::log_view::page_count(ui.filtered_cache.len(), page_size);
-            let at_first = ui.match_page == 0;
-            let at_last = pages == 0 || ui.match_page + 1 >= pages;
+            // `page_slice` clamps the raw page to the last page: judge
+            // first/last from the same clamped value, or the pager shows
+            // "next" enabled on the last page and "prev" disabled there.
+            let (at_first, at_last) = pager_edges(ui.match_page, pages);
             let mut match_items: Vec<Ui<'a>> = vec![
                 t::muted_inline(
                     theme,
@@ -276,9 +286,9 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 .width(Length::Fill)
                 .padding(iced::Padding {
                     top: 0.0,
-                    right: if rtl { 0.0 } else { 14.0 },
+                    right: if rtl { 0.0 } else { tokens::SCROLL_GUTTER },
                     bottom: 0.0,
-                    left: if rtl { 14.0 } else { 0.0 },
+                    left: if rtl { tokens::SCROLL_GUTTER } else { 0.0 },
                 })
                 ._boxed(),
         )
@@ -344,4 +354,25 @@ pub(super) fn log_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         tr.tr("dash-log-title"),
         column(items).spacing(tokens::GAP_SM)._boxed(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pager_edges;
+
+    /// The pager judges first/last from the page `page_slice` clamps to,
+    /// not from the raw stored index.
+    #[test]
+    fn pager_edges_judge_the_clamped_page() {
+        assert_eq!(pager_edges(0, 4), (true, false));
+        assert_eq!(pager_edges(2, 4), (false, false));
+        assert_eq!(pager_edges(3, 4), (false, true));
+        // A raw page past the end clamps to the last page: prev enabled,
+        // next disabled (the old raw comparison enabled next).
+        assert_eq!(pager_edges(99, 4), (false, true));
+        // No pages and one page: both edges at once, nothing to page.
+        assert_eq!(pager_edges(0, 0), (true, true));
+        assert_eq!(pager_edges(5, 0), (true, true));
+        assert_eq!(pager_edges(0, 1), (true, true));
+    }
 }

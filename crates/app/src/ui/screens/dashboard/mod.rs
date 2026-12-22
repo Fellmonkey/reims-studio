@@ -99,24 +99,31 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
                 crate::ActionKind::Launch | crate::ActionKind::Restart
             )
         });
+    // A VM being deleted accepts no lifecycle action at all: the deletion
+    // owns its disk and registration, so start/stop/snapshot/eject/suspend
+    // would race it (the start handler has its own guard; the rest do not).
+    let deleting = studio.vm.deleting;
     Actions {
-        start: !studio.vm.launched && !suspended,
-        stop: studio.vm.launched,
-        status: studio.vm.launched,
-        snapshot: !studio.vm.launched && !suspended,
-        eject: !suspended
+        start: !deleting && !studio.vm.launched && !suspended,
+        stop: !deleting && studio.vm.launched,
+        status: !deleting && studio.vm.launched,
+        snapshot: !deleting && !studio.vm.launched && !suspended,
+        eject: !deleting
+            && !suspended
             && studio
                 .vm_config
                 .as_ref()
                 .is_some_and(|config| config.installer_attached),
-        suspend: studio.vm.launched
+        suspend: !deleting
+            && studio.vm.launched
             && studio.suspend.supported
             && !studio.suspend.busy
             && !suspended,
-        resume: suspended && !studio.vm.launched && !studio.suspend.busy,
-        discard: suspended && !studio.vm.launched && !studio.suspend.busy,
-        restart: studio.vm.launched && !busy,
-        fullscreen: studio.vm.launched
+        resume: !deleting && suspended && !studio.vm.launched && !studio.suspend.busy,
+        discard: !deleting && suspended && !studio.vm.launched && !studio.suspend.busy,
+        restart: !deleting && studio.vm.launched && !busy,
+        fullscreen: !deleting
+            && studio.vm.launched
             && (!cfg!(target_os = "linux")
                 // Empty display variables count as unset — the one
                 // platform session spelling (guest_window_session_is_wayland).
@@ -124,8 +131,8 @@ pub(crate) fn actions(studio: &Studio) -> Actions {
                     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
                     std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
                 )),
-        force_stop: studio.vm.launched,
-        delete: !studio.vm.launched && !busy,
+        force_stop: !deleting && studio.vm.launched,
+        delete: !deleting && !studio.vm.launched && !busy,
     }
 }
 
@@ -851,6 +858,46 @@ mod tests {
         );
         assert!(fullscreen_session_supported(false, false));
         assert!(fullscreen_session_supported(false, true));
+    }
+
+    /// Every lifecycle action is gated on the deletion state, not just
+    /// restart/delete: a deletion owns the VM's disk and registration.
+    #[test]
+    fn deletion_disables_every_lifecycle_action() {
+        use crate::ui::screens::dashboard::actions;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = installed_studio(directory.path());
+        let normal = actions(&studio);
+        assert!(normal.start && normal.snapshot && normal.eject && normal.delete);
+
+        studio.vm.deleting = true;
+        let deleting = actions(&studio);
+        for (name, enabled) in [
+            ("start", deleting.start),
+            ("stop", deleting.stop),
+            ("status", deleting.status),
+            ("snapshot", deleting.snapshot),
+            ("eject", deleting.eject),
+            ("suspend", deleting.suspend),
+            ("resume", deleting.resume),
+            ("discard", deleting.discard),
+            ("restart", deleting.restart),
+            ("fullscreen", deleting.fullscreen),
+            ("force_stop", deleting.force_stop),
+            ("delete", deleting.delete),
+        ] {
+            assert!(!enabled, "{name} must be disabled while deleting");
+        }
+
+        // Same matrix with a running VM.
+        studio.vm.deleting = false;
+        studio.vm.launched = true;
+        let running = actions(&studio);
+        assert!(running.stop && running.force_stop);
+        studio.vm.deleting = true;
+        let deleting = actions(&studio);
+        assert!(!deleting.stop && !deleting.force_stop && !deleting.fullscreen);
     }
 
     #[test]

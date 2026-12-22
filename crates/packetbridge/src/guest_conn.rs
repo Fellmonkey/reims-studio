@@ -48,6 +48,12 @@ impl Drop for ConnSlotGuard<'_> {
     }
 }
 
+/// Test-only seam: when set, makes the installed read-handle clone step fail,
+/// so a serve path takes its early-exit cleanup (the same exit a real failed
+/// clone would take) deterministically in a test.
+#[cfg(test)]
+static FAIL_READ_CLONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Simplified MVP peer authorization.
 ///
 /// The per-VM socket lives in a directory the launcher creates for that
@@ -90,6 +96,10 @@ pub(crate) fn serve_guest_conn(core: Arc<BridgeCore>, stream: UnixStream) {
     // From here the slot is ours: every exit below releases it.
     let _slot = ConnSlotGuard { core: &core, id };
     let read_handle = {
+        #[cfg(test)]
+        if FAIL_READ_CLONE.load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(slot) = core.conn.lock() else {
             return;
         };
@@ -366,5 +376,29 @@ mod tests {
             !core.is_connected(),
             "the slot must be free after the guest disconnects"
         );
+    }
+
+    /// The slot guard's real purpose: an *early* exit of the serve path
+    /// (here a forced read-clone failure) clears the installed connection too,
+    /// even though the guest never reached the normal read-loop end.
+    #[test]
+    fn serve_guest_conn_clears_the_slot_on_an_early_exit() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (client, server) = connected_pair(dir.path(), "early.sock");
+        let host_mac = [0x02, 0, 0, 0, 0, 0xf0];
+        let (hub, _fake) = crate::tests::test_hub(host_mac);
+        let (core, _rx) = BridgeCore::new_for_test(1, [0x52, 0x54, 0, 0, 0, 1], hub, 8);
+        super::FAIL_READ_CLONE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let serving = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || serve_guest_conn(core, server))
+        };
+        serving.join().unwrap_or_else(|e| panic!("serve: {e:?}"));
+        super::FAIL_READ_CLONE.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !core.is_connected(),
+            "an early exit must clear the installed connection"
+        );
+        drop(client);
     }
 }

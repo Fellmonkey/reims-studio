@@ -528,6 +528,14 @@ mod tests {
         // starts here too but no chord is active, so polling is empty
         // and inactive drops cleanly either way.
         let service = super::FullscreenHotkeyService::new().expect("service starts");
+        // The process-wide Esc-hook state admits one owner: a second live
+        // service would overwrite the first's state and its Drop would
+        // disarm the first.
+        #[cfg(windows)]
+        assert!(
+            super::FullscreenHotkeyService::new().is_err(),
+            "a second service must be refused while the first is alive"
+        );
         service.set_inactive();
         service.set_fullscreen_active(true, 0);
         service.set_fullscreen_active(true, 0);

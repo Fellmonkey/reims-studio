@@ -99,8 +99,10 @@ util_name=""
 # x86_64 only: reims-util emits x86-64 macOS artifacts; arm64 VMs are driven
 # by reims-ctl/Ambrosia instead.
 if [[ "$guest_arch" == "x86_64" ]]; then
+  # `|| true` keeps `set -e` from aborting on a failed grep before the
+  # explicit missing-pin message below.
   util_ref="$(grep 'pub const REV:' crates/reims-ctl/src/reims_util.rs \
-    | grep -oE '[0-9a-f]{40}' | head -n 1)"
+    | grep -oE '[0-9a-f]{40}' | head -n 1 || true)"
   test -n "$util_ref" || { echo "no reims-util pin in reims-ctl source" >&2; exit 1; }
   echo "reims-util pin: $util_ref"
   util_name="reims-util"

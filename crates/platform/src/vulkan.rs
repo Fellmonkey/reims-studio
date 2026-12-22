@@ -71,6 +71,41 @@ pub fn vulkan_loader_present() -> bool {
     }
 }
 
+/// Owns `resource` and hands it to `dispose` exactly once on drop (panic
+/// unwinding included). `ash::Instance` has no `Drop` of its own, so this
+/// is the one place that guarantees a probe never leaks its Vulkan
+/// instance; the seam is generic so tests can count disposals on a fake
+/// value instead of a real loader.
+struct DisposeOnDrop<T, F: FnOnce(&T)> {
+    resource: Option<T>,
+    dispose: Option<F>,
+}
+
+impl<T, F: FnOnce(&T)> DisposeOnDrop<T, F> {
+    fn new(resource: T, dispose: F) -> Self {
+        Self {
+            resource: Some(resource),
+            dispose: Some(dispose),
+        }
+    }
+
+    fn get(&self) -> &T {
+        match &self.resource {
+            Some(resource) => resource,
+            // Only `Drop` takes the resource out.
+            None => unreachable!("resource is present until drop"),
+        }
+    }
+}
+
+impl<T, F: FnOnce(&T)> Drop for DisposeOnDrop<T, F> {
+    fn drop(&mut self) {
+        if let (Some(resource), Some(dispose)) = (self.resource.take(), self.dispose.take()) {
+            dispose(&resource);
+        }
+    }
+}
+
 /// Asks the platform Vulkan loader itself for its physical devices.
 ///
 /// A missing loader or failed instance/enumeration leaves the corresponding
@@ -79,24 +114,35 @@ pub fn vulkan_loader_present() -> bool {
 #[must_use]
 pub fn probe_vulkan_loader() -> VulkanLoaderProbe {
     let loader = vulkan_loader_present();
-    // SAFETY: dlopen/dynamic loading follows ash's contract; the instance is
-    // created and destroyed within this block and no Vulkan pointers escape.
-    unsafe {
-        let Ok(entry) = ash::Entry::load() else {
-            return VulkanLoaderProbe {
-                loader,
-                ..VulkanLoaderProbe::default()
-            };
+    // SAFETY: dlopen/dynamic loading follows ash's contract; the entry keeps
+    // the loader library alive for every call made through it.
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else {
+        return VulkanLoaderProbe {
+            loader,
+            ..VulkanLoaderProbe::default()
         };
-        use ash::vk;
-        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 2, 0));
-        let info = vk::InstanceCreateInfo::default().application_info(&app);
-        let Ok(instance) = entry.create_instance(&info, None) else {
-            return VulkanLoaderProbe {
-                loader: true,
-                ..VulkanLoaderProbe::default()
-            };
+    };
+    use ash::vk;
+    let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 2, 0));
+    let info = vk::InstanceCreateInfo::default().application_info(&app);
+    // SAFETY: `entry` is live and `info` is a valid create info; no
+    // allocation callbacks are requested.
+    let Ok(instance) = (unsafe { entry.create_instance(&info, None) }) else {
+        return VulkanLoaderProbe {
+            loader: true,
+            ..VulkanLoaderProbe::default()
         };
+    };
+    let guard = DisposeOnDrop::new(instance, |instance: &ash::Instance| {
+        // SAFETY: the instance came from the `Entry` above and owns no
+        // children: the probe creates no devices or surfaces and every
+        // enumerated handle is just an opaque copy.
+        unsafe { instance.destroy_instance(None) };
+    });
+    let instance = guard.get();
+    // SAFETY: `instance` is live for the guard's scope and every returned
+    // handle belongs to it; the property query only reads each handle.
+    let (probed, devices, versions) = unsafe {
         // Enumeration errors leave `probed` false; an empty successful
         // enumeration is a genuine "no GPU", not an unknown.
         let devices = instance.enumerate_physical_devices();
@@ -110,12 +156,13 @@ pub fn probe_vulkan_loader() -> VulkanLoaderProbe {
                 (version >> 22, (version >> 12) & 0x3FF, version & 0xFFF)
             })
             .collect();
-        VulkanLoaderProbe {
-            loader: true,
-            probed,
-            count: devices.len(),
-            versions,
-        }
+        (probed, devices, versions)
+    };
+    VulkanLoaderProbe {
+        loader: true,
+        probed,
+        count: devices.len(),
+        versions,
     }
 }
 
@@ -151,14 +198,21 @@ fn run_vulkaninfo(timeout: Duration) -> Option<String> {
 #[must_use]
 pub fn parse_vulkaninfo(output: &str) -> VulkanInfoProbe {
     let mut result = VulkanInfoProbe::default();
-    let mut ids = Vec::new();
+    // (vendorID, deviceID) per GPU: two devices are identical only when
+    // both halves match. A bare deviceID line (summary ids-only) pairs
+    // with an empty vendor.
+    let mut ids: Vec<(String, String)> = Vec::new();
+    let mut vendor = None;
     for line in output.lines() {
         let line = line.trim();
         if let Some(name) = line.strip_prefix("deviceName = ") {
             result.devices.push(name.trim().to_owned());
         }
+        if let Some(id) = line.strip_prefix("vendorID = ") {
+            vendor = Some(id.trim().to_owned());
+        }
         if let Some(id) = line.strip_prefix("deviceID = ") {
-            ids.push(id.trim().to_owned());
+            ids.push((vendor.take().unwrap_or_default(), id.trim().to_owned()));
         }
         if let Some(version) = line.strip_prefix("Vulkan instance version: ") {
             let mut parts = version.trim().split('.');
@@ -194,16 +248,42 @@ pub fn parse_vulkaninfo(output: &str) -> VulkanInfoProbe {
         }
     }
     let mut seen = std::collections::BTreeSet::new();
-    result.identical_ids = ids.iter().any(|id| !seen.insert(id));
+    result.identical_ids = ids.iter().any(|id| !seen.insert(id.clone()));
     if result.devices.is_empty() {
-        result.devices = ids;
+        result.devices = ids.into_iter().map(|(_, device)| device).collect();
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_vulkaninfo;
+    use super::{DisposeOnDrop, parse_vulkaninfo};
+
+    /// The instance guard disposes its resource exactly once: on the normal
+    /// path, and (via unwinding) on the error paths a probe can take.
+    #[test]
+    fn the_dispose_guard_runs_exactly_once_on_every_path() {
+        let disposed = std::cell::Cell::new(0_u32);
+        {
+            let guard = DisposeOnDrop::new(String::from("fake-instance"), |resource: &String| {
+                assert_eq!(resource, "fake-instance");
+                disposed.set(disposed.get() + 1);
+            });
+            assert_eq!(guard.get(), "fake-instance");
+        }
+        assert_eq!(disposed.get(), 1, "dropped once");
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test proves the guard disposes while a probe unwinds"
+        )]
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = DisposeOnDrop::new((), |(): &()| disposed.set(disposed.get() + 1));
+            panic!("probe failure");
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(disposed.get(), 2, "disposed while unwinding too");
+    }
 
     #[test]
     fn vulkaninfo_parser_reads_names_and_ids() {
@@ -247,6 +327,29 @@ GPU1:
         assert!(!distinct.identical_ids);
         let single = parse_vulkaninfo("deviceID = 0x2786\n");
         assert!(!single.identical_ids);
+    }
+
+    /// The deviceID alone is not an identity: an NVIDIA and an Intel GPU can
+    /// report the same deviceID, and only the (vendorID, deviceID) pair
+    /// decides whether the loader can select by ids.
+    #[test]
+    fn identical_ids_compare_the_vendor_and_device_pair() {
+        let same_device_other_vendor = parse_vulkaninfo(
+            "vendorID = 0x10de\ndeviceID = 0x2786\nvendorID = 0x8086\ndeviceID = 0x2786\n",
+        );
+        assert!(
+            !same_device_other_vendor.identical_ids,
+            "same deviceID under different vendors is not identical"
+        );
+        let same_pair = parse_vulkaninfo(
+            "vendorID = 0x10de\ndeviceID = 0x2786\nvendorID = 0x10de\ndeviceID = 0x2786\n",
+        );
+        assert!(same_pair.identical_ids);
+        // The ids-only device-name fallback still carries the deviceIDs.
+        assert_eq!(
+            same_device_other_vendor.devices,
+            [String::from("0x2786"), String::from("0x2786")]
+        );
     }
 
     #[test]

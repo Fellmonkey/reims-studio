@@ -571,6 +571,24 @@ fn clamp_u16(value: u32) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
+/// Combines a window's parent-relative `GetGeometry` rectangle
+/// `(x, y, width, height)` with its origin translated onto the root
+/// window into a screen rectangle: `GetGeometry` coordinates alone are
+/// relative to the parent, so a monitor lookup on them picks the wrong
+/// monitor. Windows' `GetWindowRect` already answers screen coordinates,
+/// so only the X11 path needs this combination.
+#[cfg(any(target_os = "linux", test))]
+fn geometry_screen_rect(geometry: (i16, i16, u16, u16), root_origin: (i16, i16)) -> WindowRect {
+    let (_, _, width, height) = geometry;
+    let (x, y) = root_origin;
+    WindowRect {
+        left: i32::from(x),
+        top: i32::from(y),
+        right: i32::from(x) + i32::from(width),
+        bottom: i32::from(y) + i32::from(height),
+    }
+}
+
 #[cfg(windows)]
 mod windows;
 

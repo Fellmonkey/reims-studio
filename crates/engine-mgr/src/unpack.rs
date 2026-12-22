@@ -672,12 +672,12 @@ fn recover_commit(destination: &Path) -> Result<(), EngineError> {
     std::fs::remove_file(&journal).map_err(|source| EngineError::io(&journal, source))
 }
 
-/// Deletes backup trees that no journal references once the destination is
-/// installed: a validated GC instead of a blind restore.
+/// Deletes backup trees that no journal references, even when `destination`
+/// itself is absent: a crashed commit with a missing journal would otherwise
+/// leave its parked tree behind forever. A validated GC instead of a blind
+/// restore. Called with the install lock held, so no live installer owns any
+/// backup sibling.
 fn gc_backups(destination: &Path) -> Result<(), EngineError> {
-    if !path_exists(destination) {
-        return Ok(());
-    }
     let Some(prefix) = backup_prefix(destination) else {
         return Ok(());
     };

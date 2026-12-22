@@ -114,14 +114,18 @@ async fn longpoll_wakes_when_another_task_posts() {
             .contains("204 No Content")
     );
     let address = fixture.address;
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<()>(1);
     let waiter = tokio::spawn(async move {
+        let _ = ready_tx.send(()).await;
         request(
             address,
             &http_request("GET", "/clipboard/meta?since=1&wait=5", b""),
         )
         .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Wait until the longpoll is about to send its request, so the POST
+    // below wakes a parked waiter instead of racing it.
+    ready_rx.recv().await.expect("longpoll ready");
     assert!(
         request(fixture.address, &http_request("POST", "/clipboard", b"two"),)
             .await
@@ -206,14 +210,16 @@ async fn longpoll_on_never_set_slot_waits_then_304() {
 async fn longpoll_on_never_set_slot_wakes_on_first_post() {
     let fixture = fixture().await;
     let address = fixture.address;
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<()>(1);
     let waiter = tokio::spawn(async move {
+        let _ = ready_tx.send(()).await;
         request(
             address,
             &http_request("GET", "/clipboard/meta?since=0&wait=5", b""),
         )
         .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    ready_rx.recv().await.expect("longpoll ready");
     assert!(
         !waiter.is_finished(),
         "never-set slot must hold the longpoll open, not answer at once"
@@ -254,14 +260,16 @@ async fn longpoll_stale_since_colliding_with_first_post_still_delivers() {
     // firing during the wait is what makes this waiter deliver.
     let fixture = fixture().await;
     let address = fixture.address;
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<()>(1);
     let waiter = tokio::spawn(async move {
+        let _ = ready_tx.send(()).await;
         request(
             address,
             &http_request("GET", "/clipboard/meta?since=1&wait=5", b""),
         )
         .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    ready_rx.recv().await.expect("longpoll ready");
     assert!(
         !waiter.is_finished(),
         "stale since on the never-set slot must wait for the first post"
@@ -306,14 +314,16 @@ async fn longpoll_waking_into_a_disabled_policy_answers_503() {
             .contains("204 No Content")
     );
     let address = fixture.address;
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<()>(1);
     let waiter = tokio::spawn(async move {
+        let _ = ready_tx.send(()).await;
         request(
             address,
             &http_request("GET", "/clipboard/meta?since=1&wait=5", b""),
         )
         .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    ready_rx.recv().await.expect("longpoll ready");
     *handle.write().expect("policy lock") = ClipboardPolicy {
         enabled: false,
         ..ClipboardPolicy::default()

@@ -24,6 +24,28 @@ fn post_host_text_task(studio: &Studio, port: u16, token: String, value: String)
     )
 }
 
+/// Probes the host clipboard sequence on a worker and delivers it through
+/// the existing capture-answer message, whose `Unchanged` arm stamps the
+/// sequence (and makes the one text decision the capture path already
+/// makes). On Linux the probe spawns the bundled clip-tool helper (a
+/// targets query plus at most one content read, both bounded), so it must
+/// never run on the iced update thread; on Windows it is a cheap OS call,
+/// but routing both through the worker keeps the handler uniform.
+fn probe_host_sequence_task(studio: &mut Studio) -> Task<Message> {
+    // Hold the capture slot until the answer lands: the tick must not read
+    // the clipboard we just wrote while its sequence is still unknown (the
+    // `Unchanged` arm clears the flag when it stamps the sequence).
+    studio.bridge.clipboard_capture_pending = true;
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(reims_platform::clipboard_sequence)
+                .await
+                .unwrap_or(0)
+        },
+        |sequence| Message::HostTypedClipboard(crate::HostTypedCapture::Unchanged(sequence)),
+    )
+}
+
 /// Starts one guest-to-host longpoll with this host's echo guards and
 /// the current policy applied, marking the guest contour in flight.
 fn guest_typed_task(studio: &mut Studio, port: u16, token: String) -> Task<Message> {
@@ -286,7 +308,13 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         studio.bridge.clipboard_guest_since = id;
                     }
                     studio.bridge.agent_active = true;
-                    studio.bridge.clipboard_sequence = reims_platform::clipboard_sequence();
+                    // The host sequence suppresses re-capturing our own
+                    // clipboard write, but probing it on Linux spawns the
+                    // clip-tool helper (a targets query plus a content read,
+                    // both bounded): probe on a worker and deliver the value
+                    // through the existing capture-answer path, which only
+                    // stamps the sequence.
+                    let sequence_task = probe_host_sequence_task(studio);
                     match delivery {
                         crate::bridge::FilesDelivery::Folder { ambiguous, .. } => {
                             let text = studio.locale.tr_args(
@@ -342,7 +370,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                             ));
                         }
                     }
-                    Task::none()
+                    sequence_task
                 }
                 crate::GuestTypedClipboard::Image { id, dir, write } => {
                     if !policy.allows_guest_to_host(ClipKind::Image) {
@@ -357,7 +385,10 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         studio.bridge.clipboard_guest_since = id;
                     }
                     studio.bridge.agent_active = true;
-                    studio.bridge.clipboard_sequence = reims_platform::clipboard_sequence();
+                    // Same off-thread sequence probe as the Files arm: on
+                    // Linux the probe spawns the clip-tool helper, which
+                    // must never run on the iced update thread.
+                    let sequence_task = probe_host_sequence_task(studio);
                     match write {
                         ClipboardWrite::Applied => {
                             studio.push_log(studio.locale.tr("act-clipboard-image-applied-log"));
@@ -379,7 +410,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                             );
                         }
                     }
-                    Task::none()
+                    sequence_task
                 }
             }
         }
@@ -402,5 +433,37 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
             Task::none()
         }
         _ => Task::none(),
+    }
+}
+
+#[cfg(test)]
+mod sequence_probe_tests {
+    use super::probe_host_sequence_task;
+    use crate::HostTypedCapture;
+
+    /// The host-sequence probe runs as a worker task (never on the update
+    /// thread), holds the capture slot while it runs, and its answer lands
+    /// through the capture-answer path that stamps the sequence.
+    #[test]
+    fn a_probed_sequence_lands_through_the_capture_answer() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio.bridge.clipboard_capture_pending = false;
+
+        let task = probe_host_sequence_task(&mut studio);
+        assert!(
+            studio.bridge.clipboard_capture_pending,
+            "the capture slot is held while the sequence is unknown"
+        );
+        assert_eq!(task.units(), 1, "the probe runs as a worker task");
+
+        let _ = crate::update(
+            &mut studio,
+            crate::Message::HostTypedClipboard(HostTypedCapture::Unchanged(77)),
+        );
+        assert_eq!(
+            studio.bridge.clipboard_sequence, 77,
+            "the worker's answer stamps the sequence"
+        );
     }
 }

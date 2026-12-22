@@ -631,13 +631,16 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn the helper test process");
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        // The helper is a spawned copy of this test binary; it takes the lock
+        // within a second or two, so a 10 s deadline is ample and fails fast
+        // on a wedged spawn instead of hanging near the old 60 s bound.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !ready.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the helper process never took the lock"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
             crate::fsutil::FileLock::try_acquire(&lock_path)

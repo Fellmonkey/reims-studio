@@ -138,12 +138,12 @@ fn capture_inner(
     if with_qmp_session(&key, dump).is_err() {
         with_qmp_session(&key, dump)?;
     }
-    let bytes = std::fs::read(target).map_err(|error| format!("no screen dump: {error}"))?;
-    let frame = decode_ppm(&bytes, max_width)?;
-    // The dump is a throwaway transport file; leaving stale PPMs in the
-    // portable folder would only confuse a later run.
+    // The dump is a throwaway transport file: read it, then remove it on
+    // every outcome (a decode failure must not leave a stale PPM behind).
+    let read = std::fs::read(target);
     let _ = std::fs::remove_file(target);
-    Ok(frame)
+    let bytes = read.map_err(|error| format!("no screen dump: {error}"))?;
+    decode_ppm(&bytes, max_width)
 }
 
 /// Decoded PPM pixels before they become an iced handle.
@@ -202,10 +202,17 @@ fn decode_ppm(input: &[u8], max_width: u32) -> Result<RgbaFrame, String> {
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(3))
         .ok_or_else(|| String::from("screen dump is too large"))?;
+    let end = cursor
+        .checked_add(needed)
+        .ok_or_else(|| String::from("screen dump is too large"))?;
     let raster = input
-        .get(cursor..cursor + needed)
+        .get(cursor..end)
         .ok_or_else(|| String::from("truncated screen dump"))?;
-    let scale = (width / max_width).max(1);
+    // Never wider than the caller's preview limit: one source pixel per
+    // `scale`-wide chunk, so the output width is `width / scale` with
+    // `scale = ceil(width / max_width)` (a plain division only shrinks once
+    // width is at least twice the limit).
+    let scale = width.div_ceil(max_width.max(1)).max(1);
     let out_width = width / scale;
     let out_height = height / scale;
     let out_len = (out_width as usize)
@@ -319,6 +326,55 @@ mod tests {
         assert!(decode_ppm(b"P6\n0 1\n255\n", 640).is_err());
         assert!(decode_ppm(b"P6\n1 1\n15\n\x01", 640).is_err());
         assert!(decode_ppm(b"P6\n2 2\n255\n\x01\x02\x03", 640).is_err());
+    }
+
+    /// The documented `never exceeding max_width` contract: the scale is
+    /// the ceiling of width/max, so a 5px frame under a 4px limit shrinks
+    /// (the old floor division kept it at 5).
+    #[test]
+    fn decoding_never_exceeds_the_requested_max_width() {
+        let mut input = b"P6\n5 1\n255\n".to_vec();
+        input.extend_from_slice(&[0x7f; 5 * 3]);
+        for max in 1..=8u32 {
+            let frame = decode_ppm(&input, max).expect("frame");
+            assert!(frame.width <= max, "max={max} width={}", frame.width);
+        }
+        assert_eq!(decode_ppm(&input, 4).expect("frame").width, 2);
+        // A zero limit is not a division by zero: it degrades to one pixel.
+        assert_eq!(decode_ppm(&input, 0).expect("frame").width, 1);
+    }
+
+    /// A dump that fails to decode is still a throwaway transport file: it
+    /// must be removed, not left in the portable folder.
+    #[test]
+    fn a_failed_decode_still_removes_the_throwaway_dump() {
+        fn serve_bad_dump<S: crate::qmp::FakeQmpStream>(stream: S, target: PathBuf) {
+            let _captured = crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                if request["execute"] != "screendump" {
+                    return crate::qmp::FakeAction::AutoReply;
+                }
+                std::fs::write(&target, b"not a ppm").expect("write dump");
+                crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({ "return": {} }))
+            });
+        }
+
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("bad.ppm");
+        let server_target = target.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_bad_dump(stream, server_target);
+        });
+        let result = capture(None, port, &target);
+        server.join().expect("server thread");
+        assert!(result.is_err(), "garbage is not a frame");
+        assert!(
+            !target.exists(),
+            "a failed decode must not leave the PPM behind"
+        );
     }
 
     /// Minimal QMP peer over the shared fake harness: capabilities and

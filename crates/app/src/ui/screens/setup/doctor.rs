@@ -3,7 +3,7 @@
 use crate::ui::element::Ui;
 use crate::ui::theme as t;
 use crate::ui::tokens;
-use crate::{Message, Studio, warning_signature};
+use crate::{Message, Studio};
 use iced::Theme;
 use iced::advanced::Widget as _;
 use iced::widget::{checkbox, column, container, row};
@@ -14,7 +14,7 @@ use reims_platform::PreflightReport;
 /// Doctor can re-run and produce a different set, so the checkbox follows the
 /// stored signature rather than a boolean that outlives the report.
 pub(crate) fn acknowledged(studio: &Studio, report: &PreflightReport) -> bool {
-    warning_signature(report).is_some_and(|signature| {
+    crate::settings::setup_warning_signature(studio, report).is_some_and(|signature| {
         studio.doctor.warning_signature.as_deref() == Some(signature.as_str())
     })
 }
@@ -89,7 +89,7 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             if filtered {
                 items.push(t::muted(theme, tr.tr("doctor-engine-after-choice")));
             }
-            if warning_signature(report).is_some() {
+            if crate::settings::setup_warning_signature(studio, report).is_some() {
                 let checked = acknowledged(studio, report);
                 let confirm = container(
                     column![

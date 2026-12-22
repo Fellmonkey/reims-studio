@@ -90,9 +90,15 @@ def collect(upstream: Path, local: Path, args: argparse.Namespace) -> dict[str, 
     for relative in LOCAL_WATCH:
         path = local / relative
         sources[f"local/{relative}"] = digest_path(path) if path.exists() else "absent"
-    sources["ref/vgpu"] = args.vgpu_ref
+    # The resolved revision, not the raw --vgpu-ref: a branch-valued ref never
+    # changes, so upstream movement on that branch would go unnoticed.
+    sources["ref/vgpu"] = args.revision or args.vgpu_ref
     sources["ref/qemu"] = args.qemu_ref
     sources["ref/qemu_windows"] = args.qemu_ref_windows
+    if args.vgpu_repo:
+        # The publish job generates its changelog from this repository, so it
+        # must be the fork the build actually came from.
+        sources["repo/vgpu"] = args.vgpu_repo
     sources["build/channel"] = args.channel
     return sources
 
@@ -151,13 +157,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True, type=Path, help="new build-state.json")
     parser.add_argument("--report", type=Path, help="optional markdown report")
     parser.add_argument("--vgpu-ref", required=True)
+    parser.add_argument(
+        "--vgpu-repo",
+        default="",
+        help="reims-vgpu repository URL the ref came from, recorded in the state",
+    )
     parser.add_argument("--qemu-ref", required=True)
     parser.add_argument("--qemu-ref-windows", required=True)
     parser.add_argument("--channel", required=True)
     parser.add_argument(
         "--revision",
         default="",
-        help="resolved engine source SHA to record as this build's revision",
+        help="resolved engine source SHA recorded as this build's revision and "
+        "as the ref/vgpu input (a branch-valued --vgpu-ref would never change)",
     )
     parser.add_argument(
         "--build-id",

@@ -145,18 +145,23 @@ fn the_start_grace_ignores_early_misses_while_qemu_spawns() {
 }
 
 #[test]
-fn a_dead_pidfile_falls_back_to_the_legacy_tcp_qmp_port() {
+fn a_dead_pidfile_does_not_make_a_bare_tcp_listener_a_running_vm() {
     let directory = tempfile::tempdir().expect("temp dir");
     let mut studio = dashboard_studio(directory.path());
     let pid_file =
         crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm.name).join("qemu.pid");
     std::fs::create_dir_all(pid_file.parent().expect("vm dir")).expect("create vm dir");
-    // A pid no process can own: the pidfile must not be trusted on its own.
+    // A pid no process can own: the pidfile must not be trusted on its own,
+    // but it still owns the liveness answer - a bare listener on the QMP port
+    // is not a running VM either (the probe requires QEMU's greeting).
     std::fs::write(&pid_file, "4294967295").expect("write stale pidfile");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("tcp listener");
     studio.form.qmp_port = listener.local_addr().expect("address").port().to_string();
-    assert!(vm_is_running(&studio), "TCP QMP fallback should answer");
+    assert!(
+        !vm_is_running(&studio),
+        "neither a stale pidfile nor a greeting-less listener is a running VM"
+    );
     drop(listener);
     assert!(!vm_is_running(&studio), "a closed port means no QMP");
 }

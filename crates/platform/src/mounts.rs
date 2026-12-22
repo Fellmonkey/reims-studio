@@ -13,11 +13,44 @@
 
 use std::path::{Path, PathBuf};
 
+/// Decodes the octal escapes `/proc/mounts` (and `/proc/swaps`, `/etc/fstab`)
+/// use in place of whitespace and backslash: `\040` space, `\011` tab,
+/// `\012` newline, `\134` backslash. Any other `\` sequence is kept
+/// literally, matching the kernel's own spelling.
+#[must_use]
+pub fn unescape_mount_field(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut rest = field;
+    while let Some(index) = rest.find('\\') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let decoded = match tail.get(..4) {
+            Some("\\040") => Some(' '),
+            Some("\\011") => Some('\t'),
+            Some("\\012") => Some('\n'),
+            Some("\\134") => Some('\\'),
+            _ => None,
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &tail[4..];
+            }
+            None => {
+                out.push('\\');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The kind (`ext4`, `btrfs`, …) of the longest mount in `mounts` that
 /// contains `target`, or `"unknown"` when no mount contains it.
-/// `\040`-escaped spaces in mount points are unescaped, and ties
-/// between equally long mount points resolve to the later line (the
-/// table's own stacking order).
+/// Escaped mount points are decoded (see [`unescape_mount_field`]), and
+/// ties between equally long mount points resolve to the later line
+/// (the table's own stacking order).
 #[must_use]
 pub fn parse_mounts(mounts: &str, target: &Path) -> String {
     let best = mounts
@@ -27,7 +60,7 @@ pub fn parse_mounts(mounts: &str, target: &Path) -> String {
             let _device = fields.next()?;
             let mount = fields.next()?;
             let kind = fields.next()?;
-            let path = PathBuf::from(mount.replace("\\040", " "));
+            let path = PathBuf::from(unescape_mount_field(mount));
             target.starts_with(&path).then(|| (path, kind.to_owned()))
         })
         .max_by_key(|(path, _)| path.components().count());
@@ -37,16 +70,17 @@ pub fn parse_mounts(mounts: &str, target: &Path) -> String {
 /// The source device of the `/` mount in a `/proc/mounts` table (the
 /// last `/` line wins, matching mount stacking), or `None` when the
 /// table holds no root mount. Lines are read the same way as
-/// [`parse_mounts`]: whitespace fields, source first, target second.
+/// [`parse_mounts`]: whitespace fields, source first, target second,
+/// with the table's octal escapes decoded.
 #[must_use]
 pub fn root_source(mounts: &str) -> Option<String> {
     let mut source = None;
     for line in mounts.lines() {
         let mut fields = line.split_whitespace();
         if let (Some(device), Some(target)) = (fields.next(), fields.next())
-            && target == "/"
+            && unescape_mount_field(target) == "/"
         {
-            source = Some(device.to_owned());
+            source = Some(unescape_mount_field(device));
         }
     }
     source
@@ -174,8 +208,42 @@ fn windows_filesystem_at(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filesystem_at, parse_mounts, root_source};
+    use super::{filesystem_at, parse_mounts, root_source, unescape_mount_field};
     use std::path::Path;
+
+    /// The kernel escapes whitespace and backslash in mount-table fields;
+    /// decoding only `\040` would leave tabs, newlines and backslashes
+    /// inside path spellings that can never match a real directory.
+    #[test]
+    fn mount_fields_decode_every_octal_escape() {
+        assert_eq!(unescape_mount_field(r"/mnt/a\040b"), "/mnt/a b");
+        assert_eq!(unescape_mount_field(r"/mnt/a\011b"), "/mnt/a\tb");
+        assert_eq!(unescape_mount_field(r"/mnt/a\012b"), "/mnt/a\nb");
+        assert_eq!(unescape_mount_field(r"/mnt/a\134b"), r"/mnt/a\b");
+        // Unknown escapes stay literal, and a trailing backslash survives.
+        assert_eq!(unescape_mount_field(r"/mnt/a\041b"), r"/mnt/a\041b");
+        assert_eq!(unescape_mount_field(r"/mnt/tail\"), r"/mnt/tail\");
+        assert_eq!(unescape_mount_field(r"\040\011\012\134"), " \t\n\\");
+        assert_eq!(unescape_mount_field("plain"), "plain");
+        assert_eq!(unescape_mount_field(""), "");
+    }
+
+    /// Every escape decodes before the longest-prefix match, so a mount
+    /// point containing a tab, newline or backslash still matches.
+    #[test]
+    fn parse_mounts_decodes_all_escapes_before_matching() {
+        let mounts = "\
+/dev/sda1 /mnt/ta\\011b ext4 rw 0 0
+/dev/sda2 /mnt/new\\012line xfs rw 0 0
+/dev/sda3 /mnt/back\\134slash btrfs rw 0 0
+";
+        assert_eq!(parse_mounts(mounts, Path::new("/mnt/ta\tb/x")), "ext4");
+        assert_eq!(parse_mounts(mounts, Path::new("/mnt/new\nline")), "xfs");
+        assert_eq!(
+            parse_mounts(mounts, Path::new(r"/mnt/back\slash/y")),
+            "btrfs"
+        );
+    }
 
     const MOUNTS: &str = "\
 /dev/sda1 / ext4 rw 0 0
@@ -226,6 +294,11 @@ tmpfs /run tmpfs rw,nosuid 0 0
 ";
         // The last stacked / mount wins, like the mount table itself.
         assert_eq!(root_source(mounts).as_deref(), Some("/dev/mapper/fancy"));
+        // The source field is decoded with the same escape table.
+        assert_eq!(
+            root_source("/dev/disk\\040name / ext4 rw 0 0\n").as_deref(),
+            Some("/dev/disk name")
+        );
         assert_eq!(root_source("tmpfs /run tmpfs rw 0 0\n"), None);
         assert_eq!(root_source("garbage line\n/dev/sda1\n"), None);
         assert_eq!(root_source(""), None);

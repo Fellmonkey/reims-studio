@@ -301,8 +301,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           # Miri ships as a nightly component; rust-toolchain.toml pins
-          # stable, so the toolchain is chosen explicitly here.
-          toolchain: nightly
+          # stable, so the toolchain is chosen explicitly here. The date is
+          # pinned: a floating `nightly` makes Miri change (and fail) without
+          # any code change. Bump it deliberately.
+          toolchain: nightly-2026-11-03
           components: miri
           cache: false
 
@@ -319,8 +321,8 @@ jobs:
           MIRIFLAGS: "-Zmiri-strict-provenance"
         run: |
           set -euo pipefail
-          cargo +nightly miri setup
-          cargo +nightly miri test -p reims-core --lib --locked
+          cargo +nightly-2026-11-03 miri setup
+          cargo +nightly-2026-11-03 miri test -p reims-core --lib --locked
 
   # Mutation testing: cargo-mutants injects small changes into the source and
   # fails when no test notices them - the gaps coverage cannot see. Scoped to

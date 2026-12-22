@@ -80,6 +80,16 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # Dump what the compiler actually produced for the regression registry
+        # validator (crates/core/tests/regressions.rs): the source scan alone
+        # would accept a test in a module that never compiles.
+        mkdir -p target
+        cargo nextest list --workspace --run-ignored all --locked \
+          --message-format oneline --color never --cargo-quiet > target/nextest-list.txt
+        # Exported for this step's test run (GITHUB_ENV alone only reaches
+        # later steps) and kept for any step that runs nextest afterwards.
+        export REIMS_NEXTEST_LIST=target/nextest-list.txt
+        echo "REIMS_NEXTEST_LIST=$REIMS_NEXTEST_LIST" >> "$GITHUB_ENV"
         cargo nextest run --workspace --profile ci --locked
         cargo test --workspace --doc --locked
         RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked

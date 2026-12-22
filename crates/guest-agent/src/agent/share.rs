@@ -418,6 +418,11 @@ const MOUNT_WEBDAV_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded budget of the `mount` listing itself.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
+/// How old a cached `mount` listing may be before it is refreshed: just
+/// under the mount-tick cadence, so the worker's own probe keeps the
+/// cache warm and the per-tick snapshot/report reads hit it instead of
+/// spawning `mount` every tick.
+const MOUNT_LISTING_CACHE_TTL: Duration = Duration::from_secs(12);
 /// Bounded budget of one force-unmount attempt.
 const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded budget of one share-sync DAV file transfer (the shell
@@ -719,6 +724,56 @@ pub trait MountBackend: Send + Sync {
     }
 }
 
+/// A TTL cache for an expensive, slowly-changing probe result (here the
+/// `mount` listing). Reads younger than the TTL are served without
+/// re-running the probe; a stale read refreshes exactly once. Used to
+/// keep the per-tick overlay snapshot and network report off the
+/// `mount` subprocess path while the mount-tick worker (on its own
+/// blocking thread) keeps the cache warm.
+struct TtlCache<T> {
+    inner: std::sync::Mutex<Option<(Instant, T)>>,
+    ttl: Duration,
+}
+
+impl<T> TtlCache<T> {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+            ttl,
+        }
+    }
+
+    /// Returns the cached value when it is fresh, else computes `refresh`
+    /// (exactly once), stores it and returns it.
+    fn get_or_refresh(&self, refresh: impl FnOnce() -> T) -> T
+    where
+        T: Clone,
+    {
+        let cached = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match *inner {
+                Some((refreshed_at, ref value)) if refreshed_at.elapsed() < self.ttl => {
+                    Some(value.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(value) = cached {
+            return value;
+        }
+        let fresh = refresh();
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+}
+
 /// The production backend: the real macOS `mount` / `ls` /
 /// `mount_webdav` / `umount` binaries through the crate's bounded
 /// runner. Constructed from the agent config (bridge URL, token,
@@ -727,6 +782,8 @@ pub struct RealMountBackend {
     base_url: String,
     token: String,
     state_dir: PathBuf,
+    /// Cache of the last `mount` listing (see [`TtlCache`]).
+    listing_cache: TtlCache<String>,
 }
 
 impl RealMountBackend {
@@ -744,6 +801,7 @@ impl RealMountBackend {
             base_url: base_url.into(),
             token: token.into(),
             state_dir: state_dir.into(),
+            listing_cache: TtlCache::new(MOUNT_LISTING_CACHE_TTL),
         }
     }
 
@@ -781,7 +839,24 @@ impl RealMountBackend {
         let cred_path = self
             .state_dir
             .join(format!("dav-cred.{}-{seq}", std::process::id()));
-        if fs::write(&cred_path, &cred_bytes).is_err() {
+        // The credential blob is a bearer secret: create it owner-only
+        // (0600) so it is never briefly world-readable before the fd-3
+        // handoff unlinks the pathname. The umask cannot widen a mode
+        // set at create time back up.
+        #[cfg(unix)]
+        let cred_written = {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            options
+                .open(&cred_path)
+                .and_then(|mut file| file.write_all(&cred_bytes))
+                .is_ok()
+        };
+        #[cfg(not(unix))]
+        let cred_written = fs::write(&cred_path, &cred_bytes).is_ok();
+        if !cred_written {
             return false;
         }
         let mount_url = format!("{}{}", self.base_url, root_dav_path(root_id));
@@ -847,8 +922,13 @@ impl RealMountBackend {
 
 impl MountBackend for RealMountBackend {
     fn listing(&self) -> String {
-        let run = run_bounded("mount", &[], LISTING_TIMEOUT, true);
-        String::from_utf8_lossy(&run.stdout).into_owned()
+        // Serve a fresh-enough cached listing without spawning `mount` on
+        // every tick; a stale cache refreshes once. The mount-tick worker
+        // keeps the cache warm from its own blocking thread.
+        self.listing_cache.get_or_refresh(|| {
+            let run = run_bounded("mount", &[], LISTING_TIMEOUT, true);
+            String::from_utf8_lossy(&run.stdout).into_owned()
+        })
     }
 
     fn probe_live(&self, node: &Path) -> bool {
@@ -1947,9 +2027,29 @@ fn move_replace(src: &Path, dest: &Path) -> bool {
     if fs::rename(src, dest).is_ok() {
         return true;
     }
-    if fs::remove_file(dest).is_ok() {
-        return fs::rename(src, dest).is_ok();
+    // Windows-style fallback: rename cannot replace an existing file.
+    // Move the destination aside, then move `src` into place; if the
+    // second rename also fails, restore the original destination so it
+    // is never lost.
+    if !dest.exists() {
+        return false;
     }
+    static MOVE_REPLACE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = MOVE_REPLACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let aside_name = format!(".reims-move-aside-{}-{seq}", std::process::id());
+    let aside = dest.parent().map_or_else(
+        || PathBuf::from(&aside_name),
+        |parent| parent.join(&aside_name),
+    );
+    let _ = fs::remove_file(&aside);
+    if fs::rename(dest, &aside).is_err() {
+        return false;
+    }
+    if fs::rename(src, dest).is_ok() {
+        let _ = fs::remove_file(&aside);
+        return true;
+    }
+    let _ = fs::rename(&aside, dest);
     false
 }
 

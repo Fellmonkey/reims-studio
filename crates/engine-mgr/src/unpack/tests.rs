@@ -3,6 +3,7 @@ use std::io::Write as _;
 use tar::EntryType;
 
 use super::MIN_DECOMPRESSED_BUDGET;
+use super::gc_backups;
 use super::journal_sibling;
 use super::staging_sibling;
 use crate::EngineError;
@@ -898,4 +899,18 @@ fn a_forged_journal_never_touches_another_tree() {
         b"keep"
     );
     assert_no_siblings(&destination);
+}
+
+#[test]
+fn gc_backups_collects_backups_when_destination_is_absent() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let destination = dir.path().join("engines");
+    // A crashed commit parked the old tree but crashed before writing (or
+    // after losing) the journal, so no destination is installed: the
+    // orphaned backup must still be collected, not leaked forever.
+    let backup = dir.path().join(".engines.backup-1-0");
+    std::fs::create_dir_all(&backup).expect("backup");
+    std::fs::write(backup.join("old.txt"), b"old").expect("stale file");
+    gc_backups(&destination).expect("gc");
+    assert!(!backup.exists(), "the orphaned backup must be collected");
 }

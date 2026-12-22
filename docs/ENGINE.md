@@ -404,7 +404,9 @@ records the inputs of the last build:
 - `sources` — SHA-256 fingerprints of the watched upstream trees
   (`Makefile`, `xtask/src`, `guest/prebuilt`, `firmware/prebuilt`, …) and of the
   local build scripts;
-- `ref/vgpu`, `ref/qemu`, `ref/qemu_windows` — the requested revisions.
+- `ref/vgpu` (the resolved commit, even when a branch was requested),
+  `ref/qemu`, `ref/qemu_windows` — the engine revisions, plus `repo/vgpu` —
+  the `reims-vgpu` repository they were resolved from.
 
 The next run rebuilds when any fingerprint differs, when a requested revision
 changes, or when `--force` is passed. Reading it is the fastest way to answer

@@ -261,3 +261,36 @@ local/260	Pid identity accepted a process older than the start attempt	pid_ident
 local/261	A recycled pid was killed as if it were the started VM	a_recycled_pid_is_reported_not_killed
 local/262	A capped multibyte event line failed the install as invalid UTF-8	a_capped_multibyte_event_line_is_skipped_without_a_read_error
 local/263	An exhausted check budget was reported as a convert timeout	an_exhausted_check_budget_is_not_reported_as_a_convert_timeout
+local/264	The Vulkan layer declared the wrong loader sType and link-info layout	loader_abi_constants_and_layouts_match_vk_layer_h
+local/265	The Vulkan loader probe leaked its VkInstance	the_dispose_guard_runs_exactly_once_on_every_path
+local/266	A failed TAP device install left a phantom registered device	a_failed_install_rolls_the_registered_device_back
+local/267	The keyboard hook did file I/O inside a low-level hook	the_hook_callback_records_packets_without_writing_the_probe
+local/268	An active but unmounted dm/md/swap stack was offered as a raw disk	an_unmounted_but_active_stack_is_not_offered_as_a_raw_disk
+local/269	X11 window rectangles were parent-relative, not screen coordinates	geometry_and_translated_origin_combine_into_a_screen_rect
+local/270	qemu-img was mistaken for the running VM's QEMU process	qemu_name_matching_covers_only_system_emulators
+local/271	An ambiguous process list still named a QEMU process	an_ambiguous_process_list_names_no_qemu
+local/272	A comma in a path truncated the QEMU option value	option_values_double_embedded_commas
+local/273	A multibyte character split across tail chunks was lost	tail_carries_a_split_multibyte_character_between_chunks
+local/274	Pausing the log view kept scrolling as the buffer evicted	pause_freezes_the_rendered_lines_across_eviction
+local/275	PPM decoding exceeded the requested preview width	decoding_never_exceeds_the_requested_max_width
+local/276	Cached engine manifest queries did not follow installs on disk	manifest_queries_follow_the_file_on_disk
+local/277	Start and snapshot stayed enabled while the VM was being deleted	deletion_disables_every_lifecycle_action
+local/278	Unknown settings keys reset the whole settings file	unknown_settings_keys_are_kept_instead_of_resetting_the_file
+local/279	An unversioned settings file was discarded instead of migrated	an_unversioned_settings_file_is_migrated_with_its_values
+local/280	The typed clipboard body was materialized several times	streamed_typed_body_matches_the_reference_json
+local/281	A bare TCP listener on the QMP port counted as a running VM	legacy_tcp_port_needs_a_qmp_greeting_and_a_pidfile_wins
+local/282	The MAC parsers disagreed on signed hex parts	mac_address_parse_agrees_with_validation_on_generated_parts
+local/283	Both local listeners could be configured on the same port	settings_rejects_the_same_port_for_both_local_listeners
+local/284	Version equality disagreed with version ordering	version_equality_agrees_with_precedence
+local/285	A release tag could escape the update cache directory	a_release_version_cannot_escape_the_cache_directory
+local/286	A crash during compaction left no disk image	recovery_restores_the_backup_when_the_primary_is_missing
+local/287	Compaction recovery deleted a healthy installed disk	recovery_keeps_the_installed_disk_and_drops_the_backup
+local/288	Compaction recovery without a journal touched the disk	recovery_without_a_journal_touches_nothing
+local/289	A superseded open leaked the session it had just installed	a_superseded_open_closes_the_session_it_installed
+local/290	An oversized MCP line was drained into an unbounded buffer	a_line_far_past_the_cap_is_drained_and_the_next_request_parses
+local/291	The /tmp Unix socket directory collided between users	the_temp_fallback_socket_dir_is_per_user
+local/292	Stale-socket cleanup unlinked a concurrently bound live socket	stale_socket_cleanup_is_serialized_by_the_endpoint_lock
+local/293	Finished MCP jobs vanished the moment the registry cap was hit	finished_jobs_are_retained_fifo_up_to_the_retention_window
+local/294	The manifest walk counted only files, so empty directories grew unbounded	manifest_bounds_a_tree_of_empty_directories
+local/295	A crashed commit without a journal leaked backup trees forever	gc_backups_collects_backups_when_destination_is_absent
+local/296	The connection slot was not cleared on an early exit	serve_guest_conn_clears_the_slot_on_an_early_exit

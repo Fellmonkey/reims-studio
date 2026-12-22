@@ -9,7 +9,14 @@
 #   ARTIFACT_PATTERN     engine-* | arm-engine-*
 #   BUILD_STATE_ARTIFACT engine-build-state | arm-engine-build-state
 #   CUSTOM_CHANGELOG_B64 optional base64 summary
-#   ambient: GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID, VGPU_REPO, QEMU_REF
+#   ambient: GH_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID
+#
+# The effective engine repository and revisions are read from the downloaded
+# build-state.json (sources["repo/vgpu"], sources["ref/vgpu"],
+# sources["ref/qemu"]), not from the workflow environment: the decide job has
+# already applied the snapshot-fork overrides, and the publish job has not.
+# VGPU_REPO/QEMU_REF stay as fallbacks for a state written before those keys
+# existed.
 #
 # One self-contained step: download the built artifacts, merge the previous
 # release metadata, build the changelog/index/release notes, validate the
@@ -24,7 +31,8 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 cd "$(repo_root)"
 
 require_env CHANNEL BUILD_ID BUILT_AT ENGINE_ARCH ARTIFACT_PATTERN \
-  BUILD_STATE_ARTIFACT GH_TOKEN GITHUB_REPOSITORY GITHUB_RUN_ID VGPU_REPO QEMU_REF
+  BUILD_STATE_ARTIFACT GH_TOKEN GITHUB_REPOSITORY GITHUB_RUN_ID
+py="$(python_bin)"
 previous_revision="${PREVIOUS_REVISION:-}"
 custom_changelog_b64="${CUSTOM_CHANGELOG_B64:-}"
 
@@ -64,15 +72,37 @@ test -n "$(find assets -name '*.tar.zst' | head -n 1)"
 gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
   --dir previous --pattern 'index.json' || true
 gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+  --dir previous --pattern 'build-state.json' || true
+gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
   --dir changelogs --pattern 'CHANGELOG-*.md' || true
 
-# The build state records the resolved upstream HEAD; use that one
-# revision for the changelog range and the index so a branch-valued
-# VGPU_REF never leaks into the published metadata (PY-01).
-revision="$(python3 -c 'import json; print(json.load(open("state/build-state.json"))["revision"])')"
-changelog_args=(--repo "$VGPU_REPO" \
+# The build state is the source of truth for what this run built: the decide
+# job resolved the refs (including the snapshot-fork overrides) before writing
+# it, while this job only has the workflow defaults. The top-level revision is
+# the resolved upstream HEAD (PY-01); ref/vgpu carries the same value.
+revision="$("$py" -c 'import json; print(json.load(open("state/build-state.json"))["revision"])')"
+vgpu_ref="$("$py" -c 'import json; print(json.load(open("state/build-state.json"))["sources"].get("ref/vgpu", ""))')"
+qemu_ref="$("$py" -c 'import json; print(json.load(open("state/build-state.json"))["sources"].get("ref/qemu", ""))')"
+vgpu_repo="$("$py" -c 'import json; print(json.load(open("state/build-state.json"))["sources"].get("repo/vgpu", ""))')"
+# Fallbacks for a state written before repo/vgpu existed.
+vgpu_repo="${vgpu_repo:-${VGPU_REPO:-}}"
+qemu_ref="${qemu_ref:-${QEMU_REF:-}}"
+to_revision="${vgpu_ref:-$revision}"
+
+# The release accumulates builds, so --clobber below must never replace a
+# newer build state with an older one (a rerun of an old workflow).
+new_build_id="$("$py" -c 'import json; print(json.load(open("state/build-state.json")).get("build_id", ""))')"
+new_build_id="${new_build_id:-$BUILD_ID}"
+if [ -f previous/build-state.json ]; then
+  previous_build_id="$("$py" -c 'import json; print(json.load(open("previous/build-state.json")).get("build_id", ""))')"
+  if [[ -n "$previous_build_id" && -n "$new_build_id" && "$new_build_id" < "$previous_build_id" ]]; then
+    die "refusing to publish build ${new_build_id}: ${tag} already carries newer build ${previous_build_id}"
+  fi
+fi
+
+changelog_args=(--repo "$vgpu_repo" \
   --from "$previous_revision" \
-  --to "$revision")
+  --to "$to_revision")
 if [ -n "$custom_changelog_b64" ]; then
   printf '%s' "$custom_changelog_b64" | base64 --decode > prepared-summary.md
   changelog_args+=(--summary-file prepared-summary.md)
@@ -81,7 +111,7 @@ fi
 # deliberately no shared CHANGELOG.md asset: it would be rewritten
 # by every build and lose earlier summaries. The launcher reads
 # the embedded copy in index.json, not this asset.
-python3 scripts/make_changelog.py "${changelog_args[@]}" \
+"$py" scripts/make_changelog.py "${changelog_args[@]}" \
   --build-id "$BUILD_ID" --output "changelogs/CHANGELOG-$BUILD_ID.md"
 
 index_args=(--assets assets)
@@ -98,16 +128,16 @@ index_args+=(
   --previous-index previous/index.json
   --built-at "$BUILT_AT"
   --source-revision "$revision"
-  --qemu-revision "$QEMU_REF"
+  --qemu-revision "$qemu_ref"
   --output index.json
 )
-python3 scripts/make_index.py "${index_args[@]}"
+"$py" scripts/make_index.py "${index_args[@]}"
 
 # ABI version and supported macOS range are release-wide constants.
 # They live in engine-meta.toml (read by make_manifest.py and
 # make_index.py); this check catches a hardcoded value drifting away
 # from that file before the index is published.
-python3 - <<'PY'
+"$py" - <<'PY'
 import json
 import tomllib
 

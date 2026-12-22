@@ -315,6 +315,14 @@ pub(crate) fn close_network_session_if(name: &str, token: NetworkSessionToken) {
     // between this close's decision and its take, but a stop must not stall
     // on a held lock either.
     let _op_lock = close_op_lock(&root, name, CLOSE_OP_LOCK_WAIT);
+    close_session_if_installed(name, token);
+}
+
+/// [`close_network_session_if`]'s take-and-close without the lifecycle
+/// lock: the caller already holds it (a close) or is the open that claimed
+/// it. A no-op when `token`'s session is no longer the installed one, so an
+/// older open's cleanup can never tear down a newer session.
+fn close_session_if_installed(name: &str, token: NetworkSessionToken) {
     let session = {
         let mut sessions = lock_sessions();
         let Some(state) = sessions.get_mut(name) else {
@@ -547,9 +555,15 @@ pub(super) fn open_network_session(
     }
     install_session(name, session)?;
     // A close can take the just-installed session before this open returns
-    // its token: re-check under the registry lock, so a caller never gets a
-    // token for a session that is already gone.
+    // its token, and a newer open can claim the VM: re-check under the
+    // registry lock, so a caller never gets a token for a session that is
+    // already gone.
     if !installed_session_is_current(name, generation) {
+        // This open lost the race after installing, and its caller never
+        // receives the token, so this is the last place that can release
+        // the listeners/TAP it installed. The token-checked close is a
+        // no-op when a newer owner already took the slot.
+        close_session_if_installed(name, token);
         return Err(format!(
             "network session for {name} was closed by a concurrent operation"
         ));
@@ -1046,3 +1060,78 @@ pub(super) fn ensure_network_mgmt_mac(
 
 #[cfg(test)]
 mod tests;
+
+/// Inline registry tests for the open's post-install cleanup: the main
+/// suite lives in `tests.rs`, these pin the token-checked close that
+/// `open_network_session`'s error path runs.
+#[cfg(test)]
+mod superseded_open_tests {
+    use super::{
+        NetworkSessionToken, PacketBridgeSession, VmNetworkState, close_session_if_installed,
+        lock_sessions,
+    };
+    use std::path::PathBuf;
+
+    fn fake_session(generation: u64) -> PacketBridgeSession {
+        PacketBridgeSession {
+            generation,
+            bridge: None,
+            relay: None,
+            windows_tap: None,
+            linux_tap: None,
+            linux_tap_created: false,
+        }
+    }
+
+    fn install_state(name: &str, latest_generation: u64, session_generation: u64) {
+        lock_sessions().insert(
+            name.to_owned(),
+            VmNetworkState {
+                root: PathBuf::from("unused"),
+                latest_generation,
+                closed_through: 0,
+                session: Some(fake_session(session_generation)),
+            },
+        );
+    }
+
+    /// An open that installed its session and then lost to a newer claim
+    /// must close that session before returning Err: its caller never gets
+    /// the token, so nothing else would release the listeners.
+    #[test]
+    fn a_superseded_open_closes_the_session_it_installed() {
+        let name = "inline-superseded-open-closes";
+        install_state(name, 9, 5);
+
+        close_session_if_installed(name, NetworkSessionToken(5));
+
+        {
+            let sessions = lock_sessions();
+            let state = sessions.get(name).expect("the slot survives");
+            assert!(state.session.is_none(), "the superseded session is closed");
+            assert_eq!(
+                state.closed_through, 5,
+                "only the open's generation is consumed"
+            );
+            assert_eq!(state.latest_generation, 9, "the newer open survives");
+        }
+        lock_sessions().remove(name);
+    }
+
+    /// The same cleanup is a no-op once the newer open installed its own
+    /// session: an older open must never tear down its successor.
+    #[test]
+    fn a_superseded_open_keeps_the_newer_session() {
+        let name = "inline-superseded-open-keeps-newer";
+        install_state(name, 9, 9);
+
+        close_session_if_installed(name, NetworkSessionToken(5));
+
+        let generation = lock_sessions()
+            .get(name)
+            .and_then(|state| state.session.as_ref())
+            .map(|session| session.generation);
+        assert_eq!(generation, Some(9), "the newer session survives");
+        lock_sessions().remove(name);
+    }
+}

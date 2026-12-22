@@ -1040,7 +1040,15 @@ impl Validate for DnsConfig {
         if !matches!(self.mode, DnsMode::Doh) {
             return Ok(());
         }
-        let endpoint = self.endpoint.trim();
+        // The bridge posts to the stored string, not to a trimmed copy:
+        // surrounding whitespace would pass the checks below on a trim
+        // while the untrimmed value travels to the request. Refuse it.
+        ContractError::require(
+            self.endpoint == self.endpoint.trim(),
+            "dns.endpoint",
+            "must not have surrounding whitespace",
+        )?;
+        let endpoint = self.endpoint.as_str();
         let rest = endpoint
             .strip_prefix("https://")
             .ok_or_else(|| ContractError::Invalid {
@@ -1927,9 +1935,17 @@ impl Validate for VmConfig {
         // Raw passthrough and its device path name each other: a raw disk
         // without a device could never boot, and a stray device path on
         // an image-backed VM would silently do nothing at registration.
-        let raw_path = self.raw_disk_path.as_deref().map(str::trim);
+        let raw_path = self.raw_disk_path.as_deref();
         match (self.disk_kind, raw_path) {
             (DiskKind::Raw, Some(path)) => {
+                // The stored value reaches QEMU verbatim while the matcher
+                // trims internally: `" /dev/sdb "` would validate and then
+                // name another device (or none) at boot. Refuse the edges.
+                ContractError::require(
+                    path == path.trim(),
+                    "raw_disk_path",
+                    "must not have surrounding whitespace",
+                )?;
                 ContractError::require(
                     is_raw_device_path(path),
                     "raw_disk_path",
@@ -2022,12 +2038,18 @@ impl Validate for VmConfig {
 /// 1080p either way, matching the stored-config validation.
 #[must_use]
 pub fn effective_resolution(config: &VmConfig, auto: Option<(u32, u32)>) -> Resolution {
+    // An auto-detected display size is host data, not stored config: it
+    // gets the same named-range check the stored resolution passed, or a
+    // bogus probe (a placeholder like 1x1, a wrapped negative) would reach
+    // the guest. Out-of-range sizes fall back to the stored resolution.
+    let auto = auto.filter(|&(width, height)| {
+        RESOLUTION_WIDTH_RANGE.contains(&width) && RESOLUTION_HEIGHT_RANGE.contains(&height)
+    });
     let resolved = if config.auto_resolution {
-        auto.filter(|size| size.0 > 0 && size.1 > 0)
-            .map_or(config.resolution, |(width, height)| Resolution {
-                width,
-                height,
-            })
+        auto.map_or(config.resolution, |(width, height)| Resolution {
+            width,
+            height,
+        })
     } else {
         config.resolution
     };
@@ -2177,14 +2199,31 @@ impl Default for SmbiosConfig {
     }
 }
 
+/// Longest SMBIOS identity string, in bytes: the wire format stores each
+/// string as a length-prefixed NUL-terminated entry.
+const SMBIOS_STRING_MAX: usize = 255;
+
+/// Whether `value` is one printable line within the SMBIOS limit:
+/// non-empty, at most [`SMBIOS_STRING_MAX`] bytes, no control character
+/// (a newline would split the identity the guest reads).
+fn is_smbios_string(value: &str) -> bool {
+    !value.is_empty() && value.len() <= SMBIOS_STRING_MAX && !value.chars().any(char::is_control)
+}
+
 impl Validate for SmbiosConfig {
     fn validate(&self) -> Result<(), ContractError> {
         check_schema(self.schema_version, SMBIOS_SCHEMA_VERSION, "schema_version")?;
-        ContractError::require(
-            !self.model.is_empty() && !self.serial.is_empty() && !self.board_id.is_empty(),
-            "smbios",
-            "model, serial and board_id must not be empty",
-        )?;
+        for (field, value) in [
+            ("model", &self.model),
+            ("serial", &self.serial),
+            ("board_id", &self.board_id),
+        ] {
+            ContractError::require(
+                is_smbios_string(value),
+                "smbios",
+                format!("{field} must be one line of 1..=255 bytes without control characters"),
+            )?;
+        }
         Ok(())
     }
 }

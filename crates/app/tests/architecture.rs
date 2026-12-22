@@ -171,7 +171,6 @@ fn vulkan_loader_stays_in_the_platform_layer() {
     // the build until it is removed.
     const ALLOWLIST: &[(&str, &str)] = &[];
     const NEEDLES: &[&str] = &[
-        "ash::",
         "Entry::load",
         "vkGetInstanceProcAddr",
         "vkGetDeviceProcAddr",
@@ -184,6 +183,16 @@ fn vulkan_loader_stays_in_the_platform_layer() {
         "vulkan-1.dll",
         "libvulkan.so",
     ];
+    // `ash::` as a plain substring also matches `std::hash::`, so the crate
+    // path is matched with an identifier boundary instead.
+    fn names_ash(text: &str) -> bool {
+        text.match_indices("ash::").any(|(index, _)| {
+            !text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|previous| previous.is_ascii_alphanumeric() || previous == '_')
+        })
+    }
     let mut bad = Vec::new();
     let mut needed: Vec<&str> = Vec::new();
     for path in &files {
@@ -192,7 +201,7 @@ fn vulkan_loader_stays_in_the_platform_layer() {
             continue;
         }
         let text = strip_cfg_test_regions(&read(path));
-        if !NEEDLES.iter().any(|needle| text.contains(needle)) {
+        if !names_ash(&text) && !NEEDLES.iter().any(|needle| text.contains(needle)) {
             continue;
         }
         match ALLOWLIST.iter().find(|(entry, _)| *entry == rel.as_str()) {
@@ -329,6 +338,10 @@ fn process_spawning_stays_in_known_modules() {
         // impurity tokens it searches for in gated bodies. It is a
         // table entry (a string literal), not a spawn.
         "crates/testkit/src/parity/mod.rs",
+        // Test-only sibling of qmp.rs (moved out for the inline-test cap):
+        // its fake QMP server runs a stub executable written by testkit, so
+        // as a separate file it is outside the inline #[cfg(test)] strip.
+        "crates/app/src/qmp/tests.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
@@ -1094,7 +1107,7 @@ fn legacy_notice_sites_stay_on_a_count_ratchet() {
         ("crates/app/src/actions/update/form/settings.rs", 3),
         ("crates/app/src/actions/update/install.rs", 15),
         ("crates/app/src/actions/update/shell/setup.rs", 3),
-        ("crates/app/src/actions/update/snapshots.rs", 23),
+        ("crates/app/src/actions/update/snapshots.rs", 22),
         ("crates/app/src/actions/update/tick/jobs.rs", 3),
         ("crates/app/src/actions/update/vm.rs", 36),
         ("crates/app/src/actions/update/vms/mod.rs", 25),
@@ -1214,10 +1227,17 @@ fn production_lines_stay_reviewable() {
         // vm.rs 2253 -> 2260 (2026-12-21): gcd's Euclid loop carries its
         // remainder-shrinks invariant as an assertion, so a mutation that
         // stops the decrease fails fast instead of hanging the suite.
-        ("crates/core/src/contracts/vm.rs", 2260),
-        ("crates/guest-agent/src/agent/share.rs", 2041),
+        // vm.rs 2260 -> 2299 (2026-12-22): raw-disk path whitespace, the DoH
+        // endpoint, auto-resolution clamping, SMBIOS identity and MAC
+        // parser agreement validate stored values before they reach QEMU.
+        ("crates/core/src/contracts/vm.rs", 2299),
+        // share.rs 2041 -> 2141 (2026-12-22): the mount-listing TTL cache,
+        // the owner-only credential file and restore-on-failure move_replace.
+        ("crates/guest-agent/src/agent/share.rs", 2141),
         ("crates/guest-agent/src/bridge.rs", 1686),
-        ("crates/platform/src/preflight.rs", 1367),
+        // preflight.rs 1367 -> 1375 (2026-12-22): the host-free contract
+        // note and the single-instance state docs.
+        ("crates/platform/src/preflight.rs", 1375),
         ("crates/packetbridge/src/lib.rs", 1410),
         ("crates/packetbridge/src/tap_windows.rs", 1309),
         ("crates/guest-bridge/src/dav.rs", 1263),
@@ -1239,10 +1259,20 @@ fn production_lines_stay_reviewable() {
         // vm/network.rs (2026-12-22): the generation/ownership registry,
         // op-lock handling, platform TAP exclusivity and their docs now
         // exceed 1000 lines. Splitting the registry out is recorded debt.
-        ("crates/app/src/vm/network.rs", 1046),
+        // 1046 -> 1064: the token-checked close on the superseded-install
+        // path and the bounded close wait.
+        ("crates/app/src/vm/network.rs", 1064),
         ("crates/app/src/cli_cmd/tests.rs", 1583),
         ("crates/app/src/flow_tests/setup.rs", 1379),
         ("crates/app/src/http/tests.rs", 1328),
+        // clipboard_sync.rs (2026-12-22): the streaming typed-body encoder
+        // (exact Content-Length, no intermediate Value) and the concurrency
+        // semaphore pushed it past 1000 lines; splitting the encoder out is
+        // recorded debt.
+        ("crates/app/src/bridge/clipboard_sync.rs", 1255),
+        // Test-only sibling of the guest-bridge HTTP tests (counted whole,
+        // see the note above): 1003 after the framing and header-scan tests.
+        ("crates/guest-bridge/src/tests/http_units.rs", 1003),
         // vm/tests.rs 1294 -> 1295 (2026-12-21): the resolution proptest is
         // ignored under Miri (isolation has no cwd for proptest's failure
         // persistence), which costs one attribute line.
@@ -1250,7 +1280,10 @@ fn production_lines_stay_reviewable() {
         // (50797041078) surfaced untested branches across the vm contracts;
         // the survivor-killing tests land here because the structs live in
         // vm.rs, whose own cap below is unchanged.
-        ("crates/core/src/contracts/vm/tests.rs", 1679),
+        // vm/tests.rs 1679 -> 1789 (2026-12-22): contract tests for the new
+        // validators (MAC agreement, port collision, auto resolution,
+        // SMBIOS identity, log dedup, rotation races, signature heuristic).
+        ("crates/core/src/contracts/vm/tests.rs", 1789),
         ("crates/app/src/vm/tests.rs", 1115),
         ("crates/platform/src/preflight/tests.rs", 1009),
         ("crates/app/src/suspend/tests.rs", 1108),

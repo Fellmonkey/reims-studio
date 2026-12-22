@@ -132,6 +132,44 @@ pub(super) fn copy_update_body(
     })
 }
 
+/// File-name spelling of a release version: every character outside
+/// `[0-9A-Za-z.-]` becomes `_`, and an empty result becomes `unknown`. The
+/// release tag is remote data and names the partial download, so
+/// `1.0.0+../../..` must never contribute a path separator.
+fn version_file_segment(version: &str) -> String {
+    let segment: String = version
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if segment.is_empty() {
+        String::from("unknown")
+    } else {
+        segment
+    }
+}
+
+/// Joins one plain file name under `cache_dir`, refusing anything that is
+/// not exactly one normal path component (a separator, `..`, a drive
+/// prefix): the joined path then cannot leave the cache directory.
+fn checked_cache_path(cache_dir: &Path, name: &str) -> AppResult<PathBuf> {
+    let single = matches!(
+        Path::new(name).components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    );
+    if !single {
+        return Err(AppError::Task(format!(
+            "refusing a cache file name that is not one plain component: {name}"
+        )));
+    }
+    Ok(cache_dir.join(name))
+}
+
 /// Downloads, verifies and keeps the candidate asset under `cache_dir`.
 ///
 /// The checksum asset is fetched first so a release without a usable
@@ -160,16 +198,20 @@ pub(crate) fn download_update(
     })?;
 
     std::fs::create_dir_all(cache_dir).map_err(|error| AppError::Task(error.to_string()))?;
-    let destination = cache_dir.join(&candidate.asset_name);
-    // The version is the release tag with its leading `v` stripped; the
-    // candidate only exists when the tag parsed as a dotted numeric
-    // version (see `pure::candidate_from_release`), so it is a safe file
-    // name segment. Naming the partial per version keeps a stale partial
-    // of another release from being resumed into this one.
-    let partial = cache_dir.join(format!(
-        "{}.{}.part",
-        candidate.asset_name, candidate.version
-    ));
+    let destination = checked_cache_path(cache_dir, &candidate.asset_name)?;
+    // The version is the release tag with its leading `v` stripped, but the
+    // tag is remote data: it is sanitized to a file-name segment (and the
+    // join re-checked) so a crafted tag cannot write outside the cache.
+    // Naming the partial per version keeps a stale partial of another
+    // release from being resumed into this one.
+    let partial = checked_cache_path(
+        cache_dir,
+        &format!(
+            "{}.{}.part",
+            candidate.asset_name,
+            version_file_segment(&candidate.version)
+        ),
+    )?;
 
     let agent = crate::http::download_agent(DOWNLOAD_TIMEOUT);
     speed.store(0, Ordering::Relaxed);
@@ -214,8 +256,9 @@ pub(crate) fn download_update(
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Read};
+    use std::path::Path;
 
-    use super::{read_text_bounded, stable_candidate};
+    use super::{checked_cache_path, read_text_bounded, stable_candidate, version_file_segment};
     use crate::update_check::pure::parse_latest_release;
 
     fn release(tag: &str) -> String {
@@ -306,5 +349,42 @@ mod tests {
         let error = read_text_bounded(Failing, 16).expect_err("read failure");
         assert!(error.contains("read failed"), "{error}");
         assert!(error.contains("connection dropped"), "{error}");
+    }
+
+    /// The release tag is remote data: a build-metadata suffix full of
+    /// `../` must stay inside the cache directory as one file-name
+    /// segment, and a name that is not one plain component is refused.
+    #[test]
+    fn a_release_version_cannot_escape_the_cache_directory() {
+        let cache = Path::new("cache").join("update");
+        let hostile = "1.0.0+../../../../settings.toml";
+        let segment = version_file_segment(hostile);
+        assert!(!segment.contains(['/', '\\']), "{segment}");
+        let partial = checked_cache_path(&cache, &format!("asset.exe.{segment}.part"))
+            .expect("the sanitized name is one component");
+        assert_eq!(partial.parent(), Some(cache.as_path()));
+        assert!(partial.starts_with(&cache));
+
+        for name in ["../escape", "a/b", "..", ".", ""] {
+            assert!(
+                checked_cache_path(&cache, name).is_err(),
+                "{name:?} must not be joined under the cache"
+            );
+        }
+        // Only Windows reads a backslash as a separator or a drive prefix.
+        #[cfg(windows)]
+        for name in ["a\\b", "C:escape"] {
+            assert!(
+                checked_cache_path(&cache, name).is_err(),
+                "{name:?} must not be joined under the cache"
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            checked_cache_path(&cache, "a\\b").expect("a backslash is a plain byte off Windows"),
+            cache.join("a\\b")
+        );
+        assert_eq!(version_file_segment(""), "unknown");
+        assert_eq!(version_file_segment("0.7.0-alpha.1"), "0.7.0-alpha.1");
     }
 }

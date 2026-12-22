@@ -102,14 +102,14 @@ pub(super) fn tick_guest_window_cleanup(studio: &mut Studio) {
 /// The hook is enabled while every lifetime condition holds —
 /// setting on (also checked by the caller-facing start), VM
 /// launched, bridge healthy — and only against the current boot's
-/// QEMU pid: the cached `window_pid` from guest-window discovery
-/// wins, with a direct `find_qemu_pid` fallback so the very first
-/// ticks before discovery lands still have a target. Both read on
-/// this (UI) thread in the current generation, so no stale-boot
-/// pid can be applied. The guest-agent flag is synced separately
-/// and gates only `VK_PACKET` text inside the callback (without
-/// the agent, text keeps flowing into the QEMU window exactly as
-/// before).
+/// QEMU pid: only the `window_pid` cached by guest-window discovery,
+/// whose own probe runs on a worker. No fresh process-table scan runs
+/// here on the UI thread; before discovery lands the target is simply
+/// unset (0). The cached pid belongs to the current boot generation,
+/// so no stale-boot pid can be applied. The guest-agent flag is
+/// synced separately and gates only `VK_PACKET` text inside the
+/// callback (without the agent, text keeps flowing into the QEMU
+/// window exactly as before).
 pub(super) fn sync_ime_hook(studio: &mut Studio) {
     studio.bridge.ime_healthy_flag.store(
         studio.vm.launched && studio.bridge.healthy,
@@ -119,11 +119,7 @@ pub(super) fn sync_ime_hook(studio: &mut Studio) {
         hook.set_agent_active(studio.bridge.agent_active);
         if studio.vm.launched && studio.bridge.healthy && studio.form.ime_bridge {
             hook.set_enabled(true);
-            let pid = studio
-                .vm
-                .window_pid
-                .or_else(reims_platform::find_qemu_pid)
-                .unwrap_or(0);
+            let pid = cached_guest_pid(studio.vm.window_pid);
             hook.set_target(pid);
         } else {
             hook.set_enabled(false);
@@ -198,6 +194,14 @@ pub(crate) fn on_guest_window_discovered(
         }
     }
     Task::none()
+}
+
+/// The QEMU pid the per-tick services (IME hook, fullscreen Esc hook)
+/// target: only the pid guest-window discovery cached for this boot.
+/// That probe runs on a worker; re-scanning the process table here would
+/// stall the UI thread on every tick while the pid or window is unknown.
+pub(super) fn cached_guest_pid(window_pid: Option<u32>) -> u32 {
+    window_pid.unwrap_or(0)
 }
 
 /// Whether a client size's aspect differs from the guest resolution's by
@@ -425,5 +429,18 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
             studio.vm.aspect_size = None;
             studio.vm.aspect_stable = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_guest_pid;
+
+    /// The per-tick services never probe the process table themselves:
+    /// they target the pid discovery cached, or nothing before it lands.
+    #[test]
+    fn cached_guest_pid_uses_only_the_discovered_pid() {
+        assert_eq!(cached_guest_pid(None), 0);
+        assert_eq!(cached_guest_pid(Some(42)), 42);
     }
 }

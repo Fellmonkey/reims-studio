@@ -183,15 +183,27 @@ pub(super) fn write_as_parent(parsed: &ParsedArgs) -> XResult<()> {
     // Stream stdin into the child's pipe, then close it so the child
     // sees EOF. The child buffers the payload anyway (it has to serve
     // it later), so copying instead of reading it here first avoids
-    // holding a second full copy in the parent.
+    // holding a second full copy in the parent. The copy runs on a
+    // thread and the parent waits for it with a bounded `recv_timeout`:
+    // a child that stops reading its stdin must not hang this helper
+    // forever past the readiness deadline.
     let feed = (|| -> XResult<()> {
-        let mut child_stdin = child
+        let child_stdin = child
             .stdin
             .take()
             .ok_or_else(|| "child stdin missing".to_string())?;
-        std::io::copy(&mut std::io::stdin().lock(), &mut child_stdin).map_err(err_str)?;
-        drop(child_stdin);
-        Ok(())
+        let (feed_tx, feed_rx) = std::sync::mpsc::channel::<XResult<()>>();
+        let mut stdin = child_stdin;
+        std::thread::spawn(move || {
+            let result = std::io::copy(&mut std::io::stdin().lock(), &mut stdin)
+                .map(|_bytes| ())
+                .map_err(err_str);
+            drop(stdin);
+            let _ = feed_tx.send(result);
+        });
+        feed_rx
+            .recv_timeout(READY_TIMEOUT)
+            .map_err(|_| "timed out feeding the payload to the serving child".to_string())?
     })();
     if let Err(error) = feed {
         // Best-effort cleanup: the child may already have exited and
@@ -382,7 +394,16 @@ fn handle_request(
     selection_atom: u32,
     event: &x11rb::protocol::xproto::SelectionRequestEvent,
 ) -> XResult<()> {
-    let property = if event.selection != selection_atom || event.property == 0 {
+    // A requestor that sends `property == None` asks for the data on the
+    // target atom itself (the X11 "property is None" convention): publish
+    // to `event.target` and notify with it. Only a selection mismatch (a
+    // request that is not for our selection) is a true refusal.
+    let echoed_property = if event.property == 0 {
+        event.target
+    } else {
+        event.property
+    };
+    let property = if event.selection != selection_atom {
         0
     } else {
         let requested = resolve_target_atom(
@@ -393,33 +414,33 @@ fn handle_request(
         );
         match requested {
             ResolvedTarget::Refuse => 0,
-            ResolvedTarget::Targets => publish(event, || {
+            ResolvedTarget::Targets => publish(echoed_property, || {
                 conn.change_property32(
                     PropMode::REPLACE,
                     event.requestor,
-                    event.property,
+                    echoed_property,
                     AtomEnum::ATOM,
                     &targets.atoms,
                 )
                 .map_err(err_str)
                 .and_then(|cookie| cookie.check().map_err(err_str))
             }),
-            ResolvedTarget::Timestamp => publish(event, || {
+            ResolvedTarget::Timestamp => publish(echoed_property, || {
                 conn.change_property32(
                     PropMode::REPLACE,
                     event.requestor,
-                    event.property,
+                    echoed_property,
                     AtomEnum::INTEGER,
                     &[acquired_at],
                 )
                 .map_err(err_str)
                 .and_then(|cookie| cookie.check().map_err(err_str))
             }),
-            ResolvedTarget::Payload => publish(event, || {
+            ResolvedTarget::Payload => publish(echoed_property, || {
                 conn.change_property8(
                     PropMode::REPLACE,
                     event.requestor,
-                    event.property,
+                    echoed_property,
                     event.target,
                     payload,
                 )
@@ -438,22 +459,31 @@ fn handle_request(
         target: event.target,
         property,
     };
-    conn.send_event(false, event.requestor, EventMask::NO_EVENT, notify)
+    // A failed notify (e.g. the requestor window vanished mid-request)
+    // must not kill the selection owner: log it and keep serving. Only a
+    // broken connection surfaces repeatedly, and the selection-clear path
+    // still ends the owner normally.
+    let send_result: XResult<()> = conn
+        .send_event(false, event.requestor, EventMask::NO_EVENT, notify)
         .map_err(err_str)?
         .check()
-        .map_err(err_str)?;
-    conn.flush().map_err(err_str)
+        .map_err(err_str)
+        .and_then(|()| conn.flush().map_err(err_str));
+    if let Err(error) = send_result {
+        eprintln!("reims-clip-tool: selection notify failed ({error}); continuing");
+    }
+    Ok(())
 }
 
 /// Runs one property publish, mapping failure to refusal (`0`)
 /// with a stderr note — see [`handle_request`].
 #[cfg(target_os = "linux")]
-fn publish<F>(event: &x11rb::protocol::xproto::SelectionRequestEvent, run: F) -> u32
+fn publish<F>(property: u32, run: F) -> u32
 where
     F: FnOnce() -> XResult<()>,
 {
     match run() {
-        Ok(()) => event.property,
+        Ok(()) => property,
         Err(error) => {
             eprintln!("reims-clip-tool: serving selection request failed ({error}); refusing");
             0

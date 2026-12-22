@@ -32,6 +32,10 @@ pub const KEEP_ROTATED: usize = 5;
 struct LogEntry {
     text: String,
     repeats: usize,
+    /// Whether `text` is a truncated prefix of the pushed line. Equality of
+    /// prefixes does not mean equality of lines, so a truncated entry never
+    /// merges with anything.
+    truncated: bool,
 }
 
 /// A bounded ring buffer that collapses consecutive duplicate lines.
@@ -90,7 +94,13 @@ impl LogBuffer {
                 assert!(end < previous, "truncation must shrink the end offset");
             }
         }
-        if let Some(last) = self.entries.back_mut()
+        // Only a whole line may merge: two distinct long lines can share
+        // their truncated prefix (and a short line can equal one), and
+        // collapsing them would report one line with an inflated repeat
+        // count instead of both.
+        if !truncated
+            && let Some(last) = self.entries.back_mut()
+            && !last.truncated
             && last.text == line[..end]
         {
             last.repeats += 1;
@@ -105,7 +115,11 @@ impl LogBuffer {
         } else {
             line.into_owned()
         };
-        self.entries.push_back(LogEntry { text, repeats: 1 });
+        self.entries.push_back(LogEntry {
+            text,
+            repeats: 1,
+            truncated,
+        });
         self.trim();
     }
 
@@ -216,6 +230,27 @@ fn rotate_error(path: &Path, source: std::io::Error) -> LogError {
     LogError::Io(crate::error::IoError::new(path, source))
 }
 
+/// Removes `path` if it exists; a file that vanished concurrently is
+/// already gone, which is the outcome the caller wanted.
+fn remove_if_present(path: &Path) -> Result<(), LogError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(rotate_error(path, source)),
+    }
+}
+
+/// Renames `from` to `to`, treating a source that vanished concurrently
+/// as nothing to shift. Checking `exists()` first would still race the
+/// rename; matching the rename's own `NotFound` is the atomic answer.
+fn rename_if_present(from: &Path, to: &Path) -> Result<bool, LogError> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(rotate_error(from, source)),
+    }
+}
+
 /// Rotates `path` when it reached `max_bytes`, retaining `keep` old files.
 ///
 /// Rotation renames `path` to `path.1`, `path.1` to `path.2`, and so on. The
@@ -239,20 +274,20 @@ pub fn rotate_if_needed(path: &Path, max_bytes: u64, keep: usize) -> Result<bool
     }
 
     // Drop the oldest retained file before shifting, so no file outside
-    // `1..=keep` is ever created.
+    // `1..=keep` is ever created. Every step tolerates the file being
+    // removed concurrently: `exists()` then `rename` would still race.
     let oldest = numbered(path, keep);
-    if oldest.exists() {
-        std::fs::remove_file(&oldest).map_err(|source| rotate_error(&oldest, source))?;
-    }
+    remove_if_present(&oldest)?;
     for index in (1..keep).rev() {
         let source_path = numbered(path, index);
-        if source_path.exists() {
-            let target_path = numbered(path, index + 1);
-            std::fs::rename(&source_path, &target_path)
-                .map_err(|source| rotate_error(&source_path, source))?;
-        }
+        let target_path = numbered(path, index + 1);
+        rename_if_present(&source_path, &target_path)?;
     }
-    std::fs::rename(path, numbered(path, 1)).map_err(|source| rotate_error(path, source))?;
+    if !rename_if_present(path, &numbered(path, 1))? {
+        // The log vanished between the size check and the rename: there is
+        // nothing left to rotate, and recreating it would be a lie.
+        return Ok(false);
+    }
     File::create(path).map_err(|source| rotate_error(path, source))?;
     Ok(true)
 }
@@ -261,6 +296,8 @@ pub fn rotate_if_needed(path: &Path, max_bytes: u64, keep: usize) -> Result<bool
 mod tests {
     use crate::log::LogError;
     use crate::log::numbered;
+    use crate::log::remove_if_present;
+    use crate::log::rename_if_present;
     use crate::log::rotate_if_needed;
     use crate::log::{DEFAULT_MAX_BYTES, MAX_LOG_BYTES};
     use crate::prelude::LogBuffer;
@@ -382,6 +419,51 @@ mod tests {
         buffer.push("same");
         assert_eq!(buffer.bytes(), 4);
         assert_eq!(buffer.page(0, 4), "same (x3)");
+    }
+
+    #[test]
+    fn truncated_lines_never_merge_with_their_prefix() {
+        // Two distinct long lines share their first five bytes; the byte
+        // budget keeps one truncated entry, and it must not report a
+        // repeat it never proved.
+        let mut buffer = LogBuffer::new(8).with_max_bytes(5);
+        buffer.push("abcde-one");
+        buffer.push("abcde-two");
+        assert_eq!(buffer.page(0, 10), "abcde");
+
+        // A short line equal to a truncated entry's text is still a new
+        // line: a merge would show (x2).
+        let mut buffer = LogBuffer::new(8).with_max_bytes(5);
+        buffer.push("abcde-long");
+        buffer.push("abcde");
+        assert_eq!(buffer.page(0, 10), "abcde");
+
+        // Repeating an oversized line cannot prove equality either.
+        let mut buffer = LogBuffer::new(8).with_max_bytes(5);
+        buffer.push("abcde-one");
+        buffer.push("abcde-one");
+        assert_eq!(buffer.page(0, 10), "abcde");
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "Miri isolation has no temp directory or cwd, and this test needs real files"
+    )]
+    #[test]
+    fn rotation_treats_a_vanished_numbered_file_as_nothing_to_shift() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("session.log.1");
+        let target = dir.path().join("session.log.2");
+        assert!(
+            !rename_if_present(&missing, &target).expect("a missing source is not an error"),
+            "nothing was shifted"
+        );
+        assert!(!target.exists());
+        // Oldest-file removal is equally idempotent.
+        remove_if_present(&missing).expect("removing a missing file is not an error");
+        std::fs::write(&missing, b"x").expect("write rotated file");
+        remove_if_present(&missing).expect("removing an existing file works");
+        assert!(!missing.exists());
     }
 
     #[cfg_attr(

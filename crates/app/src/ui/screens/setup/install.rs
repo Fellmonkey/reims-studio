@@ -224,9 +224,11 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             t::code(
                 theme,
                 format!(
-                    "curl -fsS http://{}:{}/bootstrap{} | sh",
-                    crate::constants::bridge_host(studio.form.network_mode),
-                    studio.form.bridge_port,
+                    "curl -fsS {}/bootstrap{} | sh",
+                    format::bridge_base_url(
+                        crate::constants::bridge_host(studio.form.network_mode),
+                        &studio.form.bridge_port,
+                    ),
                     crate::bridge::bridge_install_secret(studio)
                         .map(|secret| format!("?secret={secret}"))
                         .unwrap_or_default()

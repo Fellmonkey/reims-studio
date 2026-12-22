@@ -430,10 +430,8 @@ fn human_gib(mib: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        LOW_MEMORY_DENOMINATOR, LOW_MEMORY_NUMERATOR, MIN_RAM_MIB, RAM_HEADROOM_MIB,
-        RECOMMENDED_RAM_MIB, RECOMMENDED_VCPUS_CAP,
-    };
+    use super::{MIN_RAM_MIB, RECOMMENDED_VCPUS_CAP, cpu_bounds, ram_bounds};
+    use proptest::prelude::*;
 
     #[test]
     fn ram_slider_math_stays_within_bounds() {
@@ -448,15 +446,13 @@ mod tests {
             (4 * 1024, 2 * 1024, 2 * 1024),
             (0, 2 * 1024, 2 * 1024),
         ] {
-            let max = available.saturating_sub(RAM_HEADROOM_MIB).max(MIN_RAM_MIB);
-            let base = if available >= RECOMMENDED_RAM_MIB {
-                RECOMMENDED_RAM_MIB
-            } else {
-                available * LOW_MEMORY_NUMERATOR / LOW_MEMORY_DENOMINATOR
-            };
-            let recommended = base.clamp(MIN_RAM_MIB, max);
-            assert_eq!(max, expected_max, "available={available}");
-            assert_eq!(recommended, expected_rec, "available={available}");
+            let bounds = ram_bounds(available);
+            assert_eq!(bounds.available_mib, available);
+            assert_eq!(bounds.max_mib, expected_max, "available={available}");
+            assert_eq!(
+                bounds.recommended_mib, expected_rec,
+                "available={available}"
+            );
         }
     }
 
@@ -503,10 +499,47 @@ mod tests {
         }
     }
 
+    /// The recommendation is always a pick the slider can actually offer:
+    /// inside `MIN_RAM_MIB..=max`, whatever the host sample is.
     #[test]
     fn vcpu_recommendation_is_capped() {
-        let cap = RECOMMENDED_VCPUS_CAP;
-        assert_eq!(16usize.min(cap), 8);
-        assert_eq!(4usize.min(cap), 4);
+        assert_eq!(cpu_bounds(16, 8).recommended_cpus, RECOMMENDED_VCPUS_CAP);
+        assert_eq!(cpu_bounds(4, 4).recommended_cpus, 4);
+        assert_eq!(
+            cpu_bounds(0, 0),
+            super::CpuBounds {
+                logical: 4,
+                physical: 2,
+                recommended_cpus: 2,
+            },
+            "no probe yet keeps the fallback host shape"
+        );
+        assert_eq!(
+            cpu_bounds(2, 64).recommended_cpus,
+            RECOMMENDED_VCPUS_CAP,
+            "a many-core host is still capped"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn ram_recommendation_stays_inside_the_slider(available in 0u64..=1 << 40) {
+            let bounds = ram_bounds(available);
+            prop_assert!(bounds.recommended_mib >= MIN_RAM_MIB);
+            prop_assert!(bounds.recommended_mib <= bounds.max_mib);
+            prop_assert!(bounds.max_mib >= MIN_RAM_MIB);
+        }
+
+        #[test]
+        fn cpu_recommendation_is_positive_and_capped(
+            logical in 0usize..=256,
+            physical in 0usize..=256,
+        ) {
+            let bounds = cpu_bounds(logical, physical);
+            prop_assert!(bounds.logical >= 1);
+            prop_assert!(bounds.physical >= 1);
+            prop_assert!(bounds.recommended_cpus >= 1);
+            prop_assert!(bounds.recommended_cpus <= RECOMMENDED_VCPUS_CAP);
+        }
     }
 }

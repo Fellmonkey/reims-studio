@@ -204,6 +204,7 @@ jobs:
             --state state/build-state.json \
             --output state/build-state.json \
             --vgpu-ref "$VGPU_REF" \
+            --vgpu-repo "$VGPU_REPO" \
             --revision "$revision" \
             --build-id "${{ steps.build.outputs.build_id }}" \
             --qemu-ref "$QEMU_REF" \
@@ -508,8 +509,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     # The only job that writes to Releases; every build job stays read-only.
+    # `actions: read` is required by `gh run download` in publish-index.sh.
     permissions:
       contents: write
+      actions: read
     env:
       CHANNEL: ${{ needs.decide.outputs.channel }}
       BUILD_ID: ${{ needs.decide.outputs.build_id }}

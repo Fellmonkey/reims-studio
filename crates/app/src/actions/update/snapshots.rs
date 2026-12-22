@@ -152,30 +152,13 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
         .parse::<u64>()
         .unwrap_or(0)
         .saturating_mul(1024 * 1024);
-    if let Some(free) = reims_platform::free_bytes_at(&dir) {
-        let need = ram_bytes.saturating_add(1024 * 1024 * 1024);
-        if free < need {
-            studio.status = Notice::error(studio.locale.tr_args(
-                "act-suspend-space",
-                &crate::i18n::make_args([
-                    (
-                        "need",
-                        crate::i18n::owned_arg(crate::ui::format::bytes(need)),
-                    ),
-                    (
-                        "free",
-                        crate::i18n::owned_arg(crate::ui::format::bytes(free)),
-                    ),
-                ]),
-            ));
-            return Task::none();
-        }
-    }
+    let need = ram_bytes.saturating_add(1024 * 1024 * 1024);
     let expected = crate::suspend_expectation(studio);
     let socket = vm_qmp_socket(studio);
     studio.suspend.busy = true;
     studio.suspend.progress.store(0, Ordering::Relaxed);
     let progress = studio.suspend.progress.clone();
+    let locale = studio.locale.active;
     studio.toasts.busy(
         studio.locale.tr("act-suspending-vm"),
         Some(studio.locale.tr("act-saving-guest-state")),
@@ -183,6 +166,15 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
+                // The free-space check runs here, on the worker, with the
+                // suspend itself: it locks the process-wide metrics mutex
+                // and may enumerate disks, which must never happen on the
+                // UI thread. A refusal travels back as the task's error.
+                if let Some(free) = reims_platform::free_bytes_at(&dir)
+                    && free < need
+                {
+                    return Err(suspend_space_refusal(free, need, locale));
+                }
                 crate::suspend::suspend_to_file(&socket, &dir, &expected, &progress)
             })
             .await
@@ -192,6 +184,25 @@ pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
             }
         },
         Message::SuspendFinished,
+    )
+}
+
+/// The localized refusal when the VM folder's volume cannot hold the
+/// suspend image. Rendered on the worker that ran the free-space check,
+/// so the UI thread never touches the metrics mutex or the disk list.
+fn suspend_space_refusal(free: u64, need: u64, locale: crate::i18n::Locale) -> String {
+    crate::i18n::Translator::new(locale).format_args(
+        "act-suspend-space",
+        Some(&crate::i18n::make_args([
+            (
+                "need",
+                crate::i18n::owned_arg(crate::ui::format::bytes(need)),
+            ),
+            (
+                "free",
+                crate::i18n::owned_arg(crate::ui::format::bytes(free)),
+            ),
+        ])),
     )
 }
 
@@ -229,17 +240,61 @@ pub(super) fn on_resume_vm(studio: &mut Studio) -> Task<Message> {
     )
 }
 
-/// Deletes a suspended VM's saved state without resuming it.
+/// Deletes a suspended VM's saved state without resuming it, on a worker.
+///
+/// The flow (QMP mutex wait, migration dial, query-migrate/status,
+/// reconnect and quit) can take tens of seconds, so it never runs on the
+/// update thread: the worker posts its answer back through a `Tick`, and
+/// [`tick_discard_suspend`] applies it.
 pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
     if studio.vm.launched || studio.suspend.busy {
         return Task::none();
     }
     let dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
     let socket = vm_qmp_socket(studio);
-    match crate::suspend::discard_suspend_state(&socket, &dir) {
+    let vm_name = studio.vm.name.clone();
+    studio.suspend.busy = true;
+    Task::perform(
+        async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::suspend::discard_suspend_state(&socket, &dir)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("discard task failed: {error}")));
+            *crate::qmp::lock_unpoisoned(&DISCARD_ANSWER) = Some((vm_name, result));
+            Message::Tick
+        },
+        std::convert::identity,
+    )
+}
+
+/// Answer of the off-thread suspend discard, posted back with a `Tick`:
+/// the tick phase [`tick_discard_suspend`] applies it to the studio. A
+/// static mailbox is where the answer travels without a new `Message`
+/// variant, and the tick runs every frame anyway.
+static DISCARD_ANSWER: std::sync::Mutex<Option<(String, Result<(), String>)>> =
+    std::sync::Mutex::new(None);
+
+/// Applies a finished discard answer, from the tick: clears the busy gate
+/// and reports the outcome. The saved-state fields are only cleared for the
+/// VM the discard actually ran for (the user may have switched VMs while it
+/// was in flight).
+pub(super) fn tick_discard_suspend(studio: &mut Studio) {
+    let Some((vm_name, result)) = crate::qmp::lock_unpoisoned(&DISCARD_ANSWER).take() else {
+        return;
+    };
+    apply_discard_outcome(studio, &vm_name, result);
+}
+
+/// One discard outcome applied to `studio` (see [`tick_discard_suspend`]).
+fn apply_discard_outcome(studio: &mut Studio, vm_name: &str, result: Result<(), String>) {
+    studio.suspend.busy = false;
+    match result {
         Ok(()) => {
-            studio.suspend.info = None;
-            studio.vm.launch_error = None;
+            if vm_name == studio.vm.name {
+                studio.suspend.info = None;
+                studio.vm.launch_error = None;
+            }
             studio.status = Notice::success(studio.locale.tr("act-suspend-discarded"));
             studio.push_log(studio.locale.tr("act-suspend-discarded-log"));
         }
@@ -249,7 +304,6 @@ pub(super) fn on_discard_suspend(studio: &mut Studio) -> Task<Message> {
             studio.push_log(studio.locale.tr_error("act-discard-failed-log", error));
         }
     }
-    Task::none()
 }
 
 /// Grows the stopped VM's disk to the dialog's drafted size on a worker
@@ -382,4 +436,52 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
         },
         Message::CompactFinished,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_discard_outcome, suspend_space_refusal};
+
+    /// The space refusal is rendered where the check runs (a worker) and
+    /// names both sides the user needs: what the suspend needs and what
+    /// the VM folder's volume has free.
+    #[test]
+    fn suspend_space_refusal_names_need_and_free() {
+        let need = 8 * 1024 * 1024 * 1024_u64;
+        let free = 3 * 1024 * 1024 * 1024_u64;
+        let text = suspend_space_refusal(free, need, crate::i18n::Locale::ENGLISH);
+        assert!(
+            text.contains(&crate::ui::format::bytes(need)),
+            "the refusal names the needed bytes: {text}"
+        );
+        assert!(
+            text.contains(&crate::ui::format::bytes(free)),
+            "the refusal names the free bytes: {text}"
+        );
+    }
+
+    /// A discard answer clears the busy gate and the saved-state fields for
+    /// the VM it ran for; a late answer for another VM (the user switched
+    /// while it was in flight) must not clear this VM's saved state.
+    #[test]
+    fn a_discard_answer_clears_the_suspend_state_only_for_its_own_vm() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        let own_vm = studio.vm.name.clone();
+        studio.suspend.info = Some(crate::test_support::suspended_info(&studio));
+        studio.suspend.busy = true;
+
+        apply_discard_outcome(&mut studio, &own_vm, Ok(()));
+        assert!(!studio.suspend.busy, "the busy gate is cleared");
+        assert!(studio.suspend.info.is_none(), "the saved state is gone");
+
+        studio.suspend.info = Some(crate::test_support::suspended_info(&studio));
+        studio.suspend.busy = true;
+        apply_discard_outcome(&mut studio, "another-vm", Ok(()));
+        assert!(!studio.suspend.busy);
+        assert!(
+            studio.suspend.info.is_some(),
+            "another VM's discard must not clear this VM's saved state"
+        );
+    }
 }

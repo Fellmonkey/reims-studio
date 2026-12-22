@@ -103,7 +103,9 @@ fn summary<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let installed = studio
         .engines
         .iter()
-        .filter(|engine| crate::catalog::engine_is_installed(&studio.portable_root, engine))
+        .filter(|engine| {
+            crate::ui::engine_cache::is_installed(&studio.portable_root, &engine.engine_id)
+        })
         .count();
     let source = tr.tr(match studio.catalog_state {
         CatalogState::Remote => "ep-src-remote",
@@ -245,7 +247,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ),
         );
     };
-    let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
+    let installed = crate::ui::engine_cache::is_installed(&studio.portable_root, &engine.engine_id);
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
     let mut badges: Vec<Ui<'a>> = vec![t::badge(channel_label(tr, engine.channel), Tone::Info)];
     if active {
@@ -292,27 +294,21 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         (installed && !active).then_some(Message::ApplyEngine),
     );
 
-    let entries = engine
-        .changelog
-        .as_deref()
-        .map(catalog::parse_changelog)
-        .unwrap_or_default();
-    let summary_view = engine
-        .changelog
-        .as_deref()
-        .and_then(catalog::changelog_summary)
-        .map(|summary| {
-            column![
-                t::badge(tr.tr("engine-ai-summary"), Tone::Success),
-                container(t::scroll_box_dir(
-                    studio.locale.rtl(),
-                    text(summary).size(12.0).width(Length::Fill)
-                ))
-                .height(tokens::LOG_VIEW_H),
-            ]
-            .spacing(tokens::GAP_XS)
-            ._boxed()
-        });
+    let changelog = crate::ui::engine_cache::changelog(engine);
+    let entries = &changelog.entries;
+    let summary_view = changelog.summary.as_deref().map(|summary| {
+        let summary = summary.to_owned();
+        column![
+            t::badge(tr.tr("engine-ai-summary"), Tone::Success),
+            container(t::scroll_box_dir(
+                studio.locale.rtl(),
+                text(summary).size(12.0).width(Length::Fill)
+            ))
+            .height(tokens::LOG_VIEW_H),
+        ]
+        .spacing(tokens::GAP_XS)
+        ._boxed()
+    });
     // Fixed height, like the summary above: a Fill-height scroll area inside
     // this column collapses the card's measured height and clips the rows
     // above it (the actions were unreachable).
@@ -328,7 +324,7 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         }
     } else {
         let mut accordion = shadcn_iced::accordion::accordion().bordered(true);
-        for entry in entries {
+        for entry in entries.iter() {
             accordion = accordion.item(
                 format!(
                     "{} · {}",
@@ -336,8 +332,8 @@ fn detail<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     catalog::human_date(&entry.date, &tr.translator)
                 ),
                 column![
-                    text(entry.subject).size(13.0).width(Length::Fill),
-                    text(entry.body).size(12.0).width(Length::Fill)
+                    text(entry.subject.clone()).size(13.0).width(Length::Fill),
+                    text(entry.body.clone()).size(12.0).width(Length::Fill)
                 ]
                 .spacing(tokens::GAP_XS),
             );

@@ -3,6 +3,7 @@
 mod appearance;
 pub mod doctor;
 pub mod element;
+mod engine_cache;
 pub mod format;
 pub mod github_star;
 pub mod help;

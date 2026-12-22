@@ -34,46 +34,69 @@ pub const MAX_UNIX_SOCKET_PATH: usize = 107;
 #[cfg(not(windows))]
 pub const MAX_UNIX_SOCKET_PATH: usize = 103;
 
+/// Longest day span reachable from an `i64` Unix timestamp (`i64::MAX`
+/// seconds split by 86_400): about 292 billion years either side of the
+/// epoch. The civil-date helpers handle every `i64` day count; this names
+/// the range callers actually feed them.
+pub const CIVIL_DAYS_LIMIT: i64 = i64::MAX / 86_400;
+
 /// Days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`
 /// (Hinnant's algorithm). Callers own the time-of-day split.
+///
+/// Every `i64` day count converts: the arithmetic runs in `i128` and the
+/// resulting year (about ±2.5e16 at the `i64` bounds) still fits `i64`.
+/// The pair round-trips for every `i64` day: see [`days_from_civil`].
 pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
+    let z = i128::from(days_since_epoch) + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
+    let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "yoe is doe/365 with doe < 146097 (rem_euclid), so yoe <= 400 fits i64"
-    )]
-    let year = yoe as i64 + era * 400;
+    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Hinnant's doy is in 0..366, so this day of month is in 1..=31"
-    )]
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Hinnant's mp is in 0..=11, so the shifted month is in 1..=12"
-    )]
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
+    // Hinnant's ranges: doy is 0..366 and mp 0..=11, so the day is 1..=31
+    // and the shifted month 1..=12; the fallbacks only document that.
+    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
+    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
+    let year = i64::try_from(year).unwrap_or(if year.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    });
+    (
+        if month <= 2 {
+            year.saturating_add(1)
+        } else {
+            year
+        },
+        month,
+        day,
+    )
 }
 
 /// `(year, month, day)` to days since 1970-01-01 (Hinnant's inverse of
 /// [`civil_from_days`]), for a valid proleptic Gregorian date
-/// (`month` in 1..=12, `day` in 1..=31). The pair round-trips:
+/// (`month` in 1..=12, `day` in 1..=31).
+///
+/// The arithmetic runs in `i128` and the result saturates at
+/// `i64::MIN`/`i64::MAX` for years whose day count does not fit an `i64`
+/// (|year| beyond about 2.5e16, outside what [`civil_from_days`] can
+/// produce). The pair round-trips for every `i64` day:
 /// `days_from_civil(..civil_from_days(d)) == d`.
 #[must_use]
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
+    let year = i128::from(year) - i128::from(month <= 2);
     let era = year.div_euclid(400);
     let yoe = year.rem_euclid(400);
-    let month_shifted = i64::from(if month > 2 { month - 3 } else { month + 9 });
-    let doy = (153 * month_shifted + 2) / 5 + i64::from(day) - 1;
+    let month_shifted = i128::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * month_shifted + 2) / 5 + i128::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let days = era * 146_097 + doe - 719_468;
+    i64::try_from(days).unwrap_or(if days.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
 }
 
 /// Lowercase hexadecimal encoding of `bytes`, two digits per byte.
@@ -516,6 +539,25 @@ mod tests {
         }
     }
 
+    /// The extremes used to overflow (debug panic on `i64::MAX + 719_468`,
+    /// release wrap). The i128 arithmetic converts them exactly, and a year
+    /// whose day count cannot fit an i64 saturates instead of wrapping.
+    #[test]
+    fn extreme_days_and_years_do_not_overflow() {
+        for days in [i64::MAX, i64::MIN, super::CIVIL_DAYS_LIMIT] {
+            let (year, month, day) = civil_from_days(days);
+            assert!((1..=12).contains(&month), "{days}: month {month}");
+            assert!((1..=31).contains(&day), "{days}: day {day}");
+            assert_eq!(
+                super::days_from_civil(year, month, day),
+                days,
+                "round-trip for day {days}"
+            );
+        }
+        assert_eq!(super::days_from_civil(i64::MAX, 1, 1), i64::MAX);
+        assert_eq!(super::days_from_civil(i64::MIN, 1, 1), i64::MIN);
+    }
+
     #[test]
     fn hex_lower_encodes_two_lowercase_digits_per_byte() {
         assert_eq!(hex_lower(&[]), "");
@@ -778,7 +820,7 @@ mod tests {
     proptest! {
         #[cfg_attr(miri, ignore = "proptest resolves the source path against the cwd for failure persistence, and Miri isolation has no cwd")]
         #[test]
-        fn civil_dates_round_trip(days in -800_000i64..=800_000) {
+        fn civil_dates_round_trip(days in any::<i64>()) {
             let (year, month, day) = civil_from_days(days);
             prop_assert!((1..=12).contains(&month), "month {month}");
             prop_assert!((1..=31).contains(&day), "day {day}");

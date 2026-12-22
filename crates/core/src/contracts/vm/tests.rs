@@ -1630,9 +1630,28 @@ fn smbios_and_host_profile_validate_each_required_field() {
         assert_invalid(
             bad.validate(),
             "smbios",
-            "model, serial and board_id must not be empty",
+            &format!("{empty} must be one line of 1..=255 bytes without control characters"),
         );
     }
+    // One predicate for every identity string: a newline (or any control
+    // character) and an over-long value are refused, not just emptiness.
+    for malformed in [
+        String::from("iMac\n20,1"),
+        String::from("SER\tIAL"),
+        String::from("BOARD\u{7}"),
+        "X".repeat(256),
+    ] {
+        let mut bad = smbios.clone();
+        bad.model = malformed;
+        assert_invalid(
+            bad.validate(),
+            "smbios",
+            "model must be one line of 1..=255 bytes without control characters",
+        );
+    }
+    let mut longest = smbios.clone();
+    longest.serial = "S".repeat(255);
+    longest.validate().expect("255 bytes is the SMBIOS limit");
 
     let profile = HostProfile {
         schema_version: crate::contracts::HOST_PROFILE_SCHEMA_VERSION,
@@ -1659,6 +1678,97 @@ fn smbios_and_host_profile_validate_each_required_field() {
         bad.validate(),
         "gpu_vid",
         "GPU identifiers must be four hex digits",
+    );
+}
+
+/// The stored raw device path reaches QEMU verbatim, so a value the
+/// matcher would accept only after trimming is refused: `" /dev/sdb "`
+/// must not validate as `/dev/sdb`.
+#[test]
+fn raw_disk_path_with_surrounding_whitespace_is_rejected() {
+    use crate::contracts::DiskKind;
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.disk_kind = DiskKind::Raw;
+    config.raw_disk_path = Some(String::from("/dev/sdb"));
+    config.validate().expect("a plain device path is valid");
+
+    for padded in [" /dev/sdb", "/dev/sdb ", " /dev/sdb ", "\t/dev/sdb"] {
+        let mut bad = config.clone();
+        bad.raw_disk_path = Some(String::from(padded));
+        assert_invalid(
+            bad.validate(),
+            "raw_disk_path",
+            "must not have surrounding whitespace",
+        );
+    }
+}
+
+/// The bridge posts the stored DoH endpoint string, not a trimmed copy:
+/// surrounding whitespace must be refused instead of validated away.
+#[test]
+fn doh_endpoint_with_surrounding_whitespace_is_rejected() {
+    use crate::contracts::{DnsConfig, DnsMode};
+
+    for padded in [
+        " https://dns.example.net/query",
+        "https://dns.example.net/query ",
+        "\thttps://dns.example.net/query",
+    ] {
+        let mut bad = VmConfig::new("macos-tahoe");
+        bad.dns = Some(DnsConfig {
+            mode: DnsMode::Doh,
+            endpoint: String::from(padded),
+        });
+        assert_invalid(
+            bad.validate(),
+            "dns.endpoint",
+            "must not have surrounding whitespace",
+        );
+    }
+    // Outside DoH the endpoint is inert, so a leftover padded text stays
+    // loadable (the existing per-mode contract).
+    let mut system = VmConfig::new("macos-tahoe");
+    system.dns = Some(DnsConfig {
+        mode: DnsMode::System,
+        endpoint: String::from(" https://dns.example.net/query "),
+    });
+    system.validate().expect("system mode ignores the endpoint");
+}
+
+/// An auto-detected display size outside the stored resolution's named
+/// ranges falls back to the stored one instead of reaching the guest.
+#[test]
+fn auto_resolution_outside_the_named_ranges_falls_back_to_stored() {
+    use crate::contracts::{RESOLUTION_HEIGHT_RANGE, RESOLUTION_WIDTH_RANGE, effective_resolution};
+
+    let mut config = VmConfig::new("macos-tahoe");
+    config.auto_resolution = true;
+    for auto in [
+        (RESOLUTION_WIDTH_RANGE.start() - 1, 1080),
+        (RESOLUTION_WIDTH_RANGE.end() + 1, 1080),
+        (1920, RESOLUTION_HEIGHT_RANGE.start() - 1),
+        (1920, RESOLUTION_HEIGHT_RANGE.end() + 1),
+    ] {
+        assert_eq!(
+            effective_resolution(&config, Some(auto)),
+            config.resolution,
+            "{auto:?} is not a valid display size"
+        );
+    }
+    // The range edges themselves are valid display sizes.
+    assert_eq!(
+        effective_resolution(
+            &config,
+            Some((
+                *RESOLUTION_WIDTH_RANGE.start(),
+                *RESOLUTION_HEIGHT_RANGE.start()
+            ))
+        ),
+        Resolution {
+            width: *RESOLUTION_WIDTH_RANGE.start(),
+            height: *RESOLUTION_HEIGHT_RANGE.start(),
+        }
     );
 }
 

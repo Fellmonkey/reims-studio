@@ -13,7 +13,7 @@ use crate::ui::theme::Tone;
 use crate::update_check;
 use crate::{
     ActionKind, InstallerState, Message, SetupStep, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
-    progress_detail, stop_bridge, vm_is_running, vm_qmp_socket,
+    progress_detail, stop_bridge, vm_qmp_socket,
 };
 
 /// Host-metrics refresh while a VM runs: the dashboard guest segments
@@ -61,6 +61,9 @@ fn memo<T>(f: impl FnOnce(&mut TickMemo) -> T) -> T {
 
 /// Sentinel lifetime and live progress in the busy toast.
 pub(super) fn tick_progress(studio: &mut Studio) {
+    // A discard posted its answer back through this tick: apply it before
+    // the toast bookkeeping so the cleared busy toast is not described.
+    super::super::snapshots::tick_discard_suspend(studio);
     if studio.ticks == TICKS_TO_CLEAR_SENTINEL {
         match std::fs::remove_file(&studio.sentinel) {
             Ok(()) => studio.push_log(studio.locale.tr("act-flag-cleared-log")),
@@ -333,7 +336,12 @@ pub(super) fn tick_liveness_and_preview(
             .is_some_and(|job| matches!(job.kind, ActionKind::Launch | ActionKind::Restart))
             || studio.pipe.op_inflight > 0;
         if studio.ticks.is_multiple_of(periodic) {
-            if vm_is_running(studio) {
+            // Never blocks the tick: the pidfile answer is cheap, and the
+            // legacy TCP greeting probe runs on a worker, reporting back
+            // through a `Tick`. An unanswered probe counts as alive.
+            let (running, probe) = crate::vm::vm_liveness_nonblocking(studio);
+            tasks.push(probe);
+            if running {
                 studio.vm.liveness_misses = 0;
             } else if !lifecycle_pending {
                 let past_grace = studio

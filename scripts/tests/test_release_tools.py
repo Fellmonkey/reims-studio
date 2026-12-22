@@ -1095,6 +1095,7 @@ class CheckRebuildCliTests(TempDirTestCase):
             "--upstream", str(upstream),
             "--local", str(local),
             "--vgpu-ref", SHA,
+            "--vgpu-repo", "https://example.test/reims-vgpu.git",
             "--revision", SHA,
             "--build-id", BUILD_ID,
             "--qemu-ref", "qemu-ref",
@@ -1113,6 +1114,10 @@ class CheckRebuildCliTests(TempDirTestCase):
         self.assertEqual(state["schema_version"], 1)
         self.assertEqual(state["revision"], SHA)
         self.assertEqual(state["build_id"], BUILD_ID)
+        self.assertEqual(state["sources"]["ref/vgpu"], SHA)
+        self.assertEqual(
+            state["sources"]["repo/vgpu"], "https://example.test/reims-vgpu.git"
+        )
         self.assertEqual(state["sources"]["upstream/Makefile"], rt.sha256_file(upstream / "Makefile"))
         self.assertEqual(state["sources"]["local/scripts/make_index.py"], "absent")
         self.assertEqual(github_output.read_text(encoding="utf-8"), "rebuild=true\n")
@@ -1132,6 +1137,44 @@ class CheckRebuildCliTests(TempDirTestCase):
         result = run_script("ci/check_rebuild.py", "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--qemu-ref-windows", result.stdout)
+
+    def test_branch_valued_vgpu_ref_tracks_the_resolved_revision(self) -> None:
+        """A branch ref must not hide upstream movement behind a fixed name."""
+        upstream = self.tmp / "upstream"
+        local = self.tmp / "local"
+        upstream.mkdir()
+        local.mkdir()
+        (upstream / "Makefile").write_text("all:\n", encoding="utf-8")
+        output = self.tmp / "state" / "build-state.json"
+        github_output = self.tmp / "github-output"
+        newer = "fedcba9876543210fedcba9876543210fedcba98"
+
+        def run(revision: str) -> subprocess.CompletedProcess[str]:
+            return run_script(
+                "ci/check_rebuild.py",
+                "--upstream", str(upstream),
+                "--local", str(local),
+                "--state", str(output if output.exists() else self.tmp / "absent.json"),
+                "--output", str(output),
+                "--vgpu-ref", "development",
+                "--revision", revision,
+                "--qemu-ref", "qemu-ref",
+                "--qemu-ref-windows", "qemu-ref-win",
+                "--channel", "development",
+                env={"GITHUB_OUTPUT": str(github_output)},
+            )
+
+        first = run(SHA)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        state = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(state["sources"]["ref/vgpu"], SHA)
+        self.assertEqual(github_output.read_text(encoding="utf-8"), "rebuild=true\n")
+
+        # Same branch name, moved commit: the resolved revision must differ.
+        github_output.write_text("", encoding="utf-8")
+        second = run(newer)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(github_output.read_text(encoding="utf-8"), "rebuild=true\n")
 
 
 @unittest.skipUnless(BASH, "no bash that can see the repository")

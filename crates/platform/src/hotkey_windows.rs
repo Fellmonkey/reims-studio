@@ -189,6 +189,10 @@ unsafe extern "system" fn esc_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
     }
 }
 
+/// The process-wide Esc-hook state slot: the low-level callback has no
+/// instance parameter, so exactly one `Service` may own it at a time.
+static SERVICE_SLOT: AtomicBool = AtomicBool::new(false);
+
 /// The service: thread handle plus the command/event channels.
 pub(super) struct Service {
     /// Desired-state cell shared with the service thread.
@@ -201,10 +205,16 @@ pub(super) struct Service {
     events: Receiver<HotkeyEvent>,
     /// The service thread, joined on drop.
     join: Option<std::thread::JoinHandle<()>>,
+    /// Holds the process-wide hook slot until this service is dropped.
+    _instance: crate::proc::SingleInstance,
 }
 
 impl Service {
     pub(super) fn new() -> Result<Self, String> {
+        // A second service would overwrite the first's callback state, and
+        // the older Drop would then disarm the newer hook: refuse instead.
+        let instance = crate::proc::SingleInstance::acquire(&SERVICE_SLOT)
+            .ok_or_else(|| String::from("a fullscreen hotkey service is already running"))?;
         let (sender, receiver) = channel();
         let shared = Arc::new(Mutex::new(Shared {
             desired: None,
@@ -222,6 +232,7 @@ impl Service {
             fullscreen_active: AtomicBool::new(false),
             events: receiver,
             join: Some(join),
+            _instance: instance,
         })
     }
 

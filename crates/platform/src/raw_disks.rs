@@ -21,7 +21,10 @@
 //! touching a byte) before it may list — QEMU needs write access, and
 //! a device the account cannot open (wrong group, busy) must never be
 //! offered. The probe is injected into the filter so the exclusion is
-//! pinned by pure tests on every host.
+//! pinned by pure tests on every host. "Offline" on Linux means "no
+//! mounted descendant", so a disk backing an active but unmounted
+//! dm/LVM, dm-crypt or mdraid stack (or swap, including `/proc/swaps`
+//! entries) is tracked separately as in use and never offered either.
 
 use std::path::Path;
 #[cfg(any(windows, target_os = "linux"))]
@@ -77,6 +80,10 @@ pub(crate) struct DiskProbe {
     pub(crate) size_bytes: u64,
     /// Windows `IsOffline`; Linux: no mounted descendant.
     pub(crate) offline: bool,
+    /// The disk or a descendant belongs to an active stack (dm/LVM,
+    /// dm-crypt, mdraid) or is a swap device, so it is in use even when
+    /// nothing under it is mounted.
+    pub(crate) in_use: bool,
     /// Disk is read-only.
     pub(crate) read_only: bool,
     /// The probe could not attribute every extent of the disk to it.
@@ -107,6 +114,9 @@ pub(crate) struct PartitionProbe {
     pub(crate) type_label: String,
     /// Whether the partition is mounted (has an access path/mountpoint).
     pub(crate) mounted: bool,
+    /// The partition or a descendant belongs to an active stack
+    /// (dm/LVM, dm-crypt, mdraid) or is a swap device.
+    pub(crate) in_use: bool,
     /// System/boot partition.
     pub(crate) system: bool,
 }
@@ -149,10 +159,16 @@ fn type_is_apfs(type_label: &str) -> bool {
 /// because the probes spell paths their own way.
 #[cfg(any(windows, target_os = "linux", test))]
 fn holds_portable_root(mount_paths: &[String], portable_root: &Path) -> bool {
+    // A filesystem root keeps its "/" instead of trimming to "": the
+    // empty string would match nothing and skip the root mount.
     let normalize = |path: &str| {
-        path.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
+        let path = path.replace('\\', "/");
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() && path.starts_with('/') {
+            String::from("/")
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
     };
     let root = normalize(&portable_root.to_string_lossy());
     if root.is_empty() {
@@ -160,11 +176,16 @@ fn holds_portable_root(mount_paths: &[String], portable_root: &Path) -> bool {
     }
     mount_paths.iter().any(|mount| {
         let mount = normalize(mount);
-        !mount.is_empty()
-            && (root == mount
-                || root
-                    .strip_prefix(&mount)
-                    .is_some_and(|rest| rest.starts_with('/')))
+        if mount.is_empty() {
+            return false;
+        }
+        root == mount
+            // The root mount "/" contains every absolute path; stripping
+            // it would swallow the separator and fail the boundary check.
+            || (mount == "/" && root.starts_with('/'))
+            || root
+                .strip_prefix(&mount)
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -217,7 +238,7 @@ pub(crate) fn filter_candidates_with_probe(
             .iter()
             .any(|part| type_is_apfs(&part.type_label));
         let all_unmounted = disk.partitions.iter().all(|part| !part.mounted);
-        if disk.offline && all_unmounted && writable(&disk.whole_device) {
+        if disk.offline && all_unmounted && !disk.in_use && writable(&disk.whole_device) {
             candidates.push(RawDiskCandidate {
                 device_path: disk.whole_device.clone(),
                 disk_number: disk.disk_number,
@@ -231,6 +252,7 @@ pub(crate) fn filter_candidates_with_probe(
         }
         for partition in &disk.partitions {
             if partition.mounted
+                || partition.in_use
                 || partition.system
                 || partition.size_bytes == 0
                 || type_is_excluded(&partition.type_label)
@@ -322,7 +344,7 @@ pub fn list_raw_disks(portable_root: &Path) -> Result<Vec<RawDiskCandidate>, Raw
             )));
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        let disks = parse_lsblk(&text, root_mount_source().as_deref())
+        let disks = parse_lsblk(&text, root_mount_source().as_deref(), &in_use_devices())
             .map_err(|error| RawDisksError::Probe(format!("parsing lsblk output: {error}")))?;
         Ok(filter_candidates_with_probe(
             &disks,
@@ -466,6 +488,9 @@ pub(crate) fn parse_windows_disks(text: &str) -> Result<Vec<DiskProbe>, String> 
                 size_bytes: json_u64(part.get("Size")),
                 type_label,
                 mounted: !access.is_empty(),
+                // The Windows probe's IsOffline/IsReadOnly answers are the
+                // in-use signal there; no stack walk is needed.
+                in_use: false,
                 system: is_system,
             });
         }
@@ -475,6 +500,7 @@ pub(crate) fn parse_windows_disks(text: &str) -> Result<Vec<DiskProbe>, String> 
             label,
             size_bytes: json_u64(row.get("Size")),
             offline: json_bool(row.get("IsOffline")),
+            in_use: false,
             read_only: json_bool(row.get("IsReadOnly")),
             multi_extent,
             system,
@@ -526,6 +552,34 @@ fn lsblk_collect_mounts(row: &serde_json::Value) -> Vec<String> {
     mount_paths
 }
 
+/// Whether an `lsblk` row is itself an active holder or swap device:
+/// device-mapper/LVM, dm-crypt, mdraid (any `raid*` type) or a swap
+/// filesystem. Such a stack is in use even when nothing under it is
+/// mounted, so it must never be handed to QEMU as a raw disk.
+#[cfg(any(target_os = "linux", test))]
+fn lsblk_row_in_use(row: &serde_json::Value) -> bool {
+    let kind = json_str(row.get("type")).to_ascii_lowercase();
+    let fstype = json_str(row.get("fstype")).to_ascii_lowercase();
+    kind == "lvm" || kind == "crypt" || kind.starts_with("raid") || fstype == "swap"
+}
+
+/// Whether `row` or any descendant is an active stack, or a device listed
+/// in `/proc/swaps`. `lsblk` nests a holder under the device it holds, so
+/// an unmounted disk backing an LVM/crypt/mdraid stack or swap shows up
+/// here even though its mountpoint list is empty.
+#[cfg(any(target_os = "linux", test))]
+fn lsblk_subtree_in_use(row: &serde_json::Value, in_use_devices: &[String]) -> bool {
+    let name = json_str(row.get("name"));
+    let is_in_use_device = in_use_devices
+        .iter()
+        .any(|device| device == &format!("/dev/{name}"));
+    is_in_use_device
+        || lsblk_row_in_use(row)
+        || lsblk_children(row)
+            .iter()
+            .any(|child| lsblk_subtree_in_use(child, in_use_devices))
+}
+
 /// The source device of the `/` mount in a `/proc/mounts` table,
 /// delegating to [`crate::mounts::root_source`], which owns the
 /// table's parsing next to the filesystem-kind reader.
@@ -540,6 +594,50 @@ fn root_source_from_mounts(text: &str) -> Option<String> {
 fn root_mount_source() -> Option<String> {
     let text = std::fs::read_to_string("/proc/mounts").ok()?;
     root_source_from_mounts(&text)
+}
+
+/// Names of the devices/files in a `/proc/swaps` table (the header line
+/// is skipped): active swap is in use even when `lsblk` cannot show a
+/// `swap` filesystem on the backing device.
+#[cfg(any(target_os = "linux", test))]
+fn swap_devices_from_swaps(text: &str) -> Vec<String> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// The live `/proc/swaps` device names; empty when the table cannot be
+/// read (the `lsblk` fstype then judges alone).
+#[cfg(target_os = "linux")]
+fn swap_devices() -> Vec<String> {
+    std::fs::read_to_string("/proc/swaps")
+        .map(|text| swap_devices_from_swaps(&text))
+        .unwrap_or_default()
+}
+
+/// Devices that are in use without being mounted: active swap from
+/// `/proc/swaps`, plus every device held by another block device (a
+/// non-empty `/sys/class/block/<name>/holders` means a dm/LVM, dm-crypt,
+/// mdraid or other stack sits on it). `lsblk` normally nests the holder as
+/// a child, but the sysfs signal covers stacks the JSON tree does not show.
+#[cfg(target_os = "linux")]
+fn in_use_devices() -> Vec<String> {
+    let mut devices = swap_devices();
+    let Ok(entries) = std::fs::read_dir("/sys/class/block") else {
+        return devices;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(mut holders) = std::fs::read_dir(entry.path().join("holders")) else {
+            continue;
+        };
+        if holders.next().is_some() {
+            devices.push(format!("/dev/{}", name.to_string_lossy()));
+        }
+    }
+    devices
 }
 
 /// Whether the block-device `name` is `disk_name` itself or one of its
@@ -578,7 +676,12 @@ fn device_writable(device_path: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn lsblk_partition(row: &serde_json::Value, mounted: bool, system: bool) -> PartitionProbe {
+fn lsblk_partition(
+    row: &serde_json::Value,
+    mounted: bool,
+    system: bool,
+    in_use: bool,
+) -> PartitionProbe {
     let name = json_str(row.get("name"));
     let type_label = format!(
         "{} {} {}",
@@ -593,6 +696,7 @@ fn lsblk_partition(row: &serde_json::Value, mounted: bool, system: bool) -> Part
         size_bytes: json_u64(row.get("size")),
         type_label,
         mounted,
+        in_use,
         system,
     }
 }
@@ -615,7 +719,11 @@ fn lsblk_partition(row: &serde_json::Value, mounted: bool, system: bool) -> Part
 ///
 /// Returns a message when the text is not JSON or holds no device list.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_lsblk(text: &str, root_source: Option<&str>) -> Result<Vec<DiskProbe>, String> {
+pub(crate) fn parse_lsblk(
+    text: &str,
+    root_source: Option<&str>,
+    in_use_devices: &[String],
+) -> Result<Vec<DiskProbe>, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let rows = value
         .get("blockdevices")
@@ -635,16 +743,22 @@ pub(crate) fn parse_lsblk(text: &str, root_source: Option<&str>) -> Result<Vec<D
         let system = mount_paths.iter().any(|mount| mount == "/")
             || root_name.is_some_and(|found| device_name_belongs_to_disk(found, &name));
         let mut partitions = Vec::new();
-        fn walk_children(row: &serde_json::Value, out: &mut Vec<PartitionProbe>, system: bool) {
+        fn walk_children(
+            row: &serde_json::Value,
+            out: &mut Vec<PartitionProbe>,
+            system: bool,
+            in_use_devices: &[String],
+        ) {
             for child in lsblk_children(row) {
                 if json_str(child.get("type")) == "part" {
                     let mounted = !lsblk_mountpoints(&child).is_empty();
-                    out.push(lsblk_partition(&child, mounted, system));
+                    let in_use = lsblk_subtree_in_use(&child, in_use_devices);
+                    out.push(lsblk_partition(&child, mounted, system, in_use));
                 }
-                walk_children(&child, out, system);
+                walk_children(&child, out, system, in_use_devices);
             }
         }
-        walk_children(row, &mut partitions, system);
+        walk_children(row, &mut partitions, system, in_use_devices);
         let model = json_str(row.get("model"));
         disks.push(DiskProbe {
             whole_device: format!("/dev/{name}"),
@@ -656,6 +770,7 @@ pub(crate) fn parse_lsblk(text: &str, root_source: Option<&str>) -> Result<Vec<D
             },
             size_bytes: json_u64(row.get("size")),
             offline: mount_paths.is_empty(),
+            in_use: lsblk_subtree_in_use(row, in_use_devices),
             read_only: json_bool(row.get("ro")),
             // One `lsblk` row per physical disk, and storage-pool
             // devices are device-mapper rows (already dropped above):

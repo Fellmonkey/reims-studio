@@ -8,6 +8,7 @@ fn disk(number: u32, label: &str) -> DiskProbe {
         label: label.to_owned(),
         size_bytes: 1 << 40,
         offline: true,
+        in_use: false,
         read_only: false,
         multi_extent: false,
         system: false,
@@ -24,6 +25,7 @@ fn part(disk_number: u32, number: u32, type_label: &str, mounted: bool) -> Parti
         size_bytes: 1 << 38,
         type_label: type_label.to_owned(),
         mounted,
+        in_use: false,
         system: false,
     }
 }
@@ -171,7 +173,7 @@ fn lsblk_json_parses_and_filters() {
             "partlabel":"APFS","partn":1}]},
         {"name":"dm-0","type":"disk","size":"1000","fstype":null,"mountpoints":[null],"ro":"0"}
         ]}"#;
-    let disks = parse_lsblk(text, None).expect("parse lsblk");
+    let disks = parse_lsblk(text, None, &[]).expect("parse lsblk");
     assert_eq!(
         disks.len(),
         2,
@@ -192,15 +194,15 @@ fn lsblk_json_parses_and_filters() {
         "mountpoints":[null],"ro":"0","children":[
           {"name":"sda1","type":"part","size":"900","fstype":"ext4",
            "mountpoints":["/"],"ro":"0","partn":1}]}]}"#;
-    let disks = parse_lsblk(text, None).expect("parse root disk");
+    let disks = parse_lsblk(text, None, &[]).expect("parse root disk");
     assert!(disks[0].system);
     assert!(
         disks[0].partitions[0].system,
         "a partition of the system disk is a system partition"
     );
     assert!(filter_candidates(&disks, Path::new("/home/user/reims")).is_empty());
-    assert!(parse_lsblk("{}", None).is_err());
-    assert!(parse_lsblk("not json", None).is_err());
+    assert!(parse_lsblk("{}", None, &[]).is_err());
+    assert!(parse_lsblk("not json", None, &[]).is_err());
 }
 
 #[test]
@@ -221,7 +223,7 @@ fn root_source_marks_the_system_disk_and_its_partitions() {
             "mountpoints":[null],"ro":"0","partn":1}]},
         {"name":"sdb","type":"disk","size":"1000","mountpoints":[null],"ro":"0",
          "model":"Old disk"}]}"#;
-    let disks = parse_lsblk(text, Some("/dev/sda2")).expect("parse lsblk");
+    let disks = parse_lsblk(text, Some("/dev/sda2"), &[]).expect("parse lsblk");
     assert!(disks[0].system, "sda hosts the root source sda2: {disks:?}");
     assert!(
         disks[0].partitions.iter().all(|part| part.system),
@@ -240,18 +242,18 @@ fn root_source_marks_the_system_disk_and_its_partitions() {
 
     // The nvme naming family: nvme0n1p1 belongs to nvme0n1, and a
     // different namespace (nvme0n11) is not its partition.
-    let disks = parse_lsblk(text, Some("/dev/nvme0n1p1")).expect("parse lsblk");
+    let disks = parse_lsblk(text, Some("/dev/nvme0n1p1"), &[]).expect("parse lsblk");
     assert!(disks[1].system, "nvme0n1 hosts the root source nvme0n1p1");
     assert!(disks[1].partitions[0].system);
     assert!(!disks[0].system);
-    let disks = parse_lsblk(text, Some("/dev/nvme0n11")).expect("parse lsblk");
+    let disks = parse_lsblk(text, Some("/dev/nvme0n11"), &[]).expect("parse lsblk");
     assert!(
         disks.iter().all(|disk| !disk.system),
         "nvme0n11 is no listed disk's partition (or disk): {disks:?}"
     );
     // A mapper root source names no plain disk; the lsblk "/"
     // mountpoint stays the fallback signal for that shape.
-    let disks = parse_lsblk(text, Some("/dev/mapper/cryptroot")).expect("parse lsblk");
+    let disks = parse_lsblk(text, Some("/dev/mapper/cryptroot"), &[]).expect("parse lsblk");
     assert!(disks.iter().all(|disk| !disk.system), "{disks:?}");
 }
 
@@ -295,7 +297,7 @@ fn filter_probe_excludes_candidates_the_account_cannot_open() {
             "parttype":"{7c3457ef-0000-11aa-aa11-00306543ecac}","partn":1},
            {"name":"sdb2","type":"part","size":"100000000000","fstype":"ntfs",
             "mountpoints":[null],"ro":"0","partn":2}]}]}"#;
-    let disks = parse_lsblk(text, None).expect("parse lsblk");
+    let disks = parse_lsblk(text, None, &[]).expect("parse lsblk");
     let root = Path::new("/home/user/reims");
 
     // No probe (the wrapper): everything lists, APFS first.
@@ -321,4 +323,94 @@ fn filter_probe_excludes_candidates_the_account_cannot_open() {
     // Nothing openable: the listing is empty (the Doctor's
     // no-access finding, never a half-openable candidate).
     assert!(filter_candidates_with_probe(&disks, root, &|_| false).is_empty());
+}
+
+/// Linux "offline" only means "no mounted descendant": an unmounted but
+/// active dm/LVM, dm-crypt, mdraid or swap stack must still never be
+/// offered as a raw disk (QEMU would corrupt it).
+#[test]
+fn an_unmounted_but_active_stack_is_not_offered_as_a_raw_disk() {
+    let text = r#"{"blockdevices":[
+        {"name":"sdc","type":"disk","size":"1000","mountpoints":[null],"ro":"0","model":"LVM",
+         "children":[
+           {"name":"sdc1","type":"part","size":"900","fstype":"ext4","mountpoints":[null],"ro":"0","partn":1,
+            "children":[{"name":"dm-0","type":"lvm","size":"900","fstype":null,"mountpoints":[null],"ro":"0"}]},
+           {"name":"sdc2","type":"part","size":"100","fstype":"crypto_LUKS","mountpoints":[null],"ro":"0","partn":2,
+            "children":[{"name":"dm-1","type":"crypt","size":"100","fstype":null,"mountpoints":[null],"ro":"0"}]}]},
+        {"name":"sdd","type":"disk","size":"1000","mountpoints":[null],"ro":"0","model":"RAID",
+         "children":[
+           {"name":"sdd1","type":"part","size":"1000","fstype":"linux_raid_member","mountpoints":[null],"ro":"0","partn":1,
+            "children":[{"name":"md0","type":"raid1","size":"1000","fstype":null,"mountpoints":[null],"ro":"0"}]}]},
+        {"name":"sde","type":"disk","size":"1000","mountpoints":[null],"ro":"0","model":"Swap fs",
+         "children":[
+           {"name":"sde1","type":"part","size":"1000","fstype":"swap","mountpoints":[null],"ro":"0","partn":1}]},
+        {"name":"sdf","type":"disk","size":"1000","mountpoints":[null],"ro":"0","model":"Swapped",
+         "children":[
+           {"name":"sdf1","type":"part","size":"1000","fstype":null,"mountpoints":[null],"ro":"0","partn":1}]},
+        {"name":"sdh","type":"disk","size":"1000","mountpoints":[null],"ro":"0","model":"Held",
+         "children":[
+           {"name":"sdh1","type":"part","size":"1000","fstype":"ext4","mountpoints":[null],"ro":"0","partn":1}]},
+        {"name":"sdg","type":"disk","size":"1000","mountpoints":[null],"ro":"0","model":"Free",
+         "children":[
+           {"name":"sdg1","type":"part","size":"1000","fstype":"ext4","mountpoints":[null],"ro":"0","partn":1}]}
+        ]}"#;
+    // sdf1 is active swap named only by /proc/swaps (lsblk shows no swap
+    // fstype), sdh1 is held per /sys/class/block/.../holders (no visible
+    // stack child in the JSON tree).
+    let in_use = [String::from("/dev/sdf1"), String::from("/dev/sdh1")];
+    let disks = parse_lsblk(text, None, &in_use).expect("parse lsblk");
+    assert!(
+        disks[..5].iter().all(|disk| disk.in_use),
+        "every active stack and swap device is in use: {disks:?}"
+    );
+    assert!(!disks[5].in_use, "a plain unmounted disk stays free");
+
+    let devices: Vec<String> = filter_candidates(&disks, Path::new("/home/user/reims"))
+        .iter()
+        .map(|c| c.device_path.clone())
+        .collect();
+    assert_eq!(devices, ["/dev/sdg", "/dev/sdg1"], "{devices:?}");
+}
+
+/// The `/proc/swaps` reader: header skipped, the first field of every
+/// line is the device or file path.
+#[test]
+fn proc_swaps_names_swap_devices() {
+    let text = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+                /dev/sda2                               partition\t1048572\t\t0\t\t-2\n\
+                /swapfile                               file\t\t1048572\t\t0\t\t-3\n";
+    assert_eq!(
+        swap_devices_from_swaps(text),
+        [String::from("/dev/sda2"), String::from("/swapfile")]
+    );
+    assert!(swap_devices_from_swaps("Filename Type Size Used Priority\n").is_empty());
+}
+
+/// The root mount "/" must not normalize to the empty string: with the
+/// portable folder at the filesystem root, a disk mounted at "/" still
+/// holds it, and a deeper mount does not contain the root.
+#[test]
+fn a_portable_root_at_the_filesystem_root_is_not_skipped() {
+    assert!(holds_portable_root(&[String::from("/")], Path::new("/")));
+    assert!(holds_portable_root(
+        &[String::from("/")],
+        Path::new("/home/user/reims")
+    ));
+    assert!(!holds_portable_root(
+        &[String::from("/home")],
+        Path::new("/")
+    ));
+    // Windows drive root: `C:\` normalizes to `C:` and equals the mount.
+    assert!(holds_portable_root(
+        &[String::from("C:")],
+        Path::new(r"C:\")
+    ));
+    assert!(holds_portable_root(
+        &[String::from("C:")],
+        Path::new(r"C:\ReimsStudio")
+    ));
+    assert!(!holds_portable_root(
+        &[String::from("D:")],
+        Path::new(r"C:\ReimsStudio")
+    ));
 }

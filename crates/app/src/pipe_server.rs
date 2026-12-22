@@ -411,7 +411,7 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::sync::Arc;
@@ -419,15 +419,21 @@ mod platform {
 
     use super::request_is_truncated;
 
+    /// How long a server waits for the endpoint lock before giving up: the
+    /// holder only probes, unlinks a stale socket and binds.
+    const ENDPOINT_LOCK_WAIT: Duration = Duration::from_secs(5);
+
     /// Binds the Unix socket and serves request lines on a thread per
     /// connection, so a long-running request never blocks the next
     /// client's connect.
     ///
     /// A leftover socket file from a dead instance is only unlinked after
-    /// a probe proved nobody answers on it (the old connect-then-remove was
-    /// a TOCTOU that could delete a live instance's socket). The socket
-    /// directory is created `0700` and the socket `0600`: the `/tmp`
-    /// fallback must not be world-connectable.
+    /// a probe proved nobody answers on it, and the probe/unlink/bind runs
+    /// under `<endpoint>.lock`: a concurrent server can never have its
+    /// live socket unlinked in the probe window (the old probe-then-unlink
+    /// was exactly that TOCTOU). The socket directory is created `0700`
+    /// (and only chmodded when this user owns it) and the socket `0600`:
+    /// the `/tmp` fallback must not be world-connectable.
     pub(super) fn serve<F>(endpoint: &str, handle_line: F) -> bool
     where
         F: Fn(&str) -> String + Send + Sync + 'static,
@@ -437,27 +443,30 @@ mod platform {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            if std::fs::create_dir_all(parent).is_err() {
+            // Create owner-only from the start (the umask cannot open it
+            // up) instead of creating it with the default mode and fixing
+            // it afterwards.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if builder.create(parent).is_err() {
+                return false;
+            }
+            // The directory can sit under the shared temp fallback: chmod
+            // only one this user owns, and refuse a foreign-owned one (its
+            // owner could swap the socket out from under us).
+            let owned = match crate::pipe_proto::current_uid() {
+                Some(uid) => std::fs::metadata(parent).is_ok_and(|metadata| metadata.uid() == uid),
+                // Ownership unknown ($HOME unset): the chmod below only
+                // succeeds when it really is ours.
+                None => true,
+            };
+            if !owned {
                 return false;
             }
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        let listener = match UnixListener::bind(path) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == ErrorKind::AddrInUse => {
-                // Only a stale socket is cleared: a live instance keeps it.
-                if UnixStream::connect(path).is_ok() {
-                    return false;
-                }
-                if std::fs::remove_file(path).is_err() {
-                    return false;
-                }
-                match UnixListener::bind(path) {
-                    Ok(listener) => listener,
-                    Err(_) => return false,
-                }
-            }
-            Err(_) => return false,
+        let Some(listener) = bind_listener(path, ENDPOINT_LOCK_WAIT) else {
+            return false;
         };
         // User-only even when the surrounding directory is shared.
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -569,6 +578,33 @@ mod platform {
             }
         });
         accept_spawned.is_ok()
+    }
+
+    /// Binds `path`, clearing only a stale socket file: probe, unlink and
+    /// bind run under `<path>.lock`, so a concurrent server can never have
+    /// its live socket unlinked in the probe window. `None` when a live
+    /// instance owns the socket or the lock cannot be taken within `wait`.
+    pub(super) fn bind_listener(path: &Path, wait: Duration) -> Option<UnixListener> {
+        match UnixListener::bind(path) {
+            Ok(listener) => Some(listener),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                let _lock = crate::fsutil::FileLock::acquire(
+                    &crate::fsutil::sibling_path(path, "lock"),
+                    wait,
+                )
+                .ok()??;
+                // Re-probed under the lock: only a socket nobody answers on
+                // is stale. A live instance keeps its file.
+                if UnixStream::connect(path).is_ok() {
+                    return None;
+                }
+                std::fs::remove_file(path).ok()?;
+                // No second unlink: a bind that loses again to a concurrent
+                // server gives up instead of deleting the winner's socket.
+                UnixListener::bind(path).ok()
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -740,6 +776,44 @@ mod helper_tests {
                 .mode()
                 & 0o777;
             assert_eq!(socket_mode, 0o600, "the socket is user-only");
+        }
+
+        /// Stale-socket cleanup runs under the endpoint lock: while
+        /// another server holds it, nothing is unlinked or bound; once
+        /// released, the stale file is replaced by a live socket.
+        #[test]
+        fn stale_socket_cleanup_is_serialized_by_the_endpoint_lock() {
+            use std::time::Duration;
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let endpoint = directory.path().join("locked.sock");
+            let stale = UnixListener::bind(&endpoint).expect("bind stale");
+            drop(stale);
+            let lock_path = crate::fsutil::sibling_path(&endpoint, "lock");
+            let held = crate::fsutil::FileLock::try_acquire(&lock_path)
+                .expect("lock file opens")
+                .expect("the endpoint lock is free");
+
+            assert!(
+                super::super::platform::bind_listener(&endpoint, Duration::from_millis(50))
+                    .is_none(),
+                "a held lock keeps the cleanup from running"
+            );
+            assert!(endpoint.exists(), "the locked server left the socket alone");
+            assert!(
+                UnixStream::connect(&endpoint).is_err(),
+                "nothing was bound while the lock was held"
+            );
+
+            drop(held);
+            let listener =
+                super::super::platform::bind_listener(&endpoint, Duration::from_millis(50))
+                    .expect("the stale socket is replaced once the lock is free");
+            assert!(
+                UnixStream::connect(&endpoint).is_ok(),
+                "the new socket is live"
+            );
+            drop(listener);
         }
     }
 }

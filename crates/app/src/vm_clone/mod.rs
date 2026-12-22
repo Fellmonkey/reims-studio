@@ -618,7 +618,17 @@ fn clone_vm_sync_impl(
     let backing = backing_reference(root, source_name);
     let clone_dir = reims_engine_mgr::vm_dir(root, &name);
     let clone_ctl_dir = ctl_vm_dir(root, &name);
-    std::fs::create_dir_all(&clone_dir).map_err(|error| {
+    // Ensure the parent tree (the `vms` container) exists, then claim
+    // the clone folder atomically with `create_dir` (which fails when
+    // the name already exists). Two concurrent clones racing for the
+    // same name resolve here — and only the clone that actually created
+    // the folder may remove it on failure, so a loser never
+    // `remove_dir_all`'s the winner's VM. `create_dir_all` would have
+    // let both "succeed" and then race the cleanup below.
+    if let Some(parent) = clone_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::create_dir(&clone_dir).map_err(|error| {
         VmCloneError::Failed(format!("cannot create {}: {error}", clone_dir.display()))
     })?;
 

@@ -44,6 +44,15 @@ use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// `O_NONBLOCK` for the FIFO open (0x0004 on macOS/BSD, 0x0800 on
+/// Linux): the guest is macOS-only, but the reader also builds on Linux.
+#[cfg(unix)]
+const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+    0x0004
+} else {
+    0x0800
+};
+
 /// Borrowed supervisor state for the resident helpers: the owned
 /// child processes (the authoritative liveness signal), the wingeom
 /// reader thread, and the wingeom generation counter the shell
@@ -59,6 +68,10 @@ pub(super) struct HelperState {
     /// Per-generation FIFO counter (the shell `wingeom_gen_counter`).
     #[cfg(unix)]
     wingeom_gen: u64,
+    /// Shutdown flag the wingeom FIFO reader checks, so cleanup can stop
+    /// it promptly instead of hanging on a wedged read (unix only).
+    #[cfg(unix)]
+    wingeom_reader_quit: Arc<AtomicBool>,
     /// The owned `overlayd` helper child, when spawned by this agent.
     overlay_child: Option<std::process::Child>,
 }
@@ -206,34 +219,57 @@ impl ForwardThrottle {
 /// one per second; every other line is dropped. Ends at EOF when
 /// the helper (the only writer) dies or is killed.
 #[cfg(unix)]
-fn run_wingeom_reader(fifo: &Path, client: BridgeClient, handle: tokio::runtime::Handle) {
-    use std::io::{BufRead as _, BufReader};
+fn run_wingeom_reader(
+    fifo: &Path,
+    client: BridgeClient,
+    handle: tokio::runtime::Handle,
+    quit: Arc<AtomicBool>,
+) {
+    use std::io::Read;
 
-    let Ok(file) = fs::OpenOptions::new().read(true).open(fifo) else {
+    // Open non-blocking so a writer that never shows up (a startup
+    // failure) cannot wedge this thread in `open` forever; the read loop
+    // below polls and honours the `quit` flag for graceful shutdown.
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(fifo)
+    else {
         return;
     };
-    let mut reader = BufReader::new(file);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut scratch = [0_u8; 4096];
     let mut throttle = ForwardThrottle::default();
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            // EOF: a final partial line arrives as a short read
-            // first (the shell's `|| [ -n "$line" ]`), then 0.
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if quit.load(Ordering::Relaxed) {
+            break;
         }
-        let line = line.trim_end_matches(['\n', '\r']);
-        if !line.starts_with('{') {
-            continue;
+        match file.read(&mut scratch) {
+            // EOF: the helper (the only writer) closed the FIFO.
+            Ok(0) => break,
+            Ok(n) => pending.extend_from_slice(&scratch[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => break,
         }
-        if !throttle.allow(Instant::now()) {
-            continue;
+        // Split complete lines out of the accumulated bytes; a line may
+        // straddle reads, so the scan runs on the whole pending buffer.
+        while let Some(pos) = pending.iter().position(|&byte| byte == b'\n') {
+            let raw = pending.drain(..=pos).collect::<Vec<u8>>();
+            let mut line = String::from_utf8_lossy(&raw).into_owned();
+            line.pop(); // trailing '\n'
+            let line = line.trim_end_matches('\r');
+            if line.starts_with('{') && throttle.allow(Instant::now()) {
+                let client = client.clone();
+                let body = line.to_owned();
+                handle.spawn(async move {
+                    let _ = client.post_active_window(&body).await;
+                });
+            }
         }
-        let client = client.clone();
-        let body = line.to_owned();
-        handle.spawn(async move {
-            let _ = client.post_active_window(&body).await;
-        });
     }
 }
 
@@ -376,13 +412,28 @@ impl Agent {
             reaped += 1;
         }
         #[cfg(unix)]
-        if let Some(reader) = self.helpers.wingeom_reader.take() {
-            // The helper (the only FIFO writer) is dead, so the
-            // reader sees EOF and ends; join it like the shell's
-            // `wait` on the reader job.
-            let _ = reader.join();
-        }
+        self.reap_wingeom_reader();
         reaped
+    }
+
+    /// Stops and reaps the wingeom FIFO reader with a bounded join: the
+    /// quit flag is set first, then the handle is joined for up to one
+    /// second; a reader still stuck in a read is detached rather than
+    /// letting shutdown hang (it exits on its own once the pipes close).
+    #[cfg(unix)]
+    fn reap_wingeom_reader(&mut self) {
+        if let Some(reader) = self.helpers.wingeom_reader.take() {
+            self.helpers
+                .wingeom_reader_quit
+                .store(true, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !reader.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
     }
 
     /// The wingeom binary path in the state dir (the shell
@@ -532,9 +583,7 @@ impl Agent {
         // Terminate owned remnants of a dead pair (a running
         // helper whose reader died, or an unreaped zombie).
         let _ = reap_child(&mut self.helpers.wingeom_child);
-        if let Some(reader) = self.helpers.wingeom_reader.take() {
-            let _ = reader.join();
-        }
+        self.reap_wingeom_reader();
         let state_dir = self.config.state_dir().to_path_buf();
         for name in ["wingeom.fifo", "wingeom.pid", "wingeom-reader.pid"] {
             let _ = fs::remove_file(state_dir.join(name));
@@ -566,7 +615,8 @@ impl Agent {
         let reader = std::thread::spawn({
             let fifo = fifo.clone();
             let client = self.client.clone();
-            move || run_wingeom_reader(&fifo, client, handle)
+            let quit = Arc::clone(&self.helpers.wingeom_reader_quit);
+            move || run_wingeom_reader(&fifo, client, handle, quit)
         });
         self.helpers.wingeom_reader = Some(reader);
         write_pidfile(&state_dir.join("wingeom-reader.pid"), agent_pid);

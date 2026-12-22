@@ -17,11 +17,24 @@ const SPEED_EMA_ALPHA: f64 = 0.2;
 
 /// A parsed release version: dotted numbers plus optional SemVer
 /// prerelease identifiers (`0.7.0-alpha.1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality is precedence equality, not component equality: `1.0` and
+/// `1.0.0` are the same version. `PartialEq` defers to the same
+/// [`Version::precedence`] order `Ord` uses, keeping the `Ord`/`Eq`
+/// contract that a derived `PartialEq` over the raw components violated.
+#[derive(Debug, Clone)]
 pub(crate) struct Version {
     numbers: Vec<u64>,
     prerelease: Vec<String>,
 }
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.precedence(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Version {}
 
 impl Version {
     /// SemVer precedence: numeric components first (missing parts are `0`),
@@ -495,6 +508,16 @@ mod tests {
             .join(".")
     }
 
+    /// Equality follows precedence: `1.0` and `1.0.0` are equal, as `Ord`
+    /// already said, so the `Ord`/`Eq` contract holds.
+    #[test]
+    fn versions_that_differ_only_by_missing_zero_components_are_equal() {
+        assert_eq!(parse_version("1.0"), parse_version("1.0.0"));
+        assert_eq!(parse_version("v1"), parse_version("1.0.0"));
+        assert_ne!(parse_version("1.0"), parse_version("1.0.1"));
+        assert_ne!(parse_version("1.0-alpha"), parse_version("1.0"));
+    }
+
     proptest! {
         /// Antisymmetry and reflexivity hold for arbitrary (bounded)
         /// strings: unparseable inputs compare as `None` on both sides,
@@ -516,6 +539,18 @@ mod tests {
                 // Unparseable inputs never compare against a valid version.
                 prop_assert_eq!(compare_versions(&a, "1.0"), None);
                 prop_assert_eq!(compare_versions("1.0", &a), None);
+            }
+        }
+
+        /// Equality agrees with precedence for arbitrary version text: the
+        /// `Ord`/`Eq` contract that raw component equality used to violate.
+        #[test]
+        fn version_equality_agrees_with_precedence(
+            left in "[0-9vV.\\-+A-Za-z]{0,12}",
+            right in "[0-9vV.\\-+A-Za-z]{0,12}",
+        ) {
+            if let (Some(left), Some(right)) = (parse_version(&left), parse_version(&right)) {
+                prop_assert_eq!(left.cmp(&right) == Ordering::Equal, left == right);
             }
         }
 

@@ -12,6 +12,64 @@ use super::import::is_raw_device_path;
 /// Safety headroom required on top of the compacted copy, in bytes.
 pub(super) const SAFETY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Journal state written before the original disk is moved aside. Recovery
+/// trusts the filesystem over the state, so it is the only value today;
+/// the field keeps the format open for a later step.
+pub(crate) const COMPACT_STATE_PREPARED: &str = "prepared";
+
+/// The pending-compaction journal kept beside the disk
+/// (`disk.qcow2.compact.json`), mirroring `disk-resize.json`: written
+/// before the original is renamed to the backup, removed once the new
+/// image is installed. A crash between the two renames leaves the original
+/// only at the backup path; [`recover_interrupted_compact`] restores it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingCompact {
+    /// Swap step the writer reached ([`COMPACT_STATE_PREPARED`]).
+    pub state: String,
+    /// When the journal was written, as Unix seconds.
+    pub created_unix: i64,
+}
+
+/// Path of the compaction journal beside `disk`.
+fn pending_compact_path(disk: &Path) -> PathBuf {
+    crate::fsutil::sibling_path(disk, "compact.json")
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(reims_core::units::unix_now()).unwrap_or(i64::MAX)
+}
+
+/// Writes the swap journal beside `disk`, atomically replacing any old one.
+fn write_pending_compact(disk: &Path, marker: &PendingCompact) -> AppResult<()> {
+    let path = pending_compact_path(disk);
+    let raw = serde_json::to_vec_pretty(marker)
+        .map_err(|error| AppError::io_at(path.clone(), std::io::Error::other(error)))?;
+    crate::fsutil::write_atomic(&path, &raw).map_err(|error| AppError::io_at(path, error))
+}
+
+/// Recovers a compaction interrupted between its two renames.
+///
+/// The disk itself is the authority: when it exists the swap either never
+/// started or already completed, so only the leftovers are removed; when
+/// it is missing the original lives at the backup path and is moved back.
+/// Idempotent, so a crash during recovery is simply retried next time.
+fn recover_interrupted_compact(disk: &Path) {
+    let journal = pending_compact_path(disk);
+    if !journal.exists() {
+        return;
+    }
+    let backup = crate::fsutil::sibling_path(disk, "compact.bak");
+    let staged = crate::fsutil::sibling_path(disk, "compact.tmp");
+    if !disk.exists() && backup.exists() {
+        let _ = std::fs::rename(&backup, disk);
+    }
+    if disk.exists() {
+        let _ = std::fs::remove_file(&backup);
+    }
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_file(&journal);
+}
+
 /// Result of a successful compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompactResult {
@@ -307,6 +365,9 @@ pub(crate) fn compact_disk_with_l2(
     if is_raw_device_path(disk) {
         return Err(AppError::Invalid(tr.format("disk-raw-unsupported")));
     }
+    // Finish or roll back a swap a previous run left half-done before any
+    // preflight reads (or deletes) the image it may have moved aside.
+    recover_interrupted_compact(disk);
     ensure_tools(img, disk, &tr)?;
     let before = crate::qimg::info(img, disk, &tr)?;
     let free = reims_platform::free_bytes_at(
@@ -339,12 +400,26 @@ pub(crate) fn compact_disk_with_l2(
         None,
     )?;
 
-    std::fs::rename(disk, &bak).map_err(|error| tr.task_error("disk-aside", error.to_string()))?;
+    // Journal the two-rename swap before touching the disk: a crash between
+    // them leaves no `disk.qcow2` at all, and the journal is what tells the
+    // next run (or a person) that the original sits at the backup path.
+    write_pending_compact(
+        disk,
+        &PendingCompact {
+            state: COMPACT_STATE_PREPARED.to_owned(),
+            created_unix: unix_now(),
+        },
+    )?;
+    if let Err(error) = std::fs::rename(disk, &bak) {
+        let _ = std::fs::remove_file(pending_compact_path(disk));
+        return Err(tr.task_error("disk-aside", error.to_string()));
+    }
     if let Err(error) = std::fs::rename(&tmp, disk) {
         // Roll the original back so the VM is never left without its disk.
         // A failed rollback must not be swallowed: the original is then only
         // at the `.compact.bak` path, so surface both failures (and that
-        // path) in the returned error instead of silently discarding it.
+        // path) in the returned error. The journal stays in that case, so
+        // the next run restores the backup.
         if let Err(rollback_error) = std::fs::rename(&bak, disk) {
             return Err(tr.task_error(
                 "disk-install",
@@ -355,11 +430,14 @@ pub(crate) fn compact_disk_with_l2(
                 ),
             ));
         }
+        let _ = std::fs::remove_file(pending_compact_path(disk));
         return Err(tr.task_error("disk-install", error.to_string()));
     }
-    // The backup is redundant once the new image is in place; leaving it
-    // behind would waste exactly the space compaction just reclaimed, but a
-    // failed removal must not fail a successful compaction.
+    // The swap is complete: the journal first, then the now-redundant
+    // backup (leaving it behind would waste exactly the space compaction
+    // just reclaimed, but a failed removal must not fail a successful
+    // compaction).
+    let _ = std::fs::remove_file(pending_compact_path(disk));
     let _ = std::fs::remove_file(&bak);
 
     let after_bytes =
@@ -370,4 +448,75 @@ pub(crate) fn compact_disk_with_l2(
         reclaimed_bytes: before.actual_bytes.saturating_sub(after_bytes),
         extended_l2_enabled: options.extended_l2.unwrap_or(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{
+        COMPACT_STATE_PREPARED, PendingCompact, pending_compact_path, recover_interrupted_compact,
+        write_pending_compact,
+    };
+
+    fn journal(disk: &Path) {
+        write_pending_compact(
+            disk,
+            &PendingCompact {
+                state: COMPACT_STATE_PREPARED.to_owned(),
+                created_unix: 0,
+            },
+        )
+        .expect("write journal");
+    }
+
+    /// A crash between the two renames leaves the disk only at the backup
+    /// path; opening the journal restores it instead of discarding it.
+    #[test]
+    fn recovery_restores_the_backup_when_the_primary_is_missing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let disk = directory.path().join("disk.qcow2");
+        let backup = crate::fsutil::sibling_path(&disk, "compact.bak");
+        let staged = crate::fsutil::sibling_path(&disk, "compact.tmp");
+        std::fs::write(&backup, b"original").expect("backup");
+        std::fs::write(&staged, b"rewritten").expect("staged");
+        journal(&disk);
+
+        recover_interrupted_compact(&disk);
+
+        assert_eq!(std::fs::read(&disk).expect("restored disk"), b"original");
+        assert!(!backup.exists(), "the backup was consumed");
+        assert!(!staged.exists(), "the uninstalled copy is dropped");
+        assert!(!pending_compact_path(&disk).exists(), "journal cleared");
+    }
+
+    /// A crash after the new image landed leaves a complete disk plus the
+    /// old backup; recovery keeps the disk and reclaims the backup.
+    #[test]
+    fn recovery_keeps_the_installed_disk_and_drops_the_backup() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let disk = directory.path().join("disk.qcow2");
+        let backup = crate::fsutil::sibling_path(&disk, "compact.bak");
+        std::fs::write(&disk, b"compacted").expect("disk");
+        std::fs::write(&backup, b"original").expect("backup");
+        journal(&disk);
+
+        recover_interrupted_compact(&disk);
+
+        assert_eq!(std::fs::read(&disk).expect("disk"), b"compacted");
+        assert!(!backup.exists(), "the redundant backup is removed");
+        assert!(!pending_compact_path(&disk).exists(), "journal cleared");
+    }
+
+    #[test]
+    fn recovery_without_a_journal_touches_nothing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let disk = directory.path().join("disk.qcow2");
+        let backup = crate::fsutil::sibling_path(&disk, "compact.bak");
+        std::fs::write(&backup, b"original").expect("backup");
+
+        recover_interrupted_compact(&disk);
+
+        assert!(backup.exists(), "no journal means no swap to recover");
+    }
 }

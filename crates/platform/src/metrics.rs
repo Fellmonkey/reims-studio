@@ -269,12 +269,10 @@ impl HostSampler {
 
 /// The process-wide sampler, created on first use.
 fn host_sampler() -> Option<&'static Mutex<HostSampler>> {
-    static SAMPLER: OnceLock<Mutex<HostSampler>> = OnceLock::new();
-    if SAMPLER.get().is_none() {
-        let sampler = HostSampler::new()?;
-        let _ = SAMPLER.set(Mutex::new(sampler));
-    }
-    SAMPLER.get()
+    static SAMPLER: OnceLock<Option<Mutex<HostSampler>>> = OnceLock::new();
+    SAMPLER
+        .get_or_init(|| HostSampler::new().map(Mutex::new))
+        .as_ref()
 }
 
 /// Rounds a `sysinfo` percentage into the meter's integral 0..=100.
@@ -417,6 +415,10 @@ pub struct VmMetrics {
 /// The launcher never owns QEMU (`reims-ctl` does), so there is no handle to
 /// wait on; matching the well-known process name is the only portable signal.
 /// The scan is one minimal process-list refresh: names are all it reads.
+/// Callers that know the VM folder prefer its `qemu.pid` (checked with
+/// [`qemu_process_is_alive`]) and use this scan only as the fallback; with
+/// several `qemu-system` processes running the answer is `None`, never one
+/// picked arbitrarily.
 pub fn find_qemu_pid() -> Option<u32> {
     let mut system = System::new().ok()?;
     system.refresh_processes_specifics(
@@ -424,7 +426,7 @@ pub fn find_qemu_pid() -> Option<u32> {
         true,
         ProcessRefreshKind::nothing().without_tasks(),
     );
-    qemu_process(&system).map(|process| process.pid().as_u32())
+    unique_qemu_process(&system).map(|process| process.pid().as_u32())
 }
 
 /// Whether the given pid is still a live QEMU process.
@@ -462,61 +464,119 @@ fn process_created_at_with(facts: &dyn ProcessFacts, pid: u32) -> Option<SystemT
     facts.created_at(pid)
 }
 
-/// The process-wide VM sampler, created on first use.
+/// Persistent state behind [`sample_vm`].
 ///
 /// One `System` is kept across polls so the per-process CPU counters
-/// survive between refreshes: a fresh `System` starts every counter at
-/// zero and can only ever report 0 % for the guest. The CPU topology is
+/// survive between refreshes (a fresh `System` starts every counter at zero
+/// and can only ever report 0 % for the guest), and the CPU topology is
 /// initialized up front because `sysinfo` scales process CPU usage by the
-/// number of known CPUs, and `System::new()` alone knows none.
-fn vm_sampler() -> Option<&'static Mutex<System>> {
-    static SAMPLER: OnceLock<Mutex<System>> = OnceLock::new();
-    if SAMPLER.get().is_none() {
+/// number of known CPUs. The adopted pid is cached too: while the VM runs,
+/// a poll refreshes exactly that process instead of rescanning the whole
+/// process table.
+struct VmSampler {
+    system: System,
+    /// The QEMU process adopted by the last full scan, while it stays live.
+    pid: Option<sysinfo::Pid>,
+}
+
+impl VmSampler {
+    fn new() -> Option<Self> {
         let system =
             System::new_with_specifics(RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing()))
                 .ok()?;
-        let _ = SAMPLER.set(Mutex::new(system));
+        Some(Self { system, pid: None })
     }
-    SAMPLER.get()
+
+    /// Refreshes the tracked process and returns its metrics.
+    ///
+    /// A cached pid is refreshed alone; when it no longer names a live
+    /// `qemu-system` image, one full scan runs and adopts a *unique*
+    /// match. None or several matches yield `None`: an ambiguous table
+    /// must never be resolved by picking one process.
+    fn sample(&mut self) -> Option<VmMetrics> {
+        let refresh = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .without_tasks();
+        if let Some(pid) = self.pid {
+            self.system
+                .refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh);
+            if let Some(metrics) = self
+                .system
+                .process(pid)
+                .filter(|process| is_qemu_name(&process.name().to_string_lossy()))
+                .map(vm_metrics)
+            {
+                return Some(metrics);
+            }
+            self.pid = None;
+        }
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        let pid = unique_qemu_process(&self.system)?.pid();
+        self.pid = Some(pid);
+        self.system.process(pid).map(vm_metrics)
+    }
+}
+
+/// One process's guest-facing metrics.
+fn vm_metrics(process: &sysinfo::Process) -> VmMetrics {
+    VmMetrics {
+        pid: process.pid().as_u32(),
+        cpu_usage_percent: process.cpu_usage(),
+        rss_mib: process.memory() / MIB,
+    }
+}
+
+/// The process-wide VM sampler, created on first use.
+fn vm_sampler() -> Option<&'static Mutex<VmSampler>> {
+    static SAMPLER: OnceLock<Option<Mutex<VmSampler>>> = OnceLock::new();
+    SAMPLER
+        .get_or_init(|| VmSampler::new().map(Mutex::new))
+        .as_ref()
 }
 
 /// Samples the running QEMU process, if any.
 ///
-/// One refresh asks only for the CPU and memory counters the sample reads,
-/// on top of the process list the scan itself needs. The persistent
-/// `System` makes the CPU figure the delta since the previous poll (the
-/// first poll after boot is the baseline and reports 0).
+/// The persistent `System` makes the CPU figure the delta since the previous
+/// poll (the first poll after boot is the baseline and reports 0), and the
+/// cached pid keeps later polls to one per-process refresh.
 pub fn sample_vm() -> Option<VmMetrics> {
     let sampler = vm_sampler()?;
-    let mut system = lock_unpoisoned(sampler);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cpu()
-            .with_memory()
-            .without_tasks(),
-    );
-    let process = qemu_process(&system)?;
-    Some(VmMetrics {
-        pid: process.pid().as_u32(),
-        cpu_usage_percent: process.cpu_usage(),
-        rss_mib: process.memory() / MIB,
+    lock_unpoisoned(sampler).sample()
+}
+
+/// The only item matching `matches`, or `None` when none or several do:
+/// an ambiguous list must never be resolved by picking one arbitrarily.
+fn unique_match<T>(items: impl IntoIterator<Item = T>, matches: impl Fn(&T) -> bool) -> Option<T> {
+    let mut matching = items.into_iter().filter(matches);
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+/// The one running QEMU system emulator, or `None` when none or several.
+fn unique_qemu_process(system: &System) -> Option<&sysinfo::Process> {
+    unique_match(system.processes().values(), |process| {
+        is_qemu_name(&process.name().to_string_lossy())
     })
 }
 
-fn qemu_process(system: &System) -> Option<&sysinfo::Process> {
-    system
-        .processes()
-        .values()
-        .find(|process| is_qemu_name(&process.name().to_string_lossy()))
-}
-
-/// QEMU's process names all carry `qemu` (`qemu-system-…` included, so
-/// the broader needle subsumes the narrower one); a pidfile can outlive
-/// its process.
+/// Whether `name` is a QEMU *system emulator* image:
+/// `qemu-system-<target>` with an optional `.exe`.
+///
+/// Other `qemu*` tools (`qemu-img`, which this very app runs for disk work,
+/// `qemu-ga`, `qemu-io`, …) never match, so a helper process can never be
+/// taken for the VM. Linux truncates `comm` to 15 characters
+/// (`qemu-system-x86`), so the target is not required to be complete.
 fn is_qemu_name(name: &str) -> bool {
-    name.contains("qemu")
+    let name = name.trim();
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    name.strip_prefix("qemu-system-").is_some_and(|target| {
+        !target.is_empty()
+            && target
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    })
 }
 
 /// Per-pid process facts the liveness and creation-time probes need.
@@ -851,7 +911,7 @@ mod tests {
         HostSampler, MAX_CPU_SAMPLE_GAP, ProcessFacts, Volume, contains_path_mode, find_qemu_pid,
         free_bytes_at, is_qemu_name, pick_volume_index, process_created_at,
         process_created_at_with, process_name, qemu_process_is_alive, qemu_process_is_alive_with,
-        sample, vm_sampler,
+        sample, unique_match, vm_sampler,
     };
 
     fn volume(mount: &str) -> Volume {
@@ -1092,12 +1152,42 @@ mod tests {
     }
 
     #[test]
-    fn qemu_name_matching_covers_system_binaries() {
+    fn qemu_name_matching_covers_only_system_emulators() {
         assert!(is_qemu_name("qemu-system-x86_64"));
         assert!(is_qemu_name("qemu-system-x86_64.exe"));
-        assert!(is_qemu_name("qemu"));
+        // Linux truncates comm to 15 characters.
+        assert!(is_qemu_name("qemu-system-x86"));
+        assert!(is_qemu_name("qemu-system-aarch64"));
+        // Other qemu tools never match - qemu-img is run by this very app.
+        assert!(!is_qemu_name("qemu-img"));
+        assert!(!is_qemu_name("qemu-ga"));
+        assert!(!is_qemu_name("qemu-io"));
+        assert!(!is_qemu_name("qemu"));
+        assert!(!is_qemu_name("qemu-system-"));
+        assert!(!is_qemu_name("my-qemu-system-x86_64"));
         assert!(!is_qemu_name("reims-studio"));
         assert!(!is_qemu_name(""));
+    }
+
+    /// Several matching processes are ambiguous: the scan must answer
+    /// `None` instead of picking one (two VMs, or a VM plus a stale twin).
+    #[test]
+    fn an_ambiguous_process_list_names_no_qemu() {
+        let names = ["qemu-system-x86_64", "qemu-img"];
+        assert_eq!(
+            unique_match(names, |name| is_qemu_name(name)),
+            Some("qemu-system-x86_64")
+        );
+        let names = ["qemu-system-x86_64", "qemu-system-aarch64"];
+        assert_eq!(
+            unique_match(names, |name| is_qemu_name(name)),
+            None,
+            "two qemu-system processes must not resolve to one"
+        );
+        let names = ["qemu-img", "qemu-ga"];
+        assert_eq!(unique_match(names, |name| is_qemu_name(name)), None);
+        let empty: [&str; 0] = [];
+        assert_eq!(unique_match(empty, |name| is_qemu_name(name)), None);
     }
 
     /// Records every pid a query asks the source about.
@@ -1240,9 +1330,9 @@ mod tests {
             std::ptr::eq(first, second),
             "one System is reused across polls"
         );
-        let system = crate::proc::lock_unpoisoned(first);
+        let sampler = crate::proc::lock_unpoisoned(first);
         assert!(
-            !system.cpus().is_empty(),
+            !sampler.system.cpus().is_empty(),
             "the CPU topology is initialized before the first process refresh"
         );
     }

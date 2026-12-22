@@ -17,7 +17,6 @@ use crate::update;
 use iced::Size;
 use reims_core::prelude::HostOs;
 use reims_core::prelude::Settings as StudioSettings;
-use reims_core::prelude::load_toml;
 use shadcn_iced::prelude::ApplicationExt;
 
 mod seed;
@@ -306,7 +305,7 @@ pub(crate) fn bootstrap_settings(
 ) -> (StudioSettings, Option<Notice>) {
     let path = root.join("settings.toml");
     if path.exists() {
-        match load_toml::<StudioSettings>(&path) {
+        match crate::settings::load_settings(root) {
             Ok(settings) => return (settings, None),
             Err(_) => {
                 let backup = root.join("settings.toml.bak");

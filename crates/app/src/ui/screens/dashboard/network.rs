@@ -13,11 +13,31 @@ use crate::{Message, Studio};
 /// This host's primary LAN address, for showing where a forward that binds
 /// every interface can be reached. A UDP socket's local address after
 /// connecting (which sends nothing) is the route's source address; none
-/// here means no route was found.
+/// here means no route was found. Probed once per process: the address only
+/// changes when the host's network does.
 fn primary_lan_ipv4() -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    Some(socket.local_addr().ok()?.ip().to_string())
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+            socket.connect("8.8.8.8:80").ok()?;
+            Some(socket.local_addr().ok()?.ip().to_string())
+        })
+        .clone()
+}
+
+/// The LAN address to show for `forwards`: only a forward bound to every
+/// interface is reachable from the network, so only then is the address
+/// probed at all.
+fn lan_ip_for(
+    forwards: &[reims_core::prelude::GuestForward],
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    forwards
+        .iter()
+        .any(|forward| forward.bind == reims_core::prelude::ForwardBind::All)
+        .then(probe)
+        .flatten()
 }
 
 /// The name a forward is shown under: the service it is one of the presets
@@ -52,7 +72,7 @@ pub(super) fn network_editor<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a>
         .map(|config| config.forwards.clone())
         .unwrap_or_default();
     let tr = &studio.locale;
-    let lan_ip = primary_lan_ipv4();
+    let lan_ip = lan_ip_for(&forwards, primary_lan_ipv4);
     let mut rows: Vec<Ui<'a>> = vec![t::muted(theme, tr.tr("dash-net-title"))];
     // Network mode: the NAT | Bridge | Off segment shared with the
     // wizard, plus — under bridge — the uplink picker (fed by the
@@ -439,5 +459,28 @@ mod dns_tests {
             dns_status(DnsMode::Off, guest(false, false)),
             DnsStatus::Off
         );
+    }
+
+    /// The route probe runs only when a forward binds every interface: a
+    /// loopback-only forward list never pays for it.
+    #[test]
+    fn the_lan_address_is_probed_only_for_all_interface_forwards() {
+        use super::lan_ip_for;
+        use reims_core::prelude::GuestForward;
+
+        let mut probes = 0;
+        let loopback_only = lan_ip_for(&[GuestForward::ssh_loopback()], || {
+            probes += 1;
+            Some(String::from("192.168.1.5"))
+        });
+        assert_eq!(loopback_only, None);
+        assert_eq!(probes, 0, "no all-interface forward needs no probe");
+
+        let all = lan_ip_for(&[GuestForward::smb_lan()], || {
+            probes += 1;
+            Some(String::from("192.168.1.5"))
+        });
+        assert_eq!(all.as_deref(), Some("192.168.1.5"));
+        assert_eq!(probes, 1);
     }
 }

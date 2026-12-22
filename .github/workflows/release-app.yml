@@ -279,6 +279,7 @@ jobs:
       # binary extracted from the shipped tar.gz, so the archive itself (not
       # just the build tree) is what gets verified.
       - name: Smoke test the built launcher (extracted archive)
+        id: smoke-linux
         if: startsWith(matrix.suffix, 'linux-')
         # The e2e fixture is an x86_64 VM, and the ARM launcher deliberately
         # refuses to render that command (arm64 VMs go through reims-ctl), so
@@ -296,6 +297,7 @@ jobs:
             --wait 0
 
       - name: Smoke test the built launcher
+        id: smoke-windows
         if: startsWith(matrix.suffix, 'windows-')
         # Same ARM limitation as the Linux smoke above.
         continue-on-error: ${{ matrix.beta || false }}
@@ -320,17 +322,22 @@ jobs:
 
       # The leg owes the publish job one fragment (smoke result, shipped
       # files); the publish job merges every leg's fragment into BUILD_REPORT.
-      # `pass` is accurate by construction: this step only runs after the
-      # smoke step above succeeded.
+      # The smoke steps are continue-on-error on the beta legs, so their actual
+      # outcome is recorded instead of an assumed `pass`: exactly one of the
+      # two ran, the other is `skipped`.
       - name: Record the leg in a report fragment
         shell: bash
         run: |
           set -euo pipefail
+          smoke="${{ steps.smoke-linux.outcome }}"
+          if [ "$smoke" = "skipped" ]; then
+            smoke="${{ steps.smoke-windows.outcome }}"
+          fi
           cargo run --quiet -p xtask --locked -- build-report \
             --kind leg-fragment \
             --dist dist \
             --suffix "${{ matrix.suffix }}" \
-            --smoke-test pass \
+            --smoke-test "$smoke" \
             --output "build-report-${{ matrix.suffix }}.json"
 
       # Named build-report-*, not release-* : the publish job collects assets

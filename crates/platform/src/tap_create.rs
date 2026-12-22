@@ -90,6 +90,69 @@ pub fn create_tap_adapter(_inf: &std::path::Path) -> Result<(), TapCreateError> 
     Err(TapCreateError::Unsupported)
 }
 
+/// Runs the install step after the device node was registered and rolls
+/// the registration back when it fails.
+///
+/// The idempotence probe only sees *present* devices, so a registered but
+/// not installed node would make every retry register another phantom.
+/// Generic over the error and the two actions so the rollback contract is
+/// unit-tested without a device tree.
+#[cfg(any(windows, test))]
+fn rollback_on_install_failure<E>(
+    install: impl FnOnce() -> Option<E>,
+    rollback: impl FnOnce(),
+) -> Result<(), E> {
+    match install() {
+        None => Ok(()),
+        Some(error) => {
+            rollback();
+            Err(error)
+        }
+    }
+}
+
+/// One staged driver's identity, as the pure selection sees it.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DriverIdentity {
+    /// DriverStore INF file name, lowercased (`oem12.inf`).
+    inf_file: String,
+    /// Packed driver version (`SP_DRVINFO_DATA_V2_W::DriverVersion`).
+    version: u64,
+    /// Hardware ID list text, lowercased.
+    hardware_ids: String,
+}
+
+/// Index of the staged driver to bind for `wanted_inf`, or `None` when no
+/// candidate carries the `tap0901` hardware ID.
+///
+/// The DriverStore renames every staged package (`oem12.inf`), so the
+/// caller's INF name usually matches no candidate: among hardware-id
+/// matches the highest driver version wins, and an exact INF name match
+/// (the caller passed the store path) wins outright. Textual containment
+/// is never used: `oem1.inf` must not match `oem11.inf`.
+#[cfg(any(windows, test))]
+fn pick_driver(identities: &[DriverIdentity], wanted_inf: &str) -> Option<usize> {
+    let wanted = wanted_inf
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(wanted_inf)
+        .to_ascii_lowercase();
+    let mut best: Option<(usize, bool, u64)> = None;
+    for (index, identity) in identities.iter().enumerate() {
+        if !identity.hardware_ids.contains("tap0901") {
+            continue;
+        }
+        let exact = identity.inf_file == wanted;
+        if best.is_none_or(|(_, best_exact, best_version)| {
+            (exact, identity.version) > (best_exact, best_version)
+        }) {
+            best = Some((index, exact, identity.version));
+        }
+    }
+    best.map(|(index, _, _)| index)
+}
+
 /// The Net setup class GUID (`{4d36e972-e325-11ce-bfc1-08002be10318}`).
 #[cfg(windows)]
 const NET_CLASS_GUID: windows_sys::core::GUID =
@@ -177,11 +240,11 @@ fn create_inner(
     inf: &std::path::Path,
 ) -> Result<(), TapCreateError> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        DICD_GENERATE_ID, DIF_INSTALLDEVICE, DIF_REGISTERDEVICE, SP_DEVINFO_DATA,
+        DICD_GENERATE_ID, DIF_INSTALLDEVICE, DIF_REGISTERDEVICE, DIF_REMOVE, SP_DEVINFO_DATA,
         SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER, SPDRP_HARDWAREID,
         SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoW,
-        SetupDiEnumDriverInfoW, SetupDiGetDriverInfoDetailW, SetupDiSetDeviceRegistryPropertyW,
-        SetupDiSetSelectedDriverW,
+        SetupDiEnumDriverInfoW, SetupDiGetDriverInfoDetailW, SetupDiRemoveDevice,
+        SetupDiSetDeviceRegistryPropertyW, SetupDiSetSelectedDriverW,
     };
 
     let mut dev_info = SP_DEVINFO_DATA {
@@ -229,10 +292,12 @@ fn create_inner(
     if unsafe { SetupDiBuildDriverInfoList(hdev, &mut dev_info, SPDIT_CLASSDRIVER) } == 0 {
         return Err(win32_error("SetupDiBuildDriverInfoList"));
     }
-    // Find the staged driver whose INF is the one we staged
-    // (pnputil ran first, so it is in the DriverStore list).
-    let inf_text = inf.to_string_lossy().to_lowercase();
-    let mut selected = false;
+    // Find the staged driver to bind. The DriverStore renames packages,
+    // so the identity details are collected per candidate and one is
+    // picked by exact name/version (see `pick_driver`).
+    let wanted_inf = inf.to_string_lossy().into_owned();
+    let mut driver_infos: Vec<SP_DRVINFO_DATA_V2_W> = Vec::new();
+    let mut identities: Vec<DriverIdentity> = Vec::new();
     let mut index = 0u32;
     let mut driver_info = SP_DRVINFO_DATA_V2_W {
         cbSize: std::mem::size_of::<SP_DRVINFO_DATA_V2_W>() as u32,
@@ -249,24 +314,28 @@ fn create_inner(
         index += 1;
         // SP_DRVINFO_DETAIL_DATA_W ends in a flexible HardwareID
         // array: over-allocate so the compat IDs written past the
-        // struct stay inside the buffer.
-        let mut buffer = vec![0u8; std::mem::size_of::<SP_DRVINFO_DETAIL_DATA_W>() + 1024];
-        let detail = buffer.as_mut_ptr() as *mut SP_DRVINFO_DETAIL_DATA_W;
-        // SAFETY: buffer outlives the call and is sized for the
-        // struct plus the flexible tail.
+        // struct stay inside the buffer. The backing store is u64 so
+        // the struct's 8-byte alignment holds regardless of what a
+        // byte-buffer allocator would return.
+        let buffer_bytes = std::mem::size_of::<SP_DRVINFO_DETAIL_DATA_W>() + 1024;
+        let mut buffer = vec![0u64; buffer_bytes.div_ceil(std::mem::size_of::<u64>())];
+        let detail = buffer.as_mut_ptr().cast::<SP_DRVINFO_DETAIL_DATA_W>();
+        // SAFETY: buffer outlives the call, is u64-aligned and sized
+        // for the struct plus the flexible tail.
         unsafe {
             (*detail).cbSize = std::mem::size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
         }
         let mut required = 0u32;
         // SAFETY: detail points at the over-allocated buffer,
-        // driver_info/dev_info are the enumerated values above.
+        // driver_info/dev_info are the enumerated values above; the
+        // length is the backing store's byte size.
         if unsafe {
             SetupDiGetDriverInfoDetailW(
                 hdev,
                 &dev_info,
                 &driver_info,
                 detail,
-                buffer.len() as u32,
+                u32::try_from(buffer.len() * std::mem::size_of::<u64>()).unwrap_or(u32::MAX),
                 &mut required,
             )
         } == 0
@@ -288,26 +357,52 @@ fn create_inner(
             };
             utf16z_bounded(tail, 512)
         };
-        if hwids_text.contains("tap0901") && inf_text.contains(&inf_file) {
-            // SAFETY: driver_info is the enumerated candidate.
-            if unsafe { SetupDiSetSelectedDriverW(hdev, &mut dev_info, &mut driver_info) } != 0 {
-                selected = true;
-            }
-            break;
-        }
+        driver_infos.push(driver_info);
+        identities.push(DriverIdentity {
+            inf_file,
+            version: driver_info.DriverVersion,
+            hardware_ids: hwids_text,
+        });
     }
-    if !selected {
+    let Some(chosen) = pick_driver(&identities, &wanted_inf) else {
         return Err(TapCreateError::NoMatchingDriver);
+    };
+    let mut chosen_info = driver_infos.swap_remove(chosen);
+    // SAFETY: chosen_info is the enumerated candidate for dev_info.
+    if unsafe { SetupDiSetSelectedDriverW(hdev, &mut dev_info, &mut chosen_info) } == 0 {
+        return Err(win32_error("SetupDiSetSelectedDriverW"));
     }
     // SAFETY: dev_info is registered for the class installer below.
     if unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, hdev, &dev_info) } == 0 {
         return Err(win32_error("SetupDiCallClassInstaller(REGISTERDEVICE)"));
     }
-    // SAFETY: dev_info was registered by the call above.
-    if unsafe { SetupDiCallClassInstaller(DIF_INSTALLDEVICE, hdev, &dev_info) } == 0 {
-        return Err(win32_error("SetupDiCallClassInstaller(INSTALLDEVICE)"));
-    }
-    Ok(())
+    // Raw pointers keep the two closures from borrowing `dev_info` in
+    // conflicting ways (the install reads it, the rollback mutates it).
+    let install_node: *const SP_DEVINFO_DATA = &raw const dev_info;
+    let remove_node: *mut SP_DEVINFO_DATA = &raw mut dev_info;
+    rollback_on_install_failure(
+        || {
+            // SAFETY: dev_info was registered by the call above and
+            // outlives this closure.
+            if unsafe { SetupDiCallClassInstaller(DIF_INSTALLDEVICE, hdev, &*install_node) } == 0 {
+                Some(win32_error("SetupDiCallClassInstaller(INSTALLDEVICE)"))
+            } else {
+                None
+            }
+        },
+        || {
+            // The registered node must not survive a failed install:
+            // DIF_REMOVE runs the class installer's removal (driver
+            // unload included); SetupDiRemoveDevice unregisters the node
+            // as the fallback when that fails.
+            // SAFETY: install_node points at the node registered above.
+            if unsafe { SetupDiCallClassInstaller(DIF_REMOVE, hdev, &*install_node) } == 0 {
+                // SAFETY: remove_node points at the same registered node,
+                // still owned by hdev.
+                unsafe { SetupDiRemoveDevice(hdev, remove_node) };
+            }
+        },
+    )
 }
 
 /// Lowercases a fixed-size NUL-terminated UTF-16 array.
@@ -382,6 +477,76 @@ mod tests {
             create_tap_adapter(Path::new("tap.inf")),
             Err(TapCreateError::Unsupported)
         );
+    }
+
+    /// A failed install after a successful register must remove the node,
+    /// or the retry would register a phantom the idempotence probe cannot
+    /// see (it only lists present devices).
+    #[test]
+    fn a_failed_install_rolls_the_registered_device_back() {
+        use std::cell::Cell;
+
+        use super::rollback_on_install_failure;
+
+        let rolled_back = Cell::new(false);
+        let result = rollback_on_install_failure(
+            || {
+                Some(TapCreateError::SetupApi {
+                    step: "SetupDiCallClassInstaller(INSTALLDEVICE)",
+                    code: 87,
+                })
+            },
+            || rolled_back.set(true),
+        );
+        assert_eq!(
+            result,
+            Err(TapCreateError::SetupApi {
+                step: "SetupDiCallClassInstaller(INSTALLDEVICE)",
+                code: 87,
+            })
+        );
+        assert!(rolled_back.get(), "the registered node is removed");
+
+        let rolled_back = Cell::new(false);
+        assert_eq!(
+            rollback_on_install_failure::<TapCreateError>(|| None, || rolled_back.set(true)),
+            Ok(())
+        );
+        assert!(
+            !rolled_back.get(),
+            "a successful install rolls nothing back"
+        );
+    }
+
+    /// Driver choice is exact-name first, then newest version; a shared
+    /// prefix (`oem1.inf` in `oem11.inf`) is never an identity.
+    #[test]
+    fn driver_selection_is_exact_then_newest_never_by_containment() {
+        use super::{DriverIdentity, pick_driver};
+
+        let id = |inf: &str, version: u64| DriverIdentity {
+            inf_file: String::from(inf),
+            version,
+            hardware_ids: String::from("root\\tap0901"),
+        };
+        // No exact name: the highest version wins, and `oem11.inf` does
+        // not satisfy `oem1.inf` by textual containment.
+        let candidates = [id("oem11.inf", 5), id("oem2.inf", 9)];
+        assert_eq!(pick_driver(&candidates, r"C:\drivers\oem1.inf"), Some(1));
+        // An exact INF name (case-insensitive) wins over a newer version.
+        let candidates = [id("oem2.inf", 9), id("oem1.inf", 1)];
+        assert_eq!(pick_driver(&candidates, r"C:\drivers\OEM1.INF"), Some(1));
+        // Only tap0901 hardware ids are candidates, whatever their name.
+        let not_tap = DriverIdentity {
+            inf_file: String::from("oem3.inf"),
+            version: 99,
+            hardware_ids: String::from("root\\other"),
+        };
+        assert_eq!(
+            pick_driver(&[id("oem2.inf", 9), not_tap], r"C:\drivers\oem3.inf"),
+            Some(0)
+        );
+        assert_eq!(pick_driver(&[], r"C:\drivers\oem1.inf"), None);
     }
 
     /// A missing INF is rejected before any SetupAPI call (so this

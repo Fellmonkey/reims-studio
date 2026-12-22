@@ -255,7 +255,10 @@ fn same_file(first: &std::path::Path, second: &std::path::Path) -> bool {
 /// the root is a mount point, its parent lives on a different filesystem
 /// and its case sensitivity says nothing about the root's. A missing or
 /// empty root, an entry without ASCII letters, or a metadata error other
-/// than "not found" is inconclusive, so the host OS default is used then.
+/// than "not found" is inconclusive, so over-locking (case-insensitive) is
+/// assumed: folding case for a shared lock key is safe, while *not* folding
+/// on a filesystem that does fold would let a differently-cased spelling
+/// sneak past a lock.
 /// Case sensitivity is a filesystem property, not an OS property: a
 /// Linux host serving exFAT is case-insensitive, a case-sensitive NTFS
 /// directory is not.
@@ -296,7 +299,9 @@ pub(crate) fn case_insensitive_root(root: &std::path::Path) -> bool {
         None
     }
 
-    probe(root).unwrap_or(cfg!(windows))
+    // When the probe is inconclusive, prefer over-locking: treat the root as
+    // case-insensitive, so differently-cased spellings fold to one lock key.
+    probe(root).unwrap_or(true)
 }
 
 /// Drops locks whose expiry has passed. Called at the top of every lock
@@ -1265,7 +1270,12 @@ mod tests {
         assert_eq!(case_insensitive_root(&root), expected);
         let empty = temp.path().join("empty");
         std::fs::create_dir_all(&empty).expect("empty");
-        assert_eq!(case_insensitive_root(&empty), cfg!(windows));
+        // An inconclusive probe must over-lock (case-insensitive): folding
+        // case is safe, not folding can bypass a lock.
+        assert!(
+            case_insensitive_root(&empty),
+            "inconclusive probe must over-lock"
+        );
     }
 
     /// PUT temp/backup siblings keep a non-UTF-8 file name byte for byte:

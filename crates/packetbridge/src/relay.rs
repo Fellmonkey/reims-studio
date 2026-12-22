@@ -643,7 +643,13 @@ pub(crate) mod tests {
             255,
         ]);
         write_stream_frame(&out_conn, &dhcp).unwrap_or_else(|e| panic!("{e}"));
-        std::thread::sleep(Duration::from_millis(120));
+        wait_until("the early frame to be buffered", || {
+            relay
+                .core
+                .early_frames
+                .lock()
+                .is_ok_and(|early| !early.is_empty())
+        });
 
         // Rogue on the in socket must not steal the buffered frame.
         allow.store(false, Ordering::SeqCst);
@@ -715,9 +721,15 @@ pub(crate) mod tests {
                 .lock()
                 .is_ok_and(|early| early.len() >= MAX_EARLY_FRAMES)
         });
-        // Give the forward loop time to consume the remaining frames: with
-        // no cap the buffer would now hold all of them.
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait for the forward loop to consume the surplus frames: with no
+        // cap the buffer would hold all of them.
+        wait_until("the early buffer to settle at the cap", || {
+            relay
+                .core
+                .early_frames
+                .lock()
+                .is_ok_and(|early| early.len() == MAX_EARLY_FRAMES)
+        });
         let len = relay
             .core
             .early_frames
@@ -760,12 +772,17 @@ pub(crate) mod tests {
     fn park_frame_hands_a_frame_to_a_target_that_connected_meanwhile() {
         let core = test_core();
         let early = core.early_frames.lock().unwrap_or_else(|e| e.into_inner());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
         let parker = {
             let core = Arc::clone(&core);
-            std::thread::spawn(move || park_frame(&core, b"frame".to_vec()))
+            std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                park_frame(&core, b"frame".to_vec())
+            })
         };
-        // The parker sees no target and blocks on the held early lock.
-        std::thread::sleep(Duration::from_millis(100));
+        // The parker signals just before trying the lock, then blocks on the
+        // held early lock; once signalled we know it is parked.
+        ready_rx.recv().expect("parker ready");
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let (_client, server) = connected_pair(dir.path());
         *core.in_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(server));

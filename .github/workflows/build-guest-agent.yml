@@ -7,7 +7,8 @@ name: Build guest-agent
 # build-wingeom.yml). The binary is embedded into the launcher at build
 # time via include_bytes! (release-app.yml downloads this artifact into
 # crates/app/assets-prebuilt/ before the windows/linux launcher builds).
-# Run manually, or on pushes touching the crate or its dependency lock.
+# Run manually, on pushes touching the crate or its dependency lock, or on a
+# pull request with the same paths.
 
 on:
   workflow_dispatch:
@@ -41,6 +42,15 @@ on:
         description: Binary inside the artifact, staged by the caller.
         value: ${{ jobs.build.outputs.artifact_path }}
   push:
+    paths:
+      - crates/guest-agent/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/build-guest-agent.yml
+  # Pull requests run the same LC_UUID pinning and signing checks before
+  # merge. Fork PRs get no repository secrets, so the signing step falls
+  # back to ad-hoc signing there (require_stable_signing stays false).
+  pull_request:
     paths:
       - crates/guest-agent/**
       - Cargo.toml

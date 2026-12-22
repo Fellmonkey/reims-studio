@@ -402,7 +402,7 @@ pub fn engine_build_row<'a>(
     engine: &'a EngineRelease,
     show_update_badge: bool,
 ) -> Ui<'a> {
-    let installed = crate::catalog::engine_is_installed(&studio.portable_root, engine);
+    let installed = crate::ui::engine_cache::is_installed(&studio.portable_root, &engine.engine_id);
     let active = studio.installed_engine_id.as_deref() == Some(engine.engine_id.as_str());
     let tr = &studio.locale;
     let mut badges: Vec<Ui<'a>> = Vec::new();

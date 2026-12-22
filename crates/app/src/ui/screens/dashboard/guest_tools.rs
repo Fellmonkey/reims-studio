@@ -21,9 +21,9 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .display()
         .to_string();
     let bridge_port = studio.form.bridge_port.trim();
-    let bridge_url = format!(
-        "http://{}:{bridge_port}",
-        crate::constants::bridge_host(studio.form.network_mode)
+    let bridge_url = format::bridge_base_url(
+        crate::constants::bridge_host(studio.form.network_mode),
+        bridge_port,
     );
     let dav_url = format!("{bridge_url}/dav");
     let bootstrap = match crate::bridge::bridge_install_secret(studio) {

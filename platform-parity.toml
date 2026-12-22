@@ -36,7 +36,9 @@ schema = 1
 # body under cfg is shareable logic: lower the budget by extracting it, or
 # raise it in the same change that explains why the logic is platform-bound.
 [pure_budget]
-"crates/app" = 44
+# 44 -> 46 (2026-12-22): the per-user Unix socket directory and the served
+# exit-code plumbing are cfg-bound pure helpers, exercised on their OS.
+"crates/app" = 46
 # 6 -> 8 (2026-12-19): serving_target_map/resolve_target_atom are pure
 # atom-id lookups added for the serving loop's pre-interned target table.
 # clip-tool deliberately gates every pure item in targets.rs together (its
@@ -46,7 +48,10 @@ schema = 1
 "crates/engine-mgr" = 1
 "crates/guest-agent" = 14
 "crates/packetbridge" = 10
-"crates/platform" = 86
+# 86 -> 92 (2026-12-22): the raw-disk in-use probe, X11 root-rect
+# translation, TAP alignment/lifecycle helpers and the single-instance state
+# are OS-bound pure helpers, each exercised on the OS that compiles it.
+"crates/platform" = 92
 
 # Public items that exist on one declared OS and not another. Each entry is
 # a ratchet: when a counterpart lands, the entry goes stale and fails.
@@ -91,6 +96,12 @@ family = "crates/app/src/host_setup"
 item = "fn ensure_tap_bridged"
 missing = ["linux"]
 reason = "Prepares the Windows TAP-Windows bridge; Linux prepares a kernel TAP device through pkexec instead."
+
+[[os_divergence]]
+family = "crates/app/src/pipe_proto"
+item = "fn current_uid"
+missing = ["windows"]
+reason = "Resolves the owner of the per-user Unix socket directory from $HOME metadata; Windows named pipes have no uid and use a user-only DACL instead."
 
 [[os_divergence]]
 family = "crates/app/src/pipe_proto"

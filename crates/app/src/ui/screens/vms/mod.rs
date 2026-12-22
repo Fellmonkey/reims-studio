@@ -281,39 +281,25 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             .into();
     }
     if let Some(confirm) = &studio.vms.snapshot_confirm {
-        let (title_key, desc_key, action_key) = match confirm.op {
-            crate::snapshot::SnapshotOp::Restore => (
-                "dash-restore-title",
-                "dash-restore-desc",
-                "dash-restore-action",
-            ),
-            crate::snapshot::SnapshotOp::Delete => (
-                "dash-delete-title",
-                "dash-delete-desc",
-                "dash-delete-action",
-            ),
-            crate::snapshot::SnapshotOp::Create => (
-                "dash-restore-title",
-                "dash-restore-desc",
-                "dash-restore-action",
-            ),
+        let (title_key, desc_key, action_key, destructive) = snapshot_confirm_keys(confirm.op);
+        let op_message = Message::VmListSnapshotOp {
+            name: confirm.vm_name.clone(),
+            op: confirm.op,
+            tag: confirm.tag.clone(),
         };
-        return shadcn_iced::alert_dialog::alert_dialog(base, true)
+        let dialog = shadcn_iced::alert_dialog::alert_dialog(base, true)
             .title(tr.tr_args(
                 title_key,
                 &crate::i18n::make_args([("name", crate::i18n::str_arg(&confirm.tag))]),
             ))
             .description(tr.tr(desc_key))
-            .cancel(tr.tr("update-cancel"), Message::VmListCancelSnapshotConfirm)
-            .destructive_action(
-                tr.tr(action_key),
-                Message::VmListSnapshotOp {
-                    name: confirm.vm_name.clone(),
-                    op: confirm.op,
-                    tag: confirm.tag.clone(),
-                },
-            )
-            .into();
+            .cancel(tr.tr("update-cancel"), Message::VmListCancelSnapshotConfirm);
+        let dialog = if destructive {
+            dialog.destructive_action(tr.tr(action_key), op_message)
+        } else {
+            dialog.action(tr.tr(action_key), op_message)
+        };
+        return dialog.into();
     }
     if let Some(confirm) = &studio.vms.clone {
         // The dashboard resize dialog's shape: a modal whose body carries
@@ -875,15 +861,70 @@ fn images_section<'a>(
     t::inset_panel(theme, column(rows).spacing(tokens::GAP_SM)._boxed())
 }
 
+/// The confirmation wording of one snapshot operation: `(title, description,
+/// action label, destructive)`. Exhaustive over [`SnapshotOp`](crate::snapshot::SnapshotOp)
+/// so a new operation cannot silently inherit another's wording or tone.
+fn snapshot_confirm_keys(
+    op: crate::snapshot::SnapshotOp,
+) -> (&'static str, &'static str, &'static str, bool) {
+    use crate::snapshot::SnapshotOp;
+    match op {
+        SnapshotOp::Create => (
+            "dash-create-title",
+            "dash-create-desc",
+            "dash-create-action",
+            false,
+        ),
+        SnapshotOp::Restore => (
+            "dash-restore-title",
+            "dash-restore-desc",
+            "dash-restore-action",
+            true,
+        ),
+        SnapshotOp::Delete => (
+            "dash-delete-title",
+            "dash-delete-desc",
+            "dash-delete-action",
+            true,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::VmCardActions;
     use super::actions_for;
+    use super::snapshot_confirm_keys;
+    use crate::snapshot::SnapshotOp;
     use crate::vm_inventory::{
         EngineBinding, ImageFile, ImagesMeta, VmConfigLoad, VmEntry, VmStatus,
     };
     use reims_core::prelude::VmConfig;
     use std::path::PathBuf;
+
+    /// Every snapshot operation gets its own wording and the right tone:
+    /// Create is a plain action, Restore/Delete are destructive.
+    #[test]
+    fn snapshot_confirm_wording_is_exhaustive_per_operation() {
+        let translator = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+        let mut titles = std::collections::BTreeSet::new();
+        for op in [SnapshotOp::Create, SnapshotOp::Restore, SnapshotOp::Delete] {
+            let (title, desc, action, destructive) = snapshot_confirm_keys(op);
+            assert!(titles.insert(title), "{op:?} shares {title}");
+            for key in [title, desc, action] {
+                assert!(translator.has(key), "{op:?}: missing bundle key {key}");
+            }
+            assert_eq!(
+                destructive,
+                !matches!(op, SnapshotOp::Create),
+                "{op:?} tone"
+            );
+        }
+        assert_eq!(
+            snapshot_confirm_keys(SnapshotOp::Create).0,
+            "dash-create-title"
+        );
+    }
 
     fn entry(status: VmStatus) -> VmEntry {
         entry_with(status, true)

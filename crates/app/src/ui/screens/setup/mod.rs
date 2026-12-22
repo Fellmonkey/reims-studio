@@ -58,45 +58,6 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
             .width(Length::Fill)
             .align_x(t::align_for(rtl))
     };
-    let sidebar = container(
-        column![
-            start_row(text(studio.locale.tr("setup-title")).size(19.0)._boxed()),
-            start_row(t::muted(theme, studio.locale.tr("setup-subtitle"))),
-            t::divider(),
-            rail::view(index, rtl, theme, &studio.locale.translator),
-            iced::widget::Space::new().height(Length::Fill),
-            t::steps(number, total),
-            start_row(t::muted(theme, step_of.clone())),
-        ]
-        .spacing(tokens::GAP_LG),
-    )
-    .padding(tokens::PAGE_PADDING)
-    .width(tokens::SIDEBAR_W)
-    .height(Length::Fill)
-    .style(t::panel_style);
-
-    // Narrow windows cannot spare 220px for the rail: collapse it into a
-    // compact header with the title, progress bar and step counter. The card
-    // below keeps the full width so forms and lists stay readable.
-    let header: Ui<'a> = container(
-        column![
-            row![
-                text(studio.locale.tr("setup-title")).size(17.0),
-                iced::widget::Space::new().width(Length::Fill),
-                t::muted_inline(theme, step_of),
-            ]
-            .spacing(tokens::GAP_SM)
-            .align_y(Vertical::Center),
-            t::muted_inline(theme, studio.locale.tr("setup-subtitle")),
-            t::steps(number, total),
-        ]
-        .spacing(tokens::GAP_XS)
-        .width(Length::Fill),
-    )
-    .padding(tokens::PAGE_PADDING)
-    .width(Length::Fill)
-    .style(t::panel_style)
-    ._boxed();
 
     let body = match step {
         SetupStep::Welcome => welcome::view(studio, theme),
@@ -197,21 +158,61 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     .spacing(tokens::GAP_LG)
     .height(Length::Fill);
     if !wide {
+        // Narrow windows cannot spare 220px for the rail: collapse it into a
+        // compact header with the title, progress bar and step counter. The
+        // card below keeps the full width so forms and lists stay readable.
+        let header: Ui<'a> = container(
+            column![
+                row![
+                    text(studio.locale.tr("setup-title")).size(17.0),
+                    iced::widget::Space::new().width(Length::Fill),
+                    t::muted_inline(theme, step_of),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(Vertical::Center),
+                t::muted_inline(theme, studio.locale.tr("setup-subtitle")),
+                t::steps(number, total),
+            ]
+            .spacing(tokens::GAP_XS)
+            .width(Length::Fill),
+        )
+        .padding(tokens::PAGE_PADDING)
+        .width(Length::Fill)
+        .style(t::panel_style)
+        ._boxed();
         column![header, main]
             .spacing(tokens::GAP_MD)
             .height(Length::Fill)
             .width(Length::Fill)
             ._boxed()
-    } else if rtl {
-        row![main, sidebar]
-            .spacing(tokens::GAP_XL)
-            .height(Length::Fill)
-            ._boxed()
     } else {
-        row![sidebar, main]
-            .spacing(tokens::GAP_XL)
-            .height(Length::Fill)
-            ._boxed()
+        let sidebar = container(
+            column![
+                start_row(text(studio.locale.tr("setup-title")).size(19.0)._boxed()),
+                start_row(t::muted(theme, studio.locale.tr("setup-subtitle"))),
+                t::divider(),
+                rail::view(index, rtl, theme, &studio.locale.translator),
+                iced::widget::Space::new().height(Length::Fill),
+                t::steps(number, total),
+                start_row(t::muted(theme, step_of)),
+            ]
+            .spacing(tokens::GAP_LG),
+        )
+        .padding(tokens::PAGE_PADDING)
+        .width(tokens::SIDEBAR_W)
+        .height(Length::Fill)
+        .style(t::panel_style);
+        if rtl {
+            row![main, sidebar]
+                .spacing(tokens::GAP_XL)
+                .height(Length::Fill)
+                ._boxed()
+        } else {
+            row![sidebar, main]
+                .spacing(tokens::GAP_XL)
+                .height(Length::Fill)
+                ._boxed()
+        }
     }
 }
 

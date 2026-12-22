@@ -159,15 +159,48 @@ fn base_color_of(studio: &Studio, base: BaseColor) -> iced::Color {
 
 /// Primary color of a preset accent over the current base, from a
 /// throwaway theme built for the swatch.
+///
+/// The 17 accent swatches would otherwise rebuild a `UiPrefs` (allocating
+/// its default) and take the global theme lock per accent per frame: the
+/// palette is cached per `(mode, base)` pair and recomputed only when the
+/// appearance actually changes.
 fn accent_color_of(studio: &Studio, accent: Accent) -> iced::Color {
-    let prefs = crate::ui::UiPrefs {
-        mode: studio.theme.mode,
-        base: studio.theme.base,
-        accent: Some(accent),
-        ..crate::ui::UiPrefs::default()
-    };
-    let theme = crate::ui::theme_for(&prefs);
-    shadcn_iced::tokens(&theme).palette.primary
+    use std::cell::RefCell;
+    type Palette = (shadcn_iced::Mode, BaseColor, Vec<(Accent, iced::Color)>);
+    thread_local! {
+        static CACHE: RefCell<Option<Palette>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let stale = cache
+            .as_ref()
+            .is_none_or(|(mode, base, _)| *mode != studio.theme.mode || *base != studio.theme.base);
+        if stale {
+            let colors: Vec<(Accent, iced::Color)> = Accent::ALL
+                .iter()
+                .map(|accent| {
+                    let prefs = crate::ui::UiPrefs {
+                        mode: studio.theme.mode,
+                        base: studio.theme.base,
+                        accent: Some(*accent),
+                        ..crate::ui::UiPrefs::default()
+                    };
+                    let theme = crate::ui::theme_for(&prefs);
+                    (*accent, shadcn_iced::tokens(&theme).palette.primary)
+                })
+                .collect();
+            *cache = Some((studio.theme.mode, studio.theme.base, colors));
+        }
+        cache
+            .as_ref()
+            .and_then(|(_, _, colors)| {
+                colors
+                    .iter()
+                    .find(|(candidate, _)| *candidate == accent)
+                    .map(|(_, color)| *color)
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// One color picker: a swatch trigger under a muted label whose list
@@ -219,19 +252,25 @@ fn color_dropdown<'a>(
 /// Base color picker: [`color_dropdown`] over [`BaseColor::ALL`].
 fn base_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let rtl = studio.locale.rtl();
-    let rows: Vec<Ui<'a>> = BaseColor::ALL
-        .iter()
-        .map(|base| {
-            icon_choice_row(
-                theme,
-                rtl,
-                Some(t::swatch(theme, base_color_of(studio, *base), 16.0)),
-                base.to_string(),
-                studio.theme.base == *base,
-                Message::SetUiBase(*base),
-            )
-        })
-        .collect();
+    // The option rows are only rendered while the popover is open; building
+    // them every frame burned the whole palette for nothing.
+    let rows: Vec<Ui<'a>> = if studio.theme.open_dropdown == Some(crate::state::Dropdown::Base) {
+        BaseColor::ALL
+            .iter()
+            .map(|base| {
+                icon_choice_row(
+                    theme,
+                    rtl,
+                    Some(t::swatch(theme, base_color_of(studio, *base), 16.0)),
+                    base.to_string(),
+                    studio.theme.base == *base,
+                    Message::SetUiBase(*base),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     color_dropdown(
         studio,
         theme,
@@ -257,27 +296,32 @@ fn accent_dropdown<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         || shadcn_iced::tokens(&studio.theme.theme).palette.primary,
         |accent| accent_color_of(studio, accent),
     );
-    let mut rows: Vec<Ui<'a>> = vec![icon_choice_row(
-        theme,
-        rtl,
-        Some(t::swatch(
-            theme,
-            shadcn_iced::tokens(&studio.theme.theme).palette.primary,
-            16.0,
-        )),
-        studio.locale.tr("appearance-accent-none"),
-        studio.theme.accent.is_none(),
-        Message::SetUiAccent(None),
-    )];
-    for accent in Accent::ALL {
+    // Rows exist only while the popover is open: the 17 accent palettes are
+    // the expensive part of this picker, and a closed dropdown shows none.
+    let mut rows: Vec<Ui<'a>> = Vec::new();
+    if studio.theme.open_dropdown == Some(crate::state::Dropdown::Accent) {
         rows.push(icon_choice_row(
             theme,
             rtl,
-            Some(t::swatch(theme, accent_color_of(studio, *accent), 16.0)),
-            accent.to_string(),
-            studio.theme.accent == Some(*accent),
-            Message::SetUiAccent(Some(*accent)),
+            Some(t::swatch(
+                theme,
+                shadcn_iced::tokens(&studio.theme.theme).palette.primary,
+                16.0,
+            )),
+            studio.locale.tr("appearance-accent-none"),
+            studio.theme.accent.is_none(),
+            Message::SetUiAccent(None),
         ));
+        for accent in Accent::ALL {
+            rows.push(icon_choice_row(
+                theme,
+                rtl,
+                Some(t::swatch(theme, accent_color_of(studio, *accent), 16.0)),
+                accent.to_string(),
+                studio.theme.accent == Some(*accent),
+                Message::SetUiAccent(Some(*accent)),
+            ));
+        }
     }
     color_dropdown(
         studio,
@@ -344,5 +388,43 @@ mod tests {
             update_channel_at(UPDATE_CHANNEL_TABS.len()),
             UpdateChannel::Stable
         );
+    }
+
+    /// The accent swatch palette is cached per (mode, base): a base change
+    /// must recompute every accent, not serve the previous base's colors.
+    #[test]
+    fn accent_swatch_colors_follow_the_base_color() {
+        use super::accent_color_of;
+        use shadcn_iced::theme::{Accent, BaseColor};
+
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        let first = accent_color_of(&studio, Accent::ALL[0]);
+        assert_eq!(
+            accent_color_of(&studio, Accent::ALL[0]),
+            first,
+            "a repeated frame reads the cache"
+        );
+
+        studio.theme.base = BaseColor::ALL
+            .iter()
+            .copied()
+            .find(|base| *base != studio.theme.base)
+            .expect("more than one base color");
+        for accent in Accent::ALL {
+            let prefs = crate::ui::UiPrefs {
+                mode: studio.theme.mode,
+                base: studio.theme.base,
+                accent: Some(*accent),
+                ..crate::ui::UiPrefs::default()
+            };
+            let fresh = shadcn_iced::tokens(&crate::ui::theme_for(&prefs))
+                .palette
+                .primary;
+            assert_eq!(
+                accent_color_of(&studio, *accent),
+                fresh,
+                "stale palette for {accent:?}"
+            );
+        }
     }
 }

@@ -73,10 +73,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb qemu-utils
           cargo build -p reims-clip-tool --locked
           export REIMS_CLIP_TOOL="${GITHUB_WORKSPACE}/target/debug/reims-clip-tool"
-          timeout 300 xvfb-run -a cargo test -p reims-clip-tool --test x11_round_trip --locked -- --ignored x11_write_read_and_targets_round_trip
-          timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored linux_clipboard_tools_round_trip
-          timeout 300 xvfb-run -a cargo test -p reims-platform --lib --locked -- --ignored x11_probe_connection_geometry_and_motif_hints
-          cargo test -p reims-studio --lib real_qemu_img_overlay_and_backing_guards --locked -- --ignored
+          # nextest with --no-tests=fail: `cargo test <filter>` exits 0 when a
+          # renamed or deleted test matches nothing, so this step would stay
+          # green while testing nothing.
+          timeout 300 xvfb-run -a cargo nextest run -p reims-clip-tool --test x11_round_trip --locked --run-ignored all --no-tests=fail -E 'test(x11_write_read_and_targets_round_trip)'
+          timeout 300 xvfb-run -a cargo nextest run -p reims-platform --lib --locked --run-ignored all --no-tests=fail -E 'test(linux_clipboard_tools_round_trip)'
+          timeout 300 xvfb-run -a cargo nextest run -p reims-platform --lib --locked --run-ignored all --no-tests=fail -E 'test(x11_probe_connection_geometry_and_motif_hints)'
+          cargo nextest run -p reims-studio --lib --locked --run-ignored all --no-tests=fail -E 'test(real_qemu_img_overlay_and_backing_guards)'
 
       # The `cfg(not(any(windows, target_os = "linux")))` stub modules
       # (adapters_other, uplink_other, pcap_other) compile on no other CI
@@ -196,6 +199,8 @@ jobs:
       # Checking them for the macOS target keeps those arms compiling;
       # warnings are expected on this target (code only the Windows/Linux
       # arms use reads as dead here) and are not denied in this step.
+      # reims-studio has such arms too (tray fallback, installer opener,
+      # pipe helpers), so it is checked here as well.
       - name: Check host crates for the macOS target
         shell: bash
         env:
@@ -206,23 +211,23 @@ jobs:
         run: |
           set -euo pipefail
           cargo check -p reims-core -p reims-platform -p reims-packetbridge \
-            -p reims-clip-tool -p reims-testkit \
+            -p reims-clip-tool -p reims-testkit -p reims-studio \
             --target x86_64-apple-darwin --all-targets --locked
 
   msrv:
-    # Both OSes: a post-MSRV std API used only in `cfg(windows)` code would
-    # pass a Linux-only MSRV check (and the stable Windows job) while still
-    # breaking the published Windows binary for MSRV users. `--all-targets`
-    # also compiles tests and benches, where an MSRV-only break would
-    # otherwise pass this job and surprise a contributor on the minimum
-    # toolchain.
+    # Every supported OS: a post-MSRV std API used only in `cfg(windows)` or
+    # `cfg(target_os = "macos")` code would pass a Linux-only MSRV check (and
+    # the stable host job) while still breaking the published binaries for
+    # MSRV users. `--all-targets` also compiles tests and benches, where an
+    # MSRV-only break would otherwise pass this job and surprise a contributor
+    # on the minimum toolchain.
     name: Minimum supported Rust version (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -245,6 +250,14 @@ jobs:
       - name: Check the workspace with the MSRV
         shell: bash
         run: cargo check --workspace --all-targets --locked
+
+      # reims-core declares macOS support, so its macOS cfg branches must
+      # execute at the MSRV too, not only type-check: no other MSRV leg runs
+      # them.
+      - name: Test reims-core with the MSRV on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: cargo test -p reims-core --locked
 
   scripts:
     name: Shell scripts, workflows and Python
