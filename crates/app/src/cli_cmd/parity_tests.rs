@@ -422,7 +422,7 @@ fn served_and_local_commands_take_their_declared_routes() {
     // anything; local rows run their side-effect-free minimal invocation.
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path().to_path_buf();
-    let (requests, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let (requests, mut inbox) = tokio::sync::mpsc::channel(crate::pipe_server::MAX_QUEUED_REQUESTS);
     assert!(
         crate::pipe_server::serve(root.clone(), requests),
         "bind the pipe endpoint"
@@ -447,7 +447,7 @@ fn served_and_local_commands_take_their_declared_routes() {
 /// the "closed before answering" error instead of running.
 fn probe_route(
     root: &std::path::Path,
-    inbox: &mut tokio::sync::mpsc::UnboundedReceiver<crate::pipe_bridge::PipeRequest>,
+    inbox: &mut tokio::sync::mpsc::Receiver<crate::pipe_bridge::PipeRequest>,
     row: &Row,
 ) -> bool {
     let path = row_path(row);

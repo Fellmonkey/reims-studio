@@ -45,6 +45,29 @@ pub(super) enum TimeoutReconciliation {
     StillRunning(String),
 }
 
+/// Outcome of the best-effort QMP `quit` fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QmpQuit {
+    /// `quit` was written; QEMU may already be gone.
+    Sent,
+    /// Another operation (a suspend migration) owned the QMP socket, so
+    /// the quit was skipped instead of waiting for it.
+    SkippedBusy,
+    /// The socket could not be dialed or the command could not be written.
+    Failed,
+}
+
+impl QmpQuit {
+    /// Honest clause for the caller's still-running error.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Sent => "the QMP quit was sent",
+            Self::SkippedBusy => "the QMP quit was skipped: another operation owns the QMP socket",
+            Self::Failed => "the QMP quit could not be delivered",
+        }
+    }
+}
+
 impl TimeoutReconciliation {
     /// Honest clause for the timeout error and the launch log: never claims
     /// a clean VM state it did not observe.
@@ -378,6 +401,7 @@ impl CtlClient {
             .args(super::argv::stop_args(name))
             .spawn()
             .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
+        let mut quit = None;
         let deadline = Instant::now() + STOP_GRACE;
         loop {
             if child.try_wait().ok().flatten().is_some()
@@ -386,7 +410,7 @@ impl CtlClient {
                 break;
             }
             if Instant::now() >= deadline {
-                self.qmp_quit(name);
+                quit = Some(self.qmp_quit(name));
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -399,8 +423,9 @@ impl CtlClient {
         }
         let output = reap_killed(&mut child);
         if !wait_qemu_dead(pid, Duration::from_secs(5)) {
-            return Err(AppError::Ctl(String::from(
-                "VM did not stop after graceful shutdown and QMP quit",
+            let quit = quit.map_or("the QMP quit fallback was not reached", QmpQuit::describe);
+            return Err(AppError::Ctl(format!(
+                "VM did not stop after graceful shutdown and QMP quit ({quit})"
             )));
         }
         // QEMU is gone: its packetbridge listeners must not outlive it.
@@ -460,10 +485,13 @@ impl CtlClient {
             .args(super::argv::stop_force_args(name))
             .spawn()
             .map_err(|error| AppError::Ctl(format!("cannot force-stop VM: {error}")))?;
-        if !wait_qemu_dead(pid, FORCE_STOP_TIMEOUT) {
-            self.qmp_quit(name);
+        let quit = if wait_qemu_dead(pid, FORCE_STOP_TIMEOUT) {
+            None
+        } else {
+            let quit = self.qmp_quit(name);
             let _ = wait_qemu_dead(pid, Duration::from_secs(5));
-        }
+            Some(quit)
+        };
         // Reap the stop child with a bound, as in `stop`.
         let reap_deadline = Instant::now() + Duration::from_secs(15);
         while child.try_wait().ok().flatten().is_none() && Instant::now() < reap_deadline {
@@ -471,8 +499,9 @@ impl CtlClient {
         }
         let output = reap_killed(&mut child);
         if reims_platform::qemu_process_is_alive(pid) {
-            return Err(AppError::Ctl(String::from(
-                "VM did not stop after force stop and QMP quit",
+            let quit = quit.map_or("the QMP quit fallback was not reached", QmpQuit::describe);
+            return Err(AppError::Ctl(format!(
+                "VM did not stop after force stop and QMP quit ({quit})"
             )));
         }
         // QEMU is gone: close its packetbridge session too.
@@ -580,12 +609,27 @@ impl CtlClient {
 
     /// Asks QEMU to exit over its QMP socket; failures are ignored because
     /// the caller re-checks liveness through the pidfile.
-    fn qmp_quit(&self, name: &str) {
+    ///
+    /// Best effort by design: the QMP socket is taken only when it is free
+    /// right now. A suspend migration owns it for its whole flow, and a VM
+    /// stop must not queue behind that; the held guard makes
+    /// [`connect_unix`](crate::qmp::connect_unix)'s own acquisition nest on
+    /// this thread instead of waiting. The reentrant
+    /// [`acquire_timeout`](crate::qmp::QmpSocketOwner::acquire_timeout) is
+    /// used on purpose: when this thread (a stop flow) already owns the
+    /// socket, the quit nests instead of mis-reporting another owner, so
+    /// only another thread's ownership yields [`QmpQuit::SkippedBusy`].
+    fn qmp_quit(&self, name: &str) -> QmpQuit {
         let socket = qmp_socket_path(&self.root, name);
-        if let Ok(mut reader) = crate::qmp::connect_unix(&socket, Duration::from_secs(3)) {
-            // QEMU exits on quit; the reply may never arrive.
-            let _ = crate::qmp::send(&mut reader, &serde_json::json!({ "execute": "quit" }));
-        }
+        let Some(_owner) = crate::qmp::QmpSocketOwner::acquire_timeout(Duration::ZERO) else {
+            return QmpQuit::SkippedBusy;
+        };
+        let Ok(mut reader) = crate::qmp::connect_unix(&socket, Duration::from_secs(3)) else {
+            return QmpQuit::Failed;
+        };
+        // QEMU exits on quit; the reply may never arrive.
+        let _ = crate::qmp::send(&mut reader, &serde_json::json!({ "execute": "quit" }));
+        QmpQuit::Sent
     }
 
     /// Returns the VM's registered state (`reims-ctl show`).
@@ -959,5 +1003,65 @@ mod bounded_tests {
         );
         let _ = qemu.kill();
         let _ = qemu.wait();
+    }
+
+    /// A suspend migration owns the QMP socket for its whole flow: the quit
+    /// fallback is best effort, so it is skipped (and later reported) instead
+    /// of waiting for ownership.
+    #[test]
+    fn qmp_quit_is_skipped_while_a_migration_owns_the_socket() {
+        use crate::qmp::{QmpSocketOwner, lock_for_test};
+
+        let _session_lock = lock_for_test();
+        let root = reims_testkit::temp_root();
+        let client = super::CtlClient::at(root.path(), "test-engine");
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let owner = QmpSocketOwner::try_acquire().expect("the QMP socket is free");
+            holding.send(()).expect("announce ownership");
+            released.recv().expect("wait for release");
+            drop(owner);
+        });
+        held.recv_timeout(Duration::from_secs(5))
+            .expect("the migration owns the socket");
+
+        let started = Instant::now();
+        assert_eq!(
+            client.qmp_quit("vm1"),
+            super::QmpQuit::SkippedBusy,
+            "a quit that cannot take the socket is skipped, not queued"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the quit waited for the migration, took {:?}",
+            started.elapsed()
+        );
+
+        release.send(()).expect("release the socket");
+        owner.join().expect("owner thread");
+    }
+
+    /// When the current thread already owns the QMP socket (a stop flow that
+    /// dialed it for a suspend or a session), the quit fallback must nest,
+    /// not report another owner: only another thread's ownership is a busy
+    /// skip.
+    #[test]
+    fn qmp_quit_nests_when_the_current_thread_owns_the_socket() {
+        use crate::qmp::{QmpSocketOwner, lock_for_test};
+
+        let _session_lock = lock_for_test();
+        let root = reims_testkit::temp_root();
+        let client = super::CtlClient::at(root.path(), "test-engine");
+        // Hold the socket on this thread: a nested quit must proceed to the
+        // best-effort connect (which fails for a missing socket, but is not
+        // skipped as busy) instead of being refused.
+        let _owner = QmpSocketOwner::try_acquire().expect("the QMP socket is free");
+        let outcome = client.qmp_quit("vm1");
+        assert_ne!(
+            outcome,
+            super::QmpQuit::SkippedBusy,
+            "a nested quit must not report another owner, got {outcome:?}"
+        );
     }
 }

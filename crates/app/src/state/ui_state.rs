@@ -54,8 +54,43 @@ pub(crate) struct PendingFrontmostPaste {
     pub(crate) method: reims_guest_bridge::ClipboardMethod,
 }
 
+/// Identity of one guest-bridge session: a monotonic generation plus the
+/// VM it serves. Stamped when the bridge starts and carried by its exit
+/// message, so a delayed exit from an older session (or another VM) is
+/// recognized instead of clearing the live session's state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BridgeSession {
+    /// Bumped by every bridge start; unique within one launcher process.
+    pub(crate) generation: u64,
+    /// VM the session serves.
+    pub(crate) vm: String,
+}
+
+impl BridgeSession {
+    /// The session after this one for `vm`: one generation later.
+    fn next(&self, vm: &str) -> Self {
+        Self {
+            generation: self.generation.wrapping_add(1),
+            vm: vm.to_owned(),
+        }
+    }
+}
+
+/// One guest-bridge exit: the session it belongs to and its outcome.
+#[derive(Debug, Clone)]
+pub(crate) struct BridgeExit {
+    /// Identity stamped when that session started.
+    pub(crate) session: BridgeSession,
+    /// Clean shutdown or the server error.
+    pub(crate) result: Result<(), String>,
+}
+
 /// In-process guest bridge and clipboard sync.
 pub(crate) struct BridgeUiState {
+    /// Identity of the bridge session this state describes, stamped by
+    /// every start: an exit carrying another identity is stale and must
+    /// not clear the live session's stop token, health or install pair.
+    pub(crate) session: BridgeSession,
     /// Boot-minted bridge token for VMs that have no `bridge.token` file
     /// yet (new VMs) and the fallback when that file cannot be read. The
     /// running bridge authenticates with the VM's `bridge.token` instead,
@@ -213,6 +248,15 @@ pub(crate) struct BridgeUiState {
     pub(crate) restart_pending: bool,
     /// Second click on Restart PC, so a restart is never a single accident.
     pub(crate) restart_confirm: bool,
+}
+
+impl BridgeUiState {
+    /// Stamps the bridge session starting for `vm` and returns the
+    /// identity its exit message will carry.
+    pub(crate) fn begin_session(&mut self, vm: &str) -> BridgeSession {
+        self.session = self.session.next(vm);
+        self.session.clone()
+    }
 }
 
 /// Vulkan GPU selection for the guest.

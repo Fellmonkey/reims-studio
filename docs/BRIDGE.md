@@ -43,6 +43,38 @@ clients and a missing listener aborts the launch. No QEMU object
 references those chardevs, so no frames ever reach the relay and its
 DHCP-stripping forwarding path stays dormant in the current shape.
 
+## Guest bridge HTTP portal
+
+The guest bridge is the launcher's HTTP portal on loopback; the
+management link above is how the guest reaches it. Its request rules are
+strict:
+
+- Bodies must be framed by `Content-Length`. Every request carrying a
+  `Transfer-Encoding` header is refused with `400 Bad Request`, whatever
+  its method or path, even when a `Content-Length` is also present:
+  transfer codings are not implemented, and a chunked PUT would otherwise
+  overwrite its target with an empty file.
+- WebDAV segments ending in a dot or a space are refused with
+  `400 Bad Request` on every host, under `/dav/...` and `/davf/<id>/...`
+  alike. The check runs on the decoded segment, so `%20` counts. Windows
+  strips both characters when opening a name, so `foo.` and `foo ` would
+  silently alias `foo` and bypass a lock keyed on the spelled form.
+- `GET /bootstrap` serves `install.sh`, which embeds the bridge bearer
+  token. When an install secret is configured it requires
+  `?secret=<secret>` and answers `401 Unauthorized` otherwise. The GUI
+  bridge always configures one, derived from the bridge token and included
+  in the bootstrap command it shows. The headless CLI bridge configures a
+  random unprinted one, so the route is closed there. Only a standalone
+  bridge built without an install secret serves it publicly.
+- `POST /host-drop` and `GET /host-drop-events` authorize with the host
+  drop token only, never the guest bridge token. The drain route returns
+  host file paths and consumes the queue the host tick needs, so it is
+  host-only. Without a configured drop token both answer
+  `503 Service Unavailable`.
+- `GET /health` and `GET /reims-install` stay public. The first is a
+  liveness probe; the second is the Recovery-phase script and carries no
+  secrets.
+
 ## Windows: direct TAP, or capture hub (Npcap)
 
 Bridge mode needs a capture driver: **TAP-Windows** (the bundled

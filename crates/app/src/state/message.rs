@@ -2,7 +2,7 @@
 
 use super::job::Stage;
 use super::setup::{Diagnosis, Field, InstallerKind, KeyMod};
-use super::ui_state::{DiagnosticsDialogData, Dropdown};
+use super::ui_state::{BridgeExit, DiagnosticsDialogData, Dropdown};
 use crate::CtlReplyKind;
 use crate::disk;
 use crate::error::AppError;
@@ -462,8 +462,10 @@ pub(crate) enum Message {
     VmStatus,
     /// Result of a QMP screen dump for the live preview.
     ScreenCaptured(Result<screen::Frame, String>),
-    /// The in-process guest bridge stopped, cleanly or with an error.
-    BridgeExited(Result<(), String>),
+    /// The in-process guest bridge stopped, cleanly or with an error. The
+    /// payload names the session it belonged to, so a delayed exit from an
+    /// older one does not clear the live bridge's state.
+    BridgeExited(BridgeExit),
     /// Result of a loopback health probe of the guest bridge.
     BridgeHealth(bool),
     /// Current host clipboard text, read for the host-to-guest direction.

@@ -465,6 +465,61 @@ fn registration_preflight<T>(
     Ok(value)
 }
 
+/// Restores the preserved OVMF NVRAM when registration unwinds after the ctl
+/// directory was deleted.
+///
+/// `register` recreates the whole ctl dir (reims-ctl generates a fresh
+/// firmware template) and the preserved variables used to be written back
+/// only at the very end: any failure in between - a follow-up `set`/`usb`,
+/// a failed create - lost the live NVRAM (boot order, boot entries) for
+/// good. [`Self::restore`] is called right after a successful create and
+/// `Drop` retries it on every error path, so the bytes survive either way.
+/// The write is atomic and owner-only: a crash mid-restore cannot truncate
+/// the file, and NVRAM may carry secure-boot material.
+struct PreservedNvram {
+    /// Where the next registration reads its firmware variables from.
+    path: PathBuf,
+    /// The preserved bytes; `None` once restored (or when there was
+    /// nothing to preserve), which disarms the drop.
+    bytes: Option<Vec<u8>>,
+}
+
+impl PreservedNvram {
+    fn new(path: PathBuf, bytes: Option<Vec<u8>>) -> Self {
+        Self { path, bytes }
+    }
+
+    /// Writes the preserved bytes atomically and disarms the guard; a no-op
+    /// when there was nothing to preserve or the restore already happened.
+    ///
+    /// # Errors
+    ///
+    /// Returns the folder-recreate or atomic-write failure; the guard stays
+    /// armed so the drop still makes its best-effort retry.
+    fn restore(&mut self) -> AppResult<()> {
+        let Some(bytes) = self.bytes.as_deref() else {
+            return Ok(());
+        };
+        // A create that failed before recreating the ctl dir leaves no
+        // folder to write into: the NVRAM itself is what must survive, so
+        // recreate its folder rather than skip the restore.
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(AppError::io)?;
+        }
+        crate::fsutil::write_atomic_private(&self.path, bytes).map_err(AppError::io)?;
+        self.bytes = None;
+        Ok(())
+    }
+}
+
+impl Drop for PreservedNvram {
+    fn drop(&mut self) {
+        // Best effort on an error path: the error that unwinds is the one
+        // reported, but the NVRAM must not be lost with it.
+        let _ = self.restore();
+    }
+}
+
 /// A `reims-ctl` binary bound to one portable root and engine bundle.
 pub(crate) struct CtlClient {
     root: PathBuf,
@@ -831,6 +886,11 @@ impl CtlClient {
         let preserved_vars = std::fs::read(ctl_dir.join("OVMF_VARS.fd"))
             .ok()
             .or_else(|| std::fs::read(vm_dir.join("OVMF_VARS.fd")).ok());
+        // Armed before anything is unregistered or deleted: from here on
+        // every early return (a failed delete, a partial `remove_dir_all`, a
+        // failed create, a failed follow-up set/usb) restores the live NVRAM
+        // on drop instead of leaving reims-ctl's fresh template in place.
+        let mut preserved_nvram = PreservedNvram::new(ctl_dir.join("OVMF_VARS.fd"), preserved_vars);
         // Removing the directory is not enough: reims-ctl keeps a registry
         // entry, so drop it first - before anything below deletes the ctl
         // dir - and let a timeout or spawn failure propagate (see
@@ -864,6 +924,11 @@ impl CtlClient {
                 stderr(&output)
             )));
         }
+        // The registration now exists with a fresh firmware template: put
+        // the live NVRAM back immediately, before any follow-up step below
+        // can fail and abandon it (a failure there keeps this restored copy;
+        // the drop guard covers everything above).
+        preserved_nvram.restore()?;
         // One `set --extra-args` carries both: the `-L` firmware share
         // (when the bundle has one) and this launcher's owned network
         // fragments for bridge/off modes, rendered once from the typed
@@ -928,9 +993,6 @@ impl CtlClient {
                     stderr(&result)
                 )));
             }
-        }
-        if let Some(vars) = preserved_vars {
-            std::fs::write(ctl_dir.join("OVMF_VARS.fd"), vars).map_err(AppError::io)?;
         }
         Ok(())
     }
@@ -1150,6 +1212,195 @@ mod bounded_tests {
             "the deadline bounds the cleanup, took {:?}",
             started.elapsed()
         );
+    }
+}
+
+/// NVRAM preservation across the register path's ctl-dir recreation.
+///
+/// The stub-tool tests are Unix-only for the same reason as the bounded
+/// tests: on Windows the tool path is `reims-ctl.exe`, where no script can
+/// stand. The guard's own drop/restore mechanics are pinned on every host.
+#[cfg(test)]
+mod nvram_tests {
+    #[cfg(unix)]
+    use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    use reims_core::prelude::{DiskBus, VmConfig};
+    #[cfg(unix)]
+    use reims_engine_mgr::{Tool, tool};
+
+    use super::PreservedNvram;
+    #[cfg(unix)]
+    use super::{CtlClient, ctl_vm_dir};
+    #[cfg(unix)]
+    use crate::error::AppError;
+
+    /// The live firmware variables the test expects to survive.
+    const OLD_NVRAM: &[u8] = b"live NVRAM: boot order + entries";
+
+    /// The template a real `reims-ctl create` would regenerate.
+    const FRESH_NVRAM: &[u8] = b"fresh template";
+
+    /// An engine manifest that speaks the `reims-ctl` capability
+    /// namespace: the help probes are answered from it, so the stub is
+    /// only ever invoked for real commands (`delete`, `create`, `set`).
+    #[cfg(unix)]
+    fn write_ctl_manifest(root: &Path) {
+        let dir = root.join("engines").join("test-engine");
+        std::fs::create_dir_all(&dir).expect("engine dir");
+        std::fs::write(
+            dir.join("manifest.json"),
+            br#"{"capabilities":["reims-ctl-set-disk-controller"]}"#,
+        )
+        .expect("manifest");
+    }
+
+    /// Writes a stub `reims-ctl` that logs every invocation, succeeds
+    /// `delete`, runs `create` (writing the fresh template) with
+    /// `create_tail` appended, and runs `set` with `set_tail` appended.
+    /// Returns the invocation log path.
+    #[cfg(unix)]
+    fn stub_ctl(root: &Path, create_tail: &str, set_tail: &str) -> PathBuf {
+        let bin = tool(root, "test-engine", Tool::ReimsCtl);
+        let bin_dir = bin.parent().expect("bin dir");
+        std::fs::create_dir_all(bin_dir).expect("bin dir");
+        let calls = root.join("calls.log");
+        let ctl_dir = ctl_vm_dir(root, "vm1");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"{calls}\"\n\
+             case \"$1\" in\n\
+             create) mkdir -p \"{ctl_dir}\"; printf '%s' '{fresh}' > \"{ctl_dir}/OVMF_VARS.fd\"; {create_tail} ;;\n\
+             set) {set_tail} ;;\n\
+             esac\n\
+             exit 0\n",
+            calls = calls.display(),
+            ctl_dir = ctl_dir.display(),
+            fresh = String::from_utf8_lossy(FRESH_NVRAM),
+        );
+        reims_testkit::write_executable(bin_dir, "reims-ctl", "", &script);
+        calls
+    }
+
+    /// Seeds an existing registration whose NVRAM must survive.
+    #[cfg(unix)]
+    fn seed_registration(root: &Path) -> PathBuf {
+        let ctl_dir = ctl_vm_dir(root, "vm1");
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::create_dir_all(root.join("vms").join("vm1")).expect("vm dir");
+        std::fs::write(ctl_dir.join("vm.toml"), "disk = 'x'\n").expect("vm.toml");
+        std::fs::write(ctl_dir.join("OVMF_VARS.fd"), OLD_NVRAM).expect("nvram");
+        ctl_dir
+    }
+
+    /// A config that needs one post-register `set` (non-default disk
+    /// controller), so a failure can be staged *after* a successful create.
+    #[cfg(unix)]
+    fn registering_config() -> VmConfig {
+        let mut config = VmConfig::new("vm1");
+        config.disk_bus = DiskBus::SataLegacy;
+        config
+    }
+
+    /// A failure after create (the follow-up controller `set`) must keep the
+    /// live NVRAM: the restore happens right after the successful create,
+    /// not at the end of registration.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_follow_up_set_keeps_the_preserved_nvram() {
+        let root = reims_testkit::temp_root();
+        write_ctl_manifest(root.path());
+        let calls = stub_ctl(root.path(), "exit 0", "echo boom >&2; exit 1");
+        let ctl_dir = seed_registration(root.path());
+        let client = CtlClient::at(root.path(), "test-engine");
+
+        let error = client
+            .register(&registering_config(), false, "")
+            .expect_err("the controller set must fail the registration");
+
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.contains("reims-ctl set failed")),
+            "{error:?}"
+        );
+        let log = std::fs::read_to_string(&calls).expect("calls log");
+        let commands: Vec<&str> = log.lines().collect();
+        let create_at = commands
+            .iter()
+            .position(|line| line.starts_with("create"))
+            .expect("create ran");
+        let set_at = commands
+            .iter()
+            .position(|line| line.starts_with("set"))
+            .expect("set ran");
+        assert!(
+            create_at < set_at,
+            "the failure must be staged after a successful create: {log}"
+        );
+        assert_eq!(
+            std::fs::read(ctl_dir.join("OVMF_VARS.fd")).expect("NVRAM survives"),
+            OLD_NVRAM,
+            "a post-create failure must not leave the regenerated template"
+        );
+    }
+
+    /// A failed create unwinds through the drop guard: the ctl dir it
+    /// half-recreated is restored with the live NVRAM, not abandoned.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_create_keeps_the_preserved_nvram() {
+        let root = reims_testkit::temp_root();
+        write_ctl_manifest(root.path());
+        stub_ctl(root.path(), "exit 1", "exit 0");
+        let ctl_dir = seed_registration(root.path());
+        let client = CtlClient::at(root.path(), "test-engine");
+
+        let error = client
+            .register(&registering_config(), false, "")
+            .expect_err("the create must fail");
+
+        assert!(
+            matches!(&error, AppError::Ctl(text) if text.contains("reims-ctl create failed")),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read(ctl_dir.join("OVMF_VARS.fd")).expect("NVRAM survives"),
+            OLD_NVRAM,
+            "the drop guard must restore the NVRAM after a failed create"
+        );
+    }
+
+    /// The guard writes atomically, recreates a missing ctl dir, and is
+    /// disarmed by an explicit restore so a later drop cannot overwrite what
+    /// reims-ctl wrote afterwards.
+    #[test]
+    fn the_nvram_guard_restores_on_drop_until_disarmed() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("ctl").join("OVMF_VARS.fd");
+        let mut guard = PreservedNvram::new(path.clone(), Some(OLD_NVRAM.to_vec()));
+        guard
+            .restore()
+            .expect("explicit restore creates the folder");
+        assert_eq!(std::fs::read(&path).expect("restored"), OLD_NVRAM);
+        std::fs::write(&path, FRESH_NVRAM).expect("tool rewrites");
+        drop(guard);
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            FRESH_NVRAM,
+            "a disarmed guard must not overwrite the tool's later write"
+        );
+
+        let path = directory.path().join("fresh").join("OVMF_VARS.fd");
+        drop(PreservedNvram::new(path.clone(), Some(OLD_NVRAM.to_vec())));
+        assert_eq!(
+            std::fs::read(&path).expect("dropped guard restores"),
+            OLD_NVRAM
+        );
+
+        // Nothing to preserve: the drop touches no file.
+        let path = directory.path().join("absent").join("OVMF_VARS.fd");
+        drop(PreservedNvram::new(path.clone(), None));
+        assert!(!path.exists());
     }
 }
 

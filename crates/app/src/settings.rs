@@ -178,8 +178,34 @@ pub(crate) fn setup_warning_signature(
     })
 }
 
+thread_local! {
+    /// Last gate verdict per setup step, by input fingerprint. The UI is
+    /// single-threaded and `can_continue` takes `&Studio` from the render
+    /// path, so the memo keeps its own interior mutability: a verdict is a
+    /// pure function of the fingerprinted inputs.
+    static CONTINUE_GATE: std::cell::RefCell<crate::state::ContinueGate> =
+        std::cell::RefCell::new(crate::state::ContinueGate::default());
+}
+
 /// Returns whether a setup step may advance and why it may not.
+///
+/// The footer asks this several times per frame; a verdict is reused until
+/// an input's fingerprint ([`continue_gate_fingerprint`]) changes, so the
+/// expensive parts of [`continue_verdict`] (the preflight report clone, the
+/// installer-source probe, the VM form validation) stay off the render path.
 pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
+    let fingerprint = continue_gate_fingerprint(studio, step);
+    if let Some(cached) = CONTINUE_GATE.with(|gate| gate.borrow().cached(step, fingerprint)) {
+        return cached;
+    }
+    let verdict = continue_verdict(studio, step);
+    CONTINUE_GATE.with(|gate| gate.borrow_mut().store(step, fingerprint, verdict.clone()));
+    verdict
+}
+
+/// The uncached gate decision: the policy for one step, given the current
+/// state and the filesystem answers it names.
+fn continue_verdict(studio: &Studio, step: SetupStep) -> (bool, String) {
     let tr = |key: &str| studio.locale.tr(key);
     match step {
         SetupStep::Welcome => (true, String::new()),
@@ -258,11 +284,11 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                 // behind `vm_config` judges it again, with the path).
                 let raw_passthrough = existing_disk && studio.form.raw_disk_passthrough;
                 let source_ok = !existing_disk
-                    || (raw_passthrough
-                        && reims_core::contracts::is_raw_device_path(
-                            studio.form.raw_disk_path_draft.trim(),
-                        ))
-                    || std::path::Path::new(studio.installer.source.trim()).is_file();
+                    || existing_disk_source_ok(
+                        raw_passthrough,
+                        &studio.form.raw_disk_path_draft,
+                        || std::path::Path::new(studio.installer.source.trim()).is_file(),
+                    );
                 if version_ok && source_ok && vm_config(studio).is_ok() {
                     (true, String::new())
                 } else {
@@ -301,6 +327,181 @@ pub(crate) fn can_continue(studio: &Studio, step: SetupStep) -> (bool, String) {
                 (true, String::new())
             }
         }
+    }
+}
+
+/// The ExistingDisk source rule: a raw passthrough names a device, anything
+/// else must point at an existing image file. `source_is_file` is a closure
+/// so the filesystem probe (possibly a network path) runs only when the
+/// raw-device spelling did not already answer. Pure over its inputs, so both
+/// branches are table-tested on any host.
+fn existing_disk_source_ok(
+    raw_passthrough: bool,
+    raw_path: &str,
+    source_is_file: impl FnOnce() -> bool,
+) -> bool {
+    (raw_passthrough && reims_core::contracts::is_raw_device_path(raw_path.trim()))
+        || source_is_file()
+}
+
+/// Fingerprint of every input [`continue_verdict`] reads for `step`: the
+/// step, the locale (the reasons are translated), the pending action and the
+/// step's own fields.
+///
+/// Filesystem answers (installer source exists, engine bundle installed) are
+/// not hashed: they are re-probed whenever the field naming them changes,
+/// and the action behind a Continue revalidates for real.
+fn continue_gate_fingerprint(studio: &Studio, step: SetupStep) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    step.index().hash(&mut hasher);
+    studio.locale.active.hash(&mut hasher);
+    hash_debug(
+        &mut hasher,
+        &studio.pending_action.as_ref().map(|job| job.kind),
+    );
+    match step {
+        SetupStep::Welcome => {}
+        SetupStep::Doctor => {
+            match studio.doctor.report.as_ref() {
+                Some(report) => setup_report_fingerprint(studio, report).hash(&mut hasher),
+                None => 0_u8.hash(&mut hasher),
+            }
+            studio.doctor.warning_signature.hash(&mut hasher);
+        }
+        SetupStep::Engine => {
+            studio.engine_install.installing.hash(&mut hasher);
+            studio.installed_engine_id.hash(&mut hasher);
+            hash_selected_engine(&mut hasher, studio);
+        }
+        SetupStep::Configure => {
+            studio.form.vm_created.hash(&mut hasher);
+            hash_debug(&mut hasher, &studio.installer.kind);
+            hash_selected_engine(&mut hasher, studio);
+            studio.form.macos_version.hash(&mut hasher);
+            studio.installer.source.hash(&mut hasher);
+            studio.form.raw_disk_passthrough.hash(&mut hasher);
+            studio.form.raw_disk_path_draft.hash(&mut hasher);
+            // The ExistingDisk gate probes the image file's existence; fold a
+            // cheap identity of the probed path into the fingerprint so a
+            // background download (or a vanished file) invalidates the cached
+            // verdict without any field changing.
+            if studio.installer.kind == InstallerKind::ExistingDisk
+                && !studio.form.raw_disk_passthrough
+            {
+                hash_file_identity(
+                    &mut hasher,
+                    std::path::Path::new(studio.installer.source.trim()),
+                );
+            }
+            hash_vm_form(&mut hasher, studio);
+        }
+        SetupStep::Install => {
+            hash_debug(&mut hasher, &studio.installer.kind);
+            hash_debug(&mut hasher, &studio.installer.state);
+            hash_debug(&mut hasher, &studio.disk_import.state);
+            studio.pending_action.is_some().hash(&mut hasher);
+            studio.vm.launched.hash(&mut hasher);
+            studio.vm.launch_error.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// The selected engine's id, or `None`: part of `engine_ready` and of the
+/// Configure gate.
+fn hash_selected_engine(hasher: &mut std::collections::hash_map::DefaultHasher, studio: &Studio) {
+    use std::hash::Hash as _;
+
+    selected(studio)
+        .map(|engine| engine.engine_id.as_str())
+        .hash(hasher);
+    // A catalog refresh can replace the row behind the same index.
+    studio.engines.len().hash(hasher);
+}
+
+/// The [`crate::vm::vm_config`] inputs of the form: every studio field the
+/// VM form builder reads, so an edit invalidates the Configure verdict.
+fn hash_vm_form(hasher: &mut std::collections::hash_map::DefaultHasher, studio: &Studio) {
+    use std::hash::Hash as _;
+
+    let form = &studio.form;
+    studio.vm.name.hash(hasher);
+    form.ram.hash(hasher);
+    form.vcpus.hash(hasher);
+    form.disk_size_gib.hash(hasher);
+    form.resolution.hash(hasher);
+    form.forward_ssh.hash(hasher);
+    form.forward_smb.hash(hasher);
+    form.forward_screen_sharing.hash(hasher);
+    hash_debug(hasher, &form.network_mode);
+    form.network_uplink_guid.hash(hasher);
+    form.network_uplink_name.hash(hasher);
+    form.autoinstall_enabled.hash(hasher);
+    form.autoinstall_guest_lang.hash(hasher);
+    form.autoinstall_sla_accepted.hash(hasher);
+    form.provision_enabled.hash(hasher);
+    form.provision_full_name.hash(hasher);
+    form.provision_account_name.hash(hasher);
+    hash_debug(hasher, &form.provision_appearance);
+    form.provision_sla_accepted.hash(hasher);
+    form.lock_aspect_ratio.hash(hasher);
+    form.displays.hash(hasher);
+    form.auto_resolution.hash(hasher);
+    form.borderless.hash(hasher);
+    form.drop_to_guest.hash(hasher);
+    form.ime_bridge.hash(hasher);
+    hash_debug(hasher, &form.clipboard);
+    hash_debug(hasher, &form.keymap);
+    form.audio.hash(hasher);
+    hash_debug(hasher, &form.graphics);
+    hash_debug(hasher, &form.disk_bus);
+    form.disk_extended_l2.hash(hasher);
+    hash_debug(hasher, &form.disk_cache);
+}
+
+/// Hashes a value through its `Debug` spelling without allocating the text:
+/// most contract types derive `Debug` but not `Hash`, and the gate only asks
+/// whether the value changed.
+fn hash_debug(
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+    value: &impl std::fmt::Debug,
+) {
+    use std::hash::Hasher as _;
+
+    /// Forwards `fmt::Write` chunks into the hasher.
+    struct HashSink<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+    impl std::fmt::Write for HashSink<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.write(text.as_bytes());
+            Ok(())
+        }
+    }
+
+    let _ = std::fmt::write(&mut HashSink(hasher), format_args!("{value:?}"));
+}
+
+/// Hashes a cheap identity of `path` — whether it exists, its length and its
+/// modified time — enough to notice a file appearing, disappearing or being
+/// replaced without reading its contents. Missing files hash a distinguishing
+/// sentinel, so an absent probe never collides with an empty present one.
+fn hash_file_identity(
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+    path: &std::path::Path,
+) {
+    use std::hash::Hash as _;
+
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            true.hash(hasher);
+            metadata.len().hash(hasher);
+            // Modified time: many filesystems report second granularity, so
+            // length alone could miss an in-place rewrite of the same size.
+            metadata.modified().ok().hash(hasher);
+        }
+        Err(_) => false.hash(hasher),
     }
 }
 
@@ -762,6 +963,118 @@ mod tests {
                 .findings
                 .len(),
             2
+        );
+    }
+
+    /// The ExistingDisk source rule: a raw device spelling answers without
+    /// the filesystem probe, everything else falls back to it.
+    #[test]
+    fn the_existing_disk_source_rule_skips_the_file_probe_for_a_raw_device() {
+        let mut probes = 0;
+        assert!(super::existing_disk_source_ok(false, "", || {
+            probes += 1;
+            true
+        }));
+        assert_eq!(probes, 1, "an image source is probed once");
+        assert!(!super::existing_disk_source_ok(false, "", || false));
+
+        // A platform-independent device spelling (the check is textual).
+        assert!(
+            reims_core::contracts::is_raw_device_path("/dev/sdb"),
+            "fixture must be a device path"
+        );
+        assert!(super::existing_disk_source_ok(true, "/dev/sdb", || {
+            panic!("the file probe must not run for a raw device")
+        }));
+        // The raw toggle with a non-device spelling still falls back.
+        assert!(super::existing_disk_source_ok(true, "not-a-device", || {
+            true
+        }));
+        assert!(!super::existing_disk_source_ok(
+            true,
+            "not-a-device",
+            || false
+        ));
+    }
+
+    /// The gate fingerprint covers every input class: unchanged state keeps
+    /// it, and a form edit, a source change, a locale switch or a pending
+    /// action each invalidate it.
+    #[test]
+    fn the_continue_gate_fingerprint_changes_with_every_gate_input() {
+        use crate::SetupStep;
+
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        let fingerprint =
+            |studio: &crate::Studio, step| super::continue_gate_fingerprint(studio, step);
+        assert_eq!(
+            fingerprint(&studio, SetupStep::Configure),
+            fingerprint(&studio, SetupStep::Configure),
+            "unchanged state keeps the fingerprint"
+        );
+        assert_ne!(
+            fingerprint(&studio, SetupStep::Configure),
+            fingerprint(&studio, SetupStep::Doctor),
+            "each step has its own verdict"
+        );
+
+        struct Mutation {
+            label: &'static str,
+            apply: fn(&mut crate::Studio),
+        }
+        let mutations = [
+            Mutation {
+                label: "a VM form edit",
+                apply: |studio| studio.form.vcpus = String::from("1"),
+            },
+            Mutation {
+                label: "an installer source change",
+                apply: |studio| studio.installer.source = String::from("installer.img"),
+            },
+            Mutation {
+                label: "a locale switch",
+                apply: |studio| studio.locale.set_explicit(crate::i18n::Locale::RUSSIAN),
+            },
+            Mutation {
+                label: "a pending action",
+                apply: |studio| {
+                    studio.pending_action = Some(crate::state::Job::start(crate::ActionKind::Vm));
+                },
+            },
+        ];
+        for Mutation { label, apply } in mutations {
+            let before = fingerprint(&studio, SetupStep::Configure);
+            apply(&mut studio);
+            assert_ne!(
+                fingerprint(&studio, SetupStep::Configure),
+                before,
+                "{label} must invalidate the cached Configure verdict"
+            );
+        }
+    }
+
+    /// The Configure fingerprint covers the filesystem answer the gate probes:
+    /// an existing-disk image that appears (a background download landing)
+    /// must invalidate the cached verdict without any field changing.
+    #[test]
+    fn the_configure_gate_fingerprint_changes_when_the_existing_disk_file_appears() {
+        use crate::InstallerKind;
+        use crate::SetupStep;
+
+        let (directory, mut studio) = crate::test_support::test_studio();
+        studio.installer.kind = InstallerKind::ExistingDisk;
+        let image = directory.path().join("installer.img");
+        let image = image.to_string_lossy().into_owned();
+        studio.installer.source = image.clone();
+        studio.form.raw_disk_path_draft = image.clone();
+        studio.form.raw_disk_passthrough = false;
+
+        let absent = super::continue_gate_fingerprint(&studio, SetupStep::Configure);
+        std::fs::write(directory.path().join("installer.img"), b"disk").expect("create image");
+        let present = super::continue_gate_fingerprint(&studio, SetupStep::Configure);
+        assert_ne!(
+            absent, present,
+            "the fingerprint must change when the image file appears"
         );
     }
 }

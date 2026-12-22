@@ -14,10 +14,10 @@ pub(crate) use setup::{
 #[cfg(test)]
 pub(crate) use ui_state::GithubStarPhase;
 pub(crate) use ui_state::{
-    BridgeUiState, DataMigrateUiState, DiagnosticsDialogData, DoctorUiState, Dropdown,
-    EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GithubStarUiState, GpuUiState,
-    LocaleState, LogUiState, MetricsState, PendingFrontmostPaste, PipeUiState, ThemeState,
-    TrayState, UpdateUiState,
+    BridgeExit, BridgeSession, BridgeUiState, DataMigrateUiState, DiagnosticsDialogData,
+    DoctorUiState, Dropdown, EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState,
+    GithubStarUiState, GpuUiState, LocaleState, LogUiState, MetricsState, PendingFrontmostPaste,
+    PipeUiState, ThemeState, TrayState, UpdateUiState,
 };
 pub(crate) use vm_state::{
     AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,
@@ -122,6 +122,55 @@ pub(crate) fn selected(studio: &Studio) -> Option<&EngineRelease> {
     studio
         .selected_engine
         .and_then(|index| studio.engines.get(index))
+}
+
+/// One remembered [`can_continue`] verdict and the input fingerprint it was
+/// computed from.
+#[derive(Debug, Clone)]
+struct ContinueGateEntry {
+    fingerprint: u64,
+    allowed: bool,
+    reason: String,
+}
+
+/// Memoized [`can_continue`] verdicts, one per setup step, each stamped with
+/// the fingerprint of the inputs it was computed from.
+///
+/// The setup footer asks the gate several times per frame, and one answer is
+/// not free: Doctor clones a preflight report, Configure probes the installer
+/// source file and validates the whole VM form. A verdict is reused until an
+/// input's fingerprint changes.
+#[derive(Debug)]
+pub(crate) struct ContinueGate {
+    entries: [Option<ContinueGateEntry>; SetupStep::ALL.len()],
+}
+
+impl Default for ContinueGate {
+    fn default() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl ContinueGate {
+    /// The remembered verdict for `step`, when `fingerprint` still names its
+    /// inputs.
+    pub(crate) fn cached(&self, step: SetupStep, fingerprint: u64) -> Option<(bool, String)> {
+        self.entries[step.index()]
+            .as_ref()
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map(|entry| (entry.allowed, entry.reason.clone()))
+    }
+
+    /// Remembers one verdict for the next frame.
+    pub(crate) fn store(&mut self, step: SetupStep, fingerprint: u64, verdict: (bool, String)) {
+        self.entries[step.index()] = Some(ContinueGateEntry {
+            fingerprint,
+            allowed: verdict.0,
+            reason: verdict.1,
+        });
+    }
 }
 
 impl Studio {
@@ -300,5 +349,35 @@ mod tests {
         };
         assert!(!job.is_busy());
         assert_eq!(job.elapsed_ms(), 0);
+    }
+
+    /// The gate serves a verdict only for the step and fingerprint it was
+    /// computed from: any changed input (or another step) recomputes.
+    #[test]
+    fn continue_gate_serves_only_the_matching_step_and_fingerprint() {
+        let mut gate = ContinueGate::default();
+        assert_eq!(gate.cached(SetupStep::Configure, 7), None);
+        gate.store(SetupStep::Configure, 7, (true, String::from("ready")));
+        assert_eq!(
+            gate.cached(SetupStep::Configure, 7),
+            Some((true, String::from("ready")))
+        );
+        assert_eq!(
+            gate.cached(SetupStep::Configure, 8),
+            None,
+            "a changed input fingerprint recomputes"
+        );
+        assert_eq!(
+            gate.cached(SetupStep::Doctor, 7),
+            None,
+            "a verdict belongs to one step"
+        );
+        gate.store(SetupStep::Configure, 8, (false, String::from("blocked")));
+        assert_eq!(
+            gate.cached(SetupStep::Configure, 8),
+            Some((false, String::from("blocked"))),
+            "the newest verdict replaces the older one"
+        );
+        assert_eq!(gate.cached(SetupStep::Configure, 7), None);
     }
 }

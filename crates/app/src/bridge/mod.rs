@@ -195,6 +195,12 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         },
     };
     crate::vm::record_runtime_bridge_port(&studio.portable_root, &studio.vm.name, port);
+    // Identity of this session, stamped before any state it owns is
+    // written (after the only early return, so a start that never begins
+    // cannot invalidate an older session's pending exit): the exit message
+    // below carries it, so a delayed exit from an older session cannot
+    // clear this one's stop token, health or install pair.
+    let session = studio.bridge.begin_session(&studio.vm.name);
     // Staging dirs from a previous bridge session (`clipboard-guest/<id>/`
     // payloads that were staged but never pruned by a follow-up payload):
     // keep only the freshest delivery so they cannot accumulate across
@@ -329,7 +335,12 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
                 _ = stopped => Ok(()),
             }
         },
-        Message::BridgeExited,
+        move |result| {
+            Message::BridgeExited(crate::state::BridgeExit {
+                session: session.clone(),
+                result,
+            })
+        },
     )
 }
 

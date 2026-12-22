@@ -480,27 +480,39 @@ fn link_root_flips_the_canonical_symlink_atomically() {
 #[test]
 fn move_replace_replaces_an_existing_destination() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).expect("state dir");
     let src = dir.path().join("src");
     let dst = dir.path().join("dst");
     std::fs::write(&src, b"new").expect("src");
     std::fs::write(&dst, b"old").expect("dst");
-    assert!(move_replace(&src, &dst));
+    assert!(move_replace(&src, &dst, &state));
     assert_eq!(std::fs::read(&dst).expect("read dst"), b"new");
     assert!(!src.exists(), "source is moved, not copied");
     assert_eq!(
-        std::fs::read_dir(dir.path()).expect("list").count(),
+        std::fs::read_dir(dir.path())
+            .expect("list")
+            .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path() != state))
+            .count(),
         1,
-        "only dst survives a successful replace"
+        "only dst (and the state dir) survives a successful replace"
+    );
+    assert_eq!(
+        std::fs::read_dir(&state).expect("state list").count(),
+        0,
+        "the recovery marker is cleaned up"
     );
 }
 
 #[test]
 fn move_replace_restores_the_destination_when_installation_fails() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).expect("state dir");
     let missing_src = dir.path().join("missing.src");
     let dst = dir.path().join("dst");
     std::fs::write(&dst, b"precious").expect("dst");
-    assert!(!move_replace(&missing_src, &dst));
+    assert!(!move_replace(&missing_src, &dst, &state));
     assert_eq!(
         std::fs::read(&dst).expect("read dst"),
         b"precious",
@@ -512,6 +524,84 @@ fn move_replace_restores_the_destination_when_installation_fails() {
         .filter(|name| name.to_string_lossy().contains("aside"))
         .collect();
     assert!(leftover.is_empty(), "no aside file is left behind");
+    let markers: Vec<_> = std::fs::read_dir(&state)
+        .expect("state list")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(markers.is_empty(), "no recovery marker is left behind");
+}
+
+#[test]
+fn move_replace_recovery_restores_a_destination_stranded_by_a_crash() {
+    // Simulate the crash window: the destination was renamed aside and
+    // the process died before the source landed, leaving the marker.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).expect("state dir");
+    let dst = dir.path().join("share.txt");
+    let aside = dir.path().join(".reims-move-aside-4242-0");
+    fs::write(&aside, b"precious").expect("aside");
+    let marker = state.join(".reims-move-aside-4242-0.marker");
+    fs::write(&marker, format!("{}\n{}\n", aside.display(), dst.display())).expect("marker");
+
+    recover_move_asides(&state);
+
+    assert_eq!(
+        std::fs::read(&dst).expect("restored destination"),
+        b"precious",
+        "the next startup restores the stranded destination"
+    );
+    assert!(!aside.exists(), "the aside file is consumed");
+    assert!(!marker.exists(), "the marker is consumed");
+}
+
+#[test]
+fn move_replace_recovery_drops_a_stale_aside_when_the_destination_exists() {
+    // The replace completed but the cleanup did not: the destination
+    // already holds the new file, so the aside is stale, never restored
+    // over it.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).expect("state dir");
+    let dst = dir.path().join("share.txt");
+    fs::write(&dst, b"new").expect("dst");
+    let aside = dir.path().join(".reims-move-aside-4242-1");
+    fs::write(&aside, b"old").expect("aside");
+    let marker = state.join(".reims-move-aside-4242-1.marker");
+    fs::write(&marker, format!("{}\n{}\n", aside.display(), dst.display())).expect("marker");
+
+    recover_move_asides(&state);
+
+    assert_eq!(
+        std::fs::read(&dst).expect("destination"),
+        b"new",
+        "an existing destination is never overwritten by recovery"
+    );
+    assert!(!aside.exists(), "the stale aside is dropped");
+    assert!(!marker.exists(), "the marker is dropped");
+}
+
+#[test]
+fn move_replace_recovery_drops_a_marker_whose_aside_never_appeared() {
+    // Crash between writing the marker and renaming the destination
+    // aside: nothing is stranded, the marker is simply discarded.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).expect("state dir");
+    let marker = state.join(".reims-move-aside-4242-2.marker");
+    fs::write(
+        &marker,
+        format!(
+            "{}\n{}\n",
+            dir.path().join("missing-aside").display(),
+            dir.path().join("dest").display()
+        ),
+    )
+    .expect("marker");
+
+    recover_move_asides(&state);
+
+    assert!(!marker.exists(), "the marker is discarded");
 }
 
 #[test]
@@ -539,4 +629,36 @@ fn ttl_cache_serves_fresh_values_and_refreshes_after_expiry() {
     });
     assert_eq!(value, "third");
     assert_eq!(refreshes, 2);
+}
+
+#[test]
+fn ttl_cache_refreshes_once_under_concurrent_callers() {
+    use std::sync::atomic::AtomicUsize;
+
+    let cache = Arc::new(super::TtlCache::new(Duration::from_secs(30)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slow_refresh = {
+        let calls = Arc::clone(&calls);
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            String::from("value")
+        }
+    };
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let cache = Arc::clone(&cache);
+        let refresh = slow_refresh.clone();
+        handles.push(std::thread::spawn(move || cache.get_or_refresh(refresh)));
+    }
+    let values: Vec<String> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join"))
+        .collect();
+    assert_eq!(values, ["value", "value"]);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "single flight: both callers share one slow refresh"
+    );
 }

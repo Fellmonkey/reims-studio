@@ -994,6 +994,7 @@ mod socket_dir_tests {
     /// per-user runtime dir; with the temp fallback the directory name is
     /// per-user, so two users (or two users running one portable copy)
     /// never collide on one `0700` directory.
+    #[cfg(unix)]
     #[test]
     fn the_temp_fallback_socket_dir_is_per_user() {
         let fallback = Path::new("/tmp");

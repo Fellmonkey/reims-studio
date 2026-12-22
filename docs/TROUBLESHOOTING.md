@@ -105,6 +105,20 @@ If the chosen uplink is already a port of a *different* bridge, the start refuse
 
 Bridge mode is wired-only on both operating systems. Selecting a WLAN adapter (or starting a VM whose stored uplink has become wireless) refuses with "wireless (WLAN) uplink translation is not implemented in packetbridge MVP; use a wired uplink". This is an 802.11 limit, not a missing toggle: in client mode the access point only accepts frames from the associated station's own MAC, so the guest's MAC cannot be carried onto the LAN without WDS. Plug in Ethernet (or a USB-Ethernet adapter) and pick that uplink; NAT mode over Wi-Fi is unaffected.
 
+## Guest bridge HTTP refusals
+
+The guest bridge answers these itself; they are request-shape errors, not VM failures.
+
+| Response | Cause | Fix |
+|---|---|---|
+| `400 Bad Request`, body `transfer-encoding not supported` | The request carried a `Transfer-Encoding` header (a chunked client, or a proxy that re-framed the body) | Send the body with `Content-Length`. Every transfer coding is refused, even next to a `Content-Length` |
+| `400 Bad Request`, body `unsafe path` | A WebDAV path segment ends in a dot or a space after percent-decoding (`/dav/name.`, `/dav/name%20`, `/davf/<id>/dir./file`) | Rename the file or folder without the trailing dot or space. Windows would open the plain name, so the bridge refuses the alias on every host |
+| `401 Unauthorized` on `/bootstrap` | The request has no `?secret=` or a wrong one | Use the bootstrap command the launcher shows (guest tools or setup); it carries the install secret. The headless CLI bridge sets an unprinted secret, so this route is closed there |
+| `401 Unauthorized` on `/host-drop` or `/host-drop-events` | The request presented the guest bridge token, or none | These routes take the host drop token only. The guest must never call the drain route |
+| `503 Service Unavailable` on `/host-drop` or `/host-drop-events` | This bridge has no host drop token configured (the headless CLI bridge configures none) | Start the VM from the GUI launcher, which always configures one |
+
+`GET /health` and `GET /reims-install` stay public: the first is a liveness probe, the second is the Recovery-phase script and carries no secrets.
+
 ## Uplink stays enslaved after the VM stops (Linux)
 
 Stopping a bridge VM deletes only the TAP device created for it. The shared `reimsbr0` bridge and your uplink's port membership **remain** — host state the launcher deliberately does not tear down. If your host network misbehaves afterwards (or you want the uplink back), detach it manually:

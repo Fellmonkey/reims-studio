@@ -1,8 +1,10 @@
 //! Shared HTTP client policy for release downloads.
 //!
-//! Every request is HTTPS-only and bounded by one overall timeout. A failed
-//! index fetch is retried a few times because the catalog task runs in the
-//! background and a transient network error should not empty the picker.
+//! Every request is HTTPS-only. The catalog client is bounded by one overall
+//! timeout, while resumable downloads are bounded per read so a healthy but
+//! slow stream is never cut. A failed index fetch is retried a few times
+//! because the catalog task runs in the background and a transient network
+//! error should not empty the picker.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -23,18 +25,48 @@ pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// Per-read deadline for a resumable download: a stream that delivers
+/// nothing for this long is stalled, while a slow stream that keeps
+/// delivering bytes may run as long as it needs.
+const DOWNLOAD_PER_READ_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Connection-setup deadline for a resumable download (a shorter caller
+/// budget caps it further).
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Overall wall-clock ceiling for one resumable-download request, as a
+/// multiple of the caller's timeout. The per-read deadline alone would let a
+/// peer that dribbles one byte just under it run forever; this generous bound
+/// (far above any healthy-but-slow stream's needs) stops such a paced-forever
+/// peer while never cutting a stream that keeps delivering bytes. Scaled by
+/// the caller's timeout so tests can shrink it and production stays generous.
+const DOWNLOAD_TOTAL_TIMEOUT_FACTOR: u32 = 8;
+
 /// Builds the HTTPS-only client for resumable release downloads.
 ///
 /// Unlike [`agent`], HTTP error statuses are returned as responses instead of
 /// `Err(StatusCode)`: a resume attempt needs to see `416 Range Not
 /// Satisfiable` (and its `Content-Range: bytes */total` header) itself.
-/// `timeout_per_read` bounds a stalled stream without letting the overall
-/// timeout expire on a long but healthy download.
+/// The body is bounded per read by [`DOWNLOAD_PER_READ_TIMEOUT`] (a stalled
+/// stream fails, a slow one does not), with connect setup by
+/// [`DOWNLOAD_CONNECT_TIMEOUT`] (or `timeout` when that is shorter). A single
+/// generous overall ceiling ([`DOWNLOAD_TOTAL_TIMEOUT_FACTOR`] × `timeout`)
+/// still guards against a peer dribbling a byte just under the per-read
+/// deadline forever; the caller's retry loop covers transient cuts.
 pub(crate) fn download_agent(timeout: Duration) -> ureq::Agent {
+    download_agent_with_https(timeout, true)
+}
+
+/// [`download_agent`] with the HTTPS policy as a parameter: the seam that
+/// lets the drip test below exercise the timeout policy against a
+/// plain-HTTP loopback server, which the HTTPS-only production agent would
+/// refuse before any timeout mattered.
+fn download_agent_with_https(timeout: Duration, https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .timeout_per_read(Some(Duration::from_secs(45)))
-        .https_only(true)
+        .timeout_connect(Some(timeout.min(DOWNLOAD_CONNECT_TIMEOUT)))
+        .timeout_per_read(Some(DOWNLOAD_PER_READ_TIMEOUT))
+        .timeout_global(Some(timeout.saturating_mul(DOWNLOAD_TOTAL_TIMEOUT_FACTOR)))
+        .https_only(https_only)
         .http_status_as_error(false)
         .build()
         .into()
@@ -788,5 +820,120 @@ mod shared_agent_tests {
             1,
             "the second poll must reuse the pooled connection"
         );
+    }
+}
+
+#[cfg(test)]
+mod download_agent_tests {
+    use super::download_agent_with_https;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// A healthy but slow body must not be cut by the caller's overall
+    /// budget: bytes drip in well past it while every gap stays far below
+    /// the per-read deadline. With the old `timeout_global(timeout)` this
+    /// read failed mid-body at one second.
+    #[test]
+    fn a_slow_but_flowing_download_is_not_cut_by_the_overall_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let body = String::from("slow-but-flowing");
+        let served = body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut chunk = [0_u8; 1024];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).expect("read request");
+                assert!(read > 0, "the client closed before sending its request");
+                head.extend_from_slice(&chunk[..read]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            )
+            .expect("response head");
+            for byte in served.bytes() {
+                stream.write_all(&[byte]).expect("drip");
+                stream.flush().expect("flush");
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+
+        // One second of overall budget against ~1.3 s of dripping body.
+        let agent = download_agent_with_https(Duration::from_secs(1), false);
+        let mut response = agent
+            .get(&format!("http://{address}/asset"))
+            .call()
+            .expect("request");
+        let mut received = String::new();
+        response
+            .body_mut()
+            .as_reader()
+            .read_to_string(&mut received)
+            .expect("the flowing body must not hit a deadline");
+        server.join().expect("server thread");
+        assert_eq!(received, body);
+    }
+
+    /// A peer that dribbles one byte just under the per-read deadline must
+    /// still be cut by the overall wall-clock ceiling: with only the per-read
+    /// timeout, a paced-forever stream would run forever.
+    #[test]
+    fn a_paced_forever_peer_is_cut_by_the_overall_wall_clock() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut chunk = [0_u8; 1024];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).expect("read request");
+                assert!(read > 0, "the client closed before sending its request");
+                head.extend_from_slice(&chunk[..read]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n"
+            )
+            .expect("response head");
+            // Drip one byte every 100 ms — well under the 45 s per-read
+            // deadline, but far past the small overall ceiling below. The
+            // loop is long enough to outlast the ceiling without ever sending
+            // the promised bytes or an EOF, so only the ceiling can cut it.
+            for _ in 0..40 {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        // A small caller budget scales the overall ceiling down (8 × 150 ms ≈
+        // 1.2 s) so the test finishes quickly; healthy-slow still passes.
+        let agent = download_agent_with_https(Duration::from_millis(150), false);
+        let mut response = agent
+            .get(&format!("http://{address}/asset"))
+            .call()
+            .expect("request");
+        let result = response
+            .body_mut()
+            .as_reader()
+            .read_to_string(&mut String::new());
+        assert!(
+            result.is_err(),
+            "a paced-forever peer must hit the overall ceiling"
+        );
+        // Close the client side so the server observes the hang-up and stops
+        // dripping; the bounded loop above caps the join either way.
+        drop(response);
+        server.join().expect("server thread");
     }
 }

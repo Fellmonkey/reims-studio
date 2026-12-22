@@ -7,8 +7,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use super::io::{
-    ContractError, ROM_FILENAME_REASON, Validate, check_schema, has_extension,
-    is_safe_relative_path, is_sha256,
+    ContractError, ROM_FILENAME_REASON, Validate, check_schema, has_extension, has_windows_prefix,
+    is_safe_name, is_safe_relative_path, is_sha256,
 };
 use super::{INDEX_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION};
 
@@ -239,6 +239,17 @@ fn is_driver_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Whether `value` is a safe engine folder name: a safe single path
+/// component with no Windows drive prefix and no colon.
+///
+/// [`is_safe_name`] allows ':' because it is legal on macOS/Linux, but
+/// engine ids are joined onto the engines (and cache) folders: on Windows
+/// `PathBuf::push` treats `D:evil` as drive-relative and replaces the base
+/// directory, so the launcher would resolve and spawn QEMU elsewhere.
+fn is_safe_engine_id(value: &str) -> bool {
+    is_safe_name(value) && !has_windows_prefix(value) && !value.contains(':')
+}
+
 impl EngineManifest {
     /// Returns true when this bundle targets `os` and `arch`.
     ///
@@ -270,7 +281,11 @@ impl Validate for EngineManifest {
             "schema_version",
         )?;
         ContractError::require(self.abi_version != 0, "abi_version", "must be at least 1")?;
-        ContractError::require_name("engine_id", &self.engine_id, "unsafe folder name")?;
+        ContractError::require(
+            is_safe_engine_id(&self.engine_id),
+            "engine_id",
+            "unsafe folder name",
+        )?;
         ContractError::require_name("rom_filename", &self.rom_filename, ROM_FILENAME_REASON)?;
         ContractError::require(
             has_extension(&self.rom_filename, "rom"),
@@ -491,7 +506,11 @@ fn launcher_too_old(minimum: Option<&str>, app_version: &str) -> bool {
 
 impl Validate for EngineRelease {
     fn validate(&self) -> Result<(), ContractError> {
-        ContractError::require_name("engine_id", &self.engine_id, "unsafe folder name")?;
+        ContractError::require(
+            is_safe_engine_id(&self.engine_id),
+            "engine_id",
+            "unsafe folder name",
+        )?;
         ContractError::require_sha256(
             "archive_sha256",
             &self.archive_sha256,
@@ -892,6 +911,40 @@ mod tests {
         assert!(release.validate().is_err(), "abi 0 must be rejected");
         release.abi_version = 1;
         release.validate().expect("abi 1 is valid");
+    }
+
+    #[test]
+    fn engine_ids_reject_a_windows_prefix_or_colon() {
+        // `D:evil` passes `is_safe_name`, yet `PathBuf::push` on Windows
+        // replaces the base directory with it: the launcher would resolve
+        // and spawn QEMU outside the engines folder. Both contracts carry
+        // the same engine_id.
+        for engine_id in ["D:evil", "C:", "c:relative", "win64:master"] {
+            let mut release = fixture_release();
+            release.engine_id = String::from(engine_id);
+            assert!(
+                release.validate().is_err(),
+                "release {engine_id:?} must be rejected as an engine id"
+            );
+            let mut manifest = fixture_manifest();
+            manifest.engine_id = String::from(engine_id);
+            assert!(
+                manifest.validate().is_err(),
+                "manifest {engine_id:?} must be rejected as an engine id"
+            );
+        }
+        for engine_id in ["linux64-master-abc", "win64-development-deadbeef"] {
+            let mut release = fixture_release();
+            release.engine_id = String::from(engine_id);
+            release
+                .validate()
+                .unwrap_or_else(|error| panic!("release {engine_id:?} must stay valid: {error}"));
+            let mut manifest = fixture_manifest();
+            manifest.engine_id = String::from(engine_id);
+            manifest
+                .validate()
+                .unwrap_or_else(|error| panic!("manifest {engine_id:?} must stay valid: {error}"));
+        }
     }
 
     #[test]

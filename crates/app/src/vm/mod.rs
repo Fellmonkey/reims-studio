@@ -135,11 +135,13 @@ pub(crate) fn vm_is_running_for(root: &Path, name: &str) -> bool {
 /// with `-qmp unix:<socket>,...` (see [`crate::actions::ctl::qmp_socket_path`])
 /// and records the spawned pid in
 /// `<vm dir>/qemu.pid`. The pidfile is the VM-specific liveness signal and,
-/// when present, the only one consulted. The legacy TCP probe stays as a
-/// fallback for engines that still publish QMP on the port from
-/// `settings.toml`, and it only counts a port that answers with QEMU's QMP
-/// greeting - a bare listener is not a running VM. Replacing a running
-/// engine's binaries underneath it would corrupt the session, as upstream's
+/// when present, the only one consulted. The legacy TCP fallback for engines
+/// that still publish QMP on the port from `settings.toml` is a connect-only
+/// check on this synchronous path: callers include UI/action handlers
+/// (engine update, catalog, snapshots, VM pages), so it must never wait for a
+/// QMP greeting. Whether the port actually speaks QMP is decided by the
+/// worker probe in [`vm_liveness_nonblocking`]. Replacing a running engine's
+/// binaries underneath it would corrupt the session, as upstream's
 /// `reims-ctl update` also refuses to do.
 pub(crate) fn vm_is_running(studio: &Studio) -> bool {
     #[cfg(test)]
@@ -156,12 +158,45 @@ pub(crate) fn vm_is_running(studio: &Studio) -> bool {
     let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {
         return false;
     };
-    legacy_tcp_qmp_running(port)
+    // A fresh greeting answer is the more truthful liveness (it requires the
+    // peer to actually speak QMP and matches what the tick declares); fall
+    // back to the cheap connect-only probe only when the cache is cold, so
+    // this path never waits for a greeting but never disagrees with the tick
+    // while a greeting answer is already in hand.
+    match cached_legacy_tcp_answer(port) {
+        Some(answer) => answer,
+        None => legacy_tcp_connectable(port),
+    }
+}
+
+/// Whether something accepts connections on the legacy TCP QMP port: the
+/// cheap, greeting-free liveness answer for the synchronous
+/// [`vm_is_running`] path. The greeting check lives on the worker probe
+/// ([`vm_liveness_nonblocking`]) instead, so a port that listens but never
+/// speaks QMP cannot block a UI/action caller.
+fn legacy_tcp_connectable(port: u16) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    crate::qmp::connect_tcp_loopback(address, constants::VM_STATUS_TIMEOUT).is_ok()
 }
 
 /// How long one legacy TCP QMP answer is reused: the probe dials and reads
 /// a greeting, and one message batch may ask several times.
 const LEGACY_TCP_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One non-blocking liveness answer for the tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LivenessAnswer {
+    /// The pidfile names a live process, or the legacy TCP port answered
+    /// with QEMU's QMP greeting.
+    Running,
+    /// The pidfile names a dead process, or the legacy TCP port answered
+    /// without a QMP greeting.
+    NotRunning,
+    /// The legacy TCP probe has no fresh answer yet (first dial, or its
+    /// cached answer expired). A probe was spawned at most once; the caller
+    /// must neither reset nor count a liveness miss.
+    Unknown,
+}
 
 /// Latest worker answer for the legacy TCP probe: port, answer, when.
 static LEGACY_TCP_ANSWER: std::sync::Mutex<Option<(u16, bool, std::time::Instant)>> =
@@ -170,6 +205,11 @@ static LEGACY_TCP_ANSWER: std::sync::Mutex<Option<(u16, bool, std::time::Instant
 /// Whether a legacy TCP probe is already running (one at a time).
 static LEGACY_TCP_PROBE_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Serializes the tests that drive the process-wide legacy TCP probe cache
+/// (the in-flight mark and the cached answer are shared across threads).
+#[cfg(test)]
+pub(crate) static LEGACY_TCP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The cached legacy TCP answer for `port`, if it is still fresh.
 fn cached_legacy_tcp_answer(port: u16) -> Option<bool> {
@@ -184,6 +224,34 @@ fn cached_legacy_tcp_answer(port: u16) -> Option<bool> {
     }
 }
 
+/// Records one legacy TCP probe answer for `port`.
+fn store_legacy_tcp_answer(port: u16, answer: bool) {
+    *crate::qmp::lock_unpoisoned(&LEGACY_TCP_ANSWER) =
+        Some((port, answer, std::time::Instant::now()));
+}
+
+/// Runs one legacy TCP greeting probe and caches its answer (the worker
+/// body, also driven directly by tests).
+fn probe_legacy_tcp(port: u16) -> bool {
+    let answer = crate::qmp::tcp_qmp_answers(port, constants::VM_STATUS_TIMEOUT);
+    store_legacy_tcp_answer(port, answer);
+    answer
+}
+
+/// Runs one greeting probe and caches it, as the worker task would.
+#[cfg(test)]
+pub(crate) fn probe_legacy_tcp_for_test(port: u16) -> bool {
+    probe_legacy_tcp(port)
+}
+
+/// Forgets the cached legacy TCP answer and any in-flight mark, as the TTL
+/// expiry and an idle probe would (tests drive probe rounds by hand).
+#[cfg(test)]
+pub(crate) fn reset_legacy_tcp_probe_for_test() {
+    LEGACY_TCP_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    *crate::qmp::lock_unpoisoned(&LEGACY_TCP_ANSWER) = None;
+}
+
 /// Starts the greeting probe on a worker (at most one at a time); its answer
 /// lands in [`LEGACY_TCP_ANSWER`] and the task wakes the tick to read it.
 fn spawn_legacy_tcp_probe(port: u16) -> Task<Message> {
@@ -194,13 +262,10 @@ fn spawn_legacy_tcp_probe(port: u16) -> Task<Message> {
     }
     Task::perform(
         async move {
-            let answer = tokio::task::spawn_blocking(move || {
-                crate::qmp::tcp_qmp_answers(port, constants::VM_STATUS_TIMEOUT)
-            })
-            .await
-            .unwrap_or(false);
-            *crate::qmp::lock_unpoisoned(&LEGACY_TCP_ANSWER) =
-                Some((port, answer, std::time::Instant::now()));
+            // A panicking worker loses only this probe; the next tick retries.
+            tokio::task::spawn_blocking(move || probe_legacy_tcp(port))
+                .await
+                .unwrap_or(false);
             LEGACY_TCP_PROBE_RUNNING.store(false, Ordering::Release);
             Message::Tick
         },
@@ -209,39 +274,41 @@ fn spawn_legacy_tcp_probe(port: u16) -> Task<Message> {
 }
 
 /// Liveness for one tick without blocking it: the pidfile answer is cheap
-/// and final, while the legacy TCP probe runs on a worker and reports back
-/// through a `Tick`. An unknown TCP answer counts as alive, so a probe that
-/// has not landed yet never costs a liveness miss.
-pub(crate) fn vm_liveness_nonblocking(studio: &Studio) -> (bool, Task<Message>) {
+/// and final, while the legacy TCP greeting probe runs on a worker and
+/// reports back through a `Tick`.
+///
+/// The answer is tri-state on purpose. An expired cache must read as
+/// [`LivenessAnswer::Unknown`], never as "alive": reporting alive there would
+/// reset the caller's consecutive-miss counter every [`LEGACY_TCP_PROBE_TTL`]
+/// and a dead legacy-TCP VM would flap forever instead of reaching the down
+/// verdict. Only a real [`LivenessAnswer::Running`] resets that counter.
+pub(crate) fn vm_liveness_nonblocking(studio: &Studio) -> (LivenessAnswer, Task<Message>) {
     #[cfg(test)]
     if let Some(result) = studio.vm.liveness_override {
-        return (result, Task::none());
+        let answer = if result {
+            LivenessAnswer::Running
+        } else {
+            LivenessAnswer::NotRunning
+        };
+        return (answer, Task::none());
     }
     let vm_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
     if let Some(pid) = crate::vm_inventory::pidfile_pid(&vm_dir) {
-        return (reims_platform::qemu_process_is_alive(pid), Task::none());
+        let answer = if reims_platform::qemu_process_is_alive(pid) {
+            LivenessAnswer::Running
+        } else {
+            LivenessAnswer::NotRunning
+        };
+        return (answer, Task::none());
     }
     let Ok(port) = studio.form.qmp_port.trim().parse::<u16>() else {
-        return (false, Task::none());
+        return (LivenessAnswer::NotRunning, Task::none());
     };
     match cached_legacy_tcp_answer(port) {
-        Some(answer) => (answer, Task::none()),
-        None => (true, spawn_legacy_tcp_probe(port)),
+        Some(true) => (LivenessAnswer::Running, Task::none()),
+        Some(false) => (LivenessAnswer::NotRunning, Task::none()),
+        None => (LivenessAnswer::Unknown, spawn_legacy_tcp_probe(port)),
     }
-}
-
-/// The legacy TCP fallback for engines that still publish QMP on the
-/// configured port: running only when the port answers with QEMU's QMP
-/// greeting (see [`crate::qmp::tcp_qmp_answers`]), cached for
-/// [`LEGACY_TCP_PROBE_TTL`] so repeated checks in one batch do not redial.
-fn legacy_tcp_qmp_running(port: u16) -> bool {
-    if let Some(answer) = cached_legacy_tcp_answer(port) {
-        return answer;
-    }
-    let answer = crate::qmp::tcp_qmp_answers(port, constants::VM_STATUS_TIMEOUT);
-    *crate::qmp::lock_unpoisoned(&LEGACY_TCP_ANSWER) =
-        Some((port, answer, std::time::Instant::now()));
-    answer
 }
 
 /// Path of the QMP socket `reims-ctl` gives this VM's QEMU process.
@@ -309,38 +376,81 @@ mod host_arch_tests {
 
 #[cfg(test)]
 mod liveness_probe_tests {
-    use super::vm_is_running;
+    use super::{
+        LivenessAnswer, reset_legacy_tcp_probe_for_test, vm_is_running, vm_liveness_nonblocking,
+    };
     use std::io::Write;
     use std::net::TcpListener;
 
-    /// The legacy TCP fallback only counts a port that answers with QEMU's
-    /// QMP greeting, and an existing pidfile wins over the port entirely:
-    /// a bare listener (or a stale pidfile beside one) is not a running VM.
+    /// The synchronous probe is pidfile-first and connect-only: a silent
+    /// listener counts as alive without waiting for a greeting, and a
+    /// pidfile naming a dead process wins over any listener.
     #[test]
-    fn legacy_tcp_port_needs_a_qmp_greeting_and_a_pidfile_wins() {
+    fn sync_liveness_is_pidfile_first_and_never_waits_for_a_greeting() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = crate::test_support::boot_with_root(directory.path());
+        // A listener that never speaks QMP.
+        let silent = TcpListener::bind("127.0.0.1:0").expect("silent listener");
+        studio.form.qmp_port = silent.local_addr().expect("address").port().to_string();
+        let started = std::time::Instant::now();
+        assert!(vm_is_running(&studio), "a connectable legacy port is alive");
+        assert!(
+            started.elapsed() < crate::constants::VM_STATUS_TIMEOUT,
+            "the sync probe must not wait for a QMP greeting"
+        );
 
-        // Bare listener, no pidfile: connect succeeds but no greeting
-        // arrives, so it is refused.
-        let bare = TcpListener::bind("127.0.0.1:0").expect("bare listener");
-        studio.form.qmp_port = bare.local_addr().expect("address").port().to_string();
-        assert!(!vm_is_running(&studio), "a bare listener is not QMP");
-
-        // Stale pidfile: the port is not consulted at all.
+        // The pidfile is authoritative over the listener.
         let pid_file =
             crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm.name).join("qemu.pid");
         std::fs::create_dir_all(pid_file.parent().expect("vm dir")).expect("vm dir");
         std::fs::write(&pid_file, "4294967295").expect("stale pidfile");
         assert!(
             !vm_is_running(&studio),
-            "a pidfile the process probe rejects is not overridden by a listener"
+            "a dead pidfile is not overridden by a listener"
         );
+    }
 
-        // No pidfile, and the port speaks QMP: running.
-        std::fs::remove_file(&pid_file).expect("remove pidfile");
+    /// The tick path never blocks and is tri-state: an uncached answer is
+    /// Unknown (never "alive"), only a greeting is Running, a bare listener
+    /// is NotRunning, one probe runs at a time and the override still wins.
+    #[test]
+    fn tick_liveness_is_tri_state_and_requires_a_greeting() {
+        let _serial = crate::qmp::lock_unpoisoned(&super::LEGACY_TCP_TEST_LOCK);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        reset_legacy_tcp_probe_for_test();
+
+        // A listener that accepts and closes without a greeting.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bare listener");
+        let port = listener.local_addr().expect("address").port();
+        studio.form.qmp_port = port.to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            drop(stream);
+        });
+        let (answer, probe) = vm_liveness_nonblocking(&studio);
+        assert_eq!(
+            answer,
+            LivenessAnswer::Unknown,
+            "no fresh answer is not alive"
+        );
+        assert_eq!(probe.units(), 1, "the TCP probe is spawned as a task");
+        let (_, probe) = vm_liveness_nonblocking(&studio);
+        assert_eq!(probe.units(), 0, "one probe at a time");
+        assert!(
+            !super::probe_legacy_tcp_for_test(port),
+            "a bare listener is not QMP"
+        );
+        server.join().expect("server thread");
+        let (answer, probe) = vm_liveness_nonblocking(&studio);
+        assert_eq!(answer, LivenessAnswer::NotRunning);
+        assert_eq!(probe.units(), 0, "the cached answer costs no probe");
+
+        // A port that speaks QMP is Running.
+        reset_legacy_tcp_probe_for_test();
         let listener = TcpListener::bind("127.0.0.1:0").expect("qmp listener");
-        studio.form.qmp_port = listener.local_addr().expect("address").port().to_string();
+        let port = listener.local_addr().expect("address").port();
+        studio.form.qmp_port = port.to_string();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             stream
@@ -348,36 +458,62 @@ mod liveness_probe_tests {
                 .expect("greeting");
             stream.flush().expect("flush");
         });
-        assert!(vm_is_running(&studio), "a QMP greeting proves a running VM");
+        let (answer, _probe) = vm_liveness_nonblocking(&studio);
+        assert_eq!(answer, LivenessAnswer::Unknown);
+        assert!(
+            super::probe_legacy_tcp_for_test(port),
+            "a QMP greeting proves a running VM"
+        );
         server.join().expect("server thread");
-        drop(bare);
-    }
-
-    /// The tick path never blocks on the TCP probe: an unanswered probe
-    /// counts as alive (so it cannot cost a liveness miss), only one runs at
-    /// a time, and the test override still wins.
-    #[test]
-    fn a_tick_probe_never_blocks_and_counts_unknown_as_alive() {
-        use std::sync::atomic::Ordering;
-
-        let directory = tempfile::tempdir().expect("temp dir");
-        let mut studio = crate::test_support::boot_with_root(directory.path());
-        studio.form.qmp_port = "1".to_string();
-        super::LEGACY_TCP_PROBE_RUNNING.store(false, Ordering::Release);
-
-        let (running, probe) = super::vm_liveness_nonblocking(&studio);
-        assert!(running, "an unanswered probe is not a liveness miss");
-        assert_eq!(probe.units(), 1, "the TCP probe is spawned as a task");
-
-        let (running, probe) = super::vm_liveness_nonblocking(&studio);
-        assert!(running);
-        assert_eq!(probe.units(), 0, "one probe at a time");
+        let (answer, probe) = vm_liveness_nonblocking(&studio);
+        assert_eq!(answer, LivenessAnswer::Running);
+        assert_eq!(probe.units(), 0);
 
         studio.vm.liveness_override = Some(false);
-        let (running, probe) = super::vm_liveness_nonblocking(&studio);
-        assert!(!running, "the test override wins");
+        let (answer, probe) = vm_liveness_nonblocking(&studio);
+        assert_eq!(answer, LivenessAnswer::NotRunning, "the test override wins");
         assert_eq!(probe.units(), 0);
-        super::LEGACY_TCP_PROBE_RUNNING.store(false, Ordering::Release);
+        reset_legacy_tcp_probe_for_test();
+    }
+
+    /// The synchronous path prefers a fresh cached greeting answer over its
+    /// own connect-only probe: only a cold cache falls back to connect-only,
+    /// so actions cannot proceed against a VM the tick is about to declare
+    /// down.
+    #[test]
+    fn sync_liveness_prefers_a_fresh_greeting_answer_over_connect_only() {
+        let _serial = crate::qmp::lock_unpoisoned(&super::LEGACY_TCP_TEST_LOCK);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        reset_legacy_tcp_probe_for_test();
+
+        // A listener that accepts but never speaks QMP: connect-only would
+        // call it alive, but a greeting probe says not running.
+        let silent = TcpListener::bind("127.0.0.1:0").expect("silent listener");
+        let port = silent.local_addr().expect("address").port();
+        studio.form.qmp_port = port.to_string();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = silent.accept().expect("accept");
+            // Keep the connection (and the listener) alive long enough for the
+            // connect-only assertion below, then drop it.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+
+        // A fresh greeting answer exists (not running): the sync path must
+        // trust it over its own connect-only probe.
+        super::store_legacy_tcp_answer(port, false);
+        assert!(
+            !vm_is_running(&studio),
+            "a fresh greeting 'not running' answer wins over connect-only"
+        );
+        // The fixture is genuinely connectable, proving the cache, not the
+        // TCP connect, drove the decision.
+        assert!(
+            super::legacy_tcp_connectable(port),
+            "fixture listener must be connectable"
+        );
+        server.join().expect("server thread");
+        reset_legacy_tcp_probe_for_test();
     }
 }
 

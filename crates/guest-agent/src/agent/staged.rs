@@ -601,11 +601,33 @@ impl Agent {
     /// runner seam). Its verdict decides `input_typed` vs
     /// `input_failed` — no try wrapper on purpose, a denied
     /// keystroke must count as failed.
-    fn run_keystroke_fallback(&mut self, text_path: &Path) -> bool {
-        if let Some(runner) = self.keystroke_runner.as_mut() {
-            return runner(text_path);
+    ///
+    /// The run happens on the blocking pool: the agent runtime is
+    /// current-thread, and the bounded snippet may block for its full
+    /// 10 s budget, which must not stall clipboard work, the paste
+    /// wait or signal handling.
+    async fn run_keystroke_fallback(&self, text_path: &Path) -> bool {
+        let text_path = text_path.to_path_buf();
+        let runner = self.keystroke_runner.as_ref().map(std::sync::Arc::clone);
+        let joined = tokio::task::spawn_blocking(move || match runner {
+            Some(runner) => {
+                let mut runner = runner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                runner(&text_path)
+            }
+            None => run_keystroke_snippet(&text_path),
+        })
+        .await;
+        match joined {
+            Ok(verdict) => verdict,
+            // The blocking task was cancelled by runtime shutdown:
+            // nothing typed, same verdict as a failed run.
+            Err(error) if error.is_cancelled() => false,
+            // A panicking runner keeps its old semantics: the panic
+            // surfaces on the agent task instead of vanishing.
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
-        run_keystroke_snippet(text_path)
     }
 
     /// Drains and types the queued host input (the shell
@@ -660,7 +682,7 @@ impl Agent {
                 self.note_typing_event(decoded_len, "ok", "");
                 continue;
             }
-            if self.run_keystroke_fallback(&text_file) {
+            if self.run_keystroke_fallback(&text_file).await {
                 self.bump_counter("input_typed");
                 self.set_input_last_error("ok");
                 self.note_typing_event(decoded_len, "ok", "");
@@ -924,6 +946,44 @@ mod tests {
         assert!(
             seen >= 1,
             "the hold must yield to the runtime, saw {seen} ticks"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_keystroke_runner_keeps_the_runtime_responsive() {
+        // Current-thread runtime: the keystroke run must go to the
+        // blocking pool, so the ticker keeps firing while a slow runner
+        // occupies its thread.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent = Agent::new(
+            AgentConfig::new("127.0.0.1:9", "token", dir.path().to_path_buf()),
+            Box::new(FakePasteboard::new()),
+        )
+        .with_keystroke_runner(|_path| {
+            std::thread::sleep(Duration::from_millis(250));
+            true
+        });
+        let text_file = dir.path().join("input-type.txt");
+        fs::write(&text_file, "slow").expect("staged text");
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        assert!(agent.run_keystroke_fallback(&text_file).await);
+        let seen = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+        assert!(
+            seen >= 3,
+            "the keystroke run must yield to the runtime, saw {seen} ticks"
         );
     }
 

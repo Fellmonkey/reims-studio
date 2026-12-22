@@ -440,6 +440,7 @@ mod tests {
     /// atomics. The probe line (mutex + file I/O) belongs to the coalescer
     /// thread, so the callback's counter helper leaves the write throttle
     /// untouched.
+    #[cfg(windows)]
     #[test]
     fn the_hook_callback_records_packets_without_writing_the_probe() {
         let state = test_state(None);

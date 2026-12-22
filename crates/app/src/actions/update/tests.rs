@@ -2355,7 +2355,11 @@ fn guest_reports_prove_the_agent_active() {
     assert!(studio.bridge.guest_activity.is_some());
 
     // Bridge exit still clears it (existing reset semantics kept).
-    let _ = update(&mut studio, Message::BridgeExited(Ok(())));
+    let exit = crate::state::BridgeExit {
+        session: studio.bridge.session.clone(),
+        result: Ok(()),
+    };
+    let _ = update(&mut studio, Message::BridgeExited(exit));
     assert!(!studio.bridge.agent_active);
 }
 

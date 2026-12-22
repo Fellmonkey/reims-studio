@@ -197,8 +197,8 @@ local/196	Relay close cost one join budget per stuck serve thread	relay_close_jo
 local/197	/clipboard/from-files read through a share link that escaped the root	clipboard_from_files_refuses_a_share_link_that_escapes
 local/198	Stale atomic temporaries of a reused pid were never reclaimed	stale_temporaries_of_a_reused_pid_are_swept_but_live_ones_survive
 local/199	The vm.toml file lock did not exclude another process	vm_toml_file_lock_excludes_another_process
-local/200	set_vm_network reverted a concurrently saved management MAC	set_vm_network_keeps_a_concurrently_saved_mgmt_mac
-local/201	set_vm_disk_bus checked installer attachment outside the lock	set_vm_disk_bus_refuses_from_the_locked_read
+local/200	set_vm_network reverted a concurrently saved management MAC	set_vm_network_keeps_a_saved_mgmt_mac
+local/201	set_vm_disk_bus checked installer attachment outside the lock	set_vm_disk_bus_refuses_when_the_locked_file_shows_an_installer
 local/202	A close by token refused when a newer generation was merely claimed	a_close_by_token_closes_its_session_after_a_newer_claim
 local/203	A network close did not wait for the lifecycle lock	a_close_waits_for_the_lifecycle_lock_before_taking_the_session
 local/204	A session taken by a close was still returned as current	a_session_taken_by_a_close_is_not_current
@@ -278,7 +278,7 @@ local/277	Start and snapshot stayed enabled while the VM was being deleted	delet
 local/278	Unknown settings keys reset the whole settings file	unknown_settings_keys_are_kept_instead_of_resetting_the_file
 local/279	An unversioned settings file was discarded instead of migrated	an_unversioned_settings_file_is_migrated_with_its_values
 local/280	The typed clipboard body was materialized several times	streamed_typed_body_matches_the_reference_json
-local/281	A bare TCP listener on the QMP port counted as a running VM	legacy_tcp_port_needs_a_qmp_greeting_and_a_pidfile_wins
+local/281	A bare TCP listener on the QMP port counted as a running VM	sync_liveness_is_pidfile_first_and_never_waits_for_a_greeting
 local/282	The MAC parsers disagreed on signed hex parts	mac_address_parse_agrees_with_validation_on_generated_parts
 local/283	Both local listeners could be configured on the same port	settings_rejects_the_same_port_for_both_local_listeners
 local/284	Version equality disagreed with version ordering	version_equality_agrees_with_precedence
@@ -294,3 +294,27 @@ local/293	Finished MCP jobs vanished the moment the registry cap was hit	finishe
 local/294	The manifest walk counted only files, so empty directories grew unbounded	manifest_bounds_a_tree_of_empty_directories
 local/295	A crashed commit without a journal leaked backup trees forever	gc_backups_collects_backups_when_destination_is_absent
 local/296	The connection slot was not cleared on an early exit	serve_guest_conn_clears_the_slot_on_an_early_exit
+local/297	Engine ids with a Windows prefix or colon were accepted by the contracts	engine_ids_reject_a_windows_prefix_or_colon
+local/298	Opening a VM did not recover an interrupted compaction	vm_open_restores_the_compact_backup_when_the_disk_is_missing
+local/299	Snapshot listing touched a disk left mid-compaction	listing_snapshots_recovers_an_interrupted_compact_first
+local/300	Resume skipped the compaction recovery that start performs	resume_disk_path_restores_an_interrupted_compact_backup
+local/301	A delayed bridge exit cleared the live session's state	a_delayed_exit_from_a_previous_session_keeps_the_live_bridge_state
+local/302	A full pipe request queue grew without bound	a_full_request_queue_answers_busy_and_a_closed_one_shutting_down
+local/303	QMP quit waited behind a suspend migration	qmp_quit_is_skipped_while_a_migration_owns_the_socket
+local/304	The preserved NVRAM could be lost after the ctl dir was deleted	the_nvram_guard_restores_on_drop_until_disarmed
+local/305	A failed ctl create lost the preserved NVRAM	a_failed_create_keeps_the_preserved_nvram
+local/306	Start was still possible while the VM was being deleted	start_vm_is_refused_while_a_deletion_is_running
+local/307	A healthy slow download was cut by the overall HTTP budget	a_slow_but_flowing_download_is_not_cut_by_the_overall_budget
+local/308	Rejected unpack cleanup could delete a tree a concurrent install committed	rejected_unpack_cleanup_keeps_a_forged_second_tree
+local/309	Reconcile redialed while its previous QMP connection was still alive	reconcile_pending_closes_its_connection_before_redialing
+local/310	Network report probes blocked the agent's current-thread runtime	report_network_runs_its_probes_off_the_runtime_thread
+local/311	The mount listing TTL cache refreshed twice under concurrent callers	ttl_cache_refreshes_once_under_concurrent_callers
+local/312	A crash between the two move_replace renames stranded the destination	move_replace_recovery_restores_a_destination_stranded_by_a_crash
+local/313	The keystroke fallback blocked the current-thread runtime	slow_keystroke_runner_keeps_the_runtime_responsive
+local/314	A dead legacy-TCP VM never reached the down verdict	a_dead_legacy_tcp_vm_reaches_the_down_verdict
+local/315	The IME and Esc hooks lost their target before discovery	guest_pid_resolution_prefers_the_pidfile_then_the_adopted_pid
+local/316	The typed clipboard post could have used chunked encoding	typed_post_is_length_framed_without_chunked_encoding
+local/317	A multiline string hid later test definitions from the registry scan	multiline_strings_do_not_hide_later_definitions
+local/318	UI savers slept on the vm.toml lock instead of asking for a retry	ui_savers_refuse_a_held_config_lock_without_waiting
+local/319	The continue gate was recomputed from scratch every frame	the_continue_gate_fingerprint_changes_with_every_gate_input
+local/320	The engine manifest cache could not be re-entered and held its lock across disk I/O	manifest_consumers_may_reenter_the_cache

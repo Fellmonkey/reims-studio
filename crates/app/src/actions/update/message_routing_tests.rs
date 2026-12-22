@@ -131,7 +131,10 @@ fn every_message() -> Vec<Message> {
         },
         Message::VmStatus,
         Message::ScreenCaptured(Err(String::from("no QMP"))),
-        Message::BridgeExited(Ok(())),
+        Message::BridgeExited(crate::state::BridgeExit {
+            session: crate::state::BridgeSession::default(),
+            result: Ok(()),
+        }),
         Message::BridgeHealth(true),
         Message::HostClipboardRead(Some(String::from("text"))),
         Message::ClipboardPosted(Ok(())),

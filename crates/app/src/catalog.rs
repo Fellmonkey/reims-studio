@@ -487,16 +487,70 @@ pub fn install_with_cancel(
 /// Post-unpack gate for [`install_with_cancel`]: verify the unpacked bundle,
 /// and on refusal remove the partial install so no later check mistakes it
 /// for a usable engine.
+///
+/// The install lock is already released here, so a concurrent install of the
+/// same engine id may commit a fresh tree between the unpack and this check.
+/// Cleanup therefore removes the tree only while it still carries the
+/// manifest this unpack produced (see [`manifest_identity`]): a replaced
+/// tree belongs to the other install and must survive.
 pub(crate) fn verify_unpacked_install(
     destination: &Path,
     engine: &EngineRelease,
     app_version: &str,
 ) -> AppResult<()> {
+    let unpacked = manifest_identity(destination);
     if let Err(error) = verify_unpacked_manifest(destination, engine, app_version) {
-        let _ = std::fs::remove_dir_all(destination);
+        discard_rejected_unpack(destination, unpacked);
         return Err(error);
     }
     Ok(())
+}
+
+/// Identity of the manifest at `destination`, read incrementally so an
+/// oversized or hostile manifest cannot balloon memory. `None` when the
+/// manifest is missing or unreadable.
+fn manifest_identity(destination: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(destination.join("manifest.json")).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let digest = hasher.finalize();
+    let mut identity = [0_u8; 32];
+    identity.copy_from_slice(&digest);
+    Some(identity)
+}
+
+/// Removes a refused unpack only while `destination` still carries the
+/// manifest recorded for it, unless no manifest existed at snapshot time.
+///
+/// A concurrent install may have committed a good tree after the install
+/// lock was released; deleting that tree would destroy a working engine, so
+/// a changed or vanished manifest keeps it. When the recorded identity is
+/// `None`, the manifest was missing from the start — nothing a concurrent
+/// install could have replaced existed, so the tree is certainly the failed
+/// unpack's own and is removed unconditionally.
+fn discard_rejected_unpack(destination: &Path, recorded: Option<[u8; 32]>) {
+    match recorded {
+        None => {
+            let _ = std::fs::remove_dir_all(destination);
+        }
+        Some(recorded) => {
+            if manifest_identity(destination) == Some(recorded) {
+                let _ = std::fs::remove_dir_all(destination);
+            }
+        }
+    }
 }
 
 /// Why a catalog entry cannot be used by launcher `app_version`, spelled out

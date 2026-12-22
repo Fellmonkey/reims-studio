@@ -216,8 +216,9 @@ impl ForwardThrottle {
 /// Reads `fifo` line by line on its own thread (the shell reader
 /// subshell's shape): lines starting with `{` are forwarded to
 /// `POST /active-window` through a detached spawn, throttled to
-/// one per second; every other line is dropped. Ends at EOF when
-/// the helper (the only writer) dies or is killed.
+/// one per second; every other line is dropped. The thread ends when
+/// cleanup sets the quit flag (bounded join), not on a writer's EOF:
+/// it holds a write end itself so the FIFO never reads as closed.
 #[cfg(unix)]
 fn run_wingeom_reader(
     fifo: &Path,
@@ -226,13 +227,15 @@ fn run_wingeom_reader(
     quit: Arc<AtomicBool>,
 ) {
     use std::io::Read;
-
-    // Open non-blocking so a writer that never shows up (a startup
-    // failure) cannot wedge this thread in `open` forever; the read loop
-    // below polls and honours the `quit` flag for graceful shutdown.
+    // Open read-write and non-blocking: a read-only non-blocking FIFO reports
+    // EOF until the first writer appears, so the reader could exit before
+    // `start_wingeom` opened the write end - and that open then blocked
+    // forever. Holding a write end ourselves keeps the pipe alive; the
+    // `quit` flag and the bounded join in cleanup end the thread.
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(mut file) = OpenOptions::new()
         .read(true)
+        .write(true)
         .custom_flags(O_NONBLOCK)
         .open(fifo)
     else {
@@ -246,8 +249,12 @@ fn run_wingeom_reader(
             break;
         }
         match file.read(&mut scratch) {
-            // EOF: the helper (the only writer) closed the FIFO.
-            Ok(0) => break,
+            Ok(0) => {
+                // No writer right now (or a closed one): keep the reader
+                // alive for the next generation instead of exiting.
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             Ok(n) => pending.extend_from_slice(&scratch[..n]),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -612,6 +619,11 @@ impl Agent {
             let _ = fs::remove_file(&fifo);
             return;
         };
+        // A fresh quit handle per generation: the previous reader keeps the
+        // old (set) flag and exits, while the new reader starts unset. A
+        // shared flag stayed true after the first reap, so the new reader
+        // exited immediately and the write-end open below blocked forever.
+        self.helpers.wingeom_reader_quit = Arc::new(AtomicBool::new(false));
         let reader = std::thread::spawn({
             let fifo = fifo.clone();
             let client = self.client.clone();

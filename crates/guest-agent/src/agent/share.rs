@@ -726,12 +726,18 @@ pub trait MountBackend: Send + Sync {
 
 /// A TTL cache for an expensive, slowly-changing probe result (here the
 /// `mount` listing). Reads younger than the TTL are served without
-/// re-running the probe; a stale read refreshes exactly once. Used to
-/// keep the per-tick overlay snapshot and network report off the
-/// `mount` subprocess path while the mount-tick worker (on its own
-/// blocking thread) keeps the cache warm.
+/// re-running the probe; a stale read refreshes exactly once even under
+/// concurrent callers. Used to keep the per-tick overlay snapshot and
+/// network report off the `mount` subprocess path while the mount-tick
+/// worker (on its own blocking thread) keeps the cache warm.
 struct TtlCache<T> {
     inner: std::sync::Mutex<Option<(Instant, T)>>,
+    /// Serializes refreshes only: a stale caller takes it, re-checks the
+    /// cache (a concurrent caller may have refreshed while it waited)
+    /// and runs the probe only when the value is still stale. The data
+    /// lock above is never held across the probe, so fresh reads keep
+    /// being served while a slow subprocess runs.
+    refresh_guard: std::sync::Mutex<()>,
     ttl: Duration,
 }
 
@@ -739,29 +745,45 @@ impl<T> TtlCache<T> {
     fn new(ttl: Duration) -> Self {
         Self {
             inner: std::sync::Mutex::new(None),
+            refresh_guard: std::sync::Mutex::new(()),
             ttl,
         }
     }
 
+    /// The cached value when it is younger than the TTL, cloned out.
+    fn fresh(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *inner {
+            Some((refreshed_at, ref value)) if refreshed_at.elapsed() < self.ttl => {
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the cached value when it is fresh, else computes `refresh`
-    /// (exactly once), stores it and returns it.
+    /// (exactly once across concurrent callers), stores it and returns it.
     fn get_or_refresh(&self, refresh: impl FnOnce() -> T) -> T
     where
         T: Clone,
     {
-        let cached = {
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match *inner {
-                Some((refreshed_at, ref value)) if refreshed_at.elapsed() < self.ttl => {
-                    Some(value.clone())
-                }
-                _ => None,
-            }
-        };
-        if let Some(value) = cached {
+        if let Some(value) = self.fresh() {
+            return value;
+        }
+        // Single flight: one refresher at a time. Waiters re-check after
+        // the winner publishes and normally return its value without
+        // running the probe themselves.
+        let _refresh = self
+            .refresh_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = self.fresh() {
             return value;
         }
         let fresh = refresh();
@@ -1691,7 +1713,7 @@ impl ShareRuntime {
                         // let the next pass re-evaluate.
                         let _ = fs::remove_file(&download_tmp);
                         preserve_state(&mut newstate);
-                    } else if move_replace(&download_tmp, &local_path) {
+                    } else if move_replace(&download_tmp, &local_path, &state_dir) {
                         bump("sync_downloaded");
                         if conflict {
                             bump("sync_conflicts");
@@ -2019,11 +2041,24 @@ impl ShareRuntime {
     }
 }
 
+/// Name prefix of the pair a fallback replace leaves behind: the aside
+/// file in the destination's directory and its `.marker` in the state
+/// dir (see [`move_replace`] and [`recover_move_asides`]).
+const MOVE_ASIDE_PREFIX: &str = ".reims-move-aside-";
+/// Suffix of the crash-recovery marker in the state dir.
+const MOVE_ASIDE_MARKER_SUFFIX: &str = ".marker";
+
 /// Moves `src` onto `dest`, replacing an existing dest file when
 /// the running platform's rename refuses to (windows): the caller
 /// has already verified the destination did not change under the
 /// transfer, so the remove is the shell `mv`'s own overwrite.
-fn move_replace(src: &Path, dest: &Path) -> bool {
+///
+/// The fallback is crash safe: before moving the destination aside it
+/// writes `<state_dir>/.reims-move-aside-<pid>-<seq>.marker` naming the
+/// aside and destination paths, so a crash between the two renames is
+/// repaired by [`recover_move_asides`] on the next startup instead of
+/// stranding the destination under the aside name.
+fn move_replace(src: &Path, dest: &Path, state_dir: &Path) -> bool {
     if fs::rename(src, dest).is_ok() {
         return true;
     }
@@ -2036,21 +2071,77 @@ fn move_replace(src: &Path, dest: &Path) -> bool {
     }
     static MOVE_REPLACE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = MOVE_REPLACE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let aside_name = format!(".reims-move-aside-{}-{seq}", std::process::id());
+    let aside_name = format!("{MOVE_ASIDE_PREFIX}{}-{seq}", std::process::id());
     let aside = dest.parent().map_or_else(
         || PathBuf::from(&aside_name),
         |parent| parent.join(&aside_name),
     );
+    let marker = state_dir.join(format!("{aside_name}{MOVE_ASIDE_MARKER_SUFFIX}"));
+    // Record the pair BEFORE moving the destination: a crash after the
+    // rename leaves the destination missing with this marker on disk,
+    // and the next startup restores it. The paths are UTF-8 text (the
+    // product's path contract); a marker that cannot be written aborts
+    // the fallback rather than risking an unrecoverable aside file.
+    let marker_body = format!("{}\n{}\n", aside.display(), dest.display());
+    if fs::write(&marker, marker_body).is_err() {
+        return false;
+    }
     let _ = fs::remove_file(&aside);
     if fs::rename(dest, &aside).is_err() {
+        let _ = fs::remove_file(&marker);
         return false;
     }
     if fs::rename(src, dest).is_ok() {
         let _ = fs::remove_file(&aside);
+        let _ = fs::remove_file(&marker);
         return true;
     }
-    let _ = fs::rename(&aside, dest);
+    // Keep the marker when the immediate restore also fails: the next
+    // startup retries it from the recorded pair.
+    if fs::rename(&aside, dest).is_ok() {
+        let _ = fs::remove_file(&marker);
+    }
     false
+}
+
+/// Repairs destinations stranded by a crash inside [`move_replace`]'s
+/// fallback: for every `.reims-move-aside-*.marker` in `state_dir`, the
+/// recorded aside file is renamed back when the destination is missing.
+/// A marker whose destination already exists (the replace completed, or
+/// the destination was restored) or whose aside vanished drops its
+/// leftovers instead. Runs at agent startup; a rename that still fails
+/// keeps its marker for the next startup.
+pub(super) fn recover_move_asides(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(MOVE_ASIDE_PREFIX) || !name.ends_with(MOVE_ASIDE_MARKER_SUFFIX) {
+            continue;
+        }
+        let marker = entry.path();
+        let Ok(contents) = fs::read_to_string(&marker) else {
+            continue;
+        };
+        let mut lines = contents.lines();
+        let (Some(aside), Some(dest)) = (lines.next(), lines.next()) else {
+            let _ = fs::remove_file(&marker);
+            continue;
+        };
+        let aside = PathBuf::from(aside);
+        let dest = PathBuf::from(dest);
+        if !aside.exists() || dest.exists() {
+            // Either the aside rename never happened, or the replace
+            // (or the immediate restore) already put a destination in
+            // place: nothing to restore, drop the leftovers.
+            let _ = fs::remove_file(&aside);
+            let _ = fs::remove_file(&marker);
+        } else if fs::rename(&aside, &dest).is_ok() {
+            let _ = fs::remove_file(&marker);
+        }
+    }
 }
 
 /// Removes a file or a directory tree (the legacy-migration copy

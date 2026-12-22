@@ -847,3 +847,67 @@ async fn dav_lock_owner_is_capped_in_the_response() {
         "the capped owner is echoed"
     );
 }
+
+/// Property-based checks for the pure, untrusted-input parsers that are
+/// reachable from this test tree: percent-decoding round-trips against the
+/// canonical encoder and never panics, and the base64 codec round-trips.
+///
+/// The lexical share-path resolver and lock-key case-folding live behind
+/// private items in `src/dav.rs` / `src/dav/locks.rs`, which are outside
+/// this suite's owned files, so their properties are not exercised here;
+/// they are covered by the fixed cases in those modules.
+mod proptest_props {
+    use proptest::prelude::*;
+
+    /// A bounded, mostly-printable string pool (spaces, punctuation, ASCII
+    /// letters/digits and multi-byte Unicode) that exercises every percent
+    /// encode/decode branch without blowing up the shrink time.
+    fn corpus() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::char::range(' ', '\u{10FFFD}'), 0..24)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    /// A percent-dense pool that stresses malformed escapes (`%`, `%1`,
+    /// `%GG`, runs of `%`) in the never-panics property.
+    fn percent_heavy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just('%'),
+                prop::char::range('0', '9'),
+                prop::char::range('A', 'F'),
+                prop::char::range('a', 'f'),
+                prop::char::range('!', '~'),
+            ],
+            0..40,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    proptest! {
+        #[test]
+        fn percent_decode_round_trips_against_the_reference_encoder(s in corpus()) {
+            let encoded = crate::dav::percent_encode_segment(&s);
+            prop_assert_eq!(
+                crate::dav::percent_decode(&encoded),
+                Ok(s.clone()),
+                "{:?} -> {:?}",
+                s.clone(),
+                encoded.clone()
+            );
+        }
+
+        #[test]
+        fn percent_decode_never_panics_on_arbitrary_input(s in percent_heavy()) {
+            // The call must return a Result; it must never unwind.
+            let _ = crate::dav::percent_decode(&s);
+        }
+
+        #[test]
+        fn base64_encode_decode_round_trips(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            let encoded = crate::base64_encode(&bytes);
+            let decoded = crate::http::base64_decode(&encoded);
+            prop_assert!(decoded.is_some(), "{:?} failed to decode", encoded.clone());
+            prop_assert_eq!(decoded.unwrap(), bytes);
+        }
+    }
+}

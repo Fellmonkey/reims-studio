@@ -22,10 +22,27 @@ use crate::{
     load_vm_config, render_command, start_bridge, start_vm_task, stop_bridge, vm_is_running,
 };
 
-/// Begins a VM start: resumes a suspended VM instead, ignores a launch that
-/// is already pending, and otherwise registers the launch job and busy toast
-/// shared by a plain start and a confirmed installer boot.
+/// Begins a VM start: refuses while the VM is being deleted, resumes a
+/// suspended VM instead, ignores a launch that is already pending, and
+/// otherwise registers the launch job and busy toast shared by a plain start
+/// and a confirmed installer boot.
 fn begin_start_vm(studio: &mut Studio) -> Task<Message> {
+    // The dashboard disables Start while a deletion runs, but the reducer
+    // path is reachable from the tray, hotkeys, the pipe and the CLI: a
+    // launch would race the delete over the same registration, disk and
+    // VM folder. Refuse before registering any job, with the reason in
+    // both the status line and the log.
+    if studio.vm.deleting {
+        let text = studio
+            .locale
+            .tr_error("act-vm-did-not-start-status", "VM deletion is in progress");
+        // A live key (not finished text) so the status follows a language
+        // switch; the logged line keeps the resolved text.
+        studio.status =
+            Notice::key_error("act-vm-did-not-start-status", "VM deletion is in progress");
+        studio.push_log(text);
+        return Task::none();
+    }
     if studio.suspend.info.is_some() {
         return on_resume_vm(studio);
     }
@@ -935,4 +952,45 @@ fn on_create_arm_vm(studio: &mut Studio) -> Task<Message> {
             result: result.map_err(|error| error.to_string()),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Message;
+    use crate::test_support::boot_with_root;
+    use crate::ui::theme::Tone;
+
+    /// Starting a VM while its deletion runs is refused before any launch job
+    /// is registered. The dashboard disables Start, but the reducer is also
+    /// reached from the tray, hotkeys, the pipe and the CLI, and a launch
+    /// would race the delete over the same registration and VM folder.
+    #[test]
+    fn start_vm_is_refused_while_a_deletion_is_running() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        studio.vm.deleting = true;
+
+        let _ = crate::update(&mut studio, Message::StartVm);
+
+        assert!(
+            studio.pending_action.is_none(),
+            "no launch job may be registered during a deletion"
+        );
+        assert_eq!(studio.status.tone, Tone::Error);
+        assert_eq!(
+            studio.status,
+            crate::ui::theme::Notice::key_error(
+                "act-vm-did-not-start-status",
+                "VM deletion is in progress"
+            ),
+            "the refusal is a live key so it follows a language switch"
+        );
+        assert!(
+            studio
+                .logs
+                .entries()
+                .any(|(line, _)| line.contains("VM deletion is in progress")),
+            "the refusal must also reach the log"
+        );
+    }
 }

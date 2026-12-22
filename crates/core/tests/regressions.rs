@@ -14,6 +14,9 @@
 //! - the whole attribute stack directly above the definition is read, so a
 //!   multi-line `#[expect(...)]` cannot hide `#[ignore]` or an OS or
 //!   architecture `cfg`;
+//! - string and comment state is carried across lines, so text inside a
+//!   multi-line string or block comment is never read as an attribute or an
+//!   item;
 //! - an `#[ignore]`d guard must be in [`IGNORED_TEST_ALLOWLIST`] with a reason
 //!   and a workflow step that runs it;
 //! - a test that guards several regressions must be in
@@ -546,44 +549,156 @@ impl Definition {
     }
 }
 
-/// Bracket balance of a source line, ignoring brackets inside string literals.
+/// Lexer state that must survive from one source line to the next.
 ///
-/// Attributes are the only input, so the simple string-aware count is enough;
-/// char literals containing `[` or `]` are not expected in an attribute.
-fn bracket_delta(line: &str) -> i32 {
-    let mut delta = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for character in line.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
+/// The definition scan is line oriented, so a line that begins inside a
+/// multi-line string or block comment must not be read as an attribute or an
+/// item. This is the minimal subset of Rust's lexer needed for that: quoted
+/// strings with escapes and `\` line continuations, raw strings, and nested
+/// block comments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LexState {
+    /// Outside any string or comment.
+    #[default]
+    Code,
+    /// Inside a `"..."` string; `escaped` records a pending backslash.
+    Quoted { escaped: bool },
+    /// Inside a raw string `r#"..."#`.
+    Raw {
+        /// Number of `#`s in the opener.
+        hashes: usize,
+        /// Length of the current suffix that matches the closing `"###`.
+        matched: usize,
+    },
+    /// Inside a `/* ... */` block comment.
+    BlockComment {
+        /// Nesting depth; Rust block comments nest.
+        depth: usize,
+    },
+}
+
+/// Advances `state` through one line and returns its bracket balance.
+///
+/// Only brackets outside strings and comments are counted. `state` carries
+/// the string/comment context between lines, so `#[...]`-looking text inside
+/// a multi-line string contributes nothing.
+fn scan_line(line: &str, state: &mut LexState) -> i32 {
+    let mut brackets = 0;
+    let mut chars = line.chars().peekable();
+    while let Some(character) = chars.next() {
+        match *state {
+            LexState::Code => match character {
+                '"' => *state = LexState::Quoted { escaped: false },
+                '\'' => skip_char_literal(&mut chars),
+                '/' => match chars.peek() {
+                    Some('/') => break,
+                    Some('*') => {
+                        chars.next();
+                        *state = LexState::BlockComment { depth: 1 };
+                    }
+                    _ => {}
+                },
+                'r' => {
+                    let mut hashes = 0;
+                    while chars.peek() == Some(&'#') {
+                        chars.next();
+                        hashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        *state = LexState::Raw { hashes, matched: 0 };
+                    }
+                }
+                '[' => brackets += 1,
+                ']' => brackets -= 1,
+                _ => {}
+            },
+            LexState::Quoted { escaped } => {
+                if escaped {
+                    *state = LexState::Quoted { escaped: false };
+                } else if character == '\\' {
+                    *state = LexState::Quoted { escaped: true };
+                } else if character == '"' {
+                    *state = LexState::Code;
+                }
             }
-            continue;
-        }
-        match character {
-            '"' => in_string = true,
-            '[' => delta += 1,
-            ']' => delta -= 1,
-            _ => {}
+            LexState::Raw { hashes, matched } => {
+                let matched = if character == '"' {
+                    1
+                } else if character == '#' && matched > 0 {
+                    matched + 1
+                } else {
+                    0
+                };
+                *state = if matched == hashes + 1 {
+                    LexState::Code
+                } else {
+                    LexState::Raw { hashes, matched }
+                };
+            }
+            LexState::BlockComment { depth } => {
+                if character == '/' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    *state = LexState::BlockComment { depth: depth + 1 };
+                } else if character == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    *state = if depth == 1 {
+                        LexState::Code
+                    } else {
+                        LexState::BlockComment { depth: depth - 1 }
+                    };
+                }
+            }
         }
     }
-    delta
+    // A backslash at the end of a line escapes the newline itself, not the
+    // first character of the next line.
+    if let LexState::Quoted { escaped: true } = *state {
+        *state = LexState::Quoted { escaped: false };
+    }
+    brackets
+}
+
+/// Consumes a char literal so a quote or bracket inside it (`'"'`, `'['`) is
+/// not read as code. A lone `'` starts a lifetime and is left untouched.
+fn skip_char_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let mut lookahead = chars.clone();
+    match lookahead.next() {
+        Some('\\') => {
+            lookahead.next();
+            if lookahead.next() == Some('\'') {
+                // The backslash, the escaped character and the closing quote.
+                chars.next();
+                chars.next();
+                chars.next();
+            }
+        }
+        Some(_) if lookahead.next() == Some('\'') => {
+            // The character and the closing quote.
+            chars.next();
+            chars.next();
+        }
+        _ => {}
+    }
 }
 
 /// Reads one attribute starting at `start`, including every continuation
 /// line, and returns its body plus the index of the next line.
-fn collect_attribute(lines: &[&str], start: usize, prefix: &str) -> (String, usize) {
+///
+/// `state` is the lexer state at the start of `start` and is left at the end
+/// of the last consumed line, so the caller keeps scanning from there.
+fn collect_attribute(
+    lines: &[&str],
+    start: usize,
+    prefix: &str,
+    state: &mut LexState,
+) -> (String, usize) {
     let mut depth = 0;
     let mut index = start;
     let mut parts = Vec::new();
     while index < lines.len() {
         let line = lines[index];
-        depth += bracket_delta(line);
+        depth += scan_line(line, state);
         parts.push(line.trim());
         index += 1;
         if depth <= 0 {
@@ -640,7 +755,8 @@ fn is_fn_modifier(token: &str) -> bool {
 /// A pending attribute block is attached to the next item and cleared at any
 /// other item line, so a previous item's `#[test]`/`#[ignore]` cannot leak.
 /// Blank lines and comments between the attributes and the item keep the
-/// block, matching Rust's grammar.
+/// block, matching Rust's grammar. Lines that begin inside a multi-line string
+/// or block comment are skipped: their text is data, not attributes or items.
 fn index_definitions(sources: &[Source]) -> BTreeMap<String, Vec<Definition>> {
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
     for source in sources {
@@ -650,43 +766,50 @@ fn index_definitions(sources: &[Source]) -> BTreeMap<String, Vec<Definition>> {
         // `#![...]` belongs to a nested module or block and is not tracked.
         let mut file_prefix = true;
         let mut pending = Attributes::default();
+        // Lexer state carried across lines; every line is fed to it once.
+        let mut state = LexState::Code;
         let mut index = 0;
         while index < lines.len() {
-            let trimmed = lines[index].trim();
-            if trimmed.starts_with("#![") {
-                let (attribute, next) = collect_attribute(&lines, index, "#![");
-                if file_prefix && let Some(cfg) = cfg_attribute(&attribute) {
-                    file_cfgs.push(cfg);
+            let line = lines[index];
+            if state == LexState::Code {
+                let trimmed = line.trim();
+                if trimmed.starts_with("#![") {
+                    let (attribute, next) = collect_attribute(&lines, index, "#![", &mut state);
+                    if file_prefix && let Some(cfg) = cfg_attribute(&attribute) {
+                        file_cfgs.push(cfg);
+                    }
+                    index = next;
+                    continue;
                 }
-                index = next;
-                continue;
+                if trimmed.starts_with("#[") {
+                    let (attribute, next) = collect_attribute(&lines, index, "#[", &mut state);
+                    pending.absorb(&attribute);
+                    index = next;
+                    continue;
+                }
+                if trimmed.is_empty()
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    scan_line(line, &mut state);
+                    index += 1;
+                    continue;
+                }
+                file_prefix = false;
+                if let Some(name) = defined_fn_name(trimmed) {
+                    let attrs = std::mem::take(&mut pending);
+                    definitions.entry(name).or_default().push(Definition {
+                        path: source.path.clone(),
+                        line: index + 1,
+                        file_cfgs: file_cfgs.clone(),
+                        attrs,
+                    });
+                } else {
+                    pending = Attributes::default();
+                }
             }
-            if trimmed.starts_with("#[") {
-                let (attribute, next) = collect_attribute(&lines, index, "#[");
-                pending.absorb(&attribute);
-                index = next;
-                continue;
-            }
-            if trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
-                || trimmed.starts_with('*')
-            {
-                index += 1;
-                continue;
-            }
-            file_prefix = false;
-            if let Some(name) = defined_fn_name(trimmed) {
-                let attrs = std::mem::take(&mut pending);
-                definitions.entry(name).or_default().push(Definition {
-                    path: source.path.clone(),
-                    line: index + 1,
-                    file_cfgs: file_cfgs.clone(),
-                    attrs,
-                });
-            } else {
-                pending = Attributes::default();
-            }
+            scan_line(line, &mut state);
             index += 1;
         }
     }
@@ -828,6 +951,26 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         test: "the_check_shares_the_convert_deadline",
         active_on: &[Os::Linux, Os::Macos],
         legs: &["ubuntu-22.04"],
+    },
+    OsScopedGuard {
+        test: "a_failed_create_keeps_the_preserved_nvram",
+        active_on: &[Os::Linux, Os::Macos],
+        legs: &["ubuntu-22.04"],
+    },
+    OsScopedGuard {
+        test: "the_temp_fallback_socket_dir_is_per_user",
+        active_on: &[Os::Linux, Os::Macos],
+        legs: &["ubuntu-22.04"],
+    },
+    OsScopedGuard {
+        test: "stale_socket_cleanup_is_serialized_by_the_endpoint_lock",
+        active_on: &[Os::Linux, Os::Macos],
+        legs: &["ubuntu-22.04"],
+    },
+    OsScopedGuard {
+        test: "the_hook_callback_records_packets_without_writing_the_probe",
+        active_on: &[Os::Windows],
+        legs: &["windows-latest"],
     },
     OsScopedGuard {
         test: "close_waits_for_an_in_flight_reopen_and_reaps_its_reader",
@@ -1176,6 +1319,27 @@ fn single_test_definition<'a>(
 /// compiler actually produced, so a mapped name missing from it would be a
 /// registry row that runs nothing. Names gated to another OS or architecture
 /// are not expected on this host.
+/// Removes ANSI SGR/CSI escape sequences (`ESC [ ... <letter>`) so a
+/// colorized CI listing parses exactly like a plain one. GitHub Actions sets
+/// `CARGO_TERM_COLOR=always`, and nextest honours it for `list` output.
+fn strip_ansi(text: &str) -> String {
+    let mut stripped = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' && characters.peek() == Some(&'[') {
+            characters.next();
+            for next in characters.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            stripped.push(character);
+        }
+    }
+    stripped
+}
+
 fn listing_violations(
     mapped: &BTreeSet<String>,
     scopes: &BTreeMap<String, BTreeSet<Os>>,
@@ -1184,10 +1348,11 @@ fn listing_violations(
     host_arch: Arch,
     listing: &str,
 ) -> Vec<String> {
-    let listed: BTreeSet<&str> = listing
+    let listed: BTreeSet<String> = listing
         .lines()
-        .filter_map(|line| line.split_whitespace().last())
-        .map(|name| name.rsplit("::").next().unwrap_or(name))
+        .map(strip_ansi)
+        .filter_map(|line| line.split_whitespace().last().map(str::to_owned))
+        .map(|name| name.rsplit("::").next().unwrap_or(&name).to_owned())
         .collect();
     let mut violations = Vec::new();
     for test in mapped {
@@ -1530,6 +1695,74 @@ fn fixture_after_const() {}
 }
 
 #[test]
+fn multiline_strings_do_not_hide_later_definitions() {
+    // The fixture text is a multi-line string with a `\` continuation and
+    // escaped quotes. Its `#[cfg]`/`#[test]` lines are data: the scan must not
+    // read them as attributes and must keep indexing what follows.
+    let text = r#"let fixture = "\
+#[cfg(target_arch = \"x86_64\")]
+#[test]
+fn fixture_hidden() {}
+";
+
+#[test]
+fn fixture_visible() {}
+"#;
+    let sources = vec![Source {
+        path: PathBuf::from("fixture.rs"),
+        text: text.to_owned(),
+    }];
+    let definitions = index_definitions(&sources);
+    assert!(
+        !definitions.contains_key("fixture_hidden"),
+        "a fn line inside a multi-line string must not be indexed"
+    );
+    let tests: BTreeSet<&str> = definitions
+        .iter()
+        .filter(|(_, found)| found.iter().any(Definition::is_test))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        tests,
+        BTreeSet::from(["fixture_visible"]),
+        "only the definition after the multi-line string is a test"
+    );
+}
+
+#[test]
+fn raw_strings_and_block_comments_do_not_open_a_quoted_string() {
+    // A quote inside a raw string or a block comment must not start quoted
+    // string state that hides the definitions below.
+    let text = r##"let raw = r#"a quote " inside"#;
+/* a lone quote " in a block comment
+#[test]
+fn fixture_comment_hidden() {}
+*/
+#[test]
+fn fixture_after_raw_and_comment() {}
+"##;
+    let sources = vec![Source {
+        path: PathBuf::from("fixture.rs"),
+        text: text.to_owned(),
+    }];
+    let definitions = index_definitions(&sources);
+    assert!(
+        !definitions.contains_key("fixture_comment_hidden"),
+        "a fn line inside a block comment must not be indexed"
+    );
+    let tests: BTreeSet<&str> = definitions
+        .iter()
+        .filter(|(_, found)| found.iter().any(Definition::is_test))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        tests,
+        BTreeSet::from(["fixture_after_raw_and_comment"]),
+        "the raw string and the block comment must not hide the later test"
+    );
+}
+
+#[test]
 fn cfg_evaluator_matches_all_any_not_and_os_atoms() {
     let linux = CfgHost {
         os: Os::Linux,
@@ -1849,5 +2082,27 @@ fn nextest_listing_must_name_every_mapped_test_active_on_this_host() {
             listing,
         )
         .is_empty()
+    );
+}
+
+/// GitHub Actions sets `CARGO_TERM_COLOR=always`, so nextest's listing is
+/// wrapped in ANSI escape sequences; the parser must see through them.
+#[test]
+fn nextest_listing_parses_with_ansi_color_codes() {
+    let mapped = BTreeSet::from(["fixture_listed".to_owned()]);
+    let scopes = BTreeMap::from([("fixture_listed".to_owned(), BTreeSet::from(Os::ALL))]);
+    let arch_scopes = BTreeMap::from([("fixture_listed".to_owned(), BTreeSet::from(Arch::ALL))]);
+    let listing = "\u{1b}[32mprobe\u{1b}[0m \u{1b}[1mtests::fixture_listed\u{1b}[0m\n";
+    assert!(
+        listing_violations(
+            &mapped,
+            &scopes,
+            &arch_scopes,
+            Os::Windows,
+            Arch::X86_64,
+            listing,
+        )
+        .is_empty(),
+        "ANSI color codes must not hide a listed test"
     );
 }

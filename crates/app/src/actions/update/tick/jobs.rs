@@ -338,29 +338,35 @@ pub(super) fn tick_liveness_and_preview(
         if studio.ticks.is_multiple_of(periodic) {
             // Never blocks the tick: the pidfile answer is cheap, and the
             // legacy TCP greeting probe runs on a worker, reporting back
-            // through a `Tick`. An unanswered probe counts as alive.
-            let (running, probe) = crate::vm::vm_liveness_nonblocking(studio);
+            // through a `Tick`. The answer is tri-state: only a running VM
+            // resets the miss counter, a not-running answer counts a miss,
+            // and an unknown one (probe in flight or its cached answer
+            // expired) leaves the counter alone so a dead VM cannot flap
+            // back to "alive" every cache TTL.
+            let (liveness, probe) = crate::vm::vm_liveness_nonblocking(studio);
             tasks.push(probe);
-            if running {
-                studio.vm.liveness_misses = 0;
-            } else if !lifecycle_pending {
-                let past_grace = studio
-                    .vm
-                    .started_at
-                    .is_none_or(|started| started.elapsed() >= crate::constants::VM_LIVENESS_GRACE);
-                if past_grace {
-                    studio.vm.liveness_misses = studio.vm.liveness_misses.saturating_add(1);
+            match liveness {
+                crate::vm::LivenessAnswer::Running => studio.vm.liveness_misses = 0,
+                crate::vm::LivenessAnswer::Unknown => {}
+                crate::vm::LivenessAnswer::NotRunning if !lifecycle_pending => {
+                    let past_grace = studio.vm.started_at.is_none_or(|started| {
+                        started.elapsed() >= crate::constants::VM_LIVENESS_GRACE
+                    });
+                    if past_grace {
+                        studio.vm.liveness_misses = studio.vm.liveness_misses.saturating_add(1);
+                    }
+                    if studio.vm.liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
+                        stop_bridge(studio);
+                        studio.vm.mark_stopped();
+                        studio.reset_vm_run_state();
+                        studio.notify(
+                            Tone::Error,
+                            studio.locale.tr("act-qemu-stopped-unexpectedly"),
+                        );
+                        studio.push_log(studio.locale.tr("act-qemu-gone-log"));
+                    }
                 }
-                if studio.vm.liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
-                    stop_bridge(studio);
-                    studio.vm.mark_stopped();
-                    studio.reset_vm_run_state();
-                    studio.notify(
-                        Tone::Error,
-                        studio.locale.tr("act-qemu-stopped-unexpectedly"),
-                    );
-                    studio.push_log(studio.locale.tr("act-qemu-gone-log"));
-                }
+                crate::vm::LivenessAnswer::NotRunning => {}
             }
         }
         // The minimized probe: a tray-hidden window is the only hide this
@@ -821,5 +827,83 @@ mod tests {
         assert!(!preview_capture_due(&studio, Instant::now()));
         drop(owner);
         assert!(preview_capture_due(&studio, Instant::now()));
+    }
+
+    /// A legacy-TCP VM that is listening but never speaks QMP still reaches
+    /// the down verdict. An uncached (or expired) answer is Unknown and must
+    /// not reset the misses; only each real "no greeting" answer counts one.
+    /// Before the tri-state, the 2 s cache expiry flapped the VM back to
+    /// alive and the threshold was never crossed.
+    #[test]
+    fn a_dead_legacy_tcp_vm_reaches_the_down_verdict() {
+        use crate::vm::{probe_legacy_tcp_for_test, reset_legacy_tcp_probe_for_test};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The legacy TCP cache is process-wide; the vm liveness test drives
+        // the same globals.
+        let _serial = crate::qmp::lock_unpoisoned(&crate::vm::LEGACY_TCP_TEST_LOCK);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio.stage = Stage::Dashboard;
+        studio.vm.launched = true;
+        studio.vm.started_at = Some(Instant::now() - crate::constants::VM_LIVENESS_GRACE);
+        studio.vm.liveness_misses = 0;
+        // Keep the preview phase out of this test.
+        studio.preview.busy = true;
+
+        // A listener that accepts and closes every connection: forever
+        // absent as a VM, but always connectable.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        studio.form.qmp_port = port.to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nonblocking");
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        reset_legacy_tcp_probe_for_test();
+        let tick = |studio: &mut crate::Studio| {
+            let mut tasks = Vec::new();
+            super::tick_liveness_and_preview(studio, &mut tasks, 1);
+        };
+
+        // Probe in flight: Unknown, no miss.
+        tick(&mut studio);
+        assert_eq!(studio.vm.liveness_misses, 0, "unknown is not a miss");
+        // The worker answers: the listener never speaks QMP.
+        assert!(!probe_legacy_tcp_for_test(port));
+        tick(&mut studio);
+        assert_eq!(studio.vm.liveness_misses, 1, "not-running counts");
+        assert!(studio.vm.launched);
+
+        // The answer expires: Unknown again, never a reset to alive.
+        reset_legacy_tcp_probe_for_test();
+        tick(&mut studio);
+        assert_eq!(
+            studio.vm.liveness_misses, 1,
+            "the expiry must not reset the misses"
+        );
+        assert!(!probe_legacy_tcp_for_test(port));
+        tick(&mut studio);
+        assert!(!studio.vm.launched, "the miss threshold stops the VM");
+        assert_eq!(
+            studio.vm.liveness_misses, 0,
+            "the stop transition resets the counter"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().expect("server thread");
+        reset_legacy_tcp_probe_for_test();
     }
 }

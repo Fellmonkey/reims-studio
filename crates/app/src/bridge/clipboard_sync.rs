@@ -1346,6 +1346,126 @@ mod streaming_tests {
         drop(second);
         waiter.join().expect("waiter thread");
     }
+
+    /// The typed post is length-framed on the wire: with a real ureq agent
+    /// and a length-framed listener, the request carries `Content-Length`
+    /// equal to the streamed body and no `Transfer-Encoding` (the bridge
+    /// rejects chunked bodies), and exactly that many body bytes arrive.
+    /// ureq honors an explicit length header for a reader body, so the
+    /// streaming path keeps its bounded copies.
+    #[test]
+    fn typed_post_is_length_framed_without_chunked_encoding() {
+        use super::{capture_fingerprint, post_typed_clipboard};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let capture = HostTypedCapture::Files {
+            sequence: 11,
+            entries: vec![
+                (String::from("empty.txt"), Vec::new()),
+                (String::from("small.txt"), b"hello".to_vec()),
+                (
+                    String::from("big.bin"),
+                    vec![0x5A; super::BASE64_CHUNK_BYTES * 2 + 5],
+                ),
+            ],
+        };
+        let expected_len = typed_payload_len(&capture, ClipboardMethod::Copy)
+            .expect("a typed payload has a length");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            // Read until the head ends, keeping any body bytes that shared
+            // the last read with it.
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let head_end = loop {
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break position + 4;
+                }
+                let read = stream.read(&mut chunk).expect("request head");
+                assert!(read > 0, "the client closed before its head ended");
+                buffer.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8(buffer[..head_end].to_vec()).expect("ascii head");
+            let mut body = buffer[head_end..].to_vec();
+            let declared: Option<usize> = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse().expect("numeric Content-Length"));
+            match declared {
+                Some(declared) => {
+                    assert!(body.len() <= declared, "bytes past the declared length");
+                    let mut rest = vec![0_u8; declared - body.len()];
+                    stream.read_exact(&mut rest).expect("declared body bytes");
+                    body.extend_from_slice(&rest);
+                }
+                // No length: drain what the client writes (a chunked body
+                // ends in a terminator, not a close), then still answer so
+                // the assertion below fails instead of the post hanging.
+                None => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .expect("drain timeout");
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => body.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                }
+            }
+            // Nothing past the declared length: chunked framing would leave
+            // its terminator (or the next chunk header) here.
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("short timeout");
+            let mut extra = [0_u8; 1];
+            let trailing = match stream.read(&mut extra) {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    0
+                }
+                Err(_) => 0,
+            };
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("response");
+            (head, declared, body.len(), trailing)
+        });
+        let fingerprint = post_typed_clipboard(
+            port,
+            "test-token",
+            &capture,
+            ClipboardMethod::Copy,
+            crate::i18n::Locale::ENGLISH,
+        )
+        .expect("the typed post lands");
+        let (head, declared, body_len, trailing) = server.join().expect("server thread");
+        assert!(
+            !head.to_ascii_lowercase().contains("transfer-encoding"),
+            "the bridge rejects Transfer-Encoding: {head}"
+        );
+        assert_eq!(
+            declared,
+            Some(expected_len),
+            "Content-Length is the computed payload length"
+        );
+        assert_eq!(body_len, expected_len, "exactly the declared body bytes");
+        assert_eq!(trailing, 0, "no bytes past the declared length");
+        assert_eq!(fingerprint, capture_fingerprint(&capture));
+    }
 }
 
 #[cfg(test)]

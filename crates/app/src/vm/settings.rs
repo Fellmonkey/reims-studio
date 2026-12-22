@@ -52,6 +52,18 @@ fn config_mutex(vm_dir: &Path) -> Arc<Mutex<()>> {
     Arc::clone(mutexes.entry(key).or_default())
 }
 
+/// How long one caller may wait for the `vm.toml` file lock.
+#[derive(Debug, Clone, Copy)]
+enum LockWait {
+    /// Try exactly once and refuse: the iced update thread runs the
+    /// `set_vm_*` savers, and a two-second sleep there drops the user's
+    /// change for a lock another process will release anyway.
+    TryOnce,
+    /// Poll up to the duration: worker threads (autoinstall, lifecycle,
+    /// CLI) may wait for another process's short critical section.
+    UpTo(Duration),
+}
+
 /// Runs `update` holding both `vm.toml` locks, so a read-modify-write never
 /// loses a concurrent writer's fields.
 ///
@@ -63,16 +75,36 @@ fn config_mutex(vm_dir: &Path) -> Arc<Mutex<()>> {
 /// Both are released on every outcome, including an error from `update`, and
 /// a poisoned mutex is recovered because the config file is written
 /// atomically.
+///
+/// `wait` decides how long a contended lock is waited for: the UI path
+/// refuses at once ("retry") for both the in-process mutex and the OS file
+/// lock; workers wait.
 fn with_config_lock<T>(
     root: &Path,
     name: &str,
+    wait: LockWait,
     update: impl FnOnce() -> AppResult<T>,
 ) -> AppResult<T> {
     let vm_dir = root.join("vms").join(name);
     let mutex = config_mutex(&vm_dir);
-    let _guard = mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The in-process mutex serializes threads in this process. The UI path
+    // must never block the iced update thread on it, so `TryOnce` try-locks
+    // exactly like the file lock; workers wait.
+    let _guard = match wait {
+        // The in-process mutex serializes threads in this process. The UI
+        // path must never block the iced update thread on it, so `TryOnce`
+        // try-locks exactly like the file lock: a poisoned mutex is recovered
+        // (the config file is written atomically), a held one refuses with
+        // the retry message; workers wait.
+        LockWait::TryOnce => match mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(lock_retry_error(name)),
+        },
+        LockWait::UpTo(_) => mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    };
     if !vm_dir.is_dir() {
         // No VM directory to lock: the in-process mutex already excludes
         // this process's writers, and creating the lock file would leave an
@@ -82,14 +114,27 @@ fn with_config_lock<T>(
         return update();
     }
     let lock_path = vm_dir.join(CONFIG_LOCK_FILE);
-    let _file_lock = fsutil::FileLock::acquire(&lock_path, CONFIG_LOCK_WAIT)
-        .map_err(|error| AppError::io_at(&lock_path, error))?
-        .ok_or_else(|| {
-            AppError::Task(format!(
-                "{name}'s vm.toml is locked by another process; refusing an unlocked update"
-            ))
-        })?;
+    let _file_lock = match wait {
+        LockWait::TryOnce => fsutil::FileLock::try_acquire(&lock_path)
+            .map_err(|error| AppError::io_at(&lock_path, error))?
+            .ok_or_else(|| lock_retry_error(name))?,
+        LockWait::UpTo(wait) => fsutil::FileLock::acquire(&lock_path, wait)
+            .map_err(|error| AppError::io_at(&lock_path, error))?
+            .ok_or_else(|| {
+                AppError::Task(format!(
+                    "{name}'s vm.toml is locked by another process; refusing an unlocked update"
+                ))
+            })?,
+    };
     update()
+}
+
+/// The `TryOnce` refusal shared by the in-process mutex and the OS file
+/// lock: it asks the user to retry instead of blocking the UI thread.
+fn lock_retry_error(name: &str) -> AppError {
+    AppError::Task(format!(
+        "{name}'s vm.toml is locked by another process; retry the save"
+    ))
 }
 
 /// Applies `update` to the saved VM config, validates and persists it, and
@@ -113,7 +158,7 @@ fn try_update_saved_config(
     // lock needs the path for its whole critical section.
     let root = studio.portable_root.clone();
     let name = studio.vm.name.clone();
-    with_config_lock(&root, &name, || {
+    with_config_lock(&root, &name, LockWait::TryOnce, || {
         let path = vm_toml(&root, &name);
         let mut config = read_vm_config(&root, &name)?;
         update(&mut config)?;
@@ -138,7 +183,19 @@ pub(crate) fn update_vm_config<T>(
     name: &str,
     update: impl FnOnce(&mut VmConfig) -> AppResult<Option<T>>,
 ) -> AppResult<(VmConfig, Option<T>)> {
-    with_config_lock(root, name, || {
+    update_vm_config_wait(root, name, LockWait::UpTo(CONFIG_LOCK_WAIT), update)
+}
+
+/// [`update_vm_config`] with an explicit wait policy: the UI network setter
+/// passes [`LockWait::TryOnce`] so the update thread never sleeps on a lock;
+/// workers keep the bounded wait.
+fn update_vm_config_wait<T>(
+    root: &Path,
+    name: &str,
+    wait: LockWait,
+    update: impl FnOnce(&mut VmConfig) -> AppResult<Option<T>>,
+) -> AppResult<(VmConfig, Option<T>)> {
+    with_config_lock(root, name, wait, || {
         let mut config = read_vm_config(root, name)?;
         let value = update(&mut config)?;
         if value.is_some() {
@@ -335,7 +392,7 @@ pub(crate) fn set_vm_network(
     // every sibling VM's MACs) all judge the fresh file, not a pre-read
     // another writer may already have replaced.
     let mut update = Some(update);
-    update_vm_config(root, name, move |config| {
+    update_vm_config_wait(root, name, LockWait::TryOnce, move |config| {
         let mut taken = sibling_macs(root);
         taken.push(config.mac.clone());
         let mut network = effective_network_config(config);
@@ -590,6 +647,58 @@ mod tests {
         );
     }
 
+    /// The UI savers try the file lock exactly once: while another holder has
+    /// it, the save refuses at once with a retry message instead of sleeping
+    /// for the worker's two-second wait and then dropping the user's change.
+    #[test]
+    fn ui_savers_refuse_a_held_config_lock_without_waiting() {
+        let (_directory, root, name) = seeded_vm();
+        let lock_path = root.join("vms").join(&name).join(CONFIG_LOCK_FILE);
+        let held = crate::fsutil::FileLock::try_acquire(&lock_path)
+            .expect("open the lock file")
+            .expect("the lock is free");
+
+        let mut studio = crate::test_support::boot_with_root(&root);
+        studio.vm.name = name.clone();
+        studio.vm_config = Some(VmConfig::new(name.clone()));
+        let started = std::time::Instant::now();
+        let error = super::set_vm_sizing(&mut studio, 4096, 2).expect_err("a held lock refuses");
+        let elapsed = started.elapsed();
+        drop(held);
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the UI path must not sleep on the lock (waited {elapsed:?})"
+        );
+        assert!(
+            error.to_string().contains("retry"),
+            "the refusal asks the user to retry: {error}"
+        );
+        let on_disk = super::read_vm_config(&root, &name).expect("read back");
+        assert_eq!(
+            on_disk.ram_mib,
+            VmConfig::new(name).ram_mib,
+            "a refused save writes nothing"
+        );
+    }
+
+    /// A save for a VM whose folder is already gone must not recreate it:
+    /// acquiring the lock file would leave an empty `vms/<name>` behind, and
+    /// the update's own read reports the missing config instead.
+    #[test]
+    fn saving_a_deleted_vm_does_not_resurrect_its_directory() {
+        let (_directory, root, name) = seeded_vm();
+        std::fs::remove_dir_all(root.join("vms").join(&name)).expect("delete the VM");
+        let mut studio = crate::test_support::boot_with_root(&root);
+        studio.vm.name = name.clone();
+        let error = super::set_vm_sizing(&mut studio, 4096, 2).expect_err("no VM to save");
+        assert!(!error.to_string().is_empty(), "the failure has a reason");
+        assert!(
+            !root.join("vms").join(&name).exists(),
+            "a save must not resurrect a deleted VM folder"
+        );
+    }
+
     /// Child-process half of [`vm_toml_file_lock_excludes_another_process`]:
     /// a no-op unless the parent sets the lock path; otherwise it takes the
     /// lock, announces itself and holds it until the parent asks it to stop.
@@ -659,93 +768,44 @@ mod tests {
         );
     }
 
-    /// Runs `run` while another writer is blocked on the config's file
-    /// lock: `write` stands in for another process saving `vm.toml`
-    /// between the caller's pre-read and its locked update.
-    fn run_while_locked<R>(
-        root: &std::path::Path,
-        name: &str,
-        write: impl FnOnce() + Send + 'static,
-        run: impl FnOnce() -> R,
-    ) -> R {
-        let lock_path = root.join("vms").join(name).join(CONFIG_LOCK_FILE);
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let held = crate::fsutil::FileLock::try_acquire(&lock_path)
-                .expect("open the lock file")
-                .expect("the lock is free");
-            locked_tx.send(()).expect("locked");
-            release_rx.recv().expect("release");
-            drop(held);
-        });
-        locked_rx.recv().expect("holder locked");
-        let writer = std::thread::spawn(move || {
-            // Let `run` reach its lock wait (after any pre-read).
-            std::thread::sleep(Duration::from_millis(100));
-            write();
-            release_tx.send(()).expect("release the holder");
-        });
-        let result = run();
-        writer.join().expect("writer");
-        holder.join().expect("holder");
-        result
-    }
-
     /// The network setter re-makes its decisions inside the lock: a
-    /// management MAC saved by another writer after the caller's read must
-    /// survive the save instead of being replaced by a freshly minted one.
+    /// management MAC already present in the saved file (e.g. minted by an
+    /// earlier writer) must survive the save instead of being replaced by a
+    /// freshly minted one.
     #[test]
-    fn set_vm_network_keeps_a_concurrently_saved_mgmt_mac() {
+    fn set_vm_network_keeps_a_saved_mgmt_mac() {
         use reims_core::prelude::{NetworkConfig, NetworkMode};
+
+        const CONCURRENT_MAC: &str = "52:54:00:11:22:33";
 
         let (_directory, root, name) = seeded_vm();
         let vm_dir = root.join("vms").join(&name);
         let mut saved = VmConfig::new(name.clone());
-        saved.set_network_config(NetworkConfig::nat());
+        let mut network = NetworkConfig::nat();
+        network.mgmt_mac = Some(String::from(CONCURRENT_MAC));
+        saved.set_network_config(network);
         crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &saved).expect("saved vm");
 
-        const CONCURRENT_MAC: &str = "52:54:00:11:22:33";
-        let write_root = root.clone();
-        let write_name = name.clone();
-        let config = run_while_locked(
-            &root,
-            &name,
-            move || {
-                let mut concurrent = VmConfig::new(write_name.clone());
-                let mut network = NetworkConfig::nat();
-                network.mgmt_mac = Some(String::from(CONCURRENT_MAC));
-                concurrent.set_network_config(network);
-                crate::fsutil::write_toml(
-                    &write_root.join("vms").join(&write_name).join("vm.toml"),
-                    &concurrent,
-                )
-                .expect("concurrent save");
-            },
-            || {
-                super::set_vm_network(&root, &name, |network| {
-                    network.mode = NetworkMode::Bridge;
-                    network.uplink_guid =
-                        Some(String::from("{12345678-9abc-def0-1122-334455667788}"));
-                    network.uplink_name = Some(String::from("Ethernet"));
-                })
-            },
-        )
+        let config = super::set_vm_network(&root, &name, |network| {
+            network.mode = NetworkMode::Bridge;
+            network.uplink_guid = Some(String::from("{12345678-9abc-def0-1122-334455667788}"));
+            network.uplink_name = Some(String::from("Ethernet"));
+        })
         .expect("bridge save");
         assert_eq!(
             reims_core::prelude::effective_network_config(&config)
                 .mgmt_mac
                 .as_deref(),
             Some(CONCURRENT_MAC),
-            "the concurrently saved management MAC is kept"
+            "an existing management MAC is kept by the locked read"
         );
     }
 
     /// The disk-bus setter checks `installer_attached` on the locked fresh
-    /// read: an installer attached after the caller's read must still refuse
-    /// the change (and keep the concurrent write).
+    /// read: an installer present in the saved file must refuse the change
+    /// even when the in-memory copy is stale.
     #[test]
-    fn set_vm_disk_bus_refuses_from_the_locked_read() {
+    fn set_vm_disk_bus_refuses_when_the_locked_file_shows_an_installer() {
         use reims_core::prelude::DiskBus;
 
         let (_directory, mut studio) = crate::test_support::test_studio();
@@ -753,36 +813,65 @@ mod tests {
         let name = studio.vm.name.clone();
         let vm_dir = root.join("vms").join(&name);
         std::fs::create_dir_all(&vm_dir).expect("vm dir");
-        let saved = VmConfig::new(name.clone());
+        let mut saved = VmConfig::new(name.clone());
+        saved.installer_attached = true;
         crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &saved).expect("saved vm");
-        studio.vm_config = Some(saved.clone());
+        // A stale in-memory copy that does not show the installer: the saver
+        // must judge the fresh locked file, not this copy.
+        studio.vm_config = Some(VmConfig::new(name.clone()));
 
-        let write_root = root.clone();
-        let write_name = name.clone();
-        let error = run_while_locked(
-            &root,
-            &name,
-            move || {
-                let mut concurrent = VmConfig::new(write_name.clone());
-                concurrent.installer_attached = true;
-                crate::fsutil::write_toml(
-                    &write_root.join("vms").join(&write_name).join("vm.toml"),
-                    &concurrent,
-                )
-                .expect("concurrent save");
-            },
-            || super::set_vm_disk_bus(&mut studio, DiskBus::SataLegacy),
-        )
-        .expect_err("an installer attached after the read must refuse");
+        let error = super::set_vm_disk_bus(&mut studio, DiskBus::SataLegacy)
+            .expect_err("an installer in the locked file must refuse");
         assert!(
             error.to_string().contains("installer"),
             "the refusal names the installer: {error}"
         );
         let on_disk = super::read_vm_config(&root, &name).expect("read back");
-        assert!(
-            on_disk.installer_attached,
-            "the concurrent installer flag survives"
-        );
+        assert!(on_disk.installer_attached, "the file is untouched");
         assert_eq!(on_disk.disk_bus, saved.disk_bus, "no disk-bus write");
+    }
+
+    /// A worker holding the config's in-process mutex must not block the UI
+    /// path: like a held OS file lock, a held mutex makes the `TryOnce`
+    /// saver refuse at once with the retry message.
+    #[test]
+    fn ui_savers_refuse_a_held_in_process_config_mutex() {
+        let (_directory, root, name) = seeded_vm();
+        let vm_dir = root.join("vms").join(&name);
+        let mutex = super::config_mutex(&vm_dir);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let held = mutex.lock().unwrap_or_else(|p| p.into_inner());
+            locked_tx.send(()).expect("locked");
+            release_rx.recv().expect("release");
+            drop(held);
+        });
+        locked_rx.recv().expect("holder locked");
+
+        let mut studio = crate::test_support::boot_with_root(&root);
+        studio.vm.name = name.clone();
+        studio.vm_config = Some(VmConfig::new(name.clone()));
+        let started = std::time::Instant::now();
+        let error = super::set_vm_sizing(&mut studio, 4096, 2)
+            .expect_err("a held in-process mutex refuses");
+        let elapsed = started.elapsed();
+        release_tx.send(()).expect("release the holder");
+        holder.join().expect("holder");
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the UI path must not sleep on the in-process mutex (waited {elapsed:?})"
+        );
+        assert!(
+            error.to_string().contains("retry"),
+            "the refusal asks the user to retry: {error}"
+        );
+        let on_disk = super::read_vm_config(&root, &name).expect("read back");
+        assert_eq!(
+            on_disk.ram_mib,
+            VmConfig::new(name).ram_mib,
+            "a refused save writes nothing"
+        );
     }
 }

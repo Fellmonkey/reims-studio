@@ -110,7 +110,13 @@ pub(super) fn bridge_health_task(port: u16) -> Task<Message> {
 /// the guest agent uses with its `last` value.
 pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
-        Message::BridgeExited(Ok(())) => {
+        Message::BridgeExited(exit) => {
+            // A delayed exit from a previous session (or another VM) must
+            // not clear the live bridge's stop token, health or install
+            // pair: only the session stamped in the state may do that.
+            if exit.session != studio.bridge.session {
+                return Task::none();
+            }
             studio.bridge.stop = None;
             studio.bridge.healthy = false;
             studio.bridge.network_report = None;
@@ -120,23 +126,19 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             // exited must not leave it on screen for a session that is gone.
             studio.bridge.install_secret = None;
             crate::reset_bridge_session(studio);
-            studio.push_log(studio.locale.tr("act-bridge-stopped-log"));
-            Task::none()
-        }
-        Message::BridgeExited(Err(error)) => {
-            studio.bridge.stop = None;
-            studio.bridge.healthy = false;
-            studio.bridge.network_report = None;
-            studio.bridge.guest_activity = None;
-            studio.bridge.agent_active = false;
-            studio.bridge.install_secret = None;
-            crate::reset_bridge_session(studio);
-            studio.status = Notice::warning(
-                studio
-                    .locale
-                    .tr_error("act-bridge-failed-status", error.clone()),
-            );
-            studio.push_log(studio.locale.tr_error("act-bridge-failed-log", error));
+            match exit.result {
+                Ok(()) => {
+                    studio.push_log(studio.locale.tr("act-bridge-stopped-log"));
+                }
+                Err(error) => {
+                    studio.status = Notice::warning(
+                        studio
+                            .locale
+                            .tr_error("act-bridge-failed-status", error.clone()),
+                    );
+                    studio.push_log(studio.locale.tr_error("act-bridge-failed-log", error));
+                }
+            }
             Task::none()
         }
         Message::BridgeHealth(healthy) => {
@@ -166,3 +168,86 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
 mod health_tests;
 #[cfg(test)]
 mod routing_tests;
+
+#[cfg(test)]
+mod exit_identity_tests {
+    use super::on_bridge;
+    use crate::Message;
+    use crate::state::{BridgeExit, BridgeSession};
+    use crate::test_support::boot_with_root;
+
+    /// A studio whose bridge state belongs to a live session.
+    fn live_studio() -> (tempfile::TempDir, crate::Studio) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        studio.bridge.stop = Some(stop);
+        studio.bridge.healthy = true;
+        studio.bridge.install_secret = Some((studio.vm.name.clone(), String::from("secret")));
+        studio.bridge.session = BridgeSession {
+            generation: 7,
+            vm: studio.vm.name.clone(),
+        };
+        (directory, studio)
+    }
+
+    fn assert_live(studio: &crate::Studio) {
+        assert!(studio.bridge.stop.is_some(), "the live stop token survives");
+        assert!(studio.bridge.healthy, "the live health survives");
+        assert!(
+            studio.bridge.install_secret.is_some(),
+            "the live install pair survives"
+        );
+    }
+
+    /// A delayed exit from an older generation must not clear the session
+    /// that replaced it.
+    #[test]
+    fn a_delayed_exit_from_a_previous_session_keeps_the_live_bridge_state() {
+        let (_directory, mut studio) = live_studio();
+        let vm = studio.bridge.session.vm.clone();
+        let _ = on_bridge(
+            &mut studio,
+            Message::BridgeExited(BridgeExit {
+                session: BridgeSession { generation: 6, vm },
+                result: Ok(()),
+            }),
+        );
+        assert_live(&studio);
+    }
+
+    /// Same generation but another VM is just as stale: the VM name is part
+    /// of the identity.
+    #[test]
+    fn a_delayed_exit_from_another_vm_keeps_the_live_bridge_state() {
+        let (_directory, mut studio) = live_studio();
+        let _ = on_bridge(
+            &mut studio,
+            Message::BridgeExited(BridgeExit {
+                session: BridgeSession {
+                    generation: 7,
+                    vm: String::from("other-vm"),
+                },
+                result: Ok(()),
+            }),
+        );
+        assert_live(&studio);
+    }
+
+    /// The live session's own exit still clears everything.
+    #[test]
+    fn the_live_sessions_exit_clears_the_bridge_state() {
+        let (_directory, mut studio) = live_studio();
+        let session = studio.bridge.session.clone();
+        let _ = on_bridge(
+            &mut studio,
+            Message::BridgeExited(BridgeExit {
+                session,
+                result: Err(String::from("bridge bind failed")),
+            }),
+        );
+        assert!(studio.bridge.stop.is_none());
+        assert!(!studio.bridge.healthy);
+        assert!(studio.bridge.install_secret.is_none());
+    }
+}

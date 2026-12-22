@@ -39,6 +39,12 @@ pub(crate) use crate::pipe_proto::{endpoint_for_root, try_focus_existing, try_pi
 /// dropped instead of spawning unbounded threads.
 const MAX_CONCURRENT_HANDLERS: usize = 64;
 
+/// Requests that may wait for the update loop at once. One per handler
+/// thread, so a burst of clients can never grow the queue past the
+/// threads that feed it; a request arriving while it is full is answered
+/// with a busy reply instead of being queued without limit.
+pub(crate) const MAX_QUEUED_REQUESTS: usize = MAX_CONCURRENT_HANDLERS;
+
 /// Absolute deadline for one handler to receive its whole request line:
 /// the Windows watchdog cancels the blocked read at this instant and the
 /// handler drops a line that only completed past it, and the Unix reader
@@ -92,7 +98,7 @@ impl Drop for HandlerGuard {
 /// Starts the pipe server thread for `root`. Returns whether the endpoint
 /// was bound by this process; a bind failure means another instance is
 /// already serving (the caller then just focuses it and exits).
-pub(crate) fn serve(root: PathBuf, requests: mpsc::UnboundedSender<PipeRequest>) -> bool {
+pub(crate) fn serve(root: PathBuf, requests: mpsc::Sender<PipeRequest>) -> bool {
     let endpoint = endpoint_for_root(&root);
     platform::serve(&endpoint, move |line| handle_line(&requests, line))
 }
@@ -100,11 +106,13 @@ pub(crate) fn serve(root: PathBuf, requests: mpsc::UnboundedSender<PipeRequest>)
 /// Turns one request line into a reply frame.
 ///
 /// The request is forwarded to the update loop and this thread waits for
-/// the reducer's answer; a request the loop no longer accepts (shutdown)
-/// or one whose reply channel closed early still gets a well-formed error
-/// frame instead of a dropped connection. Protocol decode errors are
-/// answered here, before any request exists to forward.
-fn handle_line(requests: &mpsc::UnboundedSender<PipeRequest>, line: &str) -> String {
+/// the reducer's answer; a request the loop no longer accepts (shutdown),
+/// one that arrives while its bounded queue is full (answered busy, with
+/// an operational-failure code) or one whose reply channel closed early
+/// still gets a well-formed error frame instead of a dropped connection.
+/// Protocol decode errors are answered here, before any request exists to
+/// forward.
+fn handle_line(requests: &mpsc::Sender<PipeRequest>, line: &str) -> String {
     let request = match Request::decode(line) {
         Ok(request) => request,
         Err(error) => {
@@ -114,15 +122,19 @@ fn handle_line(requests: &mpsc::UnboundedSender<PipeRequest>, line: &str) -> Str
     let (reply, reply_rx) = std::sync::mpsc::channel();
     let forwarded = PipeRequest { request, reply };
     // Keep the frame identity for the "closed before answering" error: a
-    // send failure hands the whole request back through `SendError`.
+    // send failure hands the whole request back through the error.
     let (v, id) = (forwarded.request.v, forwarded.request.id);
-    if let Err(tokio::sync::mpsc::error::SendError(returned)) = requests.send(forwarded) {
-        let request = returned.request;
-        return error_frame(
-            request.v,
-            request.id,
-            String::from("the running instance is shutting down"),
-        );
+    match requests.try_send(forwarded) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => return busy_frame(v, id),
+        Err(mpsc::error::TrySendError::Closed(returned)) => {
+            let request = returned.request;
+            return error_frame(
+                request.v,
+                request.id,
+                String::from("the running instance is shutting down"),
+            );
+        }
     }
     match reply_rx.recv() {
         Ok(response) => response.encode_or_error_frame(),
@@ -143,6 +155,25 @@ fn error_frame(v: u32, id: u64, error: String) -> String {
         data: None,
         error: Some(error),
         code: None,
+        human: None,
+    }
+    .encode_or_error_frame()
+}
+
+/// The dedicated reply for a request that arrived while the update loop's
+/// bounded queue was full: it was not accepted, so say busy with the
+/// operational-failure exit code instead of dropping the connection or
+/// queueing without limit.
+fn busy_frame(v: u32, id: u64) -> String {
+    Response {
+        v,
+        id,
+        ok: false,
+        data: None,
+        error: Some(format!(
+            "the running instance is busy ({MAX_QUEUED_REQUESTS} requests already queued); retry shortly"
+        )),
+        code: Some(1),
         human: None,
     }
     .encode_or_error_frame()
@@ -643,6 +674,48 @@ mod helper_tests {
         assert!(!connect_failure_is_transient(None));
     }
 
+    /// The request queue is bounded: a full queue answers busy with the
+    /// operational-failure code instead of dropping the client or waiting
+    /// for room, and a closed queue still answers "shutting down".
+    #[test]
+    fn a_full_request_queue_answers_busy_and_a_closed_one_shutting_down() {
+        use crate::pipe_bridge::PipeRequest;
+        use crate::pipe_proto::{Request, Response};
+
+        let (requests, inbox) = tokio::sync::mpsc::channel::<PipeRequest>(1);
+        let line = Request::new(&["vm", "status"], Vec::new(), false, false)
+            .encode()
+            .expect("request encodes");
+        // One queued request fills a capacity of one.
+        let (reply, _reply_rx) = std::sync::mpsc::channel();
+        requests
+            .try_send(PipeRequest {
+                request: Request::new(&["ping"], Vec::new(), false, false),
+                reply,
+            })
+            .expect("the first request is queued");
+
+        let busy = Response::decode(&super::handle_line(&requests, &line))
+            .expect("the busy reply is a valid frame");
+        assert!(!busy.ok, "a request that was not queued is not a success");
+        assert_eq!(busy.code, Some(1), "busy is an operational failure");
+        assert!(
+            busy.error.expect("busy names itself").contains("busy"),
+            "the client is told to retry"
+        );
+
+        drop(inbox);
+        let closed = Response::decode(&super::handle_line(&requests, &line))
+            .expect("the closed reply is a valid frame");
+        assert!(!closed.ok);
+        assert!(
+            closed
+                .error
+                .expect("closed names itself")
+                .contains("shutting down")
+        );
+    }
+
     /// Two servers on one endpoint: the first owns it (on Windows through
     /// FILE_FLAG_FIRST_PIPE_INSTANCE, on Unix through the live-socket probe),
     /// so the second reports unbound instead of double-serving.
@@ -670,10 +743,11 @@ mod helper_tests {
         let endpoint = crate::pipe_proto::endpoint_for_root(directory.path());
         assert!(super::platform::serve(&endpoint, |line| line.to_owned()));
         let mut client = crate::pipe_proto::connect(&endpoint).expect("connect");
-        let mut oversized = vec![b'a'; super::MAX_REQUEST_BYTES];
-        oversized.push(b'\n');
-        // Best effort: the server answers and closes as soon as it has the
-        // truncated line, so the trailing newline may already be refused.
+        // Exactly the cap, without a trailing newline: the server answers as
+        // soon as it has a full buffer. Writing more than it reads would make
+        // the server close with unread bytes, and Unix then resets the
+        // connection before the reply can be read (Windows buffers it).
+        let oversized = vec![b'a'; super::MAX_REQUEST_BYTES];
         let _ = client.write_all(&oversized);
         let _ = client.flush();
         let mut reply = String::new();
@@ -781,6 +855,7 @@ mod helper_tests {
         /// Stale-socket cleanup runs under the endpoint lock: while
         /// another server holds it, nothing is unlinked or bound; once
         /// released, the stale file is replaced by a live socket.
+        #[cfg(unix)]
         #[test]
         fn stale_socket_cleanup_is_serialized_by_the_endpoint_lock() {
             use std::time::Duration;

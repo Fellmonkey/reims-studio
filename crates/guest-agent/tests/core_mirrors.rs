@@ -108,3 +108,104 @@ fn png_signature_matches_the_core_contract() {
         );
     }
 }
+
+/// Property-based round-trips for the guest's hand-rolled wire mirrors
+/// (percent encoders, the http-date parser) pinned against the canonical
+/// `reims-core` / bridge spellings as dev-dependencies. The guest binary's
+/// private raw base64 codec has its own unit tests next to its definition;
+/// here the *shared* base64 spelling is round-tripped through the bridge's
+/// canonical encoder and core's lenient decoder.
+mod proptest_props {
+    use proptest::prelude::*;
+
+    use super::{parse_http_date_epoch, percent_encode_path, percent_encode_segment};
+
+    /// A bounded, mostly-printable string pool (spaces, punctuation, ASCII
+    /// letters/digits and multi-byte Unicode) covering every percent-encode
+    /// branch without blowing up the shrink time.
+    fn corpus() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::char::range(' ', '\u{10FFFD}'), 0..24)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    /// A minimal RFC 3986 percent-decoder (test oracle) that undoes the
+    /// segment/path encoders byte-for-byte, so encode → decode round-trips
+    /// can be asserted against a spelling the bridge itself uses.
+    fn percent_decode_ref(input: &str) -> Option<String> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+                let byte = u8::from_str_radix(hex, 16).ok()?;
+                out.push(byte);
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+
+    proptest! {
+        #[test]
+        fn percent_encoders_round_trip_through_a_reference_decoder(s in corpus()) {
+            let decoded_segment = percent_decode_ref(&percent_encode_segment(&s));
+            prop_assert_eq!(
+                decoded_segment.as_deref(),
+                Some(s.as_str()),
+                "segment {:?}",
+                s.clone()
+            );
+            let decoded_path = percent_decode_ref(&percent_encode_path(&s));
+            prop_assert_eq!(
+                decoded_path.as_deref(),
+                Some(s.as_str()),
+                "path {:?}",
+                s.clone()
+            );
+        }
+
+        #[test]
+        fn base64_encode_lenient_decode_round_trips(bytes in prop::collection::vec(any::<u8>(), 0..96)) {
+            let encoded = reims_guest_bridge::base64_encode(&bytes);
+            let decoded = reims_core::units::base64_decode_lenient(encoded.as_bytes());
+            prop_assert!(decoded.is_some(), "{:?} failed to decode", encoded.clone());
+            prop_assert_eq!(decoded.unwrap(), bytes);
+        }
+
+        #[test]
+        fn http_date_parse_format_round_trips(
+            year in 1970i64..=2399i64,
+            month in 1u32..=12,
+            day in 1u32..=28u32,
+            hour in 0u32..=23,
+            minute in 0u32..=59,
+            second in 0u32..=60,
+        ) {
+            // Canonical IMF-fixdate built with core's civil-date helpers —
+            // the exact spelling the bridge emits and the guest parses.
+            // `day <= 28` keeps every generated date valid for every month
+            // (no leap-year special cases).
+            let days = reims_core::units::days_from_civil(year, month, day);
+            let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+                [usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
+            let mon = reims_core::units::MONTH_ABBR[(month - 1) as usize];
+            let text = format!(
+                "{weekday}, {day:02} {mon} {year:04} {hour:02}:{minute:02}:{second:02} GMT"
+            );
+            let epoch = days * 86_400
+                + i64::from(hour) * 3_600
+                + i64::from(minute) * 60
+                + i64::from(second);
+            prop_assert_eq!(
+                parse_http_date_epoch(&text),
+                Some(u64::try_from(epoch).expect("post-epoch")),
+                "{:?}",
+                text.clone()
+            );
+        }
+    }
+}

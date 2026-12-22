@@ -789,6 +789,96 @@ fn verify_unpacked_manifest_refuses_mismatched_or_incompatible_bundles() {
 }
 
 #[test]
+fn rejected_unpack_cleanup_keeps_a_forged_second_tree() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let release = engine("win64-master-20261202T000000Z", HostOs::current());
+    let destination = root.join("engines").join(&release.engine_id);
+
+    // The tree this unpack wrote, with the manifest identity recorded
+    // before verification runs.
+    let mut rejected = bundle_manifest(&release.engine_id);
+    rejected.min_launcher_version = Some(String::from("99.0.0"));
+    write_bundle_manifest(root, &rejected);
+    let recorded = crate::catalog::manifest_identity(&destination);
+    assert!(recorded.is_some(), "fixture manifest must be readable");
+
+    // A concurrent install commits a good tree at the same destination
+    // after the install lock was released. Cleanup must not delete it.
+    let mut forged = bundle_manifest(&release.engine_id);
+    forged.min_launcher_version = Some(String::from("0.1.0"));
+    std::fs::write(
+        destination.join("manifest.json"),
+        serde_json::to_string(&forged).expect("manifest json"),
+    )
+    .expect("forge manifest");
+    std::fs::write(destination.join("forged.marker"), b"other install").expect("marker");
+    crate::catalog::discard_rejected_unpack(&destination, recorded);
+    assert!(
+        destination.exists(),
+        "a tree a concurrent install committed must survive cleanup"
+    );
+    assert!(destination.join("forged.marker").exists());
+
+    // Its own unchanged tree is still removed.
+    let recorded = crate::catalog::manifest_identity(&destination);
+    crate::catalog::discard_rejected_unpack(&destination, recorded);
+    assert!(!destination.exists(), "the recorded tree is removed");
+
+    // A manifest missing from the start is never a concurrent install's, so
+    // a failed unpack with no recorded identity is cleaned up as well.
+    std::fs::create_dir_all(&destination).expect("dir");
+    std::fs::write(destination.join("qemu.bin"), b"partial").expect("unpacked file");
+    crate::catalog::discard_rejected_unpack(&destination, None);
+    assert!(
+        !destination.exists(),
+        "a manifest-less failed unpack is cleaned up"
+    );
+}
+
+/// A genuinely failed unpack that produced no (or an unreadable) manifest is
+/// cleaned up even though there is no recorded identity to compare: nothing a
+/// concurrent install could have replaced existed, so the tree is certainly
+/// the failed unpack's own.
+#[test]
+fn a_manifest_less_failed_unpack_is_cleaned_up() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let destination = directory.path().join("engines").join("win64-master-broken");
+    std::fs::create_dir_all(&destination).expect("bundle dir");
+    std::fs::write(destination.join("qemu.bin"), b"partial").expect("unpacked file");
+    crate::catalog::discard_rejected_unpack(&destination, None);
+    assert!(
+        !destination.exists(),
+        "a manifest-less failed unpack is cleaned up"
+    );
+}
+
+/// A refused unpack whose manifest identity still matches at cleanup time is
+/// removed; a replaced or vanished manifest (another install's tree) keeps it.
+#[test]
+fn rejected_unpack_cleanup_is_guarded_by_the_recorded_manifest_identity() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let destination = directory.path().join("engines").join("win64-master-id");
+    std::fs::create_dir_all(&destination).expect("bundle dir");
+    std::fs::write(destination.join("manifest.json"), b"{\"engine_id\":\"a\"}").expect("manifest");
+    let recorded = crate::catalog::manifest_identity(&destination).expect("snapshot identity");
+
+    // The manifest is replaced by a concurrent install: the tree survives.
+    std::fs::write(destination.join("manifest.json"), b"{\"engine_id\":\"b\"}").expect("replaced");
+    crate::catalog::discard_rejected_unpack(&destination, Some(recorded));
+    assert!(
+        destination.exists(),
+        "a replaced tree belongs to another install"
+    );
+
+    // An unchanged manifest is still removed.
+    std::fs::write(destination.join("manifest.json"), b"{\"engine_id\":\"b\"}").expect("manifest");
+    let recorded = crate::catalog::manifest_identity(&destination).expect("snapshot identity");
+    crate::catalog::discard_rejected_unpack(&destination, Some(recorded));
+    assert!(!destination.exists(), "the recorded tree is removed");
+}
+
+#[test]
 fn install_refuses_incompatible_release_before_downloading() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();

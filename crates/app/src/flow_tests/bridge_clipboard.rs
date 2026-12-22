@@ -708,10 +708,11 @@ fn guest_bridge_runs_in_process_and_reports_health() {
     // A bridge that exits on its own (failed bind, server error) runs the
     // same session reset as a stop: the stamped install pair must not
     // outlive it and keep rendering a command for a dead bridge.
-    let _ = update(
-        &mut studio,
-        Message::BridgeExited(Err(String::from("bridge bind failed"))),
-    );
+    let exit = crate::state::BridgeExit {
+        session: studio.bridge.session.clone(),
+        result: Err(String::from("bridge bind failed")),
+    };
+    let _ = update(&mut studio, Message::BridgeExited(exit));
     assert!(
         studio.bridge.install_secret.is_none(),
         "an exited bridge must not leave a rendered install secret"

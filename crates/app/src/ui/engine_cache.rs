@@ -19,28 +19,77 @@ use reims_core::prelude::EngineManifest;
 
 use crate::catalog::CommitEntry;
 
+/// Identity of the manifest file a cached parse came from: modification
+/// time and length, or `None` when the file did not exist.
+type ManifestIdentity = Option<(Option<SystemTime>, u64)>;
+
 /// One cached manifest plus the file identity it was parsed from.
 struct CachedManifest {
-    modified: Option<SystemTime>,
-    len: u64,
+    identity: ManifestIdentity,
     manifest: Option<EngineManifest>,
 }
+
+/// Cache key of one engine bundle: portable root plus engine id.
+type ManifestKey = (PathBuf, String);
 
 /// Upper bound on cached bundles: a portable folder holds a handful of
 /// engines, so clearing on overflow is cheaper than an eviction policy.
 const MAX_CACHED_MANIFESTS: usize = 64;
 
-static MANIFESTS: LazyLock<Mutex<HashMap<(PathBuf, String), CachedManifest>>> =
+static MANIFESTS: LazyLock<Mutex<HashMap<ManifestKey, CachedManifest>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn lock_manifests() -> std::sync::MutexGuard<'static, HashMap<(PathBuf, String), CachedManifest>> {
+fn lock_manifests() -> std::sync::MutexGuard<'static, HashMap<ManifestKey, CachedManifest>> {
     MANIFESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// One load gate per key, so a cache miss on the same bundle is parsed once
+/// even from several threads, while different bundles load in parallel.
+static MANIFEST_LOADS: LazyLock<Mutex<HashMap<ManifestKey, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The load gate of `key`, created on first use.
+fn load_gate(key: &ManifestKey) -> Arc<Mutex<()>> {
+    let mut gates = MANIFEST_LOADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(gates.entry(key.clone()).or_default())
+}
+
+/// Retires a load gate once no other loader can still hold it: a caller
+/// that arrived meanwhile keeps its own `Arc`, so the map never grows past
+/// the bundles actually being loaded.
+fn release_load_gate(key: &ManifestKey, gate: &Arc<Mutex<()>>) {
+    let mut gates = MANIFEST_LOADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Two references are this caller's and the map's; more means another
+    // loader already cloned the gate and must keep it alive.
+    if Arc::strong_count(gate) == 2 && gates.get(key).is_some_and(|entry| Arc::ptr_eq(entry, gate))
+    {
+        gates.remove(key);
+    }
+}
+
+/// The cached manifest of `key`, when its file identity is still `identity`.
+fn cached_manifest(
+    key: &ManifestKey,
+    identity: ManifestIdentity,
+) -> Option<Option<EngineManifest>> {
+    let cache = lock_manifests();
+    let entry = cache.get(key)?;
+    (entry.identity == identity).then(|| entry.manifest.clone())
+}
+
 /// Runs `read` on the manifest of one engine bundle, loading it only when
 /// the file's metadata changed since the cached parse.
+///
+/// The disk read and JSON parse run outside the process-global cache lock
+/// (serialized per bundle by [`MANIFEST_LOADS`]), and `read` runs after every
+/// lock is released: a consumer may query the cache again without
+/// deadlocking.
 fn with_manifest<T>(
     root: &Path,
     engine_id: &str,
@@ -52,29 +101,39 @@ fn with_manifest<T>(
         .as_ref()
         .map(|metadata| (metadata.modified().ok(), metadata.len()));
     let key = (root.to_path_buf(), engine_id.to_owned());
-    let mut cache = lock_manifests();
-    let unchanged = cache
-        .get(&key)
-        .is_some_and(|entry| Some((entry.modified, entry.len)) == identity);
-    if !unchanged {
-        let manifest = if metadata.is_some() {
-            reims_core::prelude::load_json::<EngineManifest>(&path).ok()
-        } else {
-            None
-        };
-        if cache.len() >= MAX_CACHED_MANIFESTS {
-            cache.clear();
-        }
-        cache.insert(
-            key.clone(),
-            CachedManifest {
-                modified: identity.and_then(|(modified, _)| modified),
-                len: identity.map_or(0, |(_, len)| len),
-                manifest,
-            },
-        );
+    if let Some(manifest) = cached_manifest(&key, identity) {
+        return read(manifest.as_ref());
     }
-    read(cache.get(&key).and_then(|entry| entry.manifest.as_ref()))
+    let gate = load_gate(&key);
+    let manifest = {
+        let _loading = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another loader may have parsed the bundle while this one waited.
+        if let Some(manifest) = cached_manifest(&key, identity) {
+            manifest
+        } else {
+            let manifest = if metadata.is_some() {
+                reims_core::prelude::load_json::<EngineManifest>(&path).ok()
+            } else {
+                None
+            };
+            let mut cache = lock_manifests();
+            if cache.len() >= MAX_CACHED_MANIFESTS {
+                cache.clear();
+            }
+            cache.insert(
+                key.clone(),
+                CachedManifest {
+                    identity,
+                    manifest: manifest.clone(),
+                },
+            );
+            manifest
+        }
+    };
+    release_load_gate(&key, &gate);
+    read(manifest.as_ref())
 }
 
 /// Whether the engine bundle `engine_id` is present under `root` with a
@@ -185,6 +244,33 @@ mod tests {
         std::fs::remove_dir_all(reims_engine_mgr::engine_dir(root, engine_id))
             .expect("remove bundle");
         assert!(!is_installed(root, engine_id));
+    }
+
+    /// The consumer closure runs with no cache lock held: re-entering the
+    /// cache from inside it (a nested query) must not deadlock on the
+    /// process-global mutex the old lock-across-read shape held.
+    #[test]
+    fn manifest_consumers_may_reenter_the_cache() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let engine_id = "win64-master-20260101T000000Z";
+        let manifest = reims_testkit::manifest_for(HostOs::Windows, Channel::Master, engine_id);
+        write_manifest(root, &manifest);
+        let nested = super::with_manifest(root, engine_id, |_| {
+            // The lock is free here; the retry only covers another test
+            // thread holding it for one HashMap operation.
+            let mut free = false;
+            for _ in 0..50 {
+                if super::MANIFESTS.try_lock().is_ok() {
+                    free = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(free, "the cache lock must not be held across the consumer");
+            is_installed(root, engine_id)
+        });
+        assert!(nested, "the nested query answers from the cache");
     }
 
     /// The same engine build parses its changelog once: later calls share

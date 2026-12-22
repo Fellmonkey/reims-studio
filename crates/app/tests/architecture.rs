@@ -1233,7 +1233,10 @@ fn production_lines_stay_reviewable() {
         ("crates/core/src/contracts/vm.rs", 2299),
         // share.rs 2041 -> 2141 (2026-12-22): the mount-listing TTL cache,
         // the owner-only credential file and restore-on-failure move_replace.
-        ("crates/guest-agent/src/agent/share.rs", 2141),
+        // share.rs 2141 -> 2232 (2026-12-22): the single-flight TtlCache, the
+        // crash-recovery markers for move_replace and the spawn_blocking
+        // report seam.
+        ("crates/guest-agent/src/agent/share.rs", 2232),
         ("crates/guest-agent/src/bridge.rs", 1686),
         // preflight.rs 1367 -> 1375 (2026-12-22): the host-free contract
         // note and the single-instance state docs.
@@ -1242,7 +1245,9 @@ fn production_lines_stay_reviewable() {
         ("crates/packetbridge/src/tap_windows.rs", 1309),
         ("crates/guest-bridge/src/dav.rs", 1263),
         ("crates/platform/src/clipboard.rs", 1272),
-        ("crates/guest-agent/src/agent/mod.rs", 1044),
+        // agent/mod.rs 1044 -> 1141 (2026-12-22): the off-runtime network
+        // probe seam and its render split.
+        ("crates/guest-agent/src/agent/mod.rs", 1141),
         ("crates/guest-bridge/src/server/clipboard_http.rs", 1016),
         // Test-only sibling files: behind #[cfg(test)] in the parent,
         // so stripping cannot see their test regions and the whole
@@ -1255,6 +1260,13 @@ fn production_lines_stay_reviewable() {
         // registry and private screenshot temp-dir tests.
         ("crates/app/src/actions/update/tests.rs", 2212),
         ("crates/app/src/actions/ctl/tests.rs", 2104),
+        // actions/ctl/mod.rs (2026-12-22): the NVRAM preservation guard and
+        // the timeout reconciliation pushed it past 1000 lines; splitting
+        // the registration flow out is recorded debt.
+        ("crates/app/src/actions/ctl/mod.rs", 1029),
+        // catalog/tests.rs is a test-only sibling counted whole (see the
+        // note above): 1042 -> 1089 with the manifest-identity cleanup tests.
+        ("crates/app/src/catalog/tests.rs", 1089),
         ("crates/app/src/mcp/tests.rs", 2021),
         // vm/network.rs (2026-12-22): the generation/ownership registry,
         // op-lock handling, platform TAP exclusivity and their docs now

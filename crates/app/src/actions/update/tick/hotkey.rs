@@ -18,16 +18,16 @@ use crate::{Message, Studio};
 /// The Esc-to-exit hook rides the same service but is independent of
 /// the chord preference: while fullscreen is verified applied the
 /// service is kept alive and armed via `set_fullscreen_active` (the
-/// pid comes from guest-window discovery's cached `window_pid`; no
-/// fresh process-table scan runs on this UI thread), even when the
-/// hotkey itself is off — that is the anti-trap exit when a fullscreen
-/// guest covers the only monitor. Its `FullscreenEsc` events drain
-/// into the same `ToggleFullscreen` path, guarded by `fullscreen_on`
-/// so the toggle can only land on the exit (false), and by a
-/// per-drain flag so duplicate queued Esc events cannot flip twice.
-/// Events are drained every tick the service exists (stale ones are
-/// discarded by the guards), so nothing queued before an external
-/// exit can fire on a later activation.
+/// pid resolves through `cached_guest_pid`: the VM's pidfile first,
+/// then discovery's last adopted pid — never a process-table scan on
+/// this UI thread), even when the hotkey itself is off — that is the
+/// anti-trap exit when a fullscreen guest covers the only monitor. Its
+/// `FullscreenEsc` events drain into the same `ToggleFullscreen` path,
+/// guarded by `fullscreen_on` so the toggle can only land on the exit
+/// (false), and by a per-drain flag so duplicate queued Esc events
+/// cannot flip twice. Events are drained every tick the service
+/// exists (stale ones are discarded by the guards), so nothing queued
+/// before an external exit can fire on a later activation.
 pub(super) fn sync_fullscreen_hotkey(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
     // The service backend is Windows-only; elsewhere `new()` is a no-op
     // stub that never fires, so never create it. A setting carried over
@@ -67,7 +67,7 @@ pub(super) fn sync_fullscreen_hotkey(studio: &mut Studio, tasks: &mut Vec<Task<M
     }
     let saved_chord = studio.fullscreen_hotkey.saved_chord.clone();
     let guest_pid = if fullscreen_active {
-        super::window::cached_guest_pid(studio.vm.window_pid)
+        super::window::cached_guest_pid(studio)
     } else {
         0
     };

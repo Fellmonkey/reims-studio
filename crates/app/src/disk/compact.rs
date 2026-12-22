@@ -53,7 +53,10 @@ fn write_pending_compact(disk: &Path, marker: &PendingCompact) -> AppResult<()> 
 /// started or already completed, so only the leftovers are removed; when
 /// it is missing the original lives at the backup path and is moved back.
 /// Idempotent, so a crash during recovery is simply retried next time.
-fn recover_interrupted_compact(disk: &Path) {
+///
+/// Callers run this before the disk is opened for a start or a snapshot,
+/// not only before the next compaction.
+pub(crate) fn recover_interrupted_compact(disk: &Path) {
     let journal = pending_compact_path(disk);
     if !journal.exists() {
         return;

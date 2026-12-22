@@ -101,15 +101,15 @@ pub(super) fn tick_guest_window_cleanup(studio: &mut Studio) {
 ///
 /// The hook is enabled while every lifetime condition holds —
 /// setting on (also checked by the caller-facing start), VM
-/// launched, bridge healthy — and only against the current boot's
-/// QEMU pid: only the `window_pid` cached by guest-window discovery,
-/// whose own probe runs on a worker. No fresh process-table scan runs
-/// here on the UI thread; before discovery lands the target is simply
-/// unset (0). The cached pid belongs to the current boot generation,
-/// so no stale-boot pid can be applied. The guest-agent flag is
-/// synced separately and gates only `VK_PACKET` text inside the
-/// callback (without the agent, text keeps flowing into the QEMU
-/// window exactly as before).
+/// launched, bridge healthy — and targets the pid resolved by
+/// [`cached_guest_pid`]: the VM's `qemu.pid` (one small file read) or,
+/// before that exists, the pid guest-window discovery last adopted.
+/// No fresh process-table scan runs here on the UI thread; only the
+/// discovery probe does that, on a worker. The resolved pid belongs
+/// to the current boot generation, so no stale-boot pid can be
+/// applied. The guest-agent flag is synced separately and gates only
+/// `VK_PACKET` text inside the callback (without the agent, text
+/// keeps flowing into the QEMU window exactly as before).
 pub(super) fn sync_ime_hook(studio: &mut Studio) {
     studio.bridge.ime_healthy_flag.store(
         studio.vm.launched && studio.bridge.healthy,
@@ -119,7 +119,7 @@ pub(super) fn sync_ime_hook(studio: &mut Studio) {
         hook.set_agent_active(studio.bridge.agent_active);
         if studio.vm.launched && studio.bridge.healthy && studio.form.ime_bridge {
             hook.set_enabled(true);
-            let pid = cached_guest_pid(studio.vm.window_pid);
+            let pid = cached_guest_pid(studio);
             hook.set_target(pid);
         } else {
             hook.set_enabled(false);
@@ -197,11 +197,24 @@ pub(crate) fn on_guest_window_discovered(
 }
 
 /// The QEMU pid the per-tick services (IME hook, fullscreen Esc hook)
-/// target: only the pid guest-window discovery cached for this boot.
-/// That probe runs on a worker; re-scanning the process table here would
-/// stall the UI thread on every tick while the pid or window is unknown.
-pub(super) fn cached_guest_pid(window_pid: Option<u32>) -> u32 {
-    window_pid.unwrap_or(0)
+/// target, resolved cheaply on the UI thread: the VM's own `qemu.pid`
+/// (one small file read) wins, then the pid guest-window discovery last
+/// adopted for this boot. Re-scanning the process table here would stall
+/// the UI thread on every tick while the pid or window is unknown; the
+/// discovery probe owns that scan and runs on a worker.
+pub(super) fn cached_guest_pid(studio: &Studio) -> u32 {
+    let vm_dir = crate::actions::ctl::ctl_vm_dir(&studio.portable_root, &studio.vm.name);
+    resolve_guest_pid(
+        crate::vm_inventory::pidfile_pid(&vm_dir),
+        studio.vm.window_pid,
+    )
+}
+
+/// Pure resolution order of [`cached_guest_pid`]: the pidfile pid, then
+/// the last adopted pid, then none (0).
+#[must_use]
+fn resolve_guest_pid(pidfile: Option<u32>, adopted: Option<u32>) -> u32 {
+    pidfile.or(adopted).unwrap_or(0)
 }
 
 /// Whether a client size's aspect differs from the guest resolution's by
@@ -434,13 +447,36 @@ fn apply_guest_window_preferences(studio: &mut Studio) {
 
 #[cfg(test)]
 mod tests {
-    use super::cached_guest_pid;
+    use super::{cached_guest_pid, resolve_guest_pid};
 
-    /// The per-tick services never probe the process table themselves:
-    /// they target the pid discovery cached, or nothing before it lands.
+    /// The per-tick services resolve a target without a process-table
+    /// scan: the VM's pidfile wins, discovery's last adopted pid is the
+    /// fallback, and nothing is 0. The pidfile is a real file read here, so
+    /// the hook has a target even before discovery ever lands.
     #[test]
-    fn cached_guest_pid_uses_only_the_discovered_pid() {
-        assert_eq!(cached_guest_pid(None), 0);
-        assert_eq!(cached_guest_pid(Some(42)), 42);
+    fn guest_pid_resolution_prefers_the_pidfile_then_the_adopted_pid() {
+        assert_eq!(resolve_guest_pid(None, None), 0);
+        assert_eq!(resolve_guest_pid(Some(7), None), 7);
+        assert_eq!(resolve_guest_pid(None, Some(9)), 9);
+        assert_eq!(resolve_guest_pid(Some(7), Some(9)), 7);
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio.vm.window_pid = None;
+        assert_eq!(cached_guest_pid(&studio), 0, "nothing known yet");
+        let vm_dir = crate::actions::ctl::ctl_vm_dir(directory.path(), &studio.vm.name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::write(vm_dir.join("qemu.pid"), "4242").expect("pidfile");
+        assert_eq!(
+            cached_guest_pid(&studio),
+            4242,
+            "the pidfile needs no discovery"
+        );
+        studio.vm.window_pid = Some(77);
+        assert_eq!(
+            cached_guest_pid(&studio),
+            4242,
+            "the pidfile is preferred over an adopted pid"
+        );
     }
 }

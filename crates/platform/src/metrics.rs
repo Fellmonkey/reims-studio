@@ -419,6 +419,10 @@ pub struct VmMetrics {
 /// [`qemu_process_is_alive`]) and use this scan only as the fallback; with
 /// several `qemu-system` processes running the answer is `None`, never one
 /// picked arbitrarily.
+///
+/// `None` therefore means "no or several matches", not "the VM stopped":
+/// when a pidfile answer exists it is authoritative, and this ambiguity is
+/// only a "cannot tell which process" for a caller with no VM folder.
 pub fn find_qemu_pid() -> Option<u32> {
     let mut system = System::new().ok()?;
     system.refresh_processes_specifics(
@@ -541,6 +545,11 @@ fn vm_sampler() -> Option<&'static Mutex<VmSampler>> {
 /// The persistent `System` makes the CPU figure the delta since the previous
 /// poll (the first poll after boot is the baseline and reports 0), and the
 /// cached pid keeps later polls to one per-process refresh.
+///
+/// `None` means "no unique `qemu-system` process": either none is running or
+/// several are, in which case the scan refuses to pick one. It is not proof
+/// that this VM stopped; a caller that knows the VM folder reads its
+/// `qemu.pid` and checks it with [`qemu_process_is_alive`] instead.
 pub fn sample_vm() -> Option<VmMetrics> {
     let sampler = vm_sampler()?;
     lock_unpoisoned(sampler).sample()

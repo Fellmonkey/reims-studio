@@ -79,13 +79,13 @@ fn test_endpoint(tag: &str) -> (tempfile::TempDir, String) {
 /// really served endpoint and answers them the way the app does.
 struct TestLoop {
     studio: crate::Studio,
-    inbox: tokio::sync::mpsc::UnboundedReceiver<PipeRequest>,
+    inbox: tokio::sync::mpsc::Receiver<PipeRequest>,
 }
 
 impl TestLoop {
     /// Binds `root`'s endpoint and boots the reducer state next to it.
     fn start(root: &Path) -> Self {
-        let (requests, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, inbox) = tokio::sync::mpsc::channel(crate::pipe_server::MAX_QUEUED_REQUESTS);
         assert!(serve(root.to_path_buf(), requests), "bind pipe");
         Self {
             studio: crate::test_support::boot_with_root(root),

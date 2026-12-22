@@ -33,6 +33,7 @@ reims-guest-bridge = { version = "0.6.3", path = "../guest-bridge" }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+proptest.workspace = true
 
 [lib]
 name = "reims_guest_agent"

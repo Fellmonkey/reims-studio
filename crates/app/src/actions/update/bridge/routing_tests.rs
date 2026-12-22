@@ -28,7 +28,10 @@ fn bridge_messages_route_to_their_group() {
 #[test]
 fn lifecycle_and_other_domain_messages_are_not_routed() {
     for message in [
-        Message::BridgeExited(Ok(())),
+        Message::BridgeExited(crate::state::BridgeExit {
+            session: crate::state::BridgeSession::default(),
+            result: Ok(()),
+        }),
         Message::BridgeHealth(true),
         Message::Tick,
     ] {

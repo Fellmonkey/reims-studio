@@ -30,16 +30,14 @@ pub(crate) struct PipeRequest {
 
 /// The update loop's request stream as a boot task: every request arrives
 /// as [`crate::Message::PipeCommand`], in the same queue as GUI actions.
-pub(crate) fn pipe_task(
-    requests: mpsc::UnboundedReceiver<PipeRequest>,
-) -> iced::Task<crate::Message> {
+pub(crate) fn pipe_task(requests: mpsc::Receiver<PipeRequest>) -> iced::Task<crate::Message> {
     iced::Task::run(pipe_request_stream(requests), crate::Message::PipeCommand)
 }
 
 /// One item per pipe request, ending when every sender is gone (app
 /// shutdown).
 fn pipe_request_stream(
-    requests: mpsc::UnboundedReceiver<PipeRequest>,
+    requests: mpsc::Receiver<PipeRequest>,
 ) -> impl iced::futures::Stream<Item = PipeRequest> + 'static {
     iced::futures::stream::unfold(requests, |mut requests| async move {
         let request = requests.recv().await?;

@@ -130,6 +130,9 @@ pub(crate) fn list_snapshots(
     locale: crate::i18n::Locale,
 ) -> AppResult<SnapshotList> {
     let tr = crate::i18n::Translator::new(locale);
+    // A compaction interrupted between its two renames leaves the original
+    // only at `.compact.bak`; open the real image before qemu-img reads it.
+    crate::disk::recover_interrupted_compact(disk);
     ensure_tools(img, disk, &tr)?;
     let info = crate::qimg::info(img, disk, &tr)?;
     let pending_resize = crate::disk::pending_resize_for_virtual(disk, info.virtual_bytes);
@@ -181,6 +184,9 @@ fn run_snapshot_op_with_timeout(
     if crate::disk::is_raw_device_path(disk) {
         return Err(AppError::Invalid(tr.format("disk-raw-unsupported")));
     }
+    // Finish or roll back a compaction swap a previous run left half-done
+    // before qemu-img opens the image.
+    crate::disk::recover_interrupted_compact(disk);
     ensure_tools(img, disk, &tr)?;
     let tag = validate_snapshot_name(tag, &tr).map_err(AppError::Invalid)?;
     // Restoring rewrites the disk's contents: a backing parent of clone
@@ -287,6 +293,39 @@ mod tests {
         assert!(validate_snapshot_name("bad\"name", &tr).is_err());
         assert!(validate_snapshot_name("bad\\name", &tr).is_err());
         assert!(validate_snapshot_name("bad\nname", &tr).is_err());
+    }
+
+    /// A compaction crash between its two renames leaves no `disk.qcow2`;
+    /// listing snapshots must restore the backup before qemu-img reads it.
+    #[test]
+    fn listing_snapshots_recovers_an_interrupted_compact_first() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let disk = dir.path().join("vms").join("testvm").join("disk.qcow2");
+        std::fs::create_dir_all(disk.parent().expect("vm dir")).expect("vm dir");
+        let backup = crate::fsutil::sibling_path(&disk, "compact.bak");
+        std::fs::write(&backup, b"original").expect("backup");
+        std::fs::write(
+            crate::fsutil::sibling_path(&disk, "compact.json"),
+            br#"{"state":"prepared","created_unix":0}"#,
+        )
+        .expect("journal");
+        let shim = reims_testkit::write_executable(
+            dir.path(),
+            "qemu-img",
+            "@echo off\r\necho {\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":2048,\"snapshots\":[]}\r\nexit /b 0\r\n",
+            "#!/bin/sh\nprintf '{\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":2048,\"snapshots\":[]}\\n'\n",
+        );
+
+        let list = super::list_snapshots(&shim, &disk, crate::i18n::Locale::ENGLISH)
+            .expect("list through the shim");
+
+        assert_eq!(list.format, "qcow2");
+        assert_eq!(std::fs::read(&disk).expect("restored disk"), b"original");
+        assert!(!backup.exists(), "the backup was consumed");
+        assert!(
+            !crate::fsutil::sibling_path(&disk, "compact.json").exists(),
+            "journal cleared"
+        );
     }
 
     /// A wedged `qemu-img snapshot` is killed at the deadline and surfaces

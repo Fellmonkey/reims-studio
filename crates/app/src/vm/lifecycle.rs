@@ -572,6 +572,17 @@ fn finish_failed_incoming(
     detail
 }
 
+/// The disk a resume opens: the VM's system disk (raw passthrough or
+/// image), resolved through the same open seam a start uses
+/// ([`crate::disk::vm_disk_path`]), so an interrupted compaction swap is
+/// recovered before the resume touches the disk.
+fn resume_disk_path(root: &Path, name: &str) -> PathBuf {
+    // An unreadable config keeps the historical image-path fallback; the
+    // recovery seam still runs because `vm_disk_path` owns it.
+    let config = read_vm_config(root, name).unwrap_or_else(|_| VmConfig::new(name));
+    crate::disk::vm_disk_path(root, name, &config)
+}
+
 /// Restores a suspended VM: validates the sealed pair, starts QEMU paused
 /// with `-incoming defer`, restores the original extra arguments, migrates
 /// the saved state in over QMP and continues the guest, off the UI thread.
@@ -583,7 +594,7 @@ pub(crate) fn resume_vm_sync(job: &VmResumeJob) -> Result<(), String> {
     // to life over disks its clones still read.
     crate::vm_clone::ensure_not_backing_parent(
         &job.root,
-        &reims_engine_mgr::vm_dir(&job.root, &job.name).join("disk.qcow2"),
+        &resume_disk_path(&job.root, &job.name),
         &tool(&job.root, &job.engine_id, Tool::QemuImg),
     )?;
     let client = CtlClient::at(&job.root, &job.engine_id);
@@ -856,5 +867,35 @@ mod tests {
     fn a_failed_incoming_start_keeps_the_stop_detail() {
         let detail = finish_failed_incoming("no-session", None, || Some(String::from("boom")));
         assert_eq!(detail.as_deref(), Some("boom"));
+    }
+
+    /// The resume path resolves its disk through the same open seam as a
+    /// start: a compaction crash between the two renames restores the
+    /// original from `.compact.bak` before the resume touches the disk.
+    #[test]
+    fn resume_disk_path_restores_an_interrupted_compact_backup() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let name = "resume-vm";
+        let vm_dir = reims_engine_mgr::vm_dir(root, name);
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let disk = vm_dir.join("disk.qcow2");
+        let backup = crate::fsutil::sibling_path(&disk, "compact.bak");
+        std::fs::write(&backup, b"original").expect("backup");
+        std::fs::write(
+            crate::fsutil::sibling_path(&disk, "compact.json"),
+            br#"{"state":"prepared","created_unix":0}"#,
+        )
+        .expect("journal");
+
+        let resolved = super::resume_disk_path(root, name);
+
+        assert_eq!(resolved, disk);
+        assert_eq!(std::fs::read(&disk).expect("restored disk"), b"original");
+        assert!(!backup.exists(), "the backup was consumed");
+        assert!(
+            !crate::fsutil::sibling_path(&disk, "compact.json").exists(),
+            "journal cleared"
+        );
     }
 }

@@ -168,6 +168,11 @@ fn reconcile_pending(
             // suspend below, which reconnects and pauses/verifies the guest
             // itself, so there is no primary error here to append it to.
             let _ = resume_paused_conn(&mut conn);
+            // The fresh suspend dials a new connection, and QEMU's socket
+            // chardev accepts one client at a time: close this one first, or
+            // the two coexist and the redial waits for a greeting that
+            // cannot arrive until the old connection drops.
+            drop(conn);
             clear_pending(dir);
             let _ = std::fs::remove_file(tmp_state);
             // Fall through to a fresh suspend on a new connection.
@@ -567,6 +572,95 @@ mod tests {
             .expect("absent is not an error")
             .is_none(),
             "no listener is the absent-QEMU branch"
+        );
+    }
+
+    /// The reconcile connection must be closed before the fresh suspend dials
+    /// again: QEMU's socket chardev accepts one client at a time, so keeping
+    /// the old connection alive makes the redial wait on a greeting that
+    /// cannot arrive until it drops.
+    #[test]
+    fn reconcile_pending_closes_its_connection_before_redialing() {
+        use super::super::super::format::write_pending;
+        use crate::qmp::{FakeAction, bind_fake_qmp_socket, serve_fake_qmp};
+        use crate::suspend::SuspendExpectation;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _session = lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dir = directory.path();
+        let expected = SuspendExpectation {
+            vm_name: String::from("macos-tahoe"),
+            ram_mib: 8192,
+            vcpus: 4,
+            resolution: String::from("1920x1080"),
+            graphics: String::from("Reims"),
+            disk_bus: String::from("Nvme"),
+            engine_id: String::from("win64-test-engine"),
+            qemu_revision: String::from("0123456789abcdef0123456789abcdef01234567"),
+        };
+        // A pending marker routes suspend_to_file through reconcile_pending.
+        write_pending(dir, &[String::from("C:/vm/disk.qcow2")]).expect("pending marker");
+        let socket = dir.join("qmp.sock");
+        let listener = bind_fake_qmp_socket(&socket).expect("qmp listener");
+
+        // Fake connections still open, and whether the redial was served
+        // while the first one was still alive.
+        let open = Arc::new(AtomicUsize::new(0));
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let server = {
+            let open = Arc::clone(&open);
+            let overlapped = Arc::clone(&overlapped);
+            std::thread::spawn(move || {
+                // First connection: the interrupted migration reads as
+                // failed, so the reconcile resumes the guest and re-suspends.
+                let (stream, _) = listener.accept().expect("accept first");
+                let first_open = Arc::clone(&open);
+                let first = std::thread::spawn(move || {
+                    first_open.fetch_add(1, Ordering::SeqCst);
+                    serve_fake_qmp(stream, |request, _captured| {
+                        if request["execute"].as_str() == Some("query-migrate") {
+                            FakeAction::Reply(serde_json::json!({
+                                "return": {"status": "failed"}
+                            }))
+                        } else {
+                            FakeAction::AutoReply
+                        }
+                    });
+                    first_open.fetch_sub(1, Ordering::SeqCst);
+                });
+                // Second connection: the fresh suspend's dial. It is only
+                // served once the first connection is gone; a redial that
+                // finds it open is exactly the regression this guards.
+                let (stream, _) = listener.accept().expect("accept second");
+                let mut checked = false;
+                serve_fake_qmp(stream, |_request, _captured| {
+                    if !checked {
+                        checked = true;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        while open.load(Ordering::SeqCst) != 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        overlapped.store(open.load(Ordering::SeqCst) != 0, Ordering::SeqCst);
+                    }
+                    FakeAction::DropWithoutReply
+                });
+                first.join().expect("first connection thread");
+            })
+        };
+
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        assert!(
+            super::suspend_to_file(&socket, dir, &expected, &progress).is_err(),
+            "the redial is scripted to fail, but it must be reached"
+        );
+        server.join().expect("server thread");
+        assert!(
+            !overlapped.load(Ordering::SeqCst),
+            "the reconcile connection must close before the redial"
         );
     }
 }

@@ -20,10 +20,10 @@ use crate::run_doctor;
 use crate::start_bridge;
 use crate::state::Load;
 use crate::state::{
-    BridgeUiState, DataMigrateUiState, DiskImportUiState, DoctorUiState, EngineInstallState,
-    EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState, InstallerUiState,
-    LocaleState, MetricsState, PipeUiState, PreviewState, SnapshotUiState, SuspendUiState,
-    ThemeState, TrayState, UpdateUiState, VmManagerUiState, VmRuntimeState,
+    BridgeSession, BridgeUiState, DataMigrateUiState, DiskImportUiState, DoctorUiState,
+    EngineInstallState, EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState,
+    InstallerUiState, LocaleState, MetricsState, PipeUiState, PreviewState, SnapshotUiState,
+    SuspendUiState, ThemeState, TrayState, UpdateUiState, VmManagerUiState, VmRuntimeState,
 };
 use crate::tray;
 use crate::ui;
@@ -92,7 +92,10 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     // functional everywhere, so it is logged (like the catalog failure
     // in `boot_from`) instead of shown as a status notice.
     let pipe_root = studio.portable_root.clone();
-    let (pipe_requests, pipe_inbox) = tokio::sync::mpsc::unbounded_channel();
+    // Bounded on purpose: with at most one request per handler thread the
+    // queue can never outgrow the handlers, and a request arriving while
+    // it is full is answered busy instead of growing memory without limit.
+    let (pipe_requests, pipe_inbox) = tokio::sync::mpsc::channel(pipe_server::MAX_QUEUED_REQUESTS);
     if !pipe_server::serve(pipe_root, pipe_requests) {
         studio.push_log(studio.locale.tr("act-boot-pipe-unavailable-log"));
     }
@@ -411,6 +414,7 @@ pub(super) fn boot_from_with_probe(
             total: 0,
         },
         bridge: BridgeUiState {
+            session: BridgeSession::default(),
             token: bridge_token,
             install_secret: None,
             stop: None,
