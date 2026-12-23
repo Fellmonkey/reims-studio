@@ -58,8 +58,8 @@ reims-testkit = { version = "0.6.3", path = "../testkit" }
 # Aligned with the resvg/usvg 0.48 chain that iced_vello_cpu already links
 # (`default-features = false` like iced: the logo SVG has no text, raster
 # images or fonts). The render_logo example is the only user.
-resvg = { version = "0.48.1", default-features = false }
-usvg = { version = "0.48.1", default-features = false }
+resvg = { version = "0.51.0", default-features = false }
+usvg = { version = "0.51.0", default-features = false }
 
 [[bench]]
 name = "monitor_advice"
