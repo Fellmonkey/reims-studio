@@ -28,9 +28,8 @@ fn read_number_file_defaults_and_parses_digits() {
 fn counters_keep_the_shell_file_formats_and_sum() {
     let dir = tempfile::tempdir().expect("temp dir");
     let agent = test_agent(dir.path());
-    // Legacy file + per-source files sum; the tmp scratch and
-    // other counters' files never leak in.
-    fs::write(dir.path().join("typed_image_applied.count"), "2").expect("write");
+    // Per-source files sum; the tmp scratch and other counters'
+    // files never leak in.
     fs::write(dir.path().join("typed_image_applied.count.main"), "3").expect("write");
     fs::write(dir.path().join("typed_image_applied.count.sync"), "bad").expect("write");
     fs::write(
@@ -39,13 +38,13 @@ fn counters_keep_the_shell_file_formats_and_sum() {
     )
     .expect("write");
     fs::write(dir.path().join("typed_files_applied.count.main"), "50").expect("write");
-    assert_eq!(agent.counter_sum("typed_image_applied"), 5);
+    assert_eq!(agent.counter_sum("typed_image_applied"), 3);
 
     agent.bump_counter("typed_image_applied");
     let main = fs::read_to_string(dir.path().join("typed_image_applied.count.main"))
         .expect("main counter");
     assert_eq!(main, "4", "digits, no newline, incremented in place");
-    assert_eq!(agent.counter_sum("typed_image_applied"), 6);
+    assert_eq!(agent.counter_sum("typed_image_applied"), 4);
     assert!(
         !dir.path()
             .join(format!(

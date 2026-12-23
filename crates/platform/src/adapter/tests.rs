@@ -40,8 +40,6 @@ fn spec(os: HostOs, graphics: GraphicsMode) -> VmSpec {
         gpu_driver_file: None,
         bridge_socket: None,
         tap_ifname: None,
-        mgmt_out_socket: None,
-        mgmt_in_socket: None,
         provision_image: None,
     }
 }
@@ -512,8 +510,6 @@ fn bridge_mode_renders_stream_main_and_management_pair() {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
     input.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
-    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
-    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
     let adapter = EngineAdapter::for_abi(1).expect("adapter");
     let command = adapter.build(&input).expect("bridge command");
     assert!(has_arg(
@@ -593,8 +589,6 @@ fn linux_bridge_mode_renders_tap_main_without_stream() {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
     input.tap_ifname = Some(String::from("reims-maco-4c16"));
-    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
-    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
     let adapter = EngineAdapter::for_abi(1).expect("adapter");
     let command = adapter.build(&input).expect("linux bridge command");
     assert!(has_arg(
@@ -649,8 +643,6 @@ fn off_mode_renders_only_the_management_pair() {
         uplink_name: None,
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
-    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
-    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
     let adapter = EngineAdapter::for_abi(1).expect("adapter");
     let command = adapter.build(&input).expect("off command");
     assert!(has_arg(&command, "user,id=reimstools-net,ipv6=off"));
@@ -689,8 +681,6 @@ fn option_values_double_embedded_commas() {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
     input.bridge_socket = Some(String::from("/tmp/vm/bri,dge.sock"));
-    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt,out.sock"));
-    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt,in.sock"));
     input.vm.disk_kind = DiskKind::Raw;
     input.vm.raw_disk_path = Some(String::from("/dev/disk,by-id/x"));
     let command = adapter.build(&input).expect("comma command");
@@ -706,9 +696,6 @@ fn option_values_double_embedded_commas() {
         "format=host_device,file=/dev/disk,,by-id/x,",
         // Bridge stream socket.
         "stream,id=reimsbridge0,addr.type=unix,addr.path=/tmp/vm/bri,,dge.sock",
-        // Management relay chardevs.
-        "socket,id=reimstools-out-chardev,path=/tmp/vm/mgmt,,out.sock",
-        "socket,id=reimstools-in-chardev,path=/tmp/vm/mgmt,,in.sock",
         // REIMSPROV image.
         "id=reimsprov,if=none,format=raw,readonly=on,file=prov,,img",
     ] {
@@ -728,8 +715,6 @@ fn option_values_double_embedded_commas() {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
     tap.tap_ifname = Some(String::from("tap,0"));
-    tap.mgmt_out_socket = Some(String::from("/tmp/mgmt-out.sock"));
-    tap.mgmt_in_socket = Some(String::from("/tmp/mgmt-in.sock"));
     let command = adapter.build(&tap).expect("tap command");
     assert!(
         has_arg(
@@ -741,14 +726,11 @@ fn option_values_double_embedded_commas() {
     );
 }
 
-/// The relay's role in the rendered command: the two management
-/// chardevs are endpoints only. No `filter-redirector` (or any other
-/// QEMU object) references them, so the relay forwards no frames; the
-/// management link the guest tools use is the `user` netdev's
-/// `guestfwd` to the guest-bridge server. Pinned for bridge and off
-/// (which carry the pair) and NAT (which carries no redirector either).
+/// The management NIC's rendered command: the guestfwd chardev is the one
+/// management link the guest tools use, and no relay chardev exists any
+/// more. Pinned for bridge and off; NAT renders no management pair.
 #[test]
-fn management_chardevs_are_inert_endpoints_without_a_redirector() {
+fn management_netdev_carries_only_the_guestfwd_link() {
     use reims_core::contracts::{NetworkConfig, NetworkMode};
 
     let adapter = EngineAdapter::for_abi(1).expect("adapter");
@@ -761,8 +743,6 @@ fn management_chardevs_are_inert_endpoints_without_a_redirector() {
             mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
         });
         input.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
-        input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
-        input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
         let command = adapter.build(&input).expect("bridge/off command");
 
         assert!(
@@ -773,30 +753,15 @@ fn management_chardevs_are_inert_endpoints_without_a_redirector() {
             "{mode:?}: no filter-redirector may be rendered: {:?}",
             command.args
         );
-        for definition in [
-            "socket,id=reimstools-out-chardev,path=/tmp/vm/mgmt-out.sock",
-            "socket,id=reimstools-in-chardev,path=/tmp/vm/mgmt-in.sock",
-        ] {
-            assert!(
-                has_arg(&command, definition),
-                "{mode:?}: the relay endpoint must be defined: {definition}"
-            );
-        }
-        for id in ["reimstools-out-chardev", "reimstools-in-chardev"] {
-            for (index, arg) in command.args.iter().enumerate() {
-                if arg.contains(id) {
-                    assert_eq!(
-                        index
-                            .checked_sub(1)
-                            .and_then(|previous| command.args.get(previous))
-                            .map(String::as_str),
-                        Some("-chardev"),
-                        "{mode:?}: {id} must be an unattached chardev definition only: {:?}",
-                        command.args
-                    );
-                }
-            }
-        }
+        assert!(
+            !command
+                .args
+                .iter()
+                .any(|arg| arg.contains("reimstools-out-chardev")
+                    || arg.contains("reimstools-in-chardev")),
+            "{mode:?}: the relay chardevs are gone: {:?}",
+            command.args
+        );
         assert!(
             !command
                 .args

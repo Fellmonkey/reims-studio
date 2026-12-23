@@ -13,24 +13,15 @@ use reims_core::prelude::{VmConfig, effective_network_config};
 use super::ctl_vm_dir;
 
 /// The AF_UNIX socket paths of one VM's packetbridge endpoints: the
-/// main bridge chardev and the management relay's listener pair. One
+/// main bridge chardev and the guest-bridge server port. One
 /// definition shared by registration (which stamps the paths into
 /// `extra_args`) and the start/resume lifecycle (which binds the
-/// listeners), so the two can never disagree about where QEMU should
+/// listener), so the two can never disagree about where QEMU should
 /// connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetworkSockets {
     /// Main bridge chardev socket (bridge mode only).
     pub bridge: PathBuf,
-    /// Management relay's output chardev endpoint
-    /// (`reimstools-out-chardev`): the relay binds this listener before
-    /// start, QEMU connects as a client, and no QEMU object consumes the
-    /// chardev, so it carries no frames in the current shape.
-    pub mgmt_out: PathBuf,
-    /// Management relay's input chardev endpoint
-    /// (`reimstools-in-chardev`): the second listener, inert for the
-    /// same reason as [`Self::mgmt_out`].
-    pub mgmt_in: PathBuf,
     /// The guest-bridge server port on the host loopback (the
     /// management netdev's guestfwd target).
     pub bridge_port: u16,
@@ -64,8 +55,6 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
     let dir = ctl_vm_dir(root, name);
     NetworkSockets {
         bridge: socket_in(&dir, "bridge.sock", "bridge", SOCKET_PATH_MAX),
-        mgmt_out: socket_in(&dir, "mgmt-out.sock", "mgmt-out", SOCKET_PATH_MAX),
-        mgmt_in: socket_in(&dir, "mgmt-in.sock", "mgmt-in", SOCKET_PATH_MAX),
         bridge_port: crate::bridge_port_in(root),
     }
 }

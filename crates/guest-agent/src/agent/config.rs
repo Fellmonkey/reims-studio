@@ -481,6 +481,7 @@ mod tests {
             "note.txt",
             "ВМ-1",
             "отчёт (1).pdf",
+            "файл 👨‍👩‍👧‍👦.txt",
             ".hidden",
             " lead",
             "trail ",

@@ -13,7 +13,7 @@ use super::*;
 /// marker makes the next tick repeat the work it was meant to suppress
 /// (re-apply or re-upload the same clipboard item), so the error must
 /// reach the agent log instead of being discarded.
-fn write_marker(path: PathBuf, contents: impl AsRef<[u8]>) {
+pub(super) fn write_marker(path: PathBuf, contents: impl AsRef<[u8]>) {
     if let Err(error) = fs::write(&path, contents) {
         eprintln!(
             "guest-agent: marker {} not written: {error}",
@@ -401,17 +401,15 @@ impl Agent {
     /// `~/ReimsClipboard-<id>/<name>.part` with overlay progress and
     /// cancel polling, is renamed into place only at the
     /// meta-advertised size (unknown/0 from an older bridge: curl
-    /// success is enough), and only then published to the
-    /// pasteboard as file URLs. Clipboard sends (any method but
-    /// `drag`) are instead delivered straight into a folder when one
-    /// resolves (Finder's front window or the Desktop; see [`finder`])
-    /// and the pasteboard is cleared so the host's follow-up Cmd+V
-    /// cannot duplicate the delivery. Host drops keep the pasteboard so
-    /// the host's restored pre-click can target the exact drop point;
-    /// with no usable pasteboard at all the shared folder receives the
-    /// payload instead of losing it. A
+    /// success is enough), and only then published to the pasteboard
+    /// as file URLs. Both a clipboard copy and a host drop stay on the
+    /// pasteboard: a copy must let the user paste where they want
+    /// (never auto-deliver into a Finder window or the Desktop), and
+    /// the drop's host pre-click already focuses the exact drop point
+    /// before the paste chord. With no usable pasteboard at all the
+    /// shared folder receives the payload instead of losing it. A
     /// size mismatch or a failed download refuses the whole payload
-    /// before any write, and never acks.
+    /// before any write and never records it as applied.
     pub(super) async fn apply_typed_files_from_host(
         &mut self,
         meta: &ClipboardMetaWire,
@@ -579,95 +577,59 @@ impl Agent {
             // timeout-after-write can be probed instead of counted
             // as a failure.
             let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
-            // Direct folder delivery for clipboard sends: Finder's
-            // front window folder when it is frontmost, else the
-            // Desktop. Host drops (`drag`) deliberately keep the
-            // pasteboard: the host's pre-click focuses the exact drop
-            // point (a Finder window or the Desktop itself) right
-            // before the paste chord, and delivering into the front
-            // window here would consume the pasteboard first and put a
-            // Desktop drop into whichever window happened to be open.
-            let mut typed_applied = false;
-            let mut finder_delivered = false;
-            let mut delivery_dest = String::new();
-            let direct_folder = if method == "drag" {
-                None
-            } else {
-                finder::delivery_target_folder(&*self.pasteboard, self.config.home_dir())
-            };
-            if let Some(folder) = direct_folder
-                && finder::deliver_files_to_folder(&downloaded_paths, &folder)
-            {
-                let _ = self.pasteboard.restore_flavors(&[]);
-                // The files landed in the Finder folder; nothing
-                // may reference the staging copies any more, so
-                // this payload's staging dir goes away with them
-                // instead of lingering (empty) in the guest home.
-                let _ = fs::remove_dir_all(&download_dir);
-                delivery_dest = folder.to_string_lossy().into_owned();
-                finder_delivered = true;
+            // Pasteboard delivery only, for every method: a clipboard
+            // copy puts file URLs on the pasteboard so the user pastes
+            // where they want (the Finder front window - visible or
+            // minimized - is never an implicit destination), and a host
+            // drop keeps it for the host's restored pre-click + paste
+            // chord. The staging files stay referenced by the pasteboard
+            // until the next apply supersedes them.
+            // The journal destination is the frontmost application at
+            // apply time, or the share when that is the last resort.
+            let mut delivery_dest = self.pasteboard_dest();
+            let mut typed_applied = self.pasteboard.write_files(&downloaded_paths).is_ok();
+            if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
                 typed_applied = true;
             }
-            if !typed_applied {
-                // The pasteboard path keeps its staging files (the
-                // pasteboard references them until the next apply
-                // supersedes it); the journal dest is the
-                // frontmost application at apply time.
-                delivery_dest = self.pasteboard_dest();
-                let write_result = self.pasteboard.write_files(&downloaded_paths);
-                typed_applied = write_result.is_ok();
-                if !typed_applied && self.timeout_write_landed_files(cc_before, &downloaded_paths) {
-                    typed_applied = true;
-                }
-                // No usable pasteboard (no desktop session): the
-                // mounted share is the last-resort delivery so the
-                // payload still reaches the host instead of being lost.
-                if !typed_applied
-                    && self.pasteboard.probe().is_err()
-                    && let Some(share) = finder::share_folder(self.config.home_dir())
-                    && finder::deliver_files_to_folder(&downloaded_paths, &share)
-                {
-                    let _ = fs::remove_dir_all(&download_dir);
-                    delivery_dest = share.to_string_lossy().into_owned();
-                    finder_delivered = true;
-                    typed_applied = true;
-                }
+            // No usable pasteboard (no desktop session): the mounted
+            // share is the last-resort delivery so the payload still
+            // reaches the host instead of being lost.
+            if !typed_applied
+                && self.pasteboard.probe().is_err()
+                && let Some(share) = finder::share_folder(self.config.home_dir())
+                && finder::deliver_files_to_folder(&downloaded_paths, &share)
+            {
+                let _ = fs::remove_dir_all(&download_dir);
+                delivery_dest = share.to_string_lossy().into_owned();
+                typed_applied = true;
             }
             self.overlay_transfer_clear();
             if typed_applied {
-                // Record before the ack: an ack failure must never
-                // re-apply this payload and clobber copies the user
-                // made meanwhile.
+                // Record the applied id: the longpoll position advances
+                // from it, so this payload is never re-applied and cannot
+                // clobber copies the user made meanwhile.
                 write_marker(
                     self.state_path("clipboard-host-last-id"),
                     meta_id.to_string(),
                 );
                 self.clear_retry_record("clipboard-host-retry", &meta_id.to_string());
-                // Prune to exactly the live delivery: the
-                // pasteboard path keeps only this payload's dir
-                // (the pasteboard references it), the Finder path
-                // keeps none (its dir is already removed above and
-                // the cleared pasteboard references nothing).
-                if finder_delivered {
-                    self.prune_old_clipboard_dirs(None);
-                } else {
-                    self.prune_old_clipboard_dirs(Some(&download_dir));
-                }
-                if self.client.ack(meta_id).await.is_ok() {
-                    self.bump_counter("typed_files_applied");
-                    self.overlay_note_event_full(
-                        "h2g",
-                        "files",
-                        &first_name,
-                        dl_bytes_done,
-                        "ok",
-                        "",
-                        "done",
-                        &delivery_dest,
-                        method,
-                        &first_dim,
-                    );
-                }
+                // Prune to exactly the live delivery: the pasteboard
+                // path keeps only this payload's dir (the pasteboard
+                // references it).
+                self.prune_old_clipboard_dirs(&download_dir);
+                self.bump_counter("typed_files_applied");
+                self.overlay_note_event_full(
+                    "h2g",
+                    "files",
+                    &first_name,
+                    dl_bytes_done,
+                    "ok",
+                    "",
+                    "done",
+                    &delivery_dest,
+                    method,
+                    &first_dim,
+                );
                 let last = self.pbpaste_safe();
                 self.last.clone_from(&last);
                 self.seen_text.clone_from(&last);
@@ -708,8 +670,8 @@ impl Agent {
     /// progress/cancel polling, renamed only at the meta `size=`
     /// byte count, written to the pasteboard, echo-hash seeded so
     /// capturing it back is not uploaded as a new payload, then
-    /// acked. Bytes identical to the last guest upload are our own
-    /// payload coming back — ack and record, never re-apply.
+    /// recorded. Bytes identical to the last guest upload are our own
+    /// payload coming back — consume and record, never re-apply.
     pub(super) async fn apply_typed_image_from_host(
         &mut self,
         meta: &ClipboardMetaWire,
@@ -831,16 +793,15 @@ impl Agent {
             file_checksum_bytes(&host_png_bytes)
         };
         // Own echo: bytes identical to the last guest upload are our
-        // own payload coming back — ack and record, never re-apply.
+        // own payload coming back — record, never re-apply.
         if !host_png_sum.is_empty()
-            && host_png_sum == read_state_text(&self.state_path("clipboard-guest-image.hash"))
+            && host_png_sum == read_state_text(&self.state_path(clip_echo::IMAGE_ECHO_STATE))
         {
             write_marker(
                 self.state_path("clipboard-host-last-id"),
                 meta_id.to_string(),
             );
             self.clear_retry_record("clipboard-host-retry", &meta_id.to_string());
-            let _ = self.client.ack(meta_id).await;
             return;
         }
         // Capture the changeCount before applying (timeout-after-write
@@ -852,9 +813,8 @@ impl Agent {
             typed_applied = true;
         }
         if typed_applied {
-            // Record before the ack (see the files branch): an ack
-            // failure must not cause a re-apply over interim user
-            // copies.
+            // Record the applied id (see the files branch): a lost
+            // record must not cause a re-apply over interim user copies.
             write_marker(
                 self.state_path("clipboard-host-last-id"),
                 meta_id.to_string(),
@@ -870,17 +830,15 @@ impl Agent {
                 // Seed the guest-to-host image hash with the bytes
                 // just applied so capturing this same pasteboard
                 // image is not uploaded straight back.
-                write_marker(self.state_path("clipboard-guest-image.hash"), &applied_sum);
+                write_marker(self.state_path(clip_echo::IMAGE_ECHO_STATE), &applied_sum);
             }
-            if self.client.ack(meta_id).await.is_ok() {
-                self.bump_counter("typed_image_applied");
-                let done_bytes = fs::metadata(&host_png_file).map_or(img_actual, |m| m.len());
-                let dest = self.pasteboard_dest();
-                let dim = journal::png_dimensions(&applied_bytes);
-                self.overlay_note_event_full(
-                    "h2g", "image", "image", done_bytes, "ok", "", "done", &dest, method, &dim,
-                );
-            }
+            self.bump_counter("typed_image_applied");
+            let done_bytes = fs::metadata(&host_png_file).map_or(img_actual, |m| m.len());
+            let dest = self.pasteboard_dest();
+            let dim = journal::png_dimensions(&applied_bytes);
+            self.overlay_note_event_full(
+                "h2g", "image", "image", done_bytes, "ok", "", "done", &dest, method, &dim,
+            );
             let last = self.pbpaste_safe();
             self.last.clone_from(&last);
             self.seen_text.clone_from(&last);
@@ -962,15 +920,13 @@ impl Agent {
     /// payload was successfully applied: keeps exactly `current`
     /// (the just-applied pasteboard payload's dir — the pasteboard
     /// references its files until the next apply supersedes them)
-    /// and removes every other real staging dir; `None` (a Finder
-    /// delivery, whose files landed in the Finder folder and
-    /// whose pasteboard was cleared) removes them all. The older
+    /// and removes every other real staging dir. The older
     /// keep-current-plus-freshest-other retention let superseded
     /// generations live on in the guest home (and dirs from
     /// failed downloads were never pruned at all, since this ran
     /// only on success). Best effort; callers invoke this only
     /// after a successful apply.
-    fn prune_old_clipboard_dirs(&self, current_dir: Option<&Path>) {
+    fn prune_old_clipboard_dirs(&self, current_dir: &Path) {
         let home = self.config.home_dir();
         let Ok(entries) = fs::read_dir(home) else {
             return;
@@ -981,7 +937,7 @@ impl Agent {
                 continue;
             }
             let path = entry.path();
-            if current_dir == Some(path.as_path()) {
+            if current_dir == path.as_path() {
                 continue;
             }
             let Ok(metadata) = fs::symlink_metadata(&path) else {

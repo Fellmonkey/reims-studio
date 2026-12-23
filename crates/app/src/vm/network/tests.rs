@@ -1,6 +1,5 @@
 use super::linux_tap_decision;
 use reims_packetbridge::Adapter;
-use std::path::Path;
 
 /// One enumerated adapter as the decision reads it: `status` is the
 /// sysfs-style `"Up"`/`"Disconnected"` spelling.
@@ -162,20 +161,17 @@ fn tap_prepare_decision_only_skips_a_proven_bridged_adapter() {
     }
 }
 
-/// The management relay's runtime role in the current shape:
-/// bridge/off starts bind its two listeners (the rendered QEMU
-/// management chardevs connect as clients and abort the launch
-/// without them), while NAT binds nothing. No QEMU object attaches
-/// those chardevs, so no frames are asserted — the guest-bridge
-/// portal rides the management netdev's `guestfwd`.
+/// Off and NAT sessions bind no AF_UNIX listener any more: the only
+/// guest networking endpoint is the management netdev's `guestfwd`
+/// (a TCP port on the host loopback), so no per-VM socket is created.
 #[test]
-fn off_mode_session_binds_the_management_relay_listeners() {
+fn off_and_nat_sessions_bind_no_listener() {
     use super::{close_network_session, open_network_session};
     use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig};
 
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path();
-    let name = "relay-listener-off";
+    let name = "no-listener-off";
     let mut config = VmConfig::new(name);
     config.set_network_config(NetworkConfig {
         mode: NetworkMode::Off,
@@ -186,54 +182,25 @@ fn off_mode_session_binds_the_management_relay_listeners() {
     let sockets = crate::actions::ctl::network_socket_paths(root, name);
     let _token = open_network_session(root, name, &config).expect("off-mode session opens");
     assert!(
-        sockets.mgmt_out.exists(),
-        "the relay binds the output chardev listener: {}",
-        sockets.mgmt_out.display()
-    );
-    assert!(
-        sockets.mgmt_in.exists(),
-        "the relay binds the input chardev listener: {}",
-        sockets.mgmt_in.display()
-    );
-    assert!(
         !sockets.bridge.exists(),
         "off mode has no main-bridge listener: {}",
         sockets.bridge.display()
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        UnixStream::connect(&sockets.mgmt_out).expect("listener accepts the chardev client");
-        UnixStream::connect(&sockets.mgmt_in).expect("listener accepts the chardev client");
-    }
     close_network_session(name);
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        assert!(
-            UnixStream::connect(&sockets.mgmt_out).is_err(),
-            "the output listener must close with the session"
-        );
-        assert!(
-            UnixStream::connect(&sockets.mgmt_in).is_err(),
-            "the input listener must close with the session"
-        );
-    }
+    assert_eq!(current_generation(name), None);
 
-    // NAT binds no listener at all.
-    let mut nat = VmConfig::new("relay-listener-nat");
+    // NAT binds no listener either.
+    let mut nat = VmConfig::new("no-listener-nat");
     nat.set_network_config(NetworkConfig::nat());
-    let nat_sockets = crate::actions::ctl::network_socket_paths(root, "relay-listener-nat");
-    let _token = open_network_session(root, "relay-listener-nat", &nat).expect("NAT session");
-    assert!(!nat_sockets.mgmt_out.exists());
-    assert!(!nat_sockets.mgmt_in.exists());
+    let nat_sockets = crate::actions::ctl::network_socket_paths(root, "no-listener-nat");
+    let _token = open_network_session(root, "no-listener-nat", &nat).expect("NAT session");
     assert!(!nat_sockets.bridge.exists());
-    close_network_session("relay-listener-nat");
+    close_network_session("no-listener-nat");
+    assert_eq!(current_generation("no-listener-nat"), None);
 }
 
-/// A config whose session binds only the management relay listeners
-/// (off mode, no uplink, no TAP): the cheapest real session for the
-/// concurrency tests.
+/// A config with no uplink and no TAP (off mode): the cheapest real
+/// session for the concurrency tests.
 fn off_mode_config(name: &str) -> reims_core::prelude::VmConfig {
     use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig};
 
@@ -245,20 +212,6 @@ fn off_mode_config(name: &str) -> reims_core::prelude::VmConfig {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
     config
-}
-
-/// Whether the AF_UNIX listener at `path` is still accepting: the
-/// relay listener is the only server on that path, so a connect
-/// proves it is alive and a refused one proves it is gone.
-fn listener_accepts(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::net::UnixStream::connect(path).is_ok()
-    }
-    #[cfg(windows)]
-    {
-        uds_windows::UnixStream::connect(path).is_ok()
-    }
 }
 
 /// Generation of the registry's current session for `name`, if any.
@@ -281,7 +234,6 @@ fn stale_start_failure_does_not_close_the_newer_network_session() {
     let root = dir.path();
     let name = "stale-start-close";
     let config = off_mode_config(name);
-    let sockets = crate::actions::ctl::network_socket_paths(root, name);
 
     let stale = open_network_session(root, name, &config).expect("first session");
     let current = open_network_session(root, name, &config).expect("second session");
@@ -293,25 +245,13 @@ fn stale_start_failure_does_not_close_the_newer_network_session() {
 
     close_network_session_if(name, stale);
 
-    assert!(
-        listener_accepts(&sockets.mgmt_out),
-        "a stale close must not touch the newer session's output listener"
+    assert_eq!(
+        current_generation(name),
+        Some(current.0),
+        "a stale close must not touch the newer session"
     );
-    assert!(
-        listener_accepts(&sockets.mgmt_in),
-        "a stale close must not touch the newer session's input listener"
-    );
-    assert_eq!(current_generation(name), Some(current.0));
 
     close_network_session_if(name, current);
-    assert!(
-        !listener_accepts(&sockets.mgmt_out),
-        "the owning token closes the output listener"
-    );
-    assert!(
-        !listener_accepts(&sockets.mgmt_in),
-        "the owning token closes the input listener"
-    );
     assert_eq!(current_generation(name), None);
 }
 
@@ -327,7 +267,6 @@ fn a_close_during_open_does_not_let_the_session_install_afterwards() {
     let root = dir.path();
     let name = "close-during-open";
     let config = off_mode_config(name);
-    let sockets = crate::actions::ctl::network_socket_paths(root, name);
 
     // Hold the lifecycle lock the open will wait on.
     let held = crate::fsutil::FileLock::try_acquire(&op_lock_path(root, name))
@@ -367,14 +306,6 @@ fn a_close_during_open_does_not_let_the_session_install_afterwards() {
     // close took its session; the final state is the same.
     let _ = worker.join().expect("open thread");
     closer.join().expect("close thread");
-    assert!(
-        !listener_accepts(&sockets.mgmt_out),
-        "no output listener after the close"
-    );
-    assert!(
-        !listener_accepts(&sockets.mgmt_in),
-        "no input listener after the close"
-    );
     assert_eq!(current_generation(name), None);
 }
 
@@ -403,7 +334,6 @@ fn a_close_by_token_closes_its_session_after_a_newer_claim() {
                 session: Some(PacketBridgeSession {
                     generation: 5,
                     bridge: None,
-                    relay: None,
                     windows_tap: None,
                     linux_tap: None,
                     linux_tap_created: false,
@@ -502,7 +432,6 @@ fn a_newer_claim_makes_the_installed_session_not_current() {
                 session: Some(PacketBridgeSession {
                     generation: 5,
                     bridge: None,
-                    relay: None,
                     windows_tap: None,
                     linux_tap: None,
                     linux_tap_created: false,
@@ -529,7 +458,6 @@ fn a_close_that_cannot_take_the_lifecycle_lock_falls_back_to_the_watermark() {
     let root = dir.path();
     let name = "close-lock-fallback";
     let config = off_mode_config(name);
-    let sockets = crate::actions::ctl::network_socket_paths(root, name);
     let _token = open_network_session(root, name, &config).expect("session");
     let held = crate::fsutil::FileLock::try_acquire(&op_lock_path(root, name))
         .expect("lock file opens")
@@ -543,10 +471,6 @@ fn a_close_that_cannot_take_the_lifecycle_lock_falls_back_to_the_watermark() {
     assert!(
         elapsed < Duration::from_secs(10),
         "the close must not block on the held lock, took {elapsed:?}"
-    );
-    assert!(
-        !listener_accepts(&sockets.mgmt_out),
-        "the fallback still takes and closes the session"
     );
     assert_eq!(current_generation(name), None);
 }
@@ -606,7 +530,6 @@ fn concurrent_open_close_loop_leaves_no_listener_after_the_final_close() {
     let root = dir.path().to_path_buf();
     let name = "concurrent-open-close";
     let config = off_mode_config(name);
-    let sockets = crate::actions::ctl::network_socket_paths(&root, name);
     let barrier = Arc::new(Barrier::new(WORKERS + 1));
     let mut workers = Vec::new();
     for worker in 0..WORKERS {
@@ -632,13 +555,5 @@ fn concurrent_open_close_loop_leaves_no_listener_after_the_final_close() {
         worker.join().expect("worker thread");
     }
     close_network_session(name);
-    assert!(
-        !listener_accepts(&sockets.mgmt_out),
-        "no output listener survives the final close"
-    );
-    assert!(
-        !listener_accepts(&sockets.mgmt_in),
-        "no input listener survives the final close"
-    );
     assert_eq!(current_generation(name), None);
 }

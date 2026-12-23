@@ -1,7 +1,7 @@
 use super::{
     DropBudget, DropRejection, GuestActivity, MAX_DROP_ENTRIES, MAX_DROP_FILE_BYTES,
     MAX_DROP_TOTAL_BYTES, collect_incoming_files, expected_files_fingerprint, install_secret,
-    new_incoming_files, parse_guest_activity, safe_clipboard_name, typed_fingerprint,
+    new_incoming_files, parse_guest_activity, typed_fingerprint,
 };
 
 #[test]
@@ -59,42 +59,6 @@ fn guest_activity_rejects_malformed_reports() {
     assert_eq!(parse_guest_activity("[]"), None);
     assert_eq!(parse_guest_activity(""), None);
     assert_eq!(parse_guest_activity("not json"), None);
-}
-
-#[test]
-fn clipboard_names_are_made_bridge_safe_and_unique() {
-    let mut taken = Vec::new();
-    // Spaces survive (the bridge accepts internal spaces); only
-    // characters outside the clipboard-name charset become `_`.
-    assert_eq!(
-        safe_clipboard_name("my notes (final).txt", &mut taken),
-        "my notes _final_.txt"
-    );
-    assert_eq!(
-        safe_clipboard_name("my notes (final).txt", &mut taken),
-        "my notes _final_ copy.txt"
-    );
-    assert_eq!(
-        safe_clipboard_name("  padded name.txt  ", &mut taken),
-        "padded name.txt"
-    );
-    assert_eq!(safe_clipboard_name("...hidden", &mut taken), "hidden");
-    // Trimming the space exposes a leading dot; the loop strips both.
-    assert_eq!(safe_clipboard_name(" .hidden", &mut taken), "hidden copy");
-    assert_eq!(safe_clipboard_name("тест.txt", &mut taken), "____.txt");
-    assert_eq!(safe_clipboard_name("", &mut taken), "file");
-    // A trailing dot would be stripped by Windows path handling and
-    // fail the bridge predicate; the mapped name drops it too.
-    assert_eq!(safe_clipboard_name("notes.", &mut taken), "notes");
-    assert!(reims_guest_bridge::is_valid_clipboard_name("notes"));
-
-    // The dedup suffix respects the 128-byte cap.
-    let long = "a".repeat(128);
-    assert_eq!(safe_clipboard_name(&long, &mut taken).len(), 128);
-    let deduped = safe_clipboard_name(&long, &mut taken);
-    assert_eq!(deduped.len(), 128);
-    assert!(deduped.ends_with(" copy"), "{deduped}");
-    assert!(reims_guest_bridge::is_valid_clipboard_name(&deduped));
 }
 
 #[test]
@@ -575,8 +539,7 @@ fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
     // under the client makes it retry on a dead socket (a reset on
     // Windows, a refused retry once the listener is gone). `done` ends
     // the server once the client call returned - no timer decides the
-    // outcome, and the trailing ack (only sent when the host could
-    // write its clipboard) needs no special case.
+    // outcome.
     let done = Arc::new(AtomicBool::new(false));
     let server_done = Arc::clone(&done);
     let server = std::thread::spawn(move || {
@@ -595,7 +558,7 @@ fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
                     let mut buffered: Vec<u8> = Vec::new();
                     loop {
                         // Read one complete request head, then the body
-                        // the head announces (the ack POST has one).
+                        // the head announces.
                         let head_end = loop {
                             if let Some(at) =
                                 buffered.windows(4).position(|window| window == b"\r\n\r\n")
@@ -663,8 +626,6 @@ fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
                                 "spaced name must be percent-encoded in the request path: {path}"
                             );
                             ("200 OK", payload.to_vec())
-                        } else if path == "/clipboard/ack" {
-                            ("204 No Content", Vec::new())
                         } else {
                             ("404 Not Found", Vec::new())
                         };
@@ -729,7 +690,7 @@ fn guest_typed_clipboard_downloads_spaced_names_percent_encoded() {
 /// before the platform clipboard write is attempted, so a host without a
 /// clipboard tool (on Linux: neither the bundled helper nor a system
 /// clipboard tool) still delivers the image instead of losing it
-/// behind a consumed ack.
+/// behind a consumed payload.
 #[test]
 fn guest_typed_clipboard_stages_images_before_applying() {
     use super::guest_typed_clipboard;

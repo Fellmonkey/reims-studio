@@ -1,5 +1,5 @@
 //! User-space Ethernet bridge between QEMU guests and a physical uplink:
-//! the port of the Reims-Go `packetbridge` + management relay. On Windows
+//! the port of the Reims-Go `packetbridge`. On Windows
 //! one Npcap capture set is shared per uplink by a hub (one capture, many
 //! VM sockets); guest chardevs speak the QEMU stream format — 4-byte
 //! big-endian length-prefixed Ethernet frames — over AF_UNIX sockets in a
@@ -34,7 +34,6 @@
 
 pub mod frame;
 pub mod host;
-pub mod relay;
 
 mod capture;
 mod guest_conn;
@@ -166,10 +165,6 @@ pub enum Error {
     /// Feature exists in the design but is not implemented (yet).
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
-    /// A legacy TCP endpoint (or missing socket path) was supplied; the
-    /// bridge only speaks AF_UNIX.
-    #[error("legacy transport: AF_UNIX socket path required, TCP port must be 0")]
-    LegacyTransport,
     /// Guest MAC failed to parse or is not a unicast address.
     #[error("invalid guest MAC address: {0}")]
     InvalidMac(String),
@@ -487,12 +482,15 @@ pub fn parse_mac(text: &str) -> Result<[u8; 6], Error> {
         .map_err(|_| Error::InvalidMac(text.to_string()))
 }
 
-/// Rejects legacy TCP endpoints before any resource is opened (Go
-/// `RequireUnixEndpoint`): a non-empty socket path and port 0 are required.
-pub fn require_unix_endpoint(path: &Path, legacy_port: u32) -> Result<(), Error> {
+/// Rejects an empty socket path before any resource is opened (Go
+/// `RequireUnixEndpoint`): a non-empty AF_UNIX path is required.
+pub fn require_unix_endpoint(path: &Path) -> Result<(), Error> {
     let empty = path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty();
-    if empty || legacy_port != 0 {
-        return Err(Error::LegacyTransport);
+    if empty {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AF_UNIX socket path required",
+        )));
     }
     Ok(())
 }
@@ -633,9 +631,6 @@ pub struct BridgeConfig {
     /// the MVP (wireless translation unsupported); `Some(false)` asserts
     /// a wired uplink.
     pub wireless: Option<bool>,
-    /// Must be 0; kept so legacy TCP configurations fail loudly at open
-    /// time instead of silently falling back (Go parity).
-    pub legacy_port: u32,
 }
 
 impl BridgeConfig {
@@ -652,7 +647,6 @@ impl BridgeConfig {
             guest_mac,
             socket_path,
             wireless: None,
-            legacy_port: 0,
         }
     }
 }
@@ -1267,7 +1261,7 @@ impl Bridge {
     /// Opens a bridge: acquires (or creates) the uplink hub, binds the
     /// AF_UNIX endpoint and starts accept/write threads.
     pub fn open(cfg: BridgeConfig) -> Result<Self, Error> {
-        require_unix_endpoint(&cfg.socket_path, cfg.legacy_port)?;
+        require_unix_endpoint(&cfg.socket_path)?;
         if cfg.guest_mac[0] & 1 != 0 {
             return Err(Error::InvalidMac(format!("{:02x?}", cfg.guest_mac)));
         }

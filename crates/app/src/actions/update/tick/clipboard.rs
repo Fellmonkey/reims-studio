@@ -125,11 +125,20 @@ pub(super) fn tick_bridge_polls(studio: &mut Studio, tasks: &mut Vec<Task<Messag
     }
     // A paste the guest agent staged waits on this host to press the paste
     // chord; the agent holds its clipboard until we confirm, so poll it on
-    // a short cycle (every 2 ticks). One poll at a time.
+    // a short cycle (every 2 ticks). One poll at a time, and never while a
+    // frontmost send is pressing the same chord: both pressers would
+    // otherwise go out back to back (the poll answer flips
+    // `paste_sending` only after this tick).
+    let frontmost_pressing = studio
+        .bridge
+        .frontmost_paste
+        .as_ref()
+        .is_some_and(|pending| pending.sending);
     if studio.vm.launched
         && studio.bridge.healthy
         && !studio.bridge.paste_fetch_pending
         && !studio.bridge.paste_sending
+        && !frontmost_pressing
         && studio.ticks.is_multiple_of(2)
         && let Some((port, token)) = bridge_credentials(studio)
     {
@@ -178,7 +187,11 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
                 pending.started_at.elapsed(),
                 pending.published_at.map(|seen| seen.elapsed()),
                 pending.sending,
-                studio.bridge.paste_sending,
+                // The staged-paste contour owns the chord from the moment
+                // its poll starts, not only once the answer flips
+                // `paste_sending`: waiting on the latter alone let both
+                // pressers go out in one tick.
+                studio.bridge.paste_sending || studio.bridge.paste_fetch_pending,
             )
         });
         match action {
@@ -217,7 +230,7 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
 
 #[cfg(test)]
 mod tests {
-    use super::tick_clipboard_contours;
+    use super::{tick_bridge_polls, tick_clipboard_contours};
     use crate::Studio;
     use crate::test_support::boot_with_root;
     use reims_core::prelude::{ClipboardDirection, ClipboardPolicy};
@@ -449,5 +462,40 @@ mod tests {
                 "a changed sequence starts exactly one capture"
             );
         }
+    }
+
+    /// The staged-paste poll never starts while a frontmost send holds the
+    /// chord: both pressers would otherwise go out back to back, because the
+    /// poll answer flips `paste_sending` only after this tick.
+    #[test]
+    fn the_staged_paste_poll_waits_for_a_frontmost_press() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = ready_studio(directory.path(), ClipboardPolicy::default());
+        studio.bridge.frontmost_paste = Some(crate::state::PendingFrontmostPaste {
+            files: Vec::new(),
+            expected_fingerprint: String::new(),
+            started_at: std::time::Instant::now(),
+            published_at: None,
+            sending: true,
+            pre_click: None,
+            method: reims_guest_bridge::ClipboardMethod::Copy,
+        });
+        let mut tasks = Vec::new();
+        tick_bridge_polls(&mut studio, &mut tasks);
+        assert!(
+            !studio.bridge.paste_fetch_pending,
+            "no staged-paste poll while the frontmost press is in flight"
+        );
+        studio
+            .bridge
+            .frontmost_paste
+            .as_mut()
+            .expect("pending")
+            .sending = false;
+        tick_bridge_polls(&mut studio, &mut tasks);
+        assert!(
+            studio.bridge.paste_fetch_pending,
+            "the poll runs once the chord is free"
+        );
     }
 }

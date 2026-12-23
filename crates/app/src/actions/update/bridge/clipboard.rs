@@ -5,8 +5,7 @@ use iced::{Task, clipboard};
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
 use crate::bridge::ClipboardWrite;
-use crate::ui::theme::{Notice, NoticeText, Tone};
-use crate::ui::toast::Kind as ToastKind;
+use crate::ui::theme::Notice;
 use crate::{Message, Studio, current_clipboard_policy, post_clipboard};
 
 use super::bridge_credentials;
@@ -16,14 +15,17 @@ use super::bridge_credentials;
 /// must not retry at tick speed forever and block every later payload.
 const MAX_GUEST_TEXT_WRITE_ATTEMPTS: u32 = 3;
 
-/// Pushes one changed host text value to the bridge.
+/// Pushes one changed host text value to the bridge. The post carries the
+/// text back in its answer, so the echo guards are stamped only once the
+/// bridge accepted it (a failed post leaves them untouched and the next
+/// tick retries the same content).
 fn post_host_text_task(studio: &Studio, port: u16, token: String, value: String) -> Task<Message> {
     let locale = studio.locale.active;
-    let seen_id = studio.bridge.clipboard_applied_id;
+    let seen_id = studio.bridge.clipboard_seen_id();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                post_clipboard(port, &token, seen_id, &value, locale)
+                post_clipboard(port, &token, seen_id, &value, locale).map(|()| value)
             })
             .await
             .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
@@ -98,8 +100,9 @@ fn host_text_decision(
                 && value != studio.bridge.clipboard_remote
         });
     if let Some(value) = text.filter(|_| changed) {
-        studio.bridge.clipboard_local = value.clone();
-        studio.bridge.clipboard_remote = value.clone();
+        // No echo stamp here: `Message::ClipboardPosted` stamps both
+        // markers with the posted text only on success, so a failed post
+        // is retried by the next capture round instead of being lost.
         post_host_text_task(studio, port, token, value)
     } else {
         studio.bridge.clipboard_capture_pending = false;
@@ -175,7 +178,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         token,
                         capture,
                         method,
-                        studio.bridge.clipboard_applied_id,
+                        studio.bridge.clipboard_seen_id(),
                         studio.locale.active,
                     )
                 }
@@ -200,7 +203,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         token,
                         capture,
                         method,
-                        studio.bridge.clipboard_applied_id,
+                        studio.bridge.clipboard_seen_id(),
                         studio.locale.active,
                     )
                 }
@@ -258,11 +261,10 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                 // A `304` timeout (or an echo already consumed): restart
                 // the longpoll at once instead of waiting for a tick.
                 crate::GuestTypedClipboard::Unchanged { id } => {
-                    // An echo or already-applied payload was acked by the
-                    // worker; move the poll position past it or the next
-                    // longpoll reads the same payload and acks it again in
-                    // a tight loop (live: hundreds of acks/s until the
-                    // Windows ephemeral ports ran out).
+                    // An echo or already-applied payload; move the poll
+                    // position past it or the next longpoll reads the same
+                    // payload again in a tight loop (live: hundreds of
+                    // reads/s until the Windows ephemeral ports ran out).
                     if id > studio.bridge.clipboard_guest_since {
                         studio.bridge.clipboard_guest_since = id;
                     }
@@ -282,7 +284,6 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         return restart_guest_longpoll(studio);
                     }
                     // Echo or empty: nothing to write, consume it. (The
-                    // worker acked it already; the ack is bookkeeping, the
                     // longpoll `since` is what fences delivery.)
                     if text.is_empty()
                         || text == studio.bridge.clipboard_remote
@@ -338,7 +339,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // stamps the sequence.
                     let sequence_task = probe_host_sequence_task(studio);
                     match delivery {
-                        crate::bridge::FilesDelivery::Folder { ambiguous, .. } => {
+                        crate::bridge::FilesDelivery::Folder { .. } => {
                             let text = studio.locale.tr_args(
                                 "act-guest-files-delivered-log",
                                 &crate::i18n::make_args([(
@@ -347,19 +348,6 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                 )]),
                             );
                             studio.push_log(text);
-                            if ambiguous {
-                                // The active Explorer tab could not be
-                                // named, so the Desktop fallback was used:
-                                // never leave that silent.
-                                studio.push_log(studio.locale.tr("act-guest-files-ambiguous-tab"));
-                                studio.status =
-                                    Notice::key(Tone::Warning, "act-guest-files-ambiguous-tab");
-                                studio.toasts.push_notice(
-                                    NoticeText::key("act-guest-files-ambiguous-tab"),
-                                    None,
-                                    ToastKind::Warning,
-                                );
-                            }
                         }
                         crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Applied) => {
                             let count =
@@ -505,7 +493,15 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
         }
         Message::ClipboardPosted(result) => {
             match result {
-                Ok(()) => studio.push_log(studio.locale.tr("act-clipboard-pushed-log")),
+                Ok(text) => {
+                    // The bridge accepted this text: stamp both echo guards
+                    // with what was actually posted (not whatever the host
+                    // clipboard holds now) so the capture contour neither
+                    // reposts it nor re-applies its echo.
+                    studio.bridge.clipboard_local = text.clone();
+                    studio.bridge.clipboard_remote = text;
+                    studio.push_log(studio.locale.tr("act-clipboard-pushed-log"));
+                }
                 // Same retry rule as `TypedClipboardPosted` above: a post
                 // that failed delivered nothing, so the probed sequence is
                 // forgotten and the next tick captures it again.

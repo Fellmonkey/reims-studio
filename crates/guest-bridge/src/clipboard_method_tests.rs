@@ -98,7 +98,6 @@ fn clipboard_method_wire_spellings_round_trip() {
         ("drag", ClipboardMethod::Drag),
         ("drop", ClipboardMethod::Drag),
         ("copy", ClipboardMethod::Copy),
-        ("typing", ClipboardMethod::Typing),
     ] {
         assert_eq!(ClipboardMethod::from_wire(wire), Some(method), "{wire}");
     }

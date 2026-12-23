@@ -29,14 +29,9 @@ fn legacy_transport_rejected_before_touching_files() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let path = dir.path().join("existing.sock");
     std::fs::write(&path, b"preserve").unwrap_or_else(|e| panic!("{e}"));
-    for (socket_path, legacy_port) in [
-        (PathBuf::new(), 0),
-        (path.clone(), 12_345),
-        (PathBuf::from(" "), 0),
-    ] {
+    for socket_path in [PathBuf::new(), PathBuf::from(" ")] {
         let cfg = BridgeConfig {
             socket_path: socket_path.clone(),
-            legacy_port,
             ..BridgeConfig::new(
                 path.clone(),
                 [0x52, 0x54, 0, 0, 0, 1],
@@ -48,8 +43,8 @@ fn legacy_transport_rejected_before_touching_files() {
             .err()
             .unwrap_or_else(|| panic!("must reject"));
         assert!(
-            matches!(err, Error::LegacyTransport),
-            "got {err:?} for port {legacy_port}"
+            matches!(err, Error::Io(ref io) if io.kind() == io::ErrorKind::InvalidInput),
+            "got {err:?} for {socket_path:?}"
         );
         let content = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(content, b"preserve", "rejection must not remove the file");

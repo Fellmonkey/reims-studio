@@ -478,6 +478,26 @@ async fn bridge_stats(fixture: &Fixture) -> serde_json::Value {
     serde_json::from_slice(body_of(&response)).expect("stats parse")
 }
 
+async fn bridge_meta(fixture: &Fixture) -> reims_guest_agent::ClipboardMetaWire {
+    let response = raw_request(
+        fixture.address,
+        &http_request("GET", "/clipboard.json", b"", ""),
+    )
+    .await;
+    assert_eq!(status_of(&response), 200, "meta read refused");
+    serde_json::from_slice(body_of(&response)).expect("meta parse")
+}
+
+async fn bridge_file_bytes(fixture: &Fixture, id: u64, name: &str) -> Vec<u8> {
+    let path = format!(
+        "/clipboard/bytes/{id}/{}",
+        reims_guest_agent::percent_encode_segment(name)
+    );
+    let response = raw_request(fixture.address, &http_request("GET", &path, b"", "")).await;
+    assert_eq!(status_of(&response), 200, "clipboard bytes read refused");
+    body_of(&response).to_vec()
+}
+
 /// Host-side typed text post, as the launcher sends it.
 async fn host_post_text(fixture: &Fixture, text: &str) {
     let body = serde_json::json!({"kind": "text", "text": text}).to_string();
@@ -721,7 +741,6 @@ fn event_lines(state_dir: &Path) -> Vec<serde_json::Value> {
 async fn tick_detects_guest_files_before_host_text_apply_and_acks_typed_text() {
     let fixture = fixture().await;
     host_post_text(&fixture, "host text").await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     let mut agent = agent(&fixture, &fake);
@@ -755,14 +774,12 @@ async fn tick_detects_guest_files_before_host_text_apply_and_acks_typed_text() {
         Some("host text"),
         "host text applied over the file copy"
     );
-    // Typed text recorded the payload id and acked it (phase-2a
-    // deviation: the shell typed-text branch records without acking).
+    // Typed text recorded the payload id.
     assert_eq!(
         std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
             .expect("host_last_id file"),
         "1"
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
     assert_eq!(agent.last_text(), "host text");
     assert_eq!(agent.seen_text(), "host text");
 
@@ -835,7 +852,6 @@ async fn empty_slot_waits_out_the_longpoll_and_never_acks() {
     // The real 1 s tick wait: the never-set slot must answer 304
     // only after the bridge-side wait (S8c), not spin instant 200s.
     let mut agent = agent_with(&fixture, &fake, 1, None);
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let started = Instant::now();
     let outcome = agent.tick().await;
@@ -847,9 +863,7 @@ async fn empty_slot_waits_out_the_longpoll_and_never_acks() {
     assert_eq!(outcome.lp_status, "304");
     assert!(outcome.clipboard_block_ok);
     assert!(!outcome.legacy_host_applied && !outcome.legacy_guest_uploaded);
-    assert_eq!(client.get_ack().await.expect("ack"), 0);
     let stats = bridge_stats(&fixture).await;
-    assert_eq!(stats["acks"], 0, "no ack storm against the empty slot");
     assert_eq!(stats["g2h_text"], 0);
     assert!(
         !fixture.state_dir.join("clipboard-host-last-id").exists(),
@@ -881,7 +895,12 @@ async fn retained_snapshot_304_does_not_reapply() {
         cc_after_first,
         "the retained snapshot is deduped by host_last_id, not re-applied"
     );
-    assert_eq!(bridge_stats(&fixture).await["acks"], 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id file"),
+        "1",
+        "the applied payload id was recorded"
+    );
 }
 
 #[tokio::test]
@@ -979,10 +998,8 @@ async fn disabled_policy_503_gates_host_blocks_and_keeps_guest_markers() {
 #[tokio::test]
 async fn overlay_state_and_network_report_keep_the_shell_formats() {
     let fixture = fixture().await;
-    // Pre-seeded counter history in the shell formats: legacy file,
-    // per-source files from two writers.
-    std::fs::write(fixture.state_dir.join("typed_image_applied.count"), "2")
-        .expect("seed legacy counter");
+    // Pre-seeded counter history in the shell formats: per-source
+    // files from two writers.
     std::fs::write(
         fixture.state_dir.join("typed_image_applied.count.main"),
         "3",
@@ -1011,7 +1028,7 @@ async fn overlay_state_and_network_report_keep_the_shell_formats() {
     assert_eq!(state["clip_images"], 1);
     assert_eq!(state["share_mounted"], 0);
     assert_eq!(state["last_error"], "");
-    assert_eq!(state["counters"]["typed_image_applied"], 5);
+    assert_eq!(state["counters"]["typed_image_applied"], 3);
     assert_eq!(state["counters"]["guest_files_failed"], 4);
     assert_eq!(state["counters"]["guest_files_uploaded"], 0);
     assert_eq!(state["transfer"], serde_json::Value::Null);
@@ -1037,7 +1054,7 @@ async fn overlay_state_and_network_report_keep_the_shell_formats() {
         "report: {report}"
     );
     assert!(
-        report.contains("typed_image_applied=5\n"),
+        report.contains("typed_image_applied=3\n"),
         "report: {report}"
     );
     assert!(
@@ -1061,7 +1078,6 @@ async fn h2g_files_unicode_names_apply_size_verified_and_ack() {
         ],
     )
     .await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     let mut agent = agent(&fixture, &fake);
@@ -1083,7 +1099,6 @@ async fn h2g_files_unicode_names_apply_size_verified_and_ack() {
         ],
         "pasteboard published the staged paths (NSURL source)"
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
     assert_eq!(
         std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
             .expect("host_last_id"),
@@ -1204,7 +1219,6 @@ async fn h2g_files_size_mismatch_never_writes_or_acks_and_backs_off() {
         fixture.state_dir.clone(),
     )
     .await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     fake.user_copy_text("keep me");
@@ -1220,11 +1234,6 @@ async fn h2g_files_size_mismatch_never_writes_or_acks_and_backs_off() {
     );
     assert_eq!(fake.text().expect("text").as_deref(), Some("keep me"));
     assert!(fake.probe().expect("probe").file_paths().is_empty());
-    assert_eq!(
-        client.get_ack().await.expect("ack"),
-        0,
-        "no ack on mismatch"
-    );
     assert!(
         !fixture.state_dir.join("clipboard-host-last-id").exists(),
         "host_last_id not recorded"
@@ -1277,7 +1286,6 @@ async fn h2g_files_size_mismatch_never_writes_or_acks_and_backs_off() {
 async fn h2g_files_preseeded_retry_marker_gates_until_deadline_passes() {
     let fixture = fixture().await;
     host_post_files(&fixture, &[("retry.bin", b"retry-bytes")]).await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     // Seed the retry record directly (time manipulation through the
     // state file): id 1 backed off for an hour.
@@ -1296,9 +1304,12 @@ async fn h2g_files_preseeded_retry_marker_gates_until_deadline_passes() {
         fake.probe().expect("probe").file_paths().is_empty(),
         "backed-off apply must not download or write"
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 0);
     assert_eq!(agent.counter_sum("typed_files_applied"), 0);
     assert_eq!(agent.counter_sum("typed_files_failed"), 0);
+    assert!(
+        !fixture.state_dir.join("clipboard-host-last-id").exists(),
+        "a backed-off apply records no applied id"
+    );
 
     // Move the deadline into the past in the state file: the next
     // tick may attempt, succeeds, and clears the record.
@@ -1314,7 +1325,11 @@ async fn h2g_files_preseeded_retry_marker_gates_until_deadline_passes() {
         fake.probe().expect("probe").file_paths(),
         [staged.to_string_lossy().as_ref()]
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
     assert_eq!(agent.counter_sum("typed_files_applied"), 1);
     assert!(
         !fixture.state_dir.join("clipboard-host-retry").exists(),
@@ -1326,7 +1341,6 @@ async fn h2g_files_preseeded_retry_marker_gates_until_deadline_passes() {
 async fn h2g_image_round_trip_seeds_echo_hash_and_never_reuploads() {
     let fixture = fixture().await;
     host_post_image(&fixture, &SAMPLE_PNG_1X1).await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     let mut agent = agent(&fixture, &fake);
@@ -1336,7 +1350,6 @@ async fn h2g_image_round_trip_seeds_echo_hash_and_never_reuploads() {
         fake.image_png().expect("image").as_deref(),
         Some(SAMPLE_PNG_1X1.as_slice())
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
     assert_eq!(
         std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
             .expect("host_last_id"),
@@ -1409,8 +1422,6 @@ async fn g2h_image_uploads_once_then_echo_snapshot_acks_without_reapply() {
         "own echo must not re-apply"
     );
     assert_eq!(bridge_stats(&fixture).await["g2h_image"], 1);
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
     assert_eq!(
         std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
             .expect("host_last_id from echo"),
@@ -1449,8 +1460,7 @@ async fn g2h_multifile_dir_rejected_others_upload_and_recopy_resends() {
     assert_eq!(agent.counter_sum("guest_files_failed"), 1, "the dir reject");
     assert_eq!(agent.overlay_last_error(), "is-dir");
 
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
-    let meta = client.fetch_meta().await.expect("bridge meta");
+    let meta = bridge_meta(&fixture).await;
     assert_eq!(meta.kind, "files");
     assert_eq!(meta.id, 1, "server-assigned registration id");
     assert_eq!(
@@ -1525,7 +1535,7 @@ async fn g2h_multifile_dir_rejected_others_upload_and_recopy_resends() {
             .expect("guest counter"),
         "2"
     );
-    let meta = client.fetch_meta().await.expect("bridge meta after recopy");
+    let meta = bridge_meta(&fixture).await;
     assert_eq!(meta.id, 2);
     assert_eq!(meta.files[0].name, "first.txt");
 }
@@ -1602,6 +1612,57 @@ async fn a_guest_files_upload_is_never_applied_back_from_a_retained_meta() {
     assert_eq!(bridge_stats(&fixture).await["g2h_files"], 2);
 }
 
+/// Payload ids restart at 1 with every bridge session, so the guest's
+/// id-scoped markers must not outlive one: the policy header's session
+/// epoch announces the new session, and a new session's payload 1 with the
+/// same file list as an old upload is applied instead of being mistaken
+/// for that upload's echo.
+#[tokio::test]
+async fn a_new_bridge_session_clears_the_id_keyed_guest_markers() {
+    let fixture = fixture().await;
+
+    // Leftovers of a previous bridge session: payload 1 was our own upload
+    // (echo ledger) and the host-last-id marker already consumed id 1.
+    // The recorded epoch is not this bridge's, which is the restart signal.
+    std::fs::write(fixture.state_dir.join("clipboard-host-last-id"), "1").expect("last id");
+    std::fs::write(
+        fixture.state_dir.join("clipboard-guest-files.sent"),
+        "1 first.txt:11",
+    )
+    .expect("echo ledger");
+    std::fs::write(fixture.state_dir.join("clipboard-bridge-epoch"), "1").expect("epoch");
+
+    // The new session's first payload: id 1 again, same file identity as
+    // the old upload.
+    host_post_files(&fixture, &[("first.txt", b"first-bytes")]).await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        agent.counter_sum("typed_files_applied"),
+        1,
+        "the new session's payload 1 is applied, not mistaken for the old upload"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
+    let applied = fixture_home(&fixture)
+        .join("ReimsClipboard-1")
+        .join("first.txt");
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [applied.to_string_lossy().as_ref()],
+        "the new session's payload reached the pasteboard"
+    );
+    let epoch = std::fs::read_to_string(fixture.state_dir.join("clipboard-bridge-epoch"))
+        .expect("epoch marker");
+    assert_ne!(epoch, "1", "the bridge's own epoch was adopted");
+    assert_ne!(epoch.parse::<u64>().expect("numeric epoch"), 0);
+}
+
 #[tokio::test]
 async fn g2h_intra_batch_same_basename_takes_macos_copy_names() {
     let fixture = fixture().await;
@@ -1628,8 +1689,7 @@ async fn g2h_intra_batch_same_basename_takes_macos_copy_names() {
     assert_eq!(agent.counter_sum("guest_files_uploaded"), 2);
     assert_eq!(agent.counter_sum("guest_files_failed"), 0);
 
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
-    let meta = client.fetch_meta().await.expect("bridge meta");
+    let meta = bridge_meta(&fixture).await;
     assert_eq!(meta.kind, "files");
     assert_eq!(
         meta.files,
@@ -1646,14 +1706,8 @@ async fn g2h_intra_batch_same_basename_takes_macos_copy_names() {
         "intra-batch collision renames macOS-style, byte-exact names"
     );
     // Both payloads' bytes survive under their final names.
-    let first_bytes = client
-        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
-        .await
-        .expect("first download");
-    let second_bytes = client
-        .download_clipboard_file(meta.id, &meta.files[1].name, meta.files[1].size)
-        .await
-        .expect("second download");
+    let first_bytes = bridge_file_bytes(&fixture, meta.id, &meta.files[0].name).await;
+    let second_bytes = bridge_file_bytes(&fixture, meta.id, &meta.files[1].name).await;
     assert_eq!(first_bytes, b"first-bytes");
     assert_eq!(second_bytes, b"second-bytes");
     // The flat share root carries no clipboard portal copies.
@@ -1765,12 +1819,15 @@ async fn tick_until_200(agent: &mut Agent) -> TickOutcome {
 }
 
 #[tokio::test]
-async fn h2g_docx_delivers_into_finder_front_window_folder() {
+async fn h2g_copy_with_finder_frontmost_stays_on_the_pasteboard() {
     let fixture = fixture().await;
     let bytes = docx_fixture_bytes();
     let name = "отчёт (1).docx";
     host_post_files(&fixture, &[(name, &bytes)]).await;
 
+    // Finder is frontmost with a real front window: a clipboard copy
+    // still only reaches the pasteboard. The user pastes where they
+    // want; the front window is not an implicit destination.
     let folder = fixture_home(&fixture).join("FinderTarget");
     std::fs::create_dir_all(&folder).expect("target folder");
     let fake = Arc::new(FakePasteboard::new());
@@ -1781,22 +1838,27 @@ async fn h2g_docx_delivers_into_finder_front_window_folder() {
     let outcome = tick_until_200(&mut agent).await;
     assert_eq!(outcome.lp_status, "200");
     assert_eq!(
-        std::fs::read(folder.join(name)).expect("delivered into the Finder folder"),
-        bytes,
-        "the drop lands in the front Finder window's folder, byte-identical"
-    );
-    assert!(
-        fake.probe().expect("probe").file_paths().is_empty(),
-        "pasteboard cleared so the host's follow-up Cmd+V cannot duplicate the delivery"
+        std::fs::read_dir(&folder).expect("folder").count(),
+        0,
+        "nothing is copied into the Finder window without a paste"
     );
     let staging = fixture_home(&fixture).join("ReimsClipboard-1").join(name);
-    assert!(!staging.exists(), "staging original moved, not left behind");
+    assert_eq!(
+        std::fs::read(&staging).expect("staged download"),
+        bytes,
+        "the UTF-8 name and docx bytes survive the download"
+    );
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staging.to_string_lossy().into_owned()],
+        "the files stay on the pasteboard for the user's Cmd+V"
+    );
     assert_eq!(agent.counter_sum("typed_files_applied"), 1);
     assert_eq!(
         std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
             .expect("host_last_id"),
         "1",
-        "delivery acked like a pasteboard apply"
+        "pasteboard apply acked like before"
     );
 }
 
@@ -1980,8 +2042,7 @@ async fn g2h_docx_with_spaces_cyrillic_and_parens_uploads_byte_identical() {
     assert_eq!(agent.counter_sum("guest_files_uploaded"), 1);
     assert_eq!(agent.counter_sum("guest_files_failed"), 0);
 
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
-    let meta = client.fetch_meta().await.expect("bridge meta");
+    let meta = bridge_meta(&fixture).await;
     assert_eq!(meta.kind, "files");
     assert_eq!(
         meta.files,
@@ -1991,10 +2052,7 @@ async fn g2h_docx_with_spaces_cyrillic_and_parens_uploads_byte_identical() {
         }],
         "the original spaced docx name registers as one files payload"
     );
-    let downloaded = client
-        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
-        .await
-        .expect("host-side download");
+    let downloaded = bridge_file_bytes(&fixture, meta.id, &meta.files[0].name).await;
     assert_eq!(downloaded, bytes, "docx bytes round-trip guest-to-host");
 }
 
@@ -2068,7 +2126,8 @@ async fn h2g_two_consecutive_files_payloads_are_isolated_on_the_pasteboard_path(
 }
 
 #[tokio::test]
-async fn h2g_two_consecutive_files_payloads_are_isolated_on_the_finder_path() {
+async fn h2g_two_consecutive_files_payloads_stay_isolated_on_the_pasteboard_with_finder_frontmost()
+{
     let fixture = fixture().await;
     let home = fixture_home(&fixture);
     let folder = home.join("FinderTarget");
@@ -2082,36 +2141,48 @@ async fn h2g_two_consecutive_files_payloads_are_isolated_on_the_finder_path() {
 
     let outcome = tick_until_200(&mut agent).await;
     assert_eq!(outcome.lp_status, "200");
+    let staged_first = home.join("ReimsClipboard-1").join("first.txt");
     assert_eq!(
-        std::fs::read(folder.join("first.txt")).expect("first delivered"),
-        b"first-bytes"
+        fake.probe().expect("probe").file_paths(),
+        [staged_first.to_string_lossy().into_owned()],
+        "first payload on the pasteboard"
     );
-    assert!(
-        !home.join("ReimsClipboard-1").exists(),
-        "Finder delivery removes its staging dir"
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("folder").count(),
+        0,
+        "nothing delivered into the Finder window"
     );
 
+    // The second payload carries only its own file: the first
+    // payload's staging dir is pruned (only the current dir is
+    // kept) and the pasteboard references nothing of payload 1.
     host_post_files(&fixture, &[("second.png", b"png-bytes")]).await;
     let outcome = tick_until_200(&mut agent).await;
     assert_eq!(outcome.lp_status, "200");
+    let staged_second_dir = home.join("ReimsClipboard-2");
+    let staged_second = staged_second_dir.join("second.png");
     assert_eq!(
-        dir_file_names(&folder),
-        ["first.txt", "second.png"],
-        "the second delivery adds only its own file, no re-delivery of the first"
+        fake.probe().expect("probe").file_paths(),
+        [staged_second.to_string_lossy().into_owned()],
+        "second payload replaces the first wholesale, no accumulation"
     );
-    let staging_leftovers: Vec<String> = std::fs::read_dir(&home)
-        .expect("home")
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("ReimsClipboard-"))
-        .collect();
+    assert_eq!(
+        dir_file_names(&staged_second_dir),
+        ["second.png"],
+        "staging holds exactly the current payload"
+    );
     assert!(
-        staging_leftovers.is_empty(),
-        "no staging dirs survive Finder deliveries: {staging_leftovers:?}"
+        !home.join("ReimsClipboard-1").exists(),
+        "previous payload staging pruned to only-current"
     );
     assert_eq!(agent.counter_sum("typed_files_applied"), 2);
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("folder").count(),
+        0,
+        "still nothing delivered into the Finder window"
+    );
 
-    // The journal records the Finder folder as the destination.
+    // The journal records the pasteboard destination (frontmost app).
     let events = event_lines(&fixture.state_dir);
     let done = events
         .iter()
@@ -2123,7 +2194,51 @@ async fn h2g_two_consecutive_files_payloads_are_isolated_on_the_finder_path() {
                 && event["result"] == "ok"
         })
         .expect("second payload done event");
-    assert_eq!(done["dest"], folder.to_string_lossy().into_owned());
+    assert_eq!(done["dest"], "com.apple.finder");
+}
+
+#[tokio::test]
+async fn h2g_minimized_finder_window_is_never_a_delivery_target() {
+    // Owner repro: click the desktop (Finder windows minimize), then bring
+    // a file over from the host. AppleScript's Finder `windows` count
+    // includes minimized windows, so `finder_frontmost_folder` can still
+    // answer the last front window's folder; a copy must not be delivered
+    // there anyway - it only reaches the pasteboard, and the user's paste
+    // goes where they click.
+    let fixture = fixture().await;
+    let name = "desktop-expected.txt";
+    host_post_files_with_method(&fixture, &[(name, b"payload")], Some("copy")).await;
+
+    let home = fixture_home(&fixture);
+    let desktop = home.join("Desktop");
+    std::fs::create_dir_all(&desktop).expect("desktop");
+    let minimized_window = home.join("MinimizedFinderWindow");
+    std::fs::create_dir_all(&minimized_window).expect("window folder");
+
+    let fake = Arc::new(FakePasteboard::new());
+    fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
+    fake.set_finder_folder(Some(minimized_window.clone()));
+    let mut agent = agent(&fixture, &fake);
+
+    let outcome = tick_until_200(&mut agent).await;
+    assert_eq!(outcome.lp_status, "200");
+    assert_eq!(
+        std::fs::read_dir(&minimized_window)
+            .expect("folder")
+            .count(),
+        0,
+        "a minimized Finder window is not a delivery target"
+    );
+    assert!(
+        !desktop.join(name).exists(),
+        "nothing materializes on the Desktop either"
+    );
+    let staged = home.join("ReimsClipboard-1").join(name);
+    assert_eq!(
+        fake.probe().expect("probe").file_paths(),
+        [staged.to_string_lossy().into_owned()],
+        "the copy waits on the pasteboard for the user's paste"
+    );
 }
 
 #[tokio::test]
@@ -2163,8 +2278,7 @@ async fn docx_large_with_live_name_round_trips_both_directions() {
     assert_eq!(agent.counter_sum("guest_files_uploaded"), 1);
     assert_eq!(agent.counter_sum("guest_files_failed"), 0);
 
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
-    let meta = client.fetch_meta().await.expect("bridge meta");
+    let meta = bridge_meta(&fixture).await;
     assert_eq!(meta.kind, "files");
     assert_eq!(
         meta.files,
@@ -2174,10 +2288,7 @@ async fn docx_large_with_live_name_round_trips_both_directions() {
         }],
         "the original large docx name registers as one files payload"
     );
-    let downloaded = client
-        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
-        .await
-        .expect("host-side download");
+    let downloaded = bridge_file_bytes(&fixture, meta.id, &meta.files[0].name).await;
     assert_eq!(downloaded, bytes, "guest-to-host large docx round-trips");
 
     // The journal records the host clipboard as the g2h destination.
@@ -2227,13 +2338,9 @@ async fn g2h_upload_retries_a_dropped_first_attempt() {
     );
     assert_eq!(agent.counter_sum("guest_files_failed"), 0);
 
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
-    let meta = client.fetch_meta().await.expect("bridge meta");
+    let meta = bridge_meta(&fixture).await;
     assert_eq!(meta.files.len(), 1);
-    let downloaded = client
-        .download_clipboard_file(meta.id, &meta.files[0].name, meta.files[0].size)
-        .await
-        .expect("host-side download");
+    let downloaded = bridge_file_bytes(&fixture, meta.id, &meta.files[0].name).await;
     assert_eq!(downloaded, bytes, "retried upload is byte-identical");
 }
 
@@ -2287,7 +2394,6 @@ async fn h2g_files_cancel_during_download_leaves_pasteboard_and_removes_part() {
         fixture.state_dir.clone(),
     )
     .await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     fake.user_copy_text("keep me");
@@ -2302,7 +2408,6 @@ async fn h2g_files_cancel_during_download_leaves_pasteboard_and_removes_part() {
         "cancelled download must not touch the pasteboard"
     );
     assert_eq!(fake.text().expect("text").as_deref(), Some("keep me"));
-    assert_eq!(client.get_ack().await.expect("ack"), 0, "no ack on cancel");
     assert!(
         !fixture.state_dir.join("clipboard-host-last-id").exists(),
         "host_last_id not recorded"
@@ -2356,7 +2461,6 @@ async fn h2g_files_cancel_during_download_leaves_pasteboard_and_removes_part() {
 async fn h2g_files_timeout_after_write_probe_verifies_landed_set() {
     let fixture = fixture().await;
     host_post_files(&fixture, &[("landed.txt", b"landed-bytes")]).await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     let mut agent = agent_boxed(
@@ -2373,7 +2477,11 @@ async fn h2g_files_timeout_after_write_probe_verifies_landed_set() {
         [staged.to_string_lossy().as_ref()],
         "the timed-out write actually landed"
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
     assert_eq!(agent.counter_sum("typed_files_applied"), 1);
     assert_eq!(agent.counter_sum("typed_files_failed"), 0);
 }
@@ -2382,17 +2490,11 @@ async fn h2g_files_timeout_after_write_probe_verifies_landed_set() {
 async fn h2g_files_timeout_after_write_probe_refuses_foreign_set() {
     let fixture = fixture().await;
     host_post_files(&fixture, &[("expected.txt", b"expected-bytes")]).await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     let mut agent = agent_boxed(&fixture, Box::new(WrongFilesPasteboard(Arc::clone(&fake))));
     let outcome = agent.tick().await;
     assert_eq!(outcome.lp_status, "200");
-    assert_eq!(
-        client.get_ack().await.expect("ack"),
-        0,
-        "foreign set never acks"
-    );
     assert_eq!(agent.counter_sum("typed_files_applied"), 0);
     assert_eq!(agent.counter_sum("typed_files_failed"), 1);
     assert!(
@@ -2405,7 +2507,6 @@ async fn h2g_files_timeout_after_write_probe_refuses_foreign_set() {
 async fn h2g_image_timeout_after_write_probe_verifies_checksum() {
     let fixture = fixture().await;
     host_post_image(&fixture, &SAMPLE_PNG_1X1).await;
-    let client = reims_guest_agent::BridgeClient::loopback(fixture.address, "secret");
 
     let fake = Arc::new(FakePasteboard::new());
     let mut agent = agent_boxed(
@@ -2418,7 +2519,11 @@ async fn h2g_image_timeout_after_write_probe_verifies_checksum() {
         fake.image_png().expect("image").as_deref(),
         Some(SAMPLE_PNG_1X1.as_slice())
     );
-    assert_eq!(client.get_ack().await.expect("ack"), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
     assert_eq!(agent.counter_sum("typed_image_applied"), 1);
     assert_eq!(agent.counter_sum("typed_image_failed"), 0);
     assert_eq!(

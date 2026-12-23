@@ -394,6 +394,7 @@ async fn serve_on_with_connection_cap(
         share_dir: config.share_dir,
         folders: config.folders,
         clipboard: Mutex::new(ClipboardState::default()),
+        session_epoch: crate::next_session_epoch(),
         dav_locks: Mutex::new(std::collections::HashMap::new()),
         dav_case_insensitive,
         input_queue: Mutex::new(Vec::new()),

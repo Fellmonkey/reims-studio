@@ -29,8 +29,6 @@
 //!     gpu_driver_file: None,
 //!     bridge_socket: None,
 //!     tap_ifname: None,
-//!     mgmt_out_socket: None,
-//!     mgmt_in_socket: None,
 //!     provision_image: None,
 //! };
 //! let command = adapter.build(&spec)?;

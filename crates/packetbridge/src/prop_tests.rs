@@ -19,7 +19,6 @@ use proptest::prelude::*;
 
 use crate::frame::{frame_sum, ndp_target_address, parse_ip_bytes, valid_arp, valid_frame_type};
 use crate::host::{frame_addresses, normalize_host_frames, parse_host_ip};
-use crate::relay::strip_management_routes;
 use crate::tests::Pipe;
 use crate::{
     MAX_FRAME_SIZE, normalize_adapter_key, read_stream_frame, tap_ifname_for, write_stream_frame,
@@ -310,69 +309,6 @@ proptest! {
         }
         if version == 4 && df && protocol != 6 {
             prop_assert!(outputs.len() <= 1, "DF must never be fragmented");
-        }
-    }
-
-    // -- strip_management_routes ---------------------------------------------
-
-    #[test]
-    fn strip_management_routes_preserves_length_and_is_idempotent(
-        bytes in prop::collection::vec(any::<u8>(), 0..=600),
-    ) {
-        let mut once = bytes.clone();
-        strip_management_routes(&mut once);
-        prop_assert_eq!(once.len(), bytes.len());
-        let mut twice = once.clone();
-        strip_management_routes(&mut twice);
-        prop_assert_eq!(twice, once);
-    }
-
-    #[test]
-    fn strip_management_routes_zeroes_only_stripped_options_and_the_udp_checksum(
-        options in prop::collection::vec((1..=254u8, prop::collection::vec(any::<u8>(), 0..=8)), 0..=5),
-    ) {
-        const STRIP: [u8; 7] = [3, 6, 15, 119, 121, 249, 252];
-        let mut raw_options: Vec<u8> = Vec::new();
-        // (start, end) ranges inside the option area, relative to it.
-        let mut zero_ranges: Vec<(usize, usize)> = Vec::new();
-        for (code, value) in &options {
-            let start = raw_options.len();
-            raw_options.push(*code);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "generated option values are at most 8 bytes by strategy"
-            )]
-            let len_byte = value.len() as u8;
-            raw_options.push(len_byte);
-            raw_options.extend_from_slice(value);
-            if STRIP.contains(code) {
-                zero_ranges.push((start, raw_options.len()));
-            }
-        }
-        raw_options.push(255);
-
-        let input = crate::relay::tests::build_dhcp_frame(&raw_options);
-        let mut output = input.clone();
-        strip_management_routes(&mut output);
-
-        prop_assert_eq!(output.len(), input.len());
-        let options_start = 14 + 20 + 8 + 240;
-        let udp_checksum_at = 14 + 20 + 6;
-        let any_stripped = !zero_ranges.is_empty();
-        for idx in 0..input.len() {
-            let in_zero_range = idx >= options_start
-                && zero_ranges.iter().any(|&(s, e)| idx - options_start >= s && idx - options_start < e);
-            if in_zero_range {
-                prop_assert_eq!(output[idx], 0, "stripped option byte {} must be zeroed", idx);
-            } else if idx == udp_checksum_at || idx == udp_checksum_at + 1 {
-                if any_stripped {
-                    prop_assert_eq!(output[idx], 0, "UDP checksum must be zeroed after a strip");
-                } else {
-                    prop_assert_eq!(output[idx], input[idx]);
-                }
-            } else {
-                prop_assert_eq!(output[idx], input[idx], "non-stripped byte {} must be identical", idx);
-            }
         }
     }
 

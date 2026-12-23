@@ -45,3 +45,42 @@ pub struct ClipboardFileMeta {
     /// Byte length.
     pub size: u64,
 }
+
+impl ClipboardMeta {
+    /// The legacy line spelling of this meta (`GET /clipboard/meta`):
+    /// `kind=`, `id=`, the optional `method=`, then one `name=`/`size=`
+    /// pair per file (or the image's `size=`).
+    ///
+    /// Files entries carry a `size=<bytes>` line after each `name=` line:
+    /// an additive line older agents ignore (their parser skips unknown
+    /// keys), consumed by newer agents as the expected byte count for
+    /// download progress and completion verification. The payload's
+    /// transfer `method=` line rides the same additive way: older agents
+    /// skip the unknown key, newer ones stamp it onto their journal
+    /// events.
+    pub(crate) fn to_lines(&self) -> String {
+        let mut body = format!("kind={}\nid={}\n", self.kind.as_str(), self.id);
+        if let Some(method) = self.method {
+            body.push_str(&format!("method={}\n", method.as_str()));
+        }
+        match self.kind {
+            crate::ClipboardKind::Files => {
+                for file in &self.files {
+                    body.push_str(&format!("name={}\nsize={}\n", file.name, file.size));
+                }
+            }
+            crate::ClipboardKind::Image => {
+                if let Some(size) = self.size {
+                    body.push_str(&format!("size={size}\n"));
+                }
+            }
+            crate::ClipboardKind::Text => {}
+        }
+        body
+    }
+
+    /// The JSON spelling of the same meta (`GET /clipboard.json`).
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}

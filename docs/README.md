@@ -5,7 +5,7 @@ These documents describe **the product and the finished result**. They are publi
 | Document | Purpose |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Product architecture: components, channels, portable layout, runtime model, Doctor/diagnostics, UI layer, host requirements |
-| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, capture hub (TAP-Windows/Npcap) vs Linux TAP/`reimsbr0`, management relay, sockets, wired-only rule |
+| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, capture hub (TAP-Windows/Npcap) vs Linux TAP/`reimsbr0`, sockets, wired-only rule |
 | [ENGINE.md](ENGINE.md) | Engine factory: repository variables, channels and tags, targets, triggers, local reproduction, patch queue, `build-state.json` |
 | [RESULT.md](RESULT.md) | Delivered result: release artifacts, first-run flow, guarantees, limitations, acceptance criteria |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | User-facing troubleshooting: Doctor findings, layer isolation, Recovery checklist, reporting |
@@ -26,7 +26,7 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | Doctor, toasts, mandatory Recovery checklist | ARCHITECTURE.md, "Diagnostics and safety"; TROUBLESHOOTING.md |
 | Headless `--check` / `--e2e` | ARCHITECTURE.md, "Diagnostics and safety"; CONTRIBUTING.md |
 | MCP server (`--mcp`) | MCP.md; the tool list is cross-checked by `crates/app/tests/mcp_docs.rs` |
-| Bridge networking (NAT/Bridge/Off, TAP-Windows/Npcap, TAP, relay) | BRIDGE.md; ARCHITECTURE.md, "Runtime model"; TROUBLESHOOTING.md |
+| Bridge networking (NAT/Bridge/Off, TAP-Windows/Npcap, TAP) | BRIDGE.md; ARCHITECTURE.md, "Runtime model"; TROUBLESHOOTING.md |
 | Unattended install, provisioning, cloning, data migration | ARCHITECTURE.md; TROUBLESHOOTING.md (pause reasons, wipe-pending, backing-parent, migration marker) |
 | iced 0.15 UI rules | ARCHITECTURE.md, "UI layer"; UI_STYLE.md |
 | Languages, `ui_settings.toml` `language` | I18N.md |

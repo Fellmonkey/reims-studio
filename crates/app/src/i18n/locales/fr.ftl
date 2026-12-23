@@ -1010,7 +1010,6 @@ act-export-diagnostics-failed = Impossible d'exporter le diagnostic : { $error }
 act-drop-too-many = Le dossier déposé contient trop de fichiers (limite : { $limit } fichiers)
 act-drop-too-large = Le fichier déposé est trop volumineux pour être envoyé à l'invité : { $path }
 act-guest-files-delivered-log = Fichiers de l’invité livrés dans { $path }
-act-guest-files-ambiguous-tab = Impossible de déterminer quel onglet de l’Explorateur est actif ; le fichier a été placé sur le Bureau
 act-clipboard-files-applied-log =
     Fichiers du presse-papiers de l'invité copiés dans le presse-papiers de l'hôte ({ $count ->
         [one] { $count } fichier dans { $path }

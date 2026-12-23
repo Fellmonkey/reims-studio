@@ -1,5 +1,5 @@
 //! Packetbridge sessions for a VM's network mode: the open
-//! bridge/relay-listener registry, bridge counters, and the
+//! bridge-listener registry, bridge counters, and the
 //! Linux TAP preparation for bridge mode. Split out of `vm.rs`
 //! (now `vm/mod.rs`) by concern; the TAP counters and session
 //! handling here are byte-for-byte the pre-split code.
@@ -27,24 +27,16 @@ const OP_LOCK_WAIT: Duration = Duration::from_secs(30);
 const CLOSE_OP_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// One VM's open packetbridge endpoints: the main bridge (bridge mode
-/// only, Windows capture path) and the management relay (bridge and
-/// off modes). On Linux bridge mode there is no `Bridge` at all: the
-/// main NIC is a kernel TAP device prepared at open and owned through
-/// `linux_tap`/`linux_tap_created` below (always `None`/`false` off
-/// Linux).
+/// only, Windows capture path). On Linux bridge mode there is no
+/// `Bridge` at all: the main NIC is a kernel TAP device prepared at
+/// open and owned through `linux_tap`/`linux_tap_created` below
+/// (always `None`/`false` off Linux).
 struct PacketBridgeSession {
     /// Registry generation this session was opened under. A close
     /// carrying an older token must never touch it: a start's failure
     /// path can race a newer start for the same VM.
     generation: u64,
     bridge: Option<reims_packetbridge::Bridge>,
-    /// The management relay: it binds the two AF_UNIX listeners the
-    /// rendered QEMU management chardevs (`reimstools-out-chardev` /
-    /// `reimstools-in-chardev`) connect to as clients before start.
-    /// No QEMU object references those chardevs, so the relay forwards
-    /// no frames in the current shape; its listeners are still needed
-    /// because QEMU aborts the launch when a chardev cannot connect.
-    relay: Option<reims_packetbridge::relay::ManagementRelay>,
     /// Windows direct-TAP holder key (the normalized TAP adapter
     /// GUID) when this session's main NIC is a QEMU tap netdev on
     /// that adapter: the TAP driver admits one opener, so the
@@ -64,15 +56,12 @@ struct PacketBridgeSession {
 /// session's stored generation, so a stale start failure path can never
 /// tear down a newer start's listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct NetworkSessionToken(u64);
+pub(crate) struct NetworkSessionToken(pub(crate) u64);
 
 impl PacketBridgeSession {
     fn close(&mut self) {
         if let Some(mut bridge) = self.bridge.take() {
             bridge.close();
-        }
-        if let Some(mut relay) = self.relay.take() {
-            relay.close();
         }
         // Best-effort TAP cleanup, only for a TAP this session created:
         // a manually removed device (or a dismissed elevation prompt)
@@ -98,15 +87,15 @@ impl Drop for PacketBridgeSession {
 }
 
 /// Process-wide registry of open packetbridge sessions, by VM name —
-/// the minimal home for `Bridge`/`ManagementRelay` handles that must
-/// outlive the start/resume worker threads but die with the VM. Stop
-/// paths close through it (see `CtlClient::stop`/`stop_force`); open
-/// replaces any previous session for the VM (resume after suspend,
-/// restart), so a leftover from a suspend that sealed while the bridge
-/// was up is closed here before the new listeners bind the same
-/// sockets. A launcher crash while a VM runs leaves the QEMU chardevs
-/// pointing at dead sockets — the guest's bridge/off NIC simply has no
-/// carrier until the next launcher session reopens the session at the
+/// the minimal home for `Bridge` handles that must outlive the
+/// start/resume worker threads but die with the VM. Stop paths close
+/// through it (see `CtlClient::stop`/`stop_force`); open replaces any
+/// previous session for the VM (resume after suspend, restart), so a
+/// leftover from a suspend that sealed while the bridge was up is
+/// closed here before the new listener binds the same socket. A
+/// launcher crash while a VM runs leaves the QEMU chardev pointing at
+/// a dead socket — the guest's bridged NIC simply has no carrier
+/// until the next launcher session reopens the session at the
 /// next start; that is the documented MVP limitation.
 static NETWORK_SESSIONS: OnceLock<Mutex<HashMap<String, VmNetworkState>>> = OnceLock::new();
 
@@ -386,15 +375,12 @@ pub(super) fn tap_prepare_decision(bridged: Option<bool>) -> TapPrepare {
 
 /// Opens `name`'s packetbridge session for `config`'s network mode,
 /// replacing any previous one, and returns the token that names it: NAT
-/// opens nothing, off binds only the management relay's two listeners,
-/// bridge additionally opens the main bridge on the configured uplink
-/// (or prepares the kernel TAP on Linux). Listeners bind before QEMU
-/// starts, so the guest chardevs can connect as clients; in the current
-/// shape no QEMU object references the management chardevs, so the relay
-/// forwards no frames and only its bound listeners matter. On Linux
-/// bridge mode opens no main-bridge listener at all: it prepares the
+/// and off open nothing, bridge opens the main bridge on the configured
+/// uplink (or prepares the kernel TAP on Linux). The main listener binds
+/// before QEMU starts, so the guest chardev can connect as a client. On
+/// Linux bridge mode opens no main-bridge listener at all: it prepares the
 /// VM's kernel TAP device on the selected bridge instead (see
-/// `prepare_linux_bridge_tap`), and only the relay binds. On Windows a
+/// `prepare_linux_bridge_tap`). On Windows a
 /// TAP-Windows uplink opens no hub at all (QEMU's tap netdev owns the
 /// adapter; this session only records the holder and checks the OS
 /// bridge membership). An unavailable capture driver (on Windows hub
@@ -447,7 +433,6 @@ pub(super) fn open_network_session(
     let mut session = PacketBridgeSession {
         generation,
         bridge: None,
-        relay: None,
         windows_tap: None,
         linux_tap: None,
         linux_tap_created: false,
@@ -455,8 +440,7 @@ pub(super) fn open_network_session(
     if matches!(network.mode, NetworkMode::Bridge) {
         // Linux: the main NIC is a kernel TAP device on a host bridge.
         // No capture hub is opened (there is none on Linux by design);
-        // preparing the TAP is the whole main-NIC session, and the
-        // relay below is shared with every platform.
+        // preparing the TAP is the whole main-NIC session.
         #[cfg(target_os = "linux")]
         {
             if network.needs_uplink() {
@@ -540,19 +524,6 @@ pub(super) fn open_network_session(
             }
         }
     }
-    // Bridge and off both render the management chardevs, so their
-    // listeners must be bound before QEMU starts (a socket chardev
-    // whose connect fails aborts the launch). The relay supplies them;
-    // since no QEMU object references those chardevs in the current
-    // shape, it receives no frames — the guest-bridge portal rides the
-    // management netdev's guestfwd instead.
-    match reims_packetbridge::relay::ManagementRelay::open(&sockets.mgmt_out, &sockets.mgmt_in) {
-        Ok(relay) => session.relay = Some(relay),
-        Err(error) => {
-            session.close();
-            return Err(format!("cannot open management relay for {name}: {error}"));
-        }
-    }
     install_session(name, session)?;
     // A close can take the just-installed session before this open returns
     // its token, and a newer open can claim the VM: re-check under the
@@ -575,7 +546,7 @@ pub(super) fn open_network_session(
 /// superseded it. Read under the registry lock, so a close that took the
 /// session is always seen, and reusing [`superseded`] keeps this check from
 /// drifting from the one an install makes.
-fn installed_session_is_current(name: &str, generation: u64) -> bool {
+pub(crate) fn installed_session_is_current(name: &str, generation: u64) -> bool {
     lock_sessions().get(name).is_some_and(|state| {
         !superseded(state, generation)
             && state
@@ -1076,7 +1047,6 @@ mod superseded_open_tests {
         PacketBridgeSession {
             generation,
             bridge: None,
-            relay: None,
             windows_tap: None,
             linux_tap: None,
             linux_tap_created: false,

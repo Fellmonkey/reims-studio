@@ -104,7 +104,7 @@ reims-vgpu + metal2vulkan. Детали: [ARCHITECTURE.md](ARCHITECTURE.md),
 | `crates/engine-mgr` | Выбор релиза движка, SHA-256, распаковка `.tar.zst`, пути портативной сборки, OVMF |
 | `crates/guest-bridge` | HTTP-портал гостя: буфер обмена, WebDAV-шара, DNS, host-drop, файлы |
 | `crates/guest-agent` | Агент внутри macOS: pasteboard, синхронизация, staged paste, монтирование шары, overlayd, DNS-прокси |
-| `crates/packetbridge` | User-space Ethernet-мост между QEMU и физическим uplink (Npcap/TAP на Windows, TAP на Linux) + management relay |
+| `crates/packetbridge` | User-space Ethernet-мост между QEMU и физическим uplink (Npcap/TAP на Windows, TAP на Linux) |
 | `crates/clip-tool` | X11/Wayland-помощник буфера обмена для Linux |
 | `crates/vk-gpu-select` | Vulkan-layer: выбранный GPU ставится первым |
 | `crates/testkit` | Тестовые фикстуры и скан соответствия платформ |

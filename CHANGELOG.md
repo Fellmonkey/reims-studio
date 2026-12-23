@@ -22,12 +22,21 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Fixed
 
-- Copying files in the guest keeps them paste-able on the host: a folder delivery now seeds the host clipboard with the delivered destinations instead of only leaving the files on the Desktop.
+- Copying files in the guest engages a real destination: a folder delivery moves the files into the frontmost Explorer folder and deliberately leaves the OS clipboard untouched — the landed file is the delivery, so the next manual paste cannot produce a second, colliding copy.
 - The guest-to-host longpoll no longer spins on the host's own acked echo: the poll position advances past it, so a copy no longer floods acks and exhausts Windows ephemeral ports (which made the bridge look intermittently unreachable).
 - Dragging files onto the VM window works again: the engine's drop reports reach the launcher bridge (the persistent per-VM drop token, the `POST /host-drop` and `GET /host-drop-events` routes, and the staging into the guest frontmost app are restored), clicking the drop point first when it lands in the display. Dropping files onto the launcher window itself stays removed; the Settings toggle is back for engines that advertise `host-drop`.
 - Host clipboard payloads keep their transfer method in the guest overlay journal: window drops post as `Drag`, dashboard and picker sends as `Copy`.
 - Dropping files onto the guest Desktop works again: a host drop keeps its payload on the guest pasteboard, so the restored pre-click can focus the exact drop point (a Finder window or the Desktop itself) before the paste chord. Launcher sends still deliver into Finder's front window or the Desktop, and a guest without a desktop session falls back to the shared folder.
-- Guest-to-host files go to a real destination: the frontmost Explorer folder when one is open, else the Desktop, with the share's `incoming` folder only as the explicit fallback. Collision names follow Finder's ` copy` convention and the payload receipt still records what happened.
+- Guest-to-host files go to a real destination when one is visible: the frontmost Explorer window's folder receives them directly with Finder's ` copy` collision names (identical content is reused), and the OS clipboard is deliberately left untouched; without an Explorer window the files are put on the OS clipboard for a normal paste. A guest without a desktop session falls back to the shared folder.
+- Clipboard sync survives bridge restarts and skipped payloads: a host copy is no longer refused as stale right after a policy-forbidden guest payload, a failed host text post is retried instead of being marked as sent, and a new bridge session's payload ids never match the previous session's echo markers.
+- The frontmost-app send and a staged guest paste take turns pressing Cmd+V instead of both firing in one tick.
+
+### Changed
+
+- The standalone `reims-guest-bridge` binary is gone: the guest bridge runs only inside the launcher.
+- The dormant management relay is gone: bridge and off VMs reach the guest bridge through the management NIC's `guestfwd` link alone, and no management chardevs are rendered.
+- The guest bridge no longer accepts the unused `typing` transfer-method spelling, and outcome counters no longer include the retired legacy `<name>.count` file.
+- The packetbridge crate no longer carries a legacy TCP port setting: the bridge speaks AF_UNIX only.
 
 ## [0.6.3] - 2026-12-19
 

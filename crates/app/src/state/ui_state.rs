@@ -112,9 +112,18 @@ pub(crate) struct BridgeUiState {
     /// collision, not an outage, so `healthy` clears only once the
     /// threshold is reached (a success resets the count).
     pub(crate) health_failures: u32,
-    /// Last host clipboard text pushed to the bridge.
+    /// Last host clipboard text pushed to the bridge (the host-origin
+    /// side of the echo guard). The sync worker currently writes this and
+    /// [`clipboard_remote`] together from the same value — the two fields
+    /// name the two directions of the echo guard (what we sent to the
+    /// guest vs what we applied from it), but today they converge on one
+    /// "last text seen in either direction" value.
     pub(crate) clipboard_local: String,
-    /// Last bridge clipboard text pulled to the host.
+    /// Last bridge clipboard text pulled to the host (the guest-origin
+    /// side of the echo guard). Written together with [`clipboard_local`]
+    /// from the same value in the sync worker; the host capture contour
+    /// compares a re-read against both so it neither reposts the host
+    /// text nor re-applies the guest text it just wrote.
     pub(crate) clipboard_remote: String,
     /// One host-capture round at a time (iced text read → typed capture
     /// → typed/text post); prevents a read/write feedback loop on the
@@ -126,8 +135,9 @@ pub(crate) struct BridgeUiState {
     /// a `304` answer restarts it immediately from the handler.
     pub(crate) clipboard_guest_pending: bool,
     /// Payload id the next guest longpoll waits from: the last id this
-    /// host consumed (applied, or skipped as policy-forbidden/heard —
-    /// see `clipboard_applied_id` for the stricter applied-only mark).
+    /// host consumed (applied, echoed, or skipped as policy-forbidden).
+    /// Fed to the worker's `since` longpoll position, and half of the
+    /// causal seen-stamp host posts declare (`clipboard_seen_id`).
     pub(crate) clipboard_guest_since: u64,
     /// Windows-only gate: the clipboard sequence the tick last probed.
     /// An unchanged sequence skips the whole capture round (the iced
@@ -161,7 +171,9 @@ pub(crate) struct BridgeUiState {
     /// posted. The same payload coming back from the guest is our own echo
     /// and is not re-applied to the host clipboard.
     pub(crate) clipboard_posted_fingerprint: String,
-    /// Id of the last typed payload applied from the guest.
+    /// The last payload id this host settled (applied, or consumed as an
+    /// echo/retry-exhausted id), half of the causal seen-stamp host posts
+    /// declare (`clipboard_seen_id`).
     pub(crate) clipboard_applied_id: u64,
     /// Failed host OS writes of one guest text payload: `(payload id,
     /// attempts)`. The payload is retried a bounded number of times, then
@@ -260,6 +272,15 @@ impl BridgeUiState {
     pub(crate) fn begin_session(&mut self, vm: &str) -> BridgeSession {
         self.session = self.session.next(vm);
         self.session.clone()
+    }
+
+    /// The causal seen-id a host post declares (`X-Reims-Seen-Id`): the
+    /// newest guest payload this host consumed, from whichever mark
+    /// advanced further (the longpoll position moves on skipped payloads,
+    /// the applied mark only on settled ones; declaring the latter alone
+    /// let a forbidden payload make the bridge refuse the host's copy).
+    pub(crate) fn clipboard_seen_id(&self) -> u64 {
+        self.clipboard_guest_since.max(self.clipboard_applied_id)
     }
 }
 

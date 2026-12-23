@@ -127,7 +127,7 @@ pub(crate) fn typed_clipboard_post_task(
 }
 
 /// Reads and applies the typed bridge clipboard on a worker thread: one
-/// longpoll (`since=applied_id&wait=5` bridge-side), so the task stays
+/// longpoll (`since=<since>&wait=5` bridge-side), so the task stays
 /// in flight until the guest posts or the wait expires. This is the
 /// production wrapper for [`guest_typed_clipboard`]: it hands the worker
 /// the real platform clipboard.
@@ -136,7 +136,7 @@ pub(crate) fn guest_typed_clipboard_task(
     token: String,
     root: PathBuf,
     posted_fingerprint: String,
-    applied_id: u64,
+    since: u64,
     policy: reims_core::prelude::ClipboardPolicy,
 ) -> Task<Message> {
     Task::perform(
@@ -149,7 +149,7 @@ pub(crate) fn guest_typed_clipboard_task(
                     &root,
                     &delivery,
                     &posted_fingerprint,
-                    applied_id,
+                    since,
                     &policy,
                     &PlatformHostClipboard,
                 )

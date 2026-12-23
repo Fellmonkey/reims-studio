@@ -1850,8 +1850,6 @@ fn owned_fragments_render_one_main_netdev_per_mode() {
 
     let sockets = super::NetworkSockets {
         bridge: PathBuf::from("/tmp/vm/bridge.sock"),
-        mgmt_out: PathBuf::from("/tmp/vm/mgmt-out.sock"),
-        mgmt_in: PathBuf::from("/tmp/vm/mgmt-in.sock"),
         bridge_port: 8080,
     };
     let mut bridge = planner_config(GraphicsMode::Reims);
@@ -1918,8 +1916,6 @@ fn owned_fragments_tap_shape_keeps_the_owned_id() {
 
     let sockets = super::NetworkSockets {
         bridge: PathBuf::from("/tmp/vm/bridge.sock"),
-        mgmt_out: PathBuf::from("/tmp/vm/mgmt-out.sock"),
-        mgmt_in: PathBuf::from("/tmp/vm/mgmt-in.sock"),
         bridge_port: 8080,
     };
     let mut bridge = planner_config(GraphicsMode::Reims);
@@ -2005,31 +2001,18 @@ fn network_socket_paths_stay_in_the_vm_dir_until_the_sun_path_limit() {
         short.bridge,
         Path::new("/tmp/reims/reims-ctl/vms/vm1/bridge.sock")
     );
-    assert_eq!(
-        short.mgmt_out,
-        Path::new("/tmp/reims/reims-ctl/vms/vm1/mgmt-out.sock")
-    );
-    assert_eq!(
-        short.mgmt_in,
-        Path::new("/tmp/reims/reims-ctl/vms/vm1/mgmt-in.sock")
-    );
 
     let long_root_text = format!("/tmp/{}", "r".repeat(90));
     let long_root = Path::new(&long_root_text);
     let long = super::network_socket_paths(long_root, "vm1");
-    for socket in [&long.bridge, &long.mgmt_out, &long.mgmt_in] {
-        let text = socket.to_string_lossy();
-        assert!(
-            text.contains("reims-packetbridge"),
-            "long paths fall back to the runtime dir: {text}"
-        );
-        assert!(text.ends_with(".sock"), "{text}");
-    }
-    // Deterministic: the same inputs name the same sockets.
+    let text = long.bridge.to_string_lossy();
+    assert!(
+        text.contains("reims-packetbridge"),
+        "long paths fall back to the runtime dir: {text}"
+    );
+    assert!(text.ends_with(".sock"), "{text}");
+    // Deterministic: the same inputs name the same socket.
     assert_eq!(long, super::network_socket_paths(long_root, "vm1"));
-    // The three endpoints never collide.
-    assert_ne!(long.bridge, long.mgmt_out);
-    assert_ne!(long.mgmt_out, long.mgmt_in);
 }
 
 /// A VM with no pidfile is already stopped: force-stop succeeds without

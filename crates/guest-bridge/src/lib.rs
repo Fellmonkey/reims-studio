@@ -1,8 +1,9 @@
 //! Authenticated HTTP portal and clipboard sync for the guest.
 //!
-//! QEMU user networking exposes the host as `10.0.2.2`; the guest agent
-//! connects to `http://10.0.2.2:<bridge_port>` with a bearer token. The
-//! bridge itself binds to loopback only and uses no `guestfwd`.
+//! The bridge binds to loopback only. The guest reaches it through the
+//! VM's networking — the SLIRP gateway `10.0.2.2` in NAT mode, or the
+//! management NIC's `guestfwd` link in bridge and off modes (see
+//! `docs/BRIDGE.md`) — and authenticates with a bearer token.
 //!
 //! # Quick start
 //!
@@ -40,8 +41,9 @@ pub(crate) use clipboard_state::{ClipOrigin, ClipboardPayload, ClipboardState, p
 pub use dav::percent_encode_segment;
 pub use host_drop::{DropEvent, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_PATHS, MAX_HOST_DROP_QUEUE};
 pub use http::base64_encode;
-pub use reims_core::contracts::SLIRP_GATEWAY;
-pub use reims_core::contracts::is_valid_clipboard_name;
+pub use reims_core::contracts::{
+    MAX_FILE_NAME_BYTES, is_clipboard_name_char, is_valid_clipboard_name,
+};
 pub use server::dns::{DnsError, DnsResolver};
 pub use server::{serve, serve_on};
 
@@ -174,6 +176,26 @@ pub(crate) fn portal_upload_dir(share_dir: &std::path::Path, upload_id: u64) -> 
     share_dir
         .join(PORTAL_UPLOADS_DIRNAME)
         .join(upload_id.to_string())
+}
+
+/// A fresh opaque epoch for one bridge instance, served additively in the
+/// `X-Clip-Policy` header (`epoch=<n>`). Clipboard payload ids restart at 1
+/// with every bridge session, so the guest agent keys its id-scoped echo
+/// markers by this value instead of assuming ids are unique across
+/// restarts. It carries no ordering meaning and is never 0 (the agent reads
+/// 0 as "no epoch"): it only has to differ between instances — two bridges
+/// in one process differ by the counter, two processes by pid and start
+/// time.
+pub(crate) fn next_session_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        });
+    (nanos.rotate_left(17) ^ (u64::from(std::process::id()) << 20) ^ counter).max(1)
 }
 
 /// Parses a portal upload-batch id header value: a positive decimal
@@ -363,12 +385,6 @@ impl BridgeConfig {
         self
     }
 
-    /// The shared-folder mounts served over WebDAV, in registration order
-    /// (the seeded `share` mount first).
-    pub fn folders(&self) -> &[SharedFolderMount] {
-        &self.folders
-    }
-
     /// Validates this configuration at the serve boundary. An empty (or
     /// whitespace-only) bearer token is always refused: the bridge is
     /// token-authenticated, so an empty credential would accept a bare
@@ -509,14 +525,13 @@ impl std::fmt::Display for ClipboardKind {
 /// wire (`method=` line of `GET /clipboard/meta`, `"method"` field of
 /// `GET`/`POST /clipboard.json`). Pure display metadata for the guest
 /// overlay journal: `"copy"` for clipboard captures in either
-/// direction, `"typing"` for queued guest typing, and `"drag"` for
-/// files dragged onto the guest window (older launcher builds; the
-/// spelling stays on the wire for compatibility). The field is
-/// additive and optional everywhere: payloads posted without it
-/// (older peers) carry `None` and render without a method chip, and
-/// unknown spellings are ignored rather than failing the payload —
-/// but the legacy studio spelling `"drop"` normalizes to
-/// [`ClipboardMethod::Drag`].
+/// direction and `"drag"` for files dragged onto the guest window
+/// (older launcher builds; the spelling stays on the wire for
+/// compatibility). The field is additive and optional everywhere:
+/// payloads posted without it (older peers) carry `None` and render
+/// without a method chip, and unknown spellings are ignored rather
+/// than failing the payload — but the legacy studio spelling `"drop"`
+/// normalizes to [`ClipboardMethod::Drag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClipboardMethod {
     /// The user dragged files onto the guest window (kept for the wire
@@ -526,9 +541,6 @@ pub enum ClipboardMethod {
     /// The payload was captured from a clipboard (either direction).
     #[serde(rename = "copy")]
     Copy,
-    /// Queued text typed into the guest by the host (IME/input queue).
-    #[serde(rename = "typing")]
-    Typing,
 }
 
 impl ClipboardMethod {
@@ -537,7 +549,6 @@ impl ClipboardMethod {
         match self {
             Self::Drag => "drag",
             Self::Copy => "copy",
-            Self::Typing => "typing",
         }
     }
 
@@ -550,7 +561,6 @@ impl ClipboardMethod {
         match value.trim() {
             "drag" | "drop" => Some(Self::Drag),
             "copy" => Some(Self::Copy),
-            "typing" => Some(Self::Typing),
             _ => None,
         }
     }
@@ -589,8 +599,6 @@ pub struct ClipboardStats {
     pub g2h_files: u64,
     /// Accepted guest-to-host image posts.
     pub g2h_image: u64,
-    /// Accepted `/clipboard/ack` posts.
-    pub acks: u64,
     /// Clipboard requests refused by policy (503 disabled / 403 kind or
     /// direction), the only failures these counters include.
     pub errors: u64,
@@ -658,6 +666,10 @@ struct State {
     share_dir: PathBuf,
     folders: Vec<SharedFolderMount>,
     clipboard: Mutex<ClipboardState>,
+    /// This bridge instance's opaque session epoch (see
+    /// [`next_session_epoch`]): the guest agent keys its id-scoped markers
+    /// by it, because payload ids restart at 1 with every bridge session.
+    session_epoch: u64,
     /// Exclusive write locks keyed by `(folder root, /joined/segments)`.
     dav_locks: Mutex<std::collections::HashMap<(PathBuf, String), DavLock>>,
     /// Whether each share root's filesystem is case-insensitive, probed once

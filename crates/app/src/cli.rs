@@ -268,8 +268,6 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
         gpu_driver_file: None,
         bridge_socket: Some(sockets.bridge.to_string_lossy().into_owned()),
         tap_ifname,
-        mgmt_out_socket: Some(sockets.mgmt_out.to_string_lossy().into_owned()),
-        mgmt_in_socket: Some(sockets.mgmt_in.to_string_lossy().into_owned()),
         provision_image,
     };
     let command = adapter.build(&spec).map_err(|error| error.to_string())?;

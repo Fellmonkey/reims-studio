@@ -1,5 +1,5 @@
-//! macOS `NSPasteboard` backend (phase-1 spike surface only: probe
-//! plus text/file/image writes).
+//! macOS `NSPasteboard` backend: probe, text/file/image read and write,
+//! flavour snapshot/restore, and the frontmost identity.
 //!
 //! Compiles only under `cfg(target_os = "macos")`; the macOS CI job
 //! is what type-checks it, and the `--probe-once` / `--selftest`

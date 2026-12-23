@@ -1,60 +1,15 @@
-//! Finder-targeted delivery for host-to-guest files payloads: when
-//! Finder is the frontmost application at apply time, downloaded
-//! files are copied straight into the folder of Finder's front
-//! window instead of being published to the pasteboard as staging-dir
-//! references for a follow-up Cmd+V to paste. The Desktop is never a
-//! target, even when Finder reports it as its front window: without a
-//! paste the files must not appear there. Every failure here (not
-//! Finder frontmost, folder unresolvable or the Desktop, copy error)
-//! degrades to the pasteboard delivery, never to a lost payload.
+//! Folder-delivery helpers for host-to-guest files payloads: moving a
+//! downloaded batch into a folder with Finder-style collision names,
+//! and resolving the mounted share. The Finder front-window delivery
+//! is gone: a clipboard copy only ever puts file URLs on the pasteboard
+//! (the user pastes where they want), and a host drop keeps the
+//! pasteboard for the host's pre-click + paste chord. The share stays
+//! the last resort when the guest has no usable pasteboard at all, so a
+//! launcher send still reaches the host instead of being lost.
 
 use super::*;
 
 use std::ffi::OsStr;
-
-/// The folder a files delivery should land in when Finder is
-/// frontmost, or `None` to keep the pasteboard delivery: the
-/// frontmost bundle id must name Finder ([`crate::is_finder_bundle_id`]
-/// on the trait's frontmost sample), the backend must resolve a
-/// folder, and the resolved path must be an existing directory —
-/// a stale or scripted-wrong answer falls back like any other
-/// resolution failure.
-pub(super) fn finder_target_folder(pasteboard: &dyn Pasteboard) -> Option<PathBuf> {
-    let bundle_id = pasteboard.frontmost_bundle_id().ok().flatten()?;
-    if !crate::is_finder_bundle_id(&bundle_id) {
-        return None;
-    }
-    let folder = pasteboard.finder_frontmost_folder().ok().flatten()?;
-    folder.is_dir().then_some(folder)
-}
-
-/// The folder a launcher-sent files payload (dashboard send or file
-/// picker, never a host drop: those keep the pasteboard for the
-/// host's pre-click) should land in: Finder's front window folder
-/// while Finder is frontmost. The Desktop is never a target (Finder
-/// reports it when no window is open, and the user's Desktop is not an
-/// implicit destination), and neither is any other frontmost app: the
-/// pasteboard delivery handles those natively. `None` keeps the
-/// pasteboard delivery, and only a failed pasteboard write falls back
-/// to the shared folder (see `apply_typed_files_from_host`).
-pub(super) fn delivery_target_folder(pasteboard: &dyn Pasteboard, home: &Path) -> Option<PathBuf> {
-    let folder = finder_target_folder(pasteboard)?;
-    if same_folder(&folder, &home.join("Desktop")) {
-        return None;
-    }
-    Some(folder)
-}
-
-/// Whether two spellings name the same folder. APFS is case-insensitive
-/// by default and the Finder answer may differ in case or symlinks, so
-/// an exact miss is re-checked on the canonical spellings.
-fn same_folder(left: &Path, right: &Path) -> bool {
-    left == right
-        || matches!(
-            (left.canonicalize(), right.canonicalize()),
-            (Ok(left), Ok(right)) if left == right
-        )
-}
 
 /// The mounted shared folder (`~/ReimsShare`), when it exists: the
 /// last-resort delivery for a guest with no usable pasteboard
@@ -133,36 +88,6 @@ fn unique_destination(folder: &Path, file_name: &OsStr) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn delivery_target_is_a_finder_window_never_the_desktop() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let home = dir.path().join("home");
-        let finder_folder = dir.path().join("finder-window");
-        let desktop = home.join("Desktop");
-        let fake = crate::FakePasteboard::new();
-        fs::create_dir_all(&finder_folder).expect("finder folder");
-        fs::create_dir_all(&desktop).expect("desktop");
-
-        // Finder frontmost with a resolved front window: that folder.
-        fake.set_frontmost_bundle_id(Some(String::from("com.apple.finder")));
-        fake.set_finder_folder(Some(finder_folder.clone()));
-        assert_eq!(delivery_target_folder(&fake, &home), Some(finder_folder));
-
-        // Finder frontmost with no window: the platform answer is the
-        // Desktop, which is never an implicit destination.
-        fake.set_finder_folder(Some(desktop));
-        assert_eq!(delivery_target_folder(&fake, &home), None);
-
-        // Finder not frontmost: no target either (the pasteboard
-        // delivery handles the copy natively).
-        fake.set_frontmost_bundle_id(Some(String::from("com.apple.TextEdit")));
-        assert_eq!(delivery_target_folder(&fake, &home), None);
-
-        // No frontmost answer at all.
-        fake.set_frontmost_bundle_id(None);
-        assert_eq!(delivery_target_folder(&fake, &home), None);
-    }
 
     #[test]
     fn delivery_moves_files_with_finder_collision_names() {

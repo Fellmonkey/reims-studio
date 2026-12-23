@@ -105,16 +105,6 @@ impl ClipboardPayload {
         }
     }
 
-    /// How this payload arrived, when the poster named one (`None`
-    /// for payloads posted by peers that predate the method field).
-    pub(crate) fn method(&self) -> Option<ClipboardMethod> {
-        match self {
-            Self::Text { method, .. } | Self::Files { method, .. } | Self::Image { method, .. } => {
-                *method
-            }
-        }
-    }
-
     /// True only for the never-changed initial slot: empty text with
     /// id 0. The invariant making `id == 0` mean "never set" is that
     /// [`ClipboardState::default`] starts `next_id` at 1 and every
@@ -181,13 +171,11 @@ impl ClipboardPayload {
 }
 
 /// Clipboard payload plus its bookkeeping: the next monotonic id to assign
-/// (starting at 1, so the first change made through any endpoint gets id 1)
-/// and the last id the guest reported as applied via `/clipboard/ack`.
+/// (starting at 1, so the first change made through any endpoint gets id 1).
 #[derive(Debug)]
 pub(crate) struct ClipboardState {
     payload: ClipboardPayload,
     next_id: u64,
-    last_acked_id: u64,
     /// Origin of the current payload (arbitration): a cross-origin post
     /// that predates this payload is refused. `Legacy` accepts everything.
     origin: ClipOrigin,
@@ -207,7 +195,6 @@ impl Default for ClipboardState {
                 method: None,
             },
             next_id: 1,
-            last_acked_id: 0,
             origin: ClipOrigin::Legacy,
             changed,
         }
@@ -239,17 +226,6 @@ impl ClipboardState {
         !cross_origin || seen.is_none_or(|seen| seen >= self.payload.id())
     }
 
-    pub(crate) fn last_acked_id(&self) -> u64 {
-        self.last_acked_id
-    }
-
-    pub(crate) fn set_last_acked_id(&mut self, id: u64) {
-        self.last_acked_id = id;
-    }
-
-    /// A receiver on the payload-id watch, for longpoll waits. Subscribe
-    /// before checking the current id so no change slips between the
-    /// check and the wait.
     pub(crate) fn subscribe_changed(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
     }
