@@ -873,6 +873,11 @@ fn meta_body_limit(policy: &ClipboardPolicy) -> u64 {
         .saturating_add(reims_guest_bridge::MAX_BODY_BYTES as u64)
 }
 
+/// One drag-out exchange at a time: the request and result are one pair
+/// of files in the shared drag-out directory, so two guest drags at once
+/// would overwrite each other's request and read each other's outcome.
+static DRAG_OUT_EXCHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Reads the typed bridge clipboard and applies files/image to the host.
 /// Blocking; call on a worker. `posted_fingerprint` and `since`
 /// recognize the host's own echo payloads: `since` is the longpoll
@@ -1026,6 +1031,15 @@ pub(crate) fn guest_typed_clipboard(
                         let _ = std::fs::create_dir_all(&exchange);
                         let request = exchange.join("request");
                         let result = exchange.join("result");
+                        // The request and result are one pair of files for
+                        // every drag: wait for the earlier exchange to
+                        // settle so two drags never share them.
+                        let exchange_lock = DRAG_OUT_EXCHANGE
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        // No other exchange runs now, so an older staging
+                        // dir is stale for good.
+                        cleanup_stale_payload_dirs(staged.parent().unwrap_or(&staged), id);
                         let _ = std::fs::remove_file(&result);
                         let listing = files
                             .iter()
@@ -1037,9 +1051,11 @@ pub(crate) fn guest_typed_clipboard(
                             Err(error) => log(&format!("request write failed: {error}")),
                         }
                         // The engine takes the request (deletes it) at the
-                        // guest drag's edge; then its result lands.
+                        // guest drag's edge; then its result lands. Both
+                        // waits are long: a drag can take a while to reach
+                        // the edge, and a drop target answers at release.
                         let mut taken = false;
-                        for _ in 0..60 {
+                        for _ in 0..240 {
                             std::thread::sleep(std::time::Duration::from_millis(250));
                             if !request.exists() {
                                 taken = true;
@@ -1051,7 +1067,7 @@ pub(crate) fn guest_typed_clipboard(
                         }
                         let mut outcome = String::new();
                         if taken {
-                            for _ in 0..60 {
+                            for _ in 0..240 {
                                 if let Ok(text) = std::fs::read_to_string(&result) {
                                     outcome = text.trim().to_string();
                                     let _ = std::fs::remove_file(&result);
@@ -1061,6 +1077,15 @@ pub(crate) fn guest_typed_clipboard(
                             }
                         }
                         log(&format!("outcome={outcome:?} taken={taken}"));
+                        drop(exchange_lock);
+                        if taken && outcome.is_empty() {
+                            // The engine holds the drag: its drop may still
+                            // read the staged files, so they stay. A stale
+                            // staging dir is cleaned at the next bridge
+                            // start.
+                            log("outcome unknown; the drag may still run, staging kept");
+                            return;
+                        }
                         if outcome != "dropped"
                             && let Some(folder) = fallback_folder
                             && let Some(delivered) =
@@ -1076,7 +1101,6 @@ pub(crate) fn guest_typed_clipboard(
                         log("staging removed");
                     })
                     .map_err(|error| error.to_string())?;
-                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
                 return Ok(GuestTypedClipboard::Files {
                     id,
                     dir,
