@@ -450,33 +450,6 @@ async fn clipboard_bad_names_base64_and_kinds_are_rejected() {
 }
 
 #[tokio::test]
-async fn clipboard_ack_round_trips() {
-    let fixture = fixture().await;
-    let response = request(fixture.address, &http_request("GET", "/clipboard/ack", b"")).await;
-    assert!(response.ends_with('0'), "got: {response:?}");
-
-    assert!(
-        request(
-            fixture.address,
-            &http_request("POST", "/clipboard/ack", b"42\n"),
-        )
-        .await
-        .contains("204 No Content")
-    );
-    let response = request(fixture.address, &http_request("GET", "/clipboard/ack", b"")).await;
-    assert!(response.ends_with("42"), "got: {response:?}");
-
-    let response = request(
-        fixture.address,
-        &http_request("POST", "/clipboard/ack", b"not-a-number"),
-    )
-    .await;
-    assert!(response.contains("400 Bad Request"), "got: {response}");
-    let response = request(fixture.address, &http_request("GET", "/clipboard/ack", b"")).await;
-    assert!(response.ends_with("42"), "got: {response:?}");
-}
-
-#[tokio::test]
 async fn disabled_policy_answers_503_with_retry_after() {
     use reims_core::contracts::ClipboardPolicy;
     let (fixture, _handle) = fixture_with_policy(ClipboardPolicy {
@@ -628,7 +601,7 @@ async fn origin_header_classifies_the_write_direction() {
 }
 
 #[tokio::test]
-async fn clipboard_stats_count_posts_acks_and_errors_without_content() {
+async fn clipboard_stats_count_posts_and_errors_without_content() {
     let fixture = fixture().await;
     let host_origin = "X-Reims-Clip-Origin: host\r\n";
     // One host-origin text post, one guest text post, one guest image.
@@ -661,14 +634,6 @@ async fn clipboard_stats_count_posts_acks_and_errors_without_content() {
         .await
         .contains("204 No Content")
     );
-    assert!(
-        request(
-            fixture.address,
-            &http_request("POST", "/clipboard/ack", b"3"),
-        )
-        .await
-        .contains("204 No Content")
-    );
     let response = request(
         fixture.address,
         &http_request("GET", "/clipboard/stats", b""),
@@ -679,7 +644,6 @@ async fn clipboard_stats_count_posts_acks_and_errors_without_content() {
         r#""h2g_text":1"#,
         r#""g2h_text":1"#,
         r#""g2h_image":1"#,
-        r#""acks":1"#,
         r#""errors":0"#,
     ] {
         assert!(response.contains(needle), "{needle} missing: {response}");

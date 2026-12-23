@@ -270,6 +270,10 @@ pub fn has_png_signature(bytes: &[u8]) -> bool {
     bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
 }
 
+/// Byte cap of one file-name component in the shared name policies:
+/// 255 bytes, the common filesystem component limit.
+pub const MAX_FILE_NAME_BYTES: usize = 255;
+
 /// Whether `character` is a bidirectional format control: the marks,
 /// embeddings, overrides and isolates that reorder how a name renders (a
 /// right-to-left override can display `evil.exe` as `exe.live`). The emoji
@@ -279,6 +283,24 @@ fn is_bidi_control(character: char) -> bool {
         character,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Whether `character` may appear in a clipboard file name: anything but
+/// a control character, a bidi format control or one of the characters
+/// reserved on Windows (`/ \ : * ? " < > |`). Unicode letters, emoji and
+/// internal spaces are welcome, so real guest names round-trip.
+///
+/// This is the one character class behind [`is_valid_clipboard_name`];
+/// producers that sanitize a name (the launcher's host-capture mapper)
+/// map through the same predicate instead of re-listing the set.
+#[must_use]
+pub fn is_clipboard_name_char(character: char) -> bool {
+    !character.is_control()
+        && !is_bidi_control(character)
+        && !matches!(
+            character,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        )
 }
 
 /// Returns true when `value` is a safe single path component.
@@ -305,7 +327,7 @@ fn is_bidi_control(character: char) -> bool {
 #[must_use]
 pub fn is_safe_name(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 255
+        && value.len() <= MAX_FILE_NAME_BYTES
         && value != "."
         && value != ".."
         && !value.starts_with('.')
@@ -327,20 +349,13 @@ pub fn is_safe_name(value: &str) -> bool {
 #[must_use]
 pub fn is_valid_clipboard_name(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 255
+        && value.len() <= MAX_FILE_NAME_BYTES
         && value != "."
         && value != ".."
         && !value.starts_with(' ')
         && !value.ends_with(' ')
         && !value.ends_with('.')
-        && value.chars().all(|character| {
-            !character.is_control()
-                && !is_bidi_control(character)
-                && !matches!(
-                    character,
-                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-                )
-        })
+        && value.chars().all(is_clipboard_name_char)
 }
 
 #[must_use]
@@ -438,8 +453,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        ContractError, MacAddressError, PNG_SIGNATURE, has_png_signature, is_mac_address,
-        is_safe_name, is_safe_relative_path, is_sha256, is_valid_clipboard_name, parse_mac_address,
+        ContractError, MacAddressError, PNG_SIGNATURE, has_png_signature, is_clipboard_name_char,
+        is_mac_address, is_safe_name, is_safe_relative_path, is_sha256, is_valid_clipboard_name,
+        parse_mac_address,
     };
 
     fn sha(letter: char) -> String {
@@ -736,6 +752,22 @@ mod tests {
         }
         for name in &invalid {
             assert!(!is_valid_clipboard_name(name), "{name:?} should be invalid");
+        }
+
+        // The per-character predicate is the one character class behind
+        // the name check (the launcher's sanitizer maps through it): a
+        // name of two plain characters around one probe is valid exactly
+        // when the probe passes.
+        for character in [
+            'a', ' ', '.', '-', '_', 'ä', '中', '😀', '\u{200D}', '/', '\\', ':', '*', '?', '"',
+            '<', '>', '|', '\u{7}', '\n', '\u{202E}', '\u{2066}',
+        ] {
+            let name = format!("a{character}b");
+            assert_eq!(
+                is_valid_clipboard_name(&name),
+                is_clipboard_name_char(character),
+                "{character:?}"
+            );
         }
     }
 

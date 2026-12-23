@@ -233,6 +233,7 @@ mod imp {
 
     impl UnixStream {
         /// Connects to the AF_UNIX socket at `path`.
+        #[cfg(any(test, feature = "bench-api"))]
         pub fn connect(path: &Path) -> io::Result<Self> {
             Ok(Self {
                 inner: Mutex::new(std::os::unix::net::UnixStream::connect(path)?),
@@ -271,15 +272,6 @@ mod imp {
                 .lock()
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
             guard.set_write_timeout(timeout)
-        }
-
-        /// Sets the read timeout applied to subsequent reads.
-        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream lock poisoned"))?;
-            guard.set_read_timeout(timeout)
         }
     }
 
@@ -334,7 +326,6 @@ mod imp {
     const SD_BOTH: i32 = 2;
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDTIMEO: i32 = 0x1005;
-    const SO_RCVTIMEO: i32 = 0x1006;
     const FIONBIO: u32 = 0x8004_667e;
     const WSAEWOULDBLOCK: i32 = 10035;
     const FROM_PROTOCOL_INFO: i32 = -1;
@@ -353,6 +344,7 @@ mod imp {
         fn bind(sock: usize, name: *const u8, namelen: i32) -> i32;
         fn listen(sock: usize, backlog: i32) -> i32;
         fn accept(sock: usize, addr: *mut u8, addrlen: *mut i32) -> usize;
+        #[cfg(any(test, feature = "bench-api"))]
         fn connect(sock: usize, name: *const u8, namelen: i32) -> i32;
         fn recv(sock: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
         fn send(sock: usize, buf: *const u8, len: i32, flags: i32) -> i32;
@@ -566,6 +558,7 @@ mod imp {
 
     impl UnixStream {
         /// Connects to the AF_UNIX socket at `path`.
+        #[cfg(any(test, feature = "bench-api"))]
         #[expect(
             unsafe_code,
             reason = "Winsock FFI: sockaddr_un buffer outlives connect(); failures close the socket"
@@ -648,30 +641,6 @@ mod imp {
                     self.sock,
                     SOL_SOCKET,
                     SO_SNDTIMEO,
-                    (&raw const millis).cast::<u8>(),
-                    4, // sizeof(DWORD)
-                )
-            };
-            if rc == SOCKET_ERROR {
-                return Err(last_error());
-            }
-            Ok(())
-        }
-
-        /// Sets `SO_RCVTIMEO`; the DWORD is passed by value copy.
-        #[expect(
-            unsafe_code,
-            reason = "Winsock FFI: SO_RCVTIMEO takes a DWORD millisecond count copied by the kernel during setsockopt"
-        )]
-        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-            let millis: u32 =
-                timeout.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
-            // SAFETY: `millis` outlives the call; optlen matches its size.
-            let rc = unsafe {
-                setsockopt(
-                    self.sock,
-                    SOL_SOCKET,
-                    SO_RCVTIMEO,
                     (&raw const millis).cast::<u8>(),
                     4, // sizeof(DWORD)
                 )
@@ -777,6 +746,7 @@ mod imp {
 
     impl UnixStream {
         /// Always fails: no AF_UNIX transport on this platform.
+        #[cfg(any(test, feature = "bench-api"))]
         pub fn connect(_path: &Path) -> io::Result<Self> {
             Err(unsupported())
         }
@@ -790,10 +760,6 @@ mod imp {
         }
         /// Always fails: no AF_UNIX transport on this platform.
         pub fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
-            Err(unsupported())
-        }
-        /// Always fails: no AF_UNIX transport on this platform.
-        pub fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
             Err(unsupported())
         }
     }

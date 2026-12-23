@@ -470,8 +470,9 @@ pub(crate) enum Message {
     BridgeHealth(bool),
     /// Current host clipboard text, read for the host-to-guest direction.
     HostClipboardRead(Option<String>),
-    /// Result of pushing host clipboard text to the bridge.
-    ClipboardPosted(Result<(), String>),
+    /// Result of pushing host clipboard text to the bridge: `Ok` carries
+    /// the text the bridge accepted, stamped into the echo guards only now.
+    ClipboardPosted(Result<String, String>),
     /// Typed host clipboard capture (files/image), when file sync is on.
     HostTypedClipboard(crate::bridge::HostTypedCapture),
     /// Result of pushing a typed (files/image) payload to the bridge:

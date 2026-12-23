@@ -10,8 +10,8 @@ use super::clipboard_support::{
 };
 use crate::http::{base64_decode_strict, header_value, respond, respond_extra};
 use crate::{
-    BridgeError, ClipOrigin, ClipboardKind, ClipboardMethod, ClipboardPayload, State, cap_to_usize,
-    is_valid_clipboard_name, parse_seen_id, portal_upload_dir,
+    BridgeError, ClipOrigin, ClipboardKind, ClipboardMeta, ClipboardMethod, ClipboardPayload,
+    State, cap_to_usize, is_valid_clipboard_name, parse_seen_id, portal_upload_dir,
 };
 
 use std::borrow::Cow;
@@ -55,31 +55,13 @@ struct ClipboardPost<'a, K> {
     method: Option<Cow<'a, str>>,
 }
 
-/// Builds the `GET /clipboard/meta` body for the current payload.
-/// Files entries carry a `size=<bytes>` line after each `name=` line:
-/// an additive line older agents ignore (their parser skips unknown
-/// keys), consumed by newer agents as the expected byte count for
-/// download progress and completion verification. The payload's
-/// transfer `method=` line (when the poster named one) rides the
-/// same additive way: older agents skip the unknown key, newer ones
-/// stamp it onto their journal events.
-fn clipboard_meta_body(payload: &ClipboardPayload) -> String {
-    let mut body = format!("kind={}\nid={}\n", payload.kind().as_str(), payload.id());
-    if let Some(method) = payload.method() {
-        body.push_str(&format!("method={}\n", method.as_str()));
-    }
-    match payload {
-        ClipboardPayload::Files { entries, .. } => {
-            for (name, bytes) in entries {
-                body.push_str(&format!("name={name}\nsize={}\n", bytes.len()));
-            }
-        }
-        ClipboardPayload::Image { png, .. } => {
-            body.push_str(&format!("size={}\n", png.len()));
-        }
-        ClipboardPayload::Text { .. } => {}
-    }
-    body
+/// The `X-Clip-Policy` header value for one answer: the policy fields plus
+/// this bridge instance's session epoch, an additive key older agents
+/// ignore. Payload ids restart at 1 with every bridge session, so the
+/// epoch is what lets the guest agent tell a new session's id 1 from the
+/// previous session's id 1 and clear its id-keyed echo markers.
+fn policy_header(state: &State, policy: &ClipboardPolicy) -> String {
+    format!("{};epoch={}", policy.header_value(), state.session_epoch)
 }
 
 /// `503` for a disabled clipboard policy, with `Retry-After: 5` so
@@ -91,7 +73,7 @@ async fn respond_clipboard_disabled(
     policy: &ClipboardPolicy,
 ) -> Result<(), BridgeError> {
     count_policy_error(state).await;
-    let header = policy.header_value();
+    let header = policy_header(state, policy);
     respond_extra(
         stream,
         "503 Service Unavailable",
@@ -122,8 +104,9 @@ pub(super) async fn ensure_enabled(
 
 /// The write gate for one clipboard POST of `kind`.
 ///
-/// Origin is the `X-Reims-Clip-Origin: host` header the launcher stamps
-/// on its posts; its absence means the guest agent. That header is a
+/// Origin is the `X-Reims-Origin: host` header the launcher stamps on its
+/// posts (the older launcher-only `X-Reims-Clip-Origin` still classifies
+/// as host); its absence means the guest agent. That header is a
 /// classification, not authentication — a guest could forge it — so it
 /// is only ever used together with the bearer token every request
 /// already carries, and the authoritative gates remain the launcher's
@@ -268,7 +251,7 @@ pub(super) async fn handle_clipboard_post(
 /// The never-set slot must NOT take the `since=0` immediate path it
 /// used to: that answered `200` with the empty id-0 payload instantly,
 /// so a poller starting at `since=0` (the guest agent, the host sync
-/// loop) spun re-applying/acking nothing at full speed until the
+/// loop) spun re-applying nothing at full speed until the
 /// first real post. A stale `since` above the current id (the poller's
 /// counter surviving a bridge restart, which resets ids to 0) waits
 /// the same way until the first post lands in this incarnation — the
@@ -282,7 +265,7 @@ async fn handle_clipboard_meta_like(
     state: &State,
     query: Option<&str>,
     content_type: &'static str,
-    make_body: fn(&ClipboardPayload) -> String,
+    make_body: fn(&ClipboardMeta) -> String,
 ) -> Result<(), BridgeError> {
     let Some(policy) = ensure_enabled(stream, state).await? else {
         return Ok(());
@@ -292,14 +275,14 @@ async fn handle_clipboard_meta_like(
         state: &State,
         policy: ClipboardPolicy,
         content_type: &'static str,
-        make_body: fn(&ClipboardPayload) -> String,
+        make_body: fn(&ClipboardMeta) -> String,
     ) -> Result<(), BridgeError> {
         // Cloning the payload out of the lock shares the byte buffers
         // (Arc) and copies only the small file-name list; serializing
         // runs outside the critical section.
         let payload = state.clipboard.lock().await.payload().clone();
-        let body = make_body(&payload);
-        let header = policy.header_value();
+        let body = make_body(&payload.meta());
+        let header = policy_header(state, &policy);
         respond_extra(
             stream,
             "200 OK",
@@ -350,7 +333,7 @@ async fn handle_clipboard_meta_like(
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            let header = policy.header_value();
+            let header = policy_header(state, &policy);
             return respond_extra(
                 stream,
                 "304 Not Modified",
@@ -384,9 +367,13 @@ pub(super) async fn handle_clipboard_json_get(
     state: &State,
     query: Option<&str>,
 ) -> Result<(), BridgeError> {
-    handle_clipboard_meta_like(stream, state, query, "application/json", |payload| {
-        serde_json::to_string(&payload.meta()).unwrap_or_default()
-    })
+    handle_clipboard_meta_like(
+        stream,
+        state,
+        query,
+        "application/json",
+        ClipboardMeta::to_json,
+    )
     .await
 }
 
@@ -543,7 +530,7 @@ pub(super) async fn handle_clipboard_meta(
         state,
         query,
         "text/plain; charset=utf-8",
-        clipboard_meta_body,
+        ClipboardMeta::to_lines,
     )
     .await
 }
@@ -558,37 +545,6 @@ pub(super) async fn handle_clipboard_stats(
     let stats = *state.clipboard_stats.lock().await;
     let body = serde_json::to_string(&stats).unwrap_or_default();
     respond(stream, "200 OK", "application/json", body.as_bytes()).await
-}
-
-pub(super) async fn handle_clipboard_ack_get(
-    stream: &mut TcpStream,
-    state: &State,
-) -> Result<(), BridgeError> {
-    if ensure_enabled(stream, state).await?.is_none() {
-        return Ok(());
-    }
-    let id = state.clipboard.lock().await.last_acked_id();
-    respond(stream, "200 OK", "text/plain", id.to_string().as_bytes()).await
-}
-
-pub(super) async fn handle_clipboard_ack_post(
-    stream: &mut TcpStream,
-    state: &State,
-    body: &[u8],
-) -> Result<(), BridgeError> {
-    if ensure_enabled(stream, state).await?.is_none() {
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(body);
-    match text.trim().parse::<u64>() {
-        Ok(id) => {
-            state.clipboard.lock().await.set_last_acked_id(id);
-            let mut stats = state.clipboard_stats.lock().await;
-            stats.acks = stats.acks.saturating_add(1);
-            respond(stream, "204 No Content", "text/plain", b"").await
-        }
-        Err(_) => respond(stream, "400 Bad Request", "text/plain", b"bad id").await,
-    }
 }
 
 pub(super) async fn handle_paste(
@@ -988,6 +944,101 @@ pub(super) async fn handle_clipboard_from_files(
 #[cfg(test)]
 mod tests {
     use crate::tests::{fixture, http_request, request};
+
+    /// The line and JSON meta endpoints are two spellings of one value:
+    /// the legacy line body must carry exactly the fields of the canonical
+    /// `ClipboardMeta` the JSON endpoint serializes, for every kind. (The
+    /// text itself stays on the legacy `/clipboard` mirror, as before.)
+    #[test]
+    fn the_line_and_json_meta_spell_the_same_payload() {
+        use crate::{ClipboardFileMeta, ClipboardKind, ClipboardMeta, ClipboardMethod};
+
+        let metas = [
+            ClipboardMeta {
+                kind: ClipboardKind::Text,
+                id: 3,
+                text: Some(String::from("hi")),
+                files: Vec::new(),
+                size: None,
+                mime: None,
+                method: Some(ClipboardMethod::Copy),
+            },
+            ClipboardMeta {
+                kind: ClipboardKind::Files,
+                id: 4,
+                text: None,
+                files: vec![
+                    ClipboardFileMeta {
+                        name: String::from("a.txt"),
+                        size: 3,
+                    },
+                    ClipboardFileMeta {
+                        name: String::from("b.bin"),
+                        size: 4,
+                    },
+                ],
+                size: None,
+                mime: None,
+                method: None,
+            },
+            ClipboardMeta {
+                kind: ClipboardKind::Image,
+                id: 5,
+                text: None,
+                files: Vec::new(),
+                size: Some(68),
+                mime: Some(String::from("image/png")),
+                method: Some(ClipboardMethod::Drag),
+            },
+        ];
+        for meta in metas {
+            let decoded: ClipboardMeta =
+                serde_json::from_str(&meta.to_json()).expect("the JSON form parses");
+            assert_eq!(decoded, meta, "the JSON form is the canonical value");
+
+            let lines = meta.to_lines();
+            let mut names: Vec<String> = Vec::new();
+            let mut sizes: Vec<u64> = Vec::new();
+            let mut method: Option<String> = None;
+            for line in lines.lines() {
+                if let Some(value) = line.strip_prefix("name=") {
+                    names.push(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("size=") {
+                    sizes.push(value.parse().expect("numeric size"));
+                } else if let Some(value) = line.strip_prefix("method=") {
+                    method = Some(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("kind=") {
+                    assert_eq!(value, meta.kind.as_str());
+                } else if let Some(value) = line.strip_prefix("id=") {
+                    assert_eq!(value.parse::<u64>().expect("numeric id"), meta.id);
+                } else {
+                    panic!("unknown meta line: {line}");
+                }
+            }
+            assert_eq!(method, meta.method.map(|method| method.as_str().to_owned()));
+            match meta.kind {
+                ClipboardKind::Files => {
+                    assert_eq!(
+                        names,
+                        meta.files
+                            .iter()
+                            .map(|file| file.name.clone())
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        sizes,
+                        meta.files.iter().map(|file| file.size).collect::<Vec<_>>()
+                    );
+                }
+                ClipboardKind::Image => {
+                    assert_eq!(sizes, vec![meta.size.expect("image meta carries its size")]);
+                }
+                ClipboardKind::Text => {
+                    assert!(names.is_empty() && sizes.is_empty());
+                }
+            }
+        }
+    }
 
     /// Duplicate names are refused on both file-posting routes.
     #[tokio::test]

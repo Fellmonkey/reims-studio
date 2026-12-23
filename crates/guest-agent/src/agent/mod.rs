@@ -33,6 +33,7 @@ mod clip_echo;
 mod config;
 mod finder;
 mod journal;
+mod session;
 mod share;
 mod staged;
 mod supervision;
@@ -112,8 +113,8 @@ const OVERLAY_EVENTS_MAX: usize = 50;
 const HOST_CLIPBOARD_DEST: &str = "host clipboard";
 
 /// Outcome counters summed into the network report, in the shell
-/// agent's report order (legacy `.count` file plus every `.count.*`
-/// per-source file; a counter reads as absent when the sum is 0).
+/// agent's report order (every `.count.*` per-source file; a counter
+/// reads as absent when the sum is 0).
 const REPORT_COUNTERS: [&str; 14] = [
     "typed_files_applied",
     "typed_files_failed",
@@ -322,6 +323,9 @@ pub struct Agent {
     /// The retained 200 meta snapshot, consumed by the typed apply
     /// and kept across 304 ticks so a failed apply retries from it.
     lp_meta: Option<ClipboardMetaWire>,
+    /// The bridge session epoch adopted last (0 = none), mirrored in
+    /// [`clip_echo::BRIDGE_EPOCH_STATE`]; see [`session`].
+    bridge_epoch: u64,
     /// Last queued-typing outcome tag, reloaded from the persisted
     /// `input-last-error` file at startup.
     input_last_error: String,
@@ -399,6 +403,7 @@ impl Agent {
             lp_since: 0,
             lp_status: String::new(),
             lp_meta: None,
+            bridge_epoch: 0,
             input_last_error,
             hold_sleeper: None,
             keystroke_runner: None,
@@ -503,12 +508,12 @@ impl Agent {
         }
     }
 
-    /// Sums one outcome counter exactly like the shell report: the
-    /// legacy `<name>.count` file plus every `<name>.count.*`
-    /// per-source file (the `.count-tmp-` scratch files never match).
+    /// Sums one outcome counter exactly like the shell report: every
+    /// `<name>.count.*` per-source file (the `.count-tmp-` scratch
+    /// files never match).
     #[must_use]
     pub fn counter_sum(&self, name: &str) -> u64 {
-        let mut total = read_number_file(&self.state_path(&format!("{name}.count")), 0);
+        let mut total = 0_u64;
         let prefix = format!("{name}.count.");
         if let Ok(entries) = fs::read_dir(self.config.state_dir()) {
             for entry in entries.flatten() {
@@ -744,7 +749,7 @@ impl Agent {
             return;
         }
         let sig = file_checksum_bytes(&bytes);
-        if read_state_text(&self.state_path("clipboard-guest-image.hash")) == sig {
+        if read_state_text(&self.state_path(clip_echo::IMAGE_ECHO_STATE)) == sig {
             return;
         }
         if self.retry_backed_off("clipboard-guest-image.retry", &sig) {
@@ -778,7 +783,7 @@ impl Agent {
                 // Cancelled: remember this capture so it is not
                 // resent unprompted; a different image (different
                 // checksum) uploads normally.
-                let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &sig);
+                let _ = fs::write(self.state_path(clip_echo::IMAGE_ECHO_STATE), &sig);
                 self.overlay_last_error = String::from("cancelled");
                 let dim = journal::png_dimensions(&bytes);
                 self.overlay_note_event_full(
@@ -795,7 +800,7 @@ impl Agent {
                 );
             }
             Ok(TransferOutcome::Completed { .. }) => {
-                let _ = fs::write(self.state_path("clipboard-guest-image.hash"), &sig);
+                let _ = fs::write(self.state_path(clip_echo::IMAGE_ECHO_STATE), &sig);
                 self.clear_retry_record("clipboard-guest-image.retry", &sig);
                 let dim = journal::png_dimensions(&bytes);
                 self.overlay_note_event_full(
@@ -918,7 +923,7 @@ impl Agent {
     /// ~250 ms overlay progress, mid-transfer cancel, a 60 s
     /// retry gate and a probe-verified timeout path. Each kind is
     /// applied once per id (tracked in `clipboard-host-last-id`) and
-    /// acked only after success.
+    /// recorded only after success.
     async fn apply_typed_from_host(&mut self) {
         let Some(meta) = self.lp_meta.clone() else {
             return;
@@ -953,12 +958,11 @@ impl Agent {
                         );
                     }
                 }
-                // Record before the ack, so a lost ack never re-applies.
+                // Record the applied id so a lost write never re-applies.
                 let _ = fs::write(
                     self.state_path("clipboard-host-last-id"),
                     meta.id.to_string(),
                 );
-                let _ = self.client.ack(meta.id).await;
             }
             "files" => {
                 self.apply_typed_files_from_host(&meta, typed_last_id).await;
@@ -1001,6 +1005,7 @@ impl Agent {
                 self.lp_status = response.status.to_string();
                 if let Some(policy) = &response.policy {
                     self.policy.apply(policy);
+                    self.adopt_bridge_epoch(policy.epoch);
                 }
                 match response.status {
                     200 => {

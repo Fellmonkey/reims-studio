@@ -7,10 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "reims-guest-bridge"
-path = "src/bin/bridge.rs"
-
 [dependencies]
 reims-core = { version = "0.6.3", path = "../core" }
 serde.workspace = true

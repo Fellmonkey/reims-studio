@@ -39,8 +39,6 @@ pub(crate) struct NetworkFragments<'a> {
     mgmt_mac: Option<String>,
     tap_ifname: Option<String>,
     bridge_socket: &'a Path,
-    mgmt_out_socket: &'a Path,
-    mgmt_in_socket: &'a Path,
     bridge_port: u16,
 }
 
@@ -73,16 +71,14 @@ impl<'a> NetworkFragments<'a> {
             mgmt_mac: network.mgmt_mac.clone(),
             tap_ifname: tap_ifname.map(str::to_owned),
             bridge_socket: &sockets.bridge,
-            mgmt_out_socket: &sockets.mgmt_out,
-            mgmt_in_socket: &sockets.mgmt_in,
             bridge_port: sockets.bridge_port,
         }
     }
 
     /// The owned fragments in their pinned order: main netdev + device in
-    /// bridge mode, then the management chardev pair, guestfwd chardev,
-    /// SLIRP netdev and management device. NAT owns none (the tool
-    /// registers its own `user` netdev and forwards).
+    /// bridge mode, then guestfwd chardev, SLIRP netdev and management
+    /// device. NAT owns none (the tool registers its own `user` netdev and
+    /// forwards).
     fn fragments(&self) -> Vec<(&'static str, String)> {
         if matches!(self.mode, NetworkMode::Nat) {
             return Vec::new();
@@ -127,27 +123,10 @@ impl<'a> NetworkFragments<'a> {
             Some(mac) => format!("virtio-net-pci,netdev=reimstools-net,mac={mac},romfile="),
             None => String::from("virtio-net-pci,netdev=reimstools-net,romfile="),
         };
-        fragments.push((
-            "-chardev",
-            format!(
-                "socket,id=reimstools-out-chardev,path={}",
-                slash(self.mgmt_out_socket)
-            ),
-        ));
-        fragments.push((
-            "-chardev",
-            format!(
-                "socket,id=reimstools-in-chardev,path={}",
-                slash(self.mgmt_in_socket)
-            ),
-        ));
         // Management SLIRP network on its own subnet: guestfwd reaches the
         // guest-bridge server at 10.222.0.2:{bridge_port}; no
         // filter-redirector sits on this netdev (every wiring starved
-        // SLIRP DHCP on the engine fork). The two relay chardevs above are
-        // inert endpoints: the relay's listeners must be bound so QEMU's
-        // connecting chardevs do not abort the launch, but no QEMU object
-        // routes frames through them. reconnect-ms: the guest-bridge
+        // SLIRP DHCP on the engine fork). reconnect-ms: the guest-bridge
         // server starts around the same pipe start, so QEMU must not die
         // when its first connect attempt lands before the listener exists.
         fragments.push((
@@ -422,8 +401,6 @@ mod tests {
             .join("vm1");
         NetworkSockets {
             bridge: dir.join("bridge.sock"),
-            mgmt_out: dir.join("mgmt-out.sock"),
-            mgmt_in: dir.join("mgmt-in.sock"),
             bridge_port: 8080,
         }
     }
@@ -493,11 +470,11 @@ mod tests {
 
         assert_eq!(
             extra_args_with_tap(Some(SHARE_SPACED), &bridge, &spaced, None),
-            "-L \"C:/Reims Studio/engines/win64/share/qemu\" -netdev \"stream,id=reimsbridge0,addr.type=unix,addr.path=C:/Reims Studio/reims-ctl/vms/vm1/bridge.sock\" -device virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile= -chardev \"socket,id=reimstools-out-chardev,path=C:/Reims Studio/reims-ctl/vms/vm1/mgmt-out.sock\" -chardev \"socket,id=reimstools-in-chardev,path=C:/Reims Studio/reims-ctl/vms/vm1/mgmt-in.sock\" -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
+            "-L \"C:/Reims Studio/engines/win64/share/qemu\" -netdev \"stream,id=reimsbridge0,addr.type=unix,addr.path=C:/Reims Studio/reims-ctl/vms/vm1/bridge.sock\" -device virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile= -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
         );
         assert_eq!(
             extra_args_with_tap(Some(SHARE_PLAIN), &bridge, &plain, None),
-            "-L C:/engines/win64/share/qemu -netdev stream,id=reimsbridge0,addr.type=unix,addr.path=C:/x/reims-ctl/vms/vm1/bridge.sock -device virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile= -chardev socket,id=reimstools-out-chardev,path=C:/x/reims-ctl/vms/vm1/mgmt-out.sock -chardev socket,id=reimstools-in-chardev,path=C:/x/reims-ctl/vms/vm1/mgmt-in.sock -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
+            "-L C:/engines/win64/share/qemu -netdev stream,id=reimsbridge0,addr.type=unix,addr.path=C:/x/reims-ctl/vms/vm1/bridge.sock -device virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile= -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
         );
         // `for_config` picks the bridge shape by platform: the kernel TAP
         // name on Linux, the TAP-Windows alias or the packetbridge stream
@@ -517,11 +494,11 @@ mod tests {
         }
         assert_eq!(
             owned_network_fragments_with_tap(&bridge, &plain, Some("reims-maco-4c16")),
-            "-netdev tap,ifname=reims-maco-4c16,script=no,downscript=no,id=reimsbridge0 -device virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile= -chardev socket,id=reimstools-out-chardev,path=C:/x/reims-ctl/vms/vm1/mgmt-out.sock -chardev socket,id=reimstools-in-chardev,path=C:/x/reims-ctl/vms/vm1/mgmt-in.sock -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
+            "-netdev tap,ifname=reims-maco-4c16,script=no,downscript=no,id=reimsbridge0 -device virtio-net-pci,netdev=reimsbridge0,ctrl_vq=off,mac=52:54:00:11:22:33,romfile= -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
         );
         assert_eq!(
             extra_args(Some(SHARE_PLAIN), &off, &plain),
-            "-L C:/engines/win64/share/qemu -chardev socket,id=reimstools-out-chardev,path=C:/x/reims-ctl/vms/vm1/mgmt-out.sock -chardev socket,id=reimstools-in-chardev,path=C:/x/reims-ctl/vms/vm1/mgmt-in.sock -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
+            "-L C:/engines/win64/share/qemu -chardev socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080,reconnect-ms=2000 -netdev user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host=10.222.0.2,dhcpstart=10.222.0.15,guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd -device virtio-net-pci,netdev=reimstools-net,mac=52:54:00:aa:bb:cc,romfile="
         );
         assert_eq!(
             extra_args(Some(SHARE_PLAIN), &nat, &plain),

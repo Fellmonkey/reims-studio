@@ -23,6 +23,32 @@ use crate::bridge::ClipboardMetaWire;
 /// State file name, next to `clipboard-guest-files.hash`.
 pub(super) const SENT_STATE: &str = "clipboard-guest-files.sent";
 
+/// Marker holding the bridge session epoch the id-scoped markers belong
+/// to. Payload ids restart at 1 with every bridge session, so an id
+/// recorded under one epoch must never match an id from another.
+pub(super) const BRIDGE_EPOCH_STATE: &str = "clipboard-bridge-epoch";
+
+/// The one image echo marker: the checksum of the last image the agent
+/// handled in either direction. It is a single bidirectional guard, read
+/// and written by three call sites that all ask the same question -
+/// "is this image the one already on the other side?":
+///
+/// - guest upload dedupe (`sync_guest_image`): the pasteboard image with
+///   this checksum was already sent (or deliberately dropped), so it is
+///   not uploaded again;
+/// - host-apply echo (`apply_typed_image_from_host`): a payload whose
+///   bytes match it is our own upload coming back, consumed and never
+///   re-applied;
+/// - post-apply seed (the same apply, after a successful write): the
+///   host image just put on the pasteboard is recorded so capturing it
+///   back does not upload it straight to the host again.
+///
+/// Content-keyed on purpose: unlike the id-scoped markers
+/// ([`SENT_STATE`], `clipboard-host-last-id`) it survives a bridge
+/// session, because the same image deserves the same answer in the next
+/// one.
+pub(super) const IMAGE_ECHO_STATE: &str = "clipboard-guest-image.hash";
+
 /// How many uploads the ledger remembers: enough to cover the payloads a
 /// retained longpoll meta can still name, without growing forever.
 const MAX_ENTRIES: usize = 16;

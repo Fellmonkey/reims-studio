@@ -855,7 +855,7 @@ Reims Studio is a Rust 2024 workspace organized into 11 crates.
 | `engine-mgr` | Engine downloads, verification and installation |
 | `guest-bridge` | Host-side clipboard, WebDAV and guest services |
 | `guest-agent` | macOS guest integration |
-| `packetbridge` | Ethernet bridging and management relay |
+| `packetbridge` | Ethernet bridging |
 | `clip-tool` | Linux X11 and Wayland clipboard helpers |
 | `vk-gpu-select` | Vulkan GPU selection layer |
 | `testkit` | Test fixtures and platform parity checks |

@@ -1010,7 +1010,6 @@ act-export-diagnostics-failed = Diagnose konnte nicht exportiert werden: { $erro
 act-drop-too-many = Der abgelegte Ordner enthält zu viele Dateien (höchstens { $limit })
 act-drop-too-large = Die abgelegte Datei ist zu groß, um sie an den Gast zu senden: { $path }
 act-guest-files-delivered-log = Gastdateien nach { $path } geliefert
-act-guest-files-ambiguous-tab = Das aktive Explorer-Tab konnte nicht ermittelt werden; die Datei wurde auf dem Desktop abgelegt
 act-clipboard-files-applied-log =
     Dateien aus der Zwischenablage des Gasts wurden in die Zwischenablage des Wirtsystems übernommen ({ $count ->
         [one] { $count } Datei in { $path }

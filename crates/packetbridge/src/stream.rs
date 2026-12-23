@@ -1,7 +1,7 @@
 //! QEMU stream framing: 4-byte big-endian length prefix plus Ethernet
 //! payload, in both the allocating and the buffer-reusing spelling.
 //!
-//! The guest chardev and the management relay both speak this format.
+//! The guest chardev speaks this format.
 //! [`read_stream_frame_into`] keeps the length prefix in front of the
 //! payload inside one reused buffer, so a forwarded frame is written back
 //! with a single `write_all` and no second allocation.

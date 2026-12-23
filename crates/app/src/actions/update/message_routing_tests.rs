@@ -137,7 +137,7 @@ fn every_message() -> Vec<Message> {
         }),
         Message::BridgeHealth(true),
         Message::HostClipboardRead(Some(String::from("text"))),
-        Message::ClipboardPosted(Ok(())),
+        Message::ClipboardPosted(Ok(String::from("text"))),
         Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
         Message::TypedClipboardPosted(Ok((String::new(), 0))),
         Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged { id: 0 })),

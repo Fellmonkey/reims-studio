@@ -384,5 +384,12 @@ mod tests {
             frontmost_paste_action(FRONTMOST_PASTE_HARD_DEADLINE, None, false, false),
             FrontmostPasteAction::Timeout
         );
+        // ...but not while a staged paste owns the chord: that wait is
+        // bounded by the staged paste's own resolution, so the deadline is
+        // extended instead of discarding a send that could still press.
+        assert_eq!(
+            frontmost_paste_action(FRONTMOST_PASTE_HARD_DEADLINE, None, false, true),
+            FrontmostPasteAction::Wait
+        );
     }
 }

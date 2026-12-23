@@ -22,16 +22,13 @@
 //!   `NSPasteboard`. It compiles only in the macOS CI job; its live
 //!   behaviour is validated on a VM with the `--probe-once` /
 //!   `--selftest` hidden modes of the `guest-agent` binary.
-//! * [`bridge`] — a minimal HTTP client for the handful of guest
-//!   bridge endpoints the spike exercises (longpoll meta, ack, file
-//!   and image downloads, text/image posts, the `/files` portal and
-//!   `/clipboard/from-files` registration) plus the exchange
-//!   functions that move payloads between a [`Pasteboard`] and the
-//!   real `reims-guest-bridge` server. The wire behaviour pinned
-//!   here (200/304 longpoll, server-assigned `from-files` ids,
-//!   size-verified downloads before any pasteboard write,
-//!   `host_last_id` echo suppression) is the contract the agent
-//!   loop keeps.
+//! * [`bridge`] — a minimal HTTP client for the guest bridge
+//!   endpoints the agent uses (longpoll meta, file and image
+//!   transfers, the `/files` portal and `/clipboard/from-files`
+//!   registration). The wire behaviour pinned here (200/304
+//!   longpoll, server-assigned `from-files` ids, size-verified
+//!   downloads before any pasteboard write) is the contract the
+//!   agent loop keeps.
 //! * [`agent`] — phases 2a/2b/2c: the tick loop in its exact order
 //!   (longpoll -> detection with guest files/image upload -> legacy
 //!   text -> typed text/files/image apply -> queued-input drain with
@@ -51,7 +48,6 @@ pub mod bridge;
 pub mod dns_proxy;
 pub mod update;
 
-mod exchange;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pasteboard;
@@ -64,13 +60,9 @@ pub use agent::{
     try_acquire_file_lock,
 };
 pub use bridge::{
-    ApplyOutcome, BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, GuestExchangeState,
-    MetaResponse, PORTAL_UPLOAD_ID_HEADER, PolicyHeader, TransferOutcome, parse_http_date_epoch,
+    BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, MetaResponse,
+    PORTAL_UPLOAD_ID_HEADER, PolicyHeader, TransferOutcome, parse_http_date_epoch,
     percent_encode_path, percent_encode_segment, verify_size,
-};
-pub use exchange::{
-    apply_files_with_expected, poll_and_apply, upload_guest_files, upload_guest_image,
-    upload_guest_text,
 };
 
 use std::ffi::OsStr;

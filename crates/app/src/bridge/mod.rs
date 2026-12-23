@@ -51,8 +51,6 @@ pub(crate) fn staged_drop(files: Vec<std::path::PathBuf>) -> StagedDrop {
 }
 
 #[cfg(test)]
-use clipboard_sync::safe_clipboard_name;
-#[cfg(test)]
 pub(crate) use clipboard_sync::{
     PlatformHostClipboard, guest_typed_clipboard, post_typed_clipboard, typed_fingerprint,
 };

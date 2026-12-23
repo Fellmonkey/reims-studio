@@ -238,8 +238,9 @@ fn stale_cleanup_skips_symlinked_payload_dirs() {
     );
 }
 
-/// The ack contract: a payload is consumed only for a settled write.
-/// A backend that exists but failed must stay unacked for a retry.
+/// The consumption contract: a payload is consumed only for a settled
+/// write. A backend that exists but failed must stay unconsumed for a
+/// retry.
 #[test]
 fn clipboard_write_classification_only_settles_applied_or_unsupported() {
     use super::{ClipboardWrite, classify_clipboard_write};
@@ -259,24 +260,16 @@ fn clipboard_write_classification_only_settles_applied_or_unsupported() {
                 expected,
                 ClipboardWrite::Applied | ClipboardWrite::Unsupported
             ),
-            "only applied/unsupported may be acked: {write:?}"
+            "only applied/unsupported may be consumed: {write:?}"
         );
     }
 }
 
-/// One OS clipboard write the fake host saw, with the bridge's ack
-/// cursor read *at write time*: the id must still be unacked while the
-/// write runs, so an ack moved before the write is recorded here.
+/// One OS clipboard write the fake host saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RecordedWrite {
-    Files {
-        paths: Vec<PathBuf>,
-        ack_at_write: u64,
-    },
-    Png {
-        png: Vec<u8>,
-        ack_at_write: u64,
-    },
+    Files { paths: Vec<PathBuf> },
+    Png { png: Vec<u8> },
 }
 
 /// Records every write and answers with settable capability/outcome,
@@ -284,16 +277,14 @@ enum RecordedWrite {
 struct FakeHostClipboard {
     supported: AtomicBool,
     applied: AtomicBool,
-    ack_port: u16,
     writes: Mutex<Vec<RecordedWrite>>,
 }
 
 impl FakeHostClipboard {
-    fn new(supported: bool, applied: bool, ack_port: u16) -> Self {
+    fn new(supported: bool, applied: bool) -> Self {
         Self {
             supported: AtomicBool::new(supported),
             applied: AtomicBool::new(applied),
-            ack_port,
             writes: Mutex::new(Vec::new()),
         }
     }
@@ -317,26 +308,20 @@ impl HostClipboard for FakeHostClipboard {
     }
 
     fn write_files(&self, paths: &[PathBuf]) -> bool {
-        let ack_at_write = bridge_ack_blocking(self.ack_port);
         self.writes
             .lock()
             .expect("writes lock")
             .push(RecordedWrite::Files {
                 paths: paths.to_vec(),
-                ack_at_write,
             });
         self.applied.load(Ordering::Relaxed)
     }
 
     fn write_png(&self, png: &[u8]) -> bool {
-        let ack_at_write = bridge_ack_blocking(self.ack_port);
         self.writes
             .lock()
             .expect("writes lock")
-            .push(RecordedWrite::Png {
-                png: png.to_vec(),
-                ack_at_write,
-            });
+            .push(RecordedWrite::Png { png: png.to_vec() });
         self.applied.load(Ordering::Relaxed)
     }
 }
@@ -387,31 +372,6 @@ async fn bridge_get(port: u16, path: &'static str) -> String {
     })
     .await
     .expect("get task")
-}
-
-/// The last payload id the host acknowledged to the bridge, read
-/// synchronously (the fake host probes it from inside its write).
-fn bridge_ack_blocking(port: u16) -> u64 {
-    let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
-    let mut response = agent
-        .get(&format!("http://127.0.0.1:{port}/clipboard/ack"))
-        .header("Authorization", format!("Bearer {BRIDGE_TOKEN}"))
-        .call()
-        .expect("ack get");
-    response
-        .body_mut()
-        .read_to_string()
-        .expect("ack body")
-        .trim()
-        .parse()
-        .expect("ack id")
-}
-
-/// The last payload id the host acknowledged to the bridge.
-async fn bridge_ack(port: u16) -> u64 {
-    tokio::task::spawn_blocking(move || bridge_ack_blocking(port))
-        .await
-        .expect("ack task")
 }
 
 /// One longpoll with `wait=0`: `Ok(id)` when a payload after `since` is
@@ -539,8 +499,8 @@ async fn poll_guest(
 
 /// The files apply outcome table over the host's (supported, applied)
 /// answer: the answer decides the `ClipboardWrite`, every row writes
-/// through the seam, and only an applied write acks the payload at the
-/// bridge (a failed one stays offered so the next poll retries it).
+/// through the seam, and only a settled write advances the caller's
+/// poll position (a failed one stays offered so the next poll retries it).
 #[tokio::test]
 async fn guest_files_apply_outcome_table() {
     let table = [
@@ -553,7 +513,7 @@ async fn guest_files_apply_outcome_table() {
         let directory = tempfile::tempdir().expect("temp dir");
         let (port, server) = spawn_bridge(directory.path()).await;
         let id = seed_files_payload(port).await;
-        let host = Arc::new(FakeHostClipboard::new(false, false, port));
+        let host = Arc::new(FakeHostClipboard::new(false, false));
         host.set_supported(supported);
         host.set_applied(applied);
 
@@ -562,7 +522,7 @@ async fn guest_files_apply_outcome_table() {
             id: polled,
             dir,
             delivery,
-        } = outcome
+        } = outcome.clone()
         else {
             panic!("a files payload must come back as files: {outcome:?}");
         };
@@ -575,54 +535,51 @@ async fn guest_files_apply_outcome_table() {
             host.writes(),
             vec![RecordedWrite::Files {
                 paths: vec![dir.join("notes.txt")],
-                ack_at_write: 0,
             }],
-            "the seam write runs before any ack: \
-             supported={supported} applied={applied}"
+            "the seam write ran: supported={supported} applied={applied}"
         );
-        match expected {
-            ClipboardWrite::Applied => {
-                assert_eq!(bridge_ack(port).await, id, "an applied write acks the id");
-                assert_eq!(
-                    bridge_poll_id(port, id).await,
-                    Err(304),
-                    "acked ids are not re-offered"
-                );
-            }
-            ClipboardWrite::Failed => {
-                assert_eq!(
-                    bridge_ack(port).await,
-                    0,
-                    "a failed write must leave the id unacked"
-                );
-                assert_eq!(
-                    bridge_poll_id(port, 0).await,
-                    Ok(id),
-                    "the unacked payload stays offered for a retry"
-                );
-            }
-            ClipboardWrite::Unsupported => {
-                assert_eq!(
-                    bridge_ack(port).await,
-                    0,
-                    "an unsupported write is not acked either: only an applied one is"
-                );
-            }
+
+        // The poll position is the caller's, not the bridge's: the update
+        // handler advances it only for a settled write and leaves it for a
+        // retry on a failure.
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        studio.form.clipboard = files_policy();
+        let _ = crate::update(
+            &mut studio,
+            crate::Message::GuestTypedClipboard(Ok(outcome)),
+        );
+        let advanced = if expected.is_settled() { polled } else { 0 };
+        assert_eq!(
+            studio.bridge.clipboard_guest_since, advanced,
+            "cursor after {expected:?}: supported={supported} applied={applied}"
+        );
+        if expected.is_settled() {
+            assert_eq!(
+                bridge_poll_id(port, polled).await,
+                Err(304),
+                "a consumed id is not re-offered at its own position"
+            );
+        } else {
+            assert_eq!(
+                bridge_poll_id(port, 0).await,
+                Ok(id),
+                "a failed write stays offered for a retry"
+            );
         }
         server.abort();
     }
 }
 
-/// A failed host write keeps the payload unacked and the cursor where it
-/// was, so the next poll retries it; a later successful write acks and
-/// advances. If `is_settled` ever accepted `Failed`, the failed outcome
-/// would consume the payload and the retry would see nothing.
+/// A failed host write keeps the cursor where it was, so the next poll
+/// retries the payload; a later successful write advances it. If
+/// `is_settled` ever accepted `Failed`, the failed outcome would consume
+/// the payload and the retry would see nothing.
 #[tokio::test]
-async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
+async fn a_failed_host_write_keeps_the_payload_for_retry() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (port, server) = spawn_bridge(directory.path()).await;
     let id = seed_files_payload(port).await;
-    let host = Arc::new(FakeHostClipboard::new(true, false, port));
+    let host = Arc::new(FakeHostClipboard::new(true, false));
     let mut studio = crate::test_support::boot_with_root(directory.path());
     studio.form.clipboard = files_policy();
 
@@ -639,11 +596,9 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
         host.writes(),
         vec![RecordedWrite::Files {
             paths: vec![dir.join("notes.txt")],
-            ack_at_write: 0,
         }],
-        "the failed write was attempted before any ack"
+        "the failed write was attempted"
     );
-    assert_eq!(bridge_ack(port).await, 0, "a failed write must not ack");
     let _ = crate::update(&mut studio, crate::Message::GuestTypedClipboard(Ok(first)));
     assert_eq!(
         studio.bridge.clipboard_applied_id, 0,
@@ -666,10 +621,10 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
     let GuestTypedClipboard::Files { id: second_id, .. } = second else {
         panic!("the retry must offer the same files payload: {second:?}");
     };
-    assert_eq!(second_id, id, "the unacked payload is retried");
+    assert_eq!(second_id, id, "the unconsumed payload is retried");
     assert_eq!(host.writes().len(), 2, "the retry writes again");
 
-    // The backend recovers: the write lands, acks and advances.
+    // The backend recovers: the write lands and the cursor advances.
     host.set_applied(true);
     let third = poll_guest(directory.path(), port, 0, host.clone()).await;
     let GuestTypedClipboard::Files { delivery, .. } = third.clone() else {
@@ -679,11 +634,10 @@ async fn a_failed_host_write_keeps_the_payload_unacked_for_retry() {
         panic!("no folder target: the delivery is the clipboard write");
     };
     assert_eq!(write, ClipboardWrite::Applied);
-    assert_eq!(bridge_ack(port).await, id, "the applied write acks");
     assert_eq!(
         bridge_poll_id(port, id).await,
         Err(304),
-        "an acked id is not re-offered"
+        "a consumed id is not re-offered at its own position"
     );
     let _ = crate::update(&mut studio, crate::Message::GuestTypedClipboard(Ok(third)));
     assert_eq!(
@@ -721,15 +675,14 @@ fn meta_body_limit_covers_the_policy_text_cap_after_escaping() {
 }
 
 /// Image echo identity is content-based: a different PNG of the same
-/// length as the host's last post is a real guest payload (applied and
-/// acked), while the identical PNG is suppressed as echo (acked without
-/// a second write).
+/// length as the host's last post is a real guest payload (applied),
+/// while the identical PNG is suppressed as echo without a second write.
 #[tokio::test]
 async fn same_size_different_image_is_not_an_echo() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (port, server) = spawn_bridge(directory.path()).await;
     let id = seed_image_payload(port).await;
-    let host = Arc::new(FakeHostClipboard::new(true, true, port));
+    let host = Arc::new(FakeHostClipboard::new(true, true));
 
     // The host last posted a different image that happens to have the
     // same byte length.
@@ -757,9 +710,8 @@ async fn same_size_different_image_is_not_an_echo() {
         "a same-size different image is not the host's echo"
     );
     assert_eq!(host.writes().len(), 1, "the image was written once");
-    assert_eq!(bridge_ack(port).await, id, "the applied image acks");
 
-    // The identical image is the echo: suppressed and acked, no write.
+    // The identical image is the echo: suppressed, no write.
     let outcome = poll_guest_with_fingerprint(
         directory.path(),
         port,
@@ -774,19 +726,18 @@ async fn same_size_different_image_is_not_an_echo() {
         "the identical image is suppressed as echo"
     );
     assert_eq!(host.writes().len(), 1, "the echo is never written again");
-    assert_eq!(bridge_ack(port).await, id, "the echo is still acked");
     server.abort();
 }
 
 /// The image mirror of the files retry test: a failed PNG write is recorded
-/// through the seam, stays unacked with the cursors unchanged, is retried by
-/// the next poll, and a recovered write acks and advances.
+/// through the seam, leaves the cursors unchanged, is retried by the next
+/// poll, and a recovered write advances them.
 #[tokio::test]
-async fn a_failed_host_write_keeps_the_image_unacked_for_retry() {
+async fn a_failed_host_write_keeps_the_image_for_retry() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (port, server) = spawn_bridge(directory.path()).await;
     let id = seed_image_payload(port).await;
-    let host = Arc::new(FakeHostClipboard::new(true, false, port));
+    let host = Arc::new(FakeHostClipboard::new(true, false));
     let mut studio = crate::test_support::boot_with_root(directory.path());
     studio.form.clipboard = files_policy();
 
@@ -800,11 +751,9 @@ async fn a_failed_host_write_keeps_the_image_unacked_for_retry() {
         host.writes(),
         vec![RecordedWrite::Png {
             png: IMAGE_PNG.to_vec(),
-            ack_at_write: 0,
         }],
-        "the failed PNG write was attempted before any ack"
+        "the failed PNG write was attempted"
     );
-    assert_eq!(bridge_ack(port).await, 0, "a failed write must not ack");
     let _ = crate::update(&mut studio, crate::Message::GuestTypedClipboard(Ok(first)));
     assert_eq!(
         studio.bridge.clipboard_applied_id, 0,
@@ -827,21 +776,20 @@ async fn a_failed_host_write_keeps_the_image_unacked_for_retry() {
     let GuestTypedClipboard::Image { id: second_id, .. } = second else {
         panic!("the retry must offer the same image payload: {second:?}");
     };
-    assert_eq!(second_id, id, "the unacked image is retried");
+    assert_eq!(second_id, id, "the unconsumed image is retried");
     assert_eq!(host.writes().len(), 2, "the retry writes again");
 
-    // The backend recovers: the write lands, acks and advances.
+    // The backend recovers: the write lands and the cursor advances.
     host.set_applied(true);
     let third = poll_guest(directory.path(), port, 0, host.clone()).await;
     let GuestTypedClipboard::Image { write, .. } = third.clone() else {
         panic!("the third poll must offer the image payload: {third:?}");
     };
     assert_eq!(write, ClipboardWrite::Applied);
-    assert_eq!(bridge_ack(port).await, id, "the applied write acks");
     assert_eq!(
         bridge_poll_id(port, id).await,
         Err(304),
-        "an acked id is not re-offered"
+        "a consumed id is not re-offered at its own position"
     );
     let _ = crate::update(&mut studio, crate::Message::GuestTypedClipboard(Ok(third)));
     assert_eq!(

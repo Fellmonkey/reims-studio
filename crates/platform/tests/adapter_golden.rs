@@ -54,8 +54,6 @@ fn spec(
         gpu_driver_file: None,
         bridge_socket: None,
         tap_ifname: None,
-        mgmt_out_socket: None,
-        mgmt_in_socket: None,
         provision_image: None,
     }
 }
@@ -538,8 +536,6 @@ fn built(case: &Case) -> CommandSpec {
         {
             spec.tap_ifname = Some(String::from("reims-maco-4c16"));
         }
-        spec.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
-        spec.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
     }
     adapter.build(&spec).expect("command")
 }
@@ -617,8 +613,6 @@ fn bridge_mode_refuses_forwards_at_validation() {
         mgmt_mac: Some(String::from("52:54:00:aa:bb:cc")),
     });
     input.bridge_socket = Some(String::from("/tmp/vm/bridge.sock"));
-    input.mgmt_out_socket = Some(String::from("/tmp/vm/mgmt-out.sock"));
-    input.mgmt_in_socket = Some(String::from("/tmp/vm/mgmt-in.sock"));
     let error = adapter
         .build(&input)
         .expect_err("bridge + forwards must refuse");

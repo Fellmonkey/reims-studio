@@ -274,9 +274,7 @@ fn older_records_with_extra_fields_still_load() {
             "engine_id": "engine-a",
             "qmp_socket": "/run/qmp.sock",
             "network_sockets": {
-                "bridge": "/run/bridge.sock",
-                "mgmt_out": "/run/mgmt-out.sock",
-                "mgmt_in": "/run/mgmt-in.sock"
+                "bridge": "/run/bridge.sock"
             },
             "bridge_port": 8081,
             "started_unix": 1700000000

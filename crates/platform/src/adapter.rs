@@ -109,19 +109,6 @@ pub struct VmSpec {
     /// main netdev entirely; `bridge_socket` is then ignored. Empty is
     /// refused; ignored under NAT/off.
     pub tap_ifname: Option<String>,
-    /// AF_UNIX socket path of the management relay's output chardev
-    /// (`reimstools-out-chardev`). The relay binds the listener before
-    /// start because QEMU's socket chardev connects as a client and
-    /// aborts the launch when nothing listens; no QEMU object consumes
-    /// the chardev, so it carries no frames in the current shape.
-    /// Required under bridge/off modes, ignored under NAT.
-    pub mgmt_out_socket: Option<String>,
-    /// AF_UNIX socket path of the management relay's input chardev
-    /// (`reimstools-in-chardev`), the relay's second listener. Inert for
-    /// the same reason as [`Self::mgmt_out_socket`]: the listener must
-    /// exist for QEMU to connect, but no QEMU object routes frames
-    /// through it. Required under bridge/off modes, ignored under NAT.
-    pub mgmt_in_socket: Option<String>,
     /// REIMSPROV provisioning image path relative to the VM folder,
     /// attached read-only as USB storage when present. Mirrors the live
     /// start's extra-args merge (`id=reimsprov` drive + `usb-storage`
@@ -459,14 +446,8 @@ pub fn provision_usb_args(path: &str) -> Vec<String> {
 /// NIC is a second `virtio-net-pci` on a plain `user` netdev
 /// (`ipv6=off`, `10.222.0.0/24`, `guestfwd` to the launcher's
 /// guest-bridge server) — that guestfwd rule is the management link the
-/// guest tools use. The two relay chardevs (`reimstools-out-chardev`,
-/// `reimstools-in-chardev`) are still emitted because the launcher's
-/// `ManagementRelay` binds their listeners before start and QEMU's socket
-/// chardevs connect as clients; no `filter-redirector` or other QEMU
-/// object references them, so they carry no frames and the relay's
-/// DHCP-stripping forwarding path is dormant. Missing socket paths or
-/// management MAC refuse the spec: a half-rendered network must never
-/// reach QEMU.
+/// guest tools use. A missing management MAC refuses the spec: a
+/// half-rendered network must never reach QEMU.
 fn network_socket_args(
     spec: &VmSpec,
     network: &reims_core::contracts::NetworkConfig,
@@ -476,18 +457,9 @@ fn network_socket_args(
     if matches!(network.mode, NetworkMode::Nat) {
         return Ok(Vec::new());
     }
-    let mgmt_mac = network.mgmt_mac.as_deref().filter(|mac| !mac.is_empty());
-    let (Some(mgmt_out), Some(mgmt_in), Some(mgmt_mac)) = (
-        spec.mgmt_out_socket
-            .as_deref()
-            .filter(|path| !path.is_empty()),
-        spec.mgmt_in_socket
-            .as_deref()
-            .filter(|path| !path.is_empty()),
-        mgmt_mac,
-    ) else {
+    let Some(mgmt_mac) = network.mgmt_mac.as_deref().filter(|mac| !mac.is_empty()) else {
         return Err(AdapterError::InvalidSpec(String::from(
-            "bridge/off network modes need mgmt socket paths and a mgmt_mac",
+            "bridge/off network modes need a mgmt_mac",
         )));
     };
     let mut pairs: Vec<(&'static str, String)> = Vec::new();
@@ -548,37 +520,6 @@ fn network_socket_args(
             ),
         ));
     }
-    pairs.push((
-        "-chardev",
-        format!(
-            "socket,id=reimstools-out-chardev,path={}",
-            qemu_opt_value(mgmt_out)
-        ),
-    ));
-    pairs.push((
-        "-chardev",
-        format!(
-            "socket,id=reimstools-in-chardev,path={}",
-            qemu_opt_value(mgmt_in)
-        ),
-    ));
-    // The management SLIRP network lives on its own subnet
-    // (10.222.0.0/24, host alias 10.222.0.2): the guest reaches the
-    // launcher's guest-bridge server through the guestfwd rule to
-    // 127.0.0.1:{bridge_port}. No filter-redirector sits on this
-    // netdev: every redirector wiring tried on the engine fork
-    // (tx loopback, rx sink) starved SLIRP's DHCP replies before
-    // they reached the guest, while plain SLIRP on the dedicated
-    // subnet just works (the portal address is on-link, so no
-    // relay route-stripping is needed). The relay's two listeners
-    // are still bound before start because QEMU's socket chardevs
-    // connect as clients and a failed connect aborts the launch;
-    // with no QEMU object attached to those chardevs, no frames
-    // ever reach the relay, so its forwarding/stripping path stays
-    // dormant.
-    // reconnect-ms: the guest-bridge server is started by the GUI
-    // around the same pipe start; QEMU must not die when its first
-    // connect attempt lands before the listener exists.
     pairs.push((
         "-chardev",
         format!(

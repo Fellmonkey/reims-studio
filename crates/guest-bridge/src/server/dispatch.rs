@@ -98,10 +98,6 @@ pub(super) async fn dispatch(
             clipboard_http::handle_clipboard_meta(stream, state, query).await
         }
         ("GET", "/clipboard/stats") => clipboard_http::handle_clipboard_stats(stream, state).await,
-        ("GET", "/clipboard/ack") => clipboard_http::handle_clipboard_ack_get(stream, state).await,
-        ("POST", "/clipboard/ack") => {
-            clipboard_http::handle_clipboard_ack_post(stream, state, &body).await
-        }
         ("POST", "/input/type") => {
             let text = String::from_utf8_lossy(&body).into_owned();
             if text.is_empty() {

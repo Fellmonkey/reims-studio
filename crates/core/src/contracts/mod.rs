@@ -22,9 +22,9 @@ pub mod vm;
 
 pub use engine::{Channel, EngineIndex, EngineManifest, EngineRelease, HostArch, HostOs};
 pub use io::{
-    ContractError, IoError, PNG_SIGNATURE, Validate, has_png_signature, has_windows_prefix,
-    is_mac_address, is_safe_name, is_sha256, is_valid_clipboard_name, load_json, load_toml,
-    parse_json, parse_toml,
+    ContractError, IoError, MAX_FILE_NAME_BYTES, PNG_SIGNATURE, Validate, has_png_signature,
+    has_windows_prefix, is_clipboard_name_char, is_mac_address, is_safe_name, is_sha256,
+    is_valid_clipboard_name, load_json, load_toml, parse_json, parse_toml,
 };
 pub use settings::Settings;
 pub use signatures::{CrashSignature, Severity, SignatureCatalog};

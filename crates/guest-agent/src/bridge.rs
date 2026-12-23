@@ -1,12 +1,10 @@
-//! Minimal guest-side bridge client and the clipboard exchange
-//! functions the phase-1 spike exercises.
+//! Minimal guest-side bridge client for the guest bridge endpoints
+//! the agent drives.
 //!
 //! One request per TCP connection (the bridge answers with
 //! `Connection: close` and a `Content-Length` body). The endpoints
-//! cover longpoll/immediate meta, ack get/post, clipboard
-//! file/image downloads, typed text and raw image guest uploads,
-//! the `/files` portal upload and `/clipboard/from-files`
-//! registration.
+//! cover longpoll meta, clipboard file/image transfers, the
+//! `/files` portal and `/clipboard/from-files` registration.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,8 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::PasteboardError;
 use crate::agent::guest_clip_name_ok;
-use crate::{PasteboardError, has_png_signature};
 
 /// Overall per-request budget (a 128 MiB download on a good link is
 /// far under this; the server-side request timeout is 10 s per read
@@ -138,7 +136,10 @@ pub struct ClipboardMetaWire {
 }
 
 /// The `X-Clip-Policy` header value parsed into fields
-/// (`enabled=1;dir=bidirectional;text=1;files=1;images=1`).
+/// (`enabled=1;dir=bidirectional;text=1;files=1;images=1`). Newer bridges
+/// append their session epoch (`epoch=<n>`): payload ids restart at 1 with
+/// every bridge session, so the epoch is how the agent tells a new
+/// session's id 1 from the previous session's id 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyHeader {
     /// Master switch bit.
@@ -151,6 +152,9 @@ pub struct PolicyHeader {
     pub files: bool,
     /// Images sync bit.
     pub images: bool,
+    /// The bridge instance's session epoch, when the bridge serves one
+    /// (older bridges do not; `0` and absent both mean "no epoch").
+    pub epoch: Option<u64>,
     /// The header value as received.
     pub raw: String,
 }
@@ -167,6 +171,7 @@ impl PolicyHeader {
         let mut text = false;
         let mut files = false;
         let mut images = false;
+        let mut epoch = None;
         for part in raw.split(';') {
             let Some((key, value)) = part.trim().split_once('=') else {
                 continue;
@@ -177,6 +182,11 @@ impl PolicyHeader {
                 "text" => text = value.trim() == "1",
                 "files" => files = value.trim() == "1",
                 "images" => images = value.trim() == "1",
+                // 0 is the bridge's "unset" spelling: the agent treats it
+                // exactly like an absent epoch.
+                "epoch" => {
+                    epoch = value.trim().parse::<u64>().ok().filter(|epoch| *epoch != 0);
+                }
                 _ => {}
             }
         }
@@ -186,6 +196,7 @@ impl PolicyHeader {
             text,
             files,
             images,
+            epoch,
             raw: raw.to_owned(),
         })
     }
@@ -226,26 +237,6 @@ pub enum TransferOutcome {
     },
 }
 
-/// Guest-side exchange bookkeeping (the in-memory form of the shell
-/// agent's `host_last_id` file).
-#[derive(Debug, Clone, Default)]
-pub struct GuestExchangeState {
-    /// Last payload id applied from the host (or recorded after a
-    /// guest upload): the echo-suppression marker and the next
-    /// longpoll's `since`.
-    pub host_last_id: u64,
-}
-
-/// What one successful `poll_and_apply` did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApplyOutcome {
-    /// A host payload was applied to the pasteboard and acked.
-    Applied {
-        /// The applied payload id.
-        id: u64,
-    },
-}
-
 /// Failures of the bridge exchange.
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {
@@ -268,7 +259,7 @@ pub enum ExchangeError {
     BadResponse(String),
     /// Downloaded bytes do not match the size the meta advertised;
     /// the payload is refused wholesale (no pasteboard write, no
-    /// ack).
+    /// record).
     #[error("size mismatch for {name}: expected {expected} bytes, got {actual}")]
     SizeMismatch {
         /// File (or `image`) whose size mismatched.
@@ -675,8 +666,8 @@ impl BridgeClient {
     }
 
     /// Whether this request writes the clipboard slot (the only requests
-    /// carrying the origin/seen stamps): the ack is bookkeeping and the
-    /// portal uploads are not slot writes.
+    /// carrying the origin/seen stamps): the portal uploads are not slot
+    /// writes.
     fn is_clipboard_write(method: &str, path: &str) -> bool {
         method == "POST"
             && matches!(
@@ -736,8 +727,7 @@ impl BridgeClient {
     /// Maps one longpoll HTTP answer to a [`MetaResponse`]. `503`
     /// (policy disabled, still carrying the `X-Clip-Policy` header) is
     /// a successful mapping only when `allow_disabled` is set — the
-    /// agent tick consumes the policy and the status itself; the spike
-    /// exchange API keeps surfacing it as an error status.
+    /// agent tick consumes the policy and the status itself.
     fn meta_from_response(
         &self,
         response: HttpResponse,
@@ -807,31 +797,9 @@ impl BridgeClient {
         self.meta_from_response(response, true)
     }
 
-    /// The immediate meta read (`GET /clipboard/meta`, no query):
-    /// the current payload's meta, whatever its id.
-    pub async fn fetch_meta(&self) -> Result<ClipboardMetaWire, ExchangeError> {
-        let response = self.request("GET", "/clipboard/meta", b"", &[]).await?;
-        response.ensure_success()?;
-        parse_meta_body(&response.body)
-    }
-
-    /// Records `id` as applied (`POST /clipboard/ack`), on the shell
-    /// fast poster (`bridge_post_stdin_fast`: connect 2 s, max 3 s).
-    pub async fn ack(&self, id: u64) -> Result<(), ExchangeError> {
-        let response = self
-            .request_timed(
-                "POST",
-                "/clipboard/ack",
-                id.to_string().as_bytes(),
-                &[],
-                FAST_CONNECT_TIMEOUT,
-                FAST_TOTAL_TIMEOUT,
-            )
-            .await?;
-        response.ensure_success()
-    }
-
-    /// The legacy plaintext mirror (`GET /clipboard`): the current
+    /// The raw foreground meta longpoll, with the shell
+    /// `bridge_longpoll_meta` timeouts (connect 2 s, total
+    /// `wait + 5` s), so the bridge-side wait always expires first.
     /// text payload as plain text (empty for files/image payloads and
     /// the never-set slot), on the shell fast getter (connect 2 s,
     /// max 3 s).
@@ -1005,112 +973,12 @@ impl BridgeClient {
         Ok(())
     }
 
-    /// The last acked payload id (`GET /clipboard/ack`).
-    pub async fn get_ack(&self) -> Result<u64, ExchangeError> {
-        let response = self.request("GET", "/clipboard/ack", b"", &[]).await?;
-        response.ensure_success()?;
-        String::from_utf8_lossy(&response.body)
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| ExchangeError::BadResponse(String::from("bad ack body")))
-    }
-
-    /// Downloads one file's bytes and verifies them against the
-    /// meta-advertised `expected` size before returning anything.
-    pub async fn download_clipboard_file(
-        &self,
-        id: u64,
-        name: &str,
-        expected: u64,
-    ) -> Result<Vec<u8>, ExchangeError> {
-        let path = format!("/clipboard/bytes/{id}/{}", percent_encode_segment(name));
-        let response = self.request("GET", &path, b"", &[]).await?;
-        response.ensure_success()?;
-        verify_size(name, expected, response.body.len())?;
-        Ok(response.body)
-    }
-
-    /// Downloads the current PNG image, verifying the signature and
-    /// (when `expected` is given) the meta-advertised size.
-    pub async fn download_image(&self, expected: Option<u64>) -> Result<Vec<u8>, ExchangeError> {
-        let response = self.request("GET", "/clipboard/image", b"", &[]).await?;
-        response.ensure_success()?;
-        if !has_png_signature(&response.body) {
-            return Err(ExchangeError::BadResponse(String::from(
-                "image payload without PNG signature",
-            )));
-        }
-        if let Some(expected) = expected {
-            verify_size("image", expected, response.body.len())?;
-        }
-        Ok(response.body)
-    }
-
     /// Posts clipboard text guest-to-host (`POST /clipboard.json`).
     pub async fn post_text(&self, text: &str) -> Result<(), ExchangeError> {
         let body = serde_json::to_vec(&serde_json::json!({"kind": "text", "text": text}))
             .map_err(|error| ExchangeError::BadResponse(error.to_string()))?;
         let response = self.request("POST", "/clipboard.json", &body, &[]).await?;
         response.ensure_success()
-    }
-
-    /// Posts a PNG image guest-to-host (`POST /clipboard/image`).
-    pub async fn post_image(&self, png: &[u8]) -> Result<(), ExchangeError> {
-        let response = self.request("POST", "/clipboard/image", png, &[]).await?;
-        response.ensure_success()
-    }
-
-    /// Uploads one file's bytes to the share portal
-    /// (`POST /files/<percent-encoded name>`).
-    pub async fn upload_portal_file(&self, name: &str, bytes: &[u8]) -> Result<(), ExchangeError> {
-        self.upload_portal_file_with_upload_id(name, bytes, None)
-            .await
-    }
-
-    /// Uploads one file's bytes to the share portal under an explicit
-    /// upload-batch id ([`PORTAL_UPLOAD_ID_HEADER`]): the bridge stages
-    /// the bytes isolated under that id instead of the flat share root,
-    /// so a later batch carrying the same original name cannot
-    /// overwrite this batch's portal copy before it registers (and the
-    /// share root — the host-served files and the guest's mounted
-    /// folder — never carries clipboard uploads at all). The name in
-    /// the path is still the original basename, percent-encoded.
-    pub async fn upload_portal_file_with_upload_id(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        upload_id: Option<u64>,
-    ) -> Result<(), ExchangeError> {
-        let path = format!("/files/{}", percent_encode_segment(name));
-        let id_text = upload_id.map(|id| id.to_string());
-        let headers: &[(&str, &str)] = match &id_text {
-            Some(id) => &[(PORTAL_UPLOAD_ID_HEADER, id.as_str())],
-            None => &[],
-        };
-        let response = self.request("POST", &path, bytes, headers).await?;
-        response.ensure_success()
-    }
-
-    /// Registers portal files as the clipboard files payload
-    /// (`POST /clipboard/from-files`) and returns the
-    /// server-assigned payload id from the response body. The
-    /// requested id line is sent for wire compatibility with older
-    /// bridges/agents and ignored by the server.
-    pub async fn register_from_files(&self, names: &[String]) -> Result<u64, ExchangeError> {
-        if names.is_empty() {
-            return Err(ExchangeError::BadResponse(String::from(
-                "no files to register",
-            )));
-        }
-        let body = from_files_body(1, names);
-        let response = self
-            .request("POST", "/clipboard/from-files", body.as_bytes(), &[])
-            .await?;
-        response.ensure_success()?;
-        String::from_utf8_lossy(&response.body)
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| ExchangeError::BadResponse(String::from("bad from-files id")))
     }
 
     /// Registers portal files under an explicit requested id
@@ -1323,7 +1191,7 @@ impl BridgeClient {
     /// [`Self::post_file_streaming`] with extra request headers (the
     /// clipboard upload stamps its batch id via
     /// [`PORTAL_UPLOAD_ID_HEADER`] so the bridge stages the bytes
-    /// isolated per batch — see [`Self::upload_portal_file_with_upload_id`]).
+    /// isolated per batch).
     pub async fn post_file_streaming_with_headers(
         &self,
         path: &str,
@@ -1630,6 +1498,16 @@ mod tests {
 
         assert_eq!(PolicyHeader::parse("dir=bidirectional"), None);
         assert_eq!(PolicyHeader::parse("enabled=1"), None);
+
+        // The session epoch is additive: absent from older bridges, 0 is
+        // the "unset" spelling, and any other number is kept.
+        assert_eq!(off.epoch, None, "no epoch field");
+        let epoch = PolicyHeader::parse("enabled=1;dir=bidirectional;epoch=41").expect("epoch");
+        assert_eq!(epoch.epoch, Some(41));
+        let zero = PolicyHeader::parse("enabled=1;dir=bidirectional;epoch=0").expect("zero");
+        assert_eq!(zero.epoch, None, "0 is the bridge's unset spelling");
+        let junk = PolicyHeader::parse("enabled=1;dir=bidirectional;epoch=x").expect("junk");
+        assert_eq!(junk.epoch, None, "a malformed epoch is ignored, not fatal");
     }
 
     #[test]

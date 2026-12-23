@@ -807,7 +807,6 @@ pub(crate) fn restart_vm_sync(job: &VmRestartJob) -> Result<VmRestartOutcome, Vm
 mod tests {
     use super::finish_failed_incoming;
     use reims_core::prelude::{NetworkConfig, NetworkMode, VmConfig};
-    use std::path::Path;
 
     fn off_mode_config(name: &str) -> VmConfig {
         let mut config = VmConfig::new(name);
@@ -820,17 +819,6 @@ mod tests {
         config
     }
 
-    fn listener_accepts(path: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::net::UnixStream::connect(path).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            uds_windows::UnixStream::connect(path).is_ok()
-        }
-    }
-
     /// A failed incoming start whose QMP quit succeeds gets no
     /// `client.stop` (and thus no session close from it): the token close
     /// inside the cleanup must still release the listeners.
@@ -840,11 +828,10 @@ mod tests {
         let root = dir.path();
         let name = "failed-incoming-session";
         let config = off_mode_config(name);
-        let sockets = crate::actions::ctl::network_socket_paths(root, name);
         let token = crate::vm::network::open_network_session(root, name, &config).expect("session");
         assert!(
-            listener_accepts(&sockets.mgmt_out),
-            "the session is bound before the failure"
+            crate::vm::network::installed_session_is_current(name, token.0),
+            "the session is installed before the failure"
         );
 
         // `|| None` is the quit-succeeded path: `stop_failed_incoming`
@@ -853,12 +840,8 @@ mod tests {
 
         assert_eq!(detail, None);
         assert!(
-            !listener_accepts(&sockets.mgmt_out),
-            "the token close released the output listener"
-        );
-        assert!(
-            !listener_accepts(&sockets.mgmt_in),
-            "the token close released the input listener"
+            !crate::vm::network::installed_session_is_current(name, token.0),
+            "the token close released the session"
         );
     }
 

@@ -105,15 +105,6 @@ async fn bridge_meta(port: u16) -> reims_guest_bridge::ClipboardMeta {
     serde_json::from_str(&bridge_get(port, "/clipboard.json").await).expect("meta json")
 }
 
-/// The last payload id the host acknowledged to the bridge.
-async fn bridge_ack(port: u16) -> u64 {
-    bridge_get(port, "/clipboard/ack")
-        .await
-        .trim()
-        .parse()
-        .expect("ack id")
-}
-
 /// One longpoll with `wait=0`: `Ok(id)` when a payload after `since` is
 /// offered, `Err(status)` otherwise (`304` = nothing new).
 async fn bridge_poll_id(port: u16, since: u64) -> Result<u64, u16> {
@@ -174,8 +165,8 @@ async fn poll_guest_text(
 /// The whole loop against a real in-process bridge: a host text post is
 /// served back by `GET /clipboard`, the tick arms the guest longpoll, its
 /// worker answers the host's own payload back as the echo the handler must
-/// suppress (no OS write, ids advance), the ack records the consumed id so
-/// the next poll does not re-offer it, and a guest-origin post then yields
+/// suppress (no OS write, ids advance), the cursor records the consumed id
+/// so the next poll does not re-offer it, and a guest-origin post then yields
 /// a real host write task with the guards updated.
 #[tokio::test]
 async fn clipboard_loop_round_trips_through_a_real_bridge() {
@@ -184,21 +175,31 @@ async fn clipboard_loop_round_trips_through_a_real_bridge() {
     let (port, server) = spawn_in_process_bridge(directory.path(), policy).await;
     let mut studio = bridge_ready_studio(directory.path(), port, policy);
 
-    // The host text decision stamps both markers when it posts. Tests never
-    // run iced tasks, so its task is dropped and the post its worker would
-    // perform is driven below.
+    // The echo guards stamp only when the bridge accepts the post (the
+    // capture decision no longer pre-stamps them). Tests never run iced
+    // tasks, so the post and its answer are driven by hand below.
     let host_post = update(
         &mut studio,
         Message::HostClipboardRead(Some(String::from("host text"))),
     );
     assert!(host_post.units() > 0, "changed host text posts");
-    assert_eq!(studio.bridge.clipboard_local, "host text");
-    assert_eq!(studio.bridge.clipboard_remote, "host text");
+    assert_eq!(
+        studio.bridge.clipboard_local, "",
+        "not stamped before the bridge accepts the post"
+    );
+    assert_eq!(studio.bridge.clipboard_remote, "");
     drop(host_post);
 
     // Host -> bridge: the post is served back by the plaintext GET.
     post_host_text(port, "host text").await;
     assert_eq!(bridge_get(port, "/clipboard").await, "host text");
+    // The post's answer stamps both guards with the accepted text.
+    let _ = update(
+        &mut studio,
+        Message::ClipboardPosted(Ok(String::from("host text"))),
+    );
+    assert_eq!(studio.bridge.clipboard_local, "host text");
+    assert_eq!(studio.bridge.clipboard_remote, "host text");
 
     // The tick arms the guest-to-host longpoll (its g2h gate).
     let tick = update(&mut studio, Message::Tick);
@@ -228,15 +229,15 @@ async fn clipboard_loop_round_trips_through_a_real_bridge() {
     assert_eq!(studio.bridge.clipboard_applied_id, 1);
     assert_eq!(studio.bridge.clipboard_guest_since, 1);
 
-    // The ack is the cursor the guest advances on: the consumed id is
-    // recorded, so a poll from it has nothing to re-offer. A broken ack
-    // leaves the cursor at 0 and that same poll re-offers id 1.
-    let ack = bridge_ack(port).await;
-    assert_eq!(ack, 1, "the host's ack reached the bridge");
+    // The poll position is the cursor the guest advances on: the consumed
+    // id is recorded in the studio, so a poll from it has nothing to
+    // re-offer. A cursor left at 0 would re-offer id 1.
+    let consumed = studio.bridge.clipboard_guest_since;
+    assert_eq!(consumed, 1, "the consumed id advances the poll position");
     assert_eq!(
-        bridge_poll_id(port, ack).await,
+        bridge_poll_id(port, consumed).await,
         Err(304),
-        "an acked id is not re-offered"
+        "a consumed id is not re-offered"
     );
 
     // Guest -> host: a guest-origin post is the next payload...
@@ -416,4 +417,110 @@ fn a_tick_while_the_guest_longpoll_is_pending_arms_no_second_poll() {
         in_flight_tick.units() + 1,
         "the idle tick starts exactly the one poll the in-flight tick must not"
     );
+}
+/// A guest payload skipped as policy-forbidden is still *consumed*: the
+/// longpoll position advances past it while the applied mark never moves.
+/// Host posts must declare the newer of the two as their causal
+/// predecessor; declaring the applied-only mark made the bridge refuse the
+/// host's next copy as stale until the guest posted something newer.
+#[tokio::test]
+async fn a_forbidden_guest_payload_does_not_freeze_the_next_host_post() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("address").port();
+    let share = directory.path().join("share");
+    std::fs::create_dir_all(&share).expect("share");
+    let open = reims_core::prelude::ClipboardPolicy {
+        sync_files: true,
+        ..reims_core::prelude::ClipboardPolicy::default()
+    };
+    let config =
+        reims_guest_bridge::BridgeConfig::new(port, "token", &share).with_clipboard_policy(open);
+    let policy_handle = config.clipboard_policy_handle();
+    let server = tokio::spawn(reims_guest_bridge::serve_on(listener, config));
+
+    // The guest agent posts a files payload (origin guest), taking id 1.
+    let body = serde_json::json!({
+        "kind": "files",
+        "files": [{"name": "a.txt", "data_base64": reims_guest_bridge::base64_encode(b"AAA")}],
+    })
+    .to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::http::loopback_agent(std::time::Duration::from_secs(2))
+            .post(&format!("http://127.0.0.1:{port}/clipboard.json"))
+            .header("Authorization", "Bearer token")
+            .header("X-Reims-Origin", "guest")
+            .header("Content-Type", "application/json")
+            .send(body)
+            .expect("guest files post");
+    })
+    .await
+    .expect("guest post task");
+
+    // Host-to-guest-only policy: files stay an enabled kind (no revoke),
+    // but the guest-to-host direction is off, so the host longpoll reads
+    // the payload as forbidden and downloads nothing.
+    let policy = reims_core::prelude::ClipboardPolicy {
+        direction: reims_core::prelude::ClipboardDirection::HostToGuest,
+        sync_files: true,
+        ..reims_core::prelude::ClipboardPolicy::default()
+    };
+    *policy_handle
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    let root = directory.path().to_path_buf();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::bridge::guest_typed_clipboard(
+            port,
+            "token",
+            &root,
+            &|| None,
+            "",
+            0,
+            &policy,
+            &crate::bridge::PlatformHostClipboard,
+        )
+    })
+    .await
+    .expect("host read task")
+    .expect("host typed clipboard");
+    assert_eq!(
+        outcome,
+        crate::bridge::GuestTypedClipboard::Forbidden { id: 1 }
+    );
+
+    // The handler only advances the longpoll position for it.
+    let mut studio = boot_with_root(directory.path());
+    studio.bridge.clipboard_guest_pending = true;
+    let _ = update(&mut studio, Message::GuestTypedClipboard(Ok(outcome)));
+    assert_eq!(studio.bridge.clipboard_guest_since, 1);
+    assert_eq!(studio.bridge.clipboard_applied_id, 0);
+    assert_eq!(studio.bridge.clipboard_seen_id(), 1);
+
+    // Negative control: the applied-only mark predates the slot content,
+    // so the bridge refuses the host post as stale.
+    let refused = tokio::task::spawn_blocking(move || {
+        crate::bridge::post_clipboard(port, "token", 0, "host text", crate::i18n::Locale::ENGLISH)
+    })
+    .await
+    .expect("post task");
+    assert!(refused.is_err(), "seen=0 must be refused against payload 1");
+
+    // The honest seen-id is admitted and supersedes the forbidden payload.
+    let seen = studio.bridge.clipboard_seen_id();
+    tokio::task::spawn_blocking(move || {
+        crate::bridge::post_clipboard(
+            port,
+            "token",
+            seen,
+            "host text",
+            crate::i18n::Locale::ENGLISH,
+        )
+    })
+    .await
+    .expect("post task")
+    .expect("the host post supersedes the forbidden payload");
+    server.abort();
 }

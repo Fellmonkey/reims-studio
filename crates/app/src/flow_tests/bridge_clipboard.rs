@@ -81,7 +81,8 @@ fn clipboard_sync_tracks_both_directions_without_echo() {
 
     // The boot-seeded form policy allows typed kinds, so the host read
     // defers its text decision to the typed capture's answer; the
-    // Unchanged answer then posts the text and stamps both markers.
+    // Unchanged answer then posts the text. The echo guards are stamped
+    // only once the bridge accepts the post, with the text it accepted.
     let _ = update(
         &mut studio,
         Message::HostClipboardRead(Some(String::from("fresh"))),
@@ -90,9 +91,17 @@ fn clipboard_sync_tracks_both_directions_without_echo() {
         &mut studio,
         Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(1)),
     );
+    assert_eq!(
+        studio.bridge.clipboard_local, "old",
+        "a post in flight is not stamped yet"
+    );
+    assert_eq!(studio.bridge.clipboard_remote, "old");
+    let _ = update(
+        &mut studio,
+        Message::ClipboardPosted(Ok(String::from("fresh"))),
+    );
     assert_eq!(studio.bridge.clipboard_local, "fresh");
     assert_eq!(studio.bridge.clipboard_remote, "fresh");
-    let _ = update(&mut studio, Message::ClipboardPosted(Ok(())));
     assert!(!studio.bridge.clipboard_capture_pending);
 
     // The guest contour is separate: its pending flag clears on the
@@ -111,11 +120,11 @@ fn clipboard_sync_tracks_both_directions_without_echo() {
     assert_eq!(studio.bridge.clipboard_remote, "fresh");
 }
 
-/// A payload that is the host's own echo is acked by the longpoll worker
-/// and answered as `Unchanged { id }`. The handler must move the longpoll
-/// `since` past it: restarting at the same id re-reads the same payload,
-/// acks it again and spins (live: hundreds of acks per second until the
-/// Windows ephemeral ports ran out and the bridge looked intermittently
+/// A payload that is the host's own echo is answered by the longpoll
+/// worker as `Unchanged { id }`. The handler must move the longpoll
+/// `since` past it: restarting at the same id re-reads the same payload
+/// and spins (live: hundreds of reads per second until the Windows
+/// ephemeral ports ran out and the bridge looked intermittently
 /// unreachable from both sides).
 #[test]
 fn an_echoed_payload_advances_the_longpoll_past_itself() {
@@ -128,7 +137,7 @@ fn an_echoed_payload_advances_the_longpoll_past_itself() {
     );
     assert_eq!(
         studio.bridge.clipboard_guest_since, 15,
-        "an acked echo must not be read again by the next longpoll"
+        "a consumed echo must not be read again by the next longpoll"
     );
     assert_eq!(
         studio.bridge.clipboard_applied_id, 0,
@@ -267,7 +276,6 @@ async fn guest_files_round_trip_to_the_host() {
             &|| {
                 Some(crate::bridge::FilesDeliveryTarget {
                     folder: delivery_target.clone(),
-                    ambiguous: false,
                 })
             },
             "",
@@ -289,7 +297,6 @@ async fn guest_files_round_trip_to_the_host() {
                 delivery,
                 crate::bridge::FilesDelivery::Folder {
                     files: vec![target.join("g2h.txt")],
-                    ambiguous: false,
                 }
             );
             assert_eq!(
@@ -359,7 +366,6 @@ async fn guest_files_over_the_ureq_default_limit_round_trip_to_the_host() {
             &|| {
                 Some(crate::bridge::FilesDeliveryTarget {
                     folder: delivery_target.clone(),
-                    ambiguous: false,
                 })
             },
             "",
@@ -380,7 +386,6 @@ async fn guest_files_over_the_ureq_default_limit_round_trip_to_the_host() {
                 delivery,
                 crate::bridge::FilesDelivery::Folder {
                     files: vec![target.join("big.bin")],
-                    ambiguous: false,
                 }
             );
             assert_eq!(
@@ -627,61 +632,6 @@ fn a_guest_file_apply_stamps_the_echo_fingerprint() {
     );
 }
 
-/// An ambiguous Explorer tab still delivers (here: to the Desktop), but
-/// says so through the status line, a warning toast and the log. The old
-/// silent fallback was the bug: a file could land in a random tab with no
-/// trace the user would ever read.
-#[test]
-fn ambiguous_explorer_tab_warns_after_the_desktop_delivery() {
-    use reims_core::prelude::ClipboardPolicy;
-
-    let directory = tempfile::tempdir().expect("temp dir");
-    let mut studio = boot_with_root(directory.path());
-    studio.form.clipboard = ClipboardPolicy {
-        sync_files: true,
-        ..ClipboardPolicy::default()
-    };
-    let desktop = directory.path().join("Desktop");
-    let _ = update(
-        &mut studio,
-        Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Files {
-            id: 7,
-            dir: desktop.clone(),
-            delivery: crate::bridge::FilesDelivery::Folder {
-                files: vec![desktop.join("a.txt")],
-                ambiguous: true,
-            },
-        })),
-    );
-    // The delivery itself is unchanged and acked; the warning is additive.
-    assert_eq!(studio.bridge.clipboard_applied_id, 7);
-    assert_eq!(studio.status.tone, Tone::Warning);
-    assert!(
-        studio
-            .status
-            .text
-            .contains("Could not tell which Explorer tab is active")
-    );
-    assert!(
-        studio
-            .toasts
-            .items()
-            .iter()
-            .any(|toast| toast.kind == crate::ui::toast::Kind::Warning
-                && toast
-                    .title
-                    .contains("Could not tell which Explorer tab is active")),
-        "a warning toast surfaces the fallback"
-    );
-    assert!(
-        studio
-            .logs
-            .entries()
-            .any(|(line, _)| line.contains("Could not tell which Explorer tab is active")),
-        "the fallback is logged"
-    );
-}
-
 /// A launched, agent-proven studio whose form policy lets files travel
 /// host-to-guest (no saved VM at boot, so the form policy is effective).
 fn frontmost_ready_studio(root: &Path) -> Studio {
@@ -790,6 +740,16 @@ fn frontmost_send_presses_cmd_v_once_after_publication() {
         "staged paste in flight defers the press"
     );
     studio.bridge.paste_sending = false;
+
+    // The staged-paste poll alone also owns the chord: it may answer with a
+    // press at any moment, so the frontmost press waits for it too.
+    studio.bridge.paste_fetch_pending = true;
+    let _ = update(&mut studio, Message::Tick);
+    assert!(
+        !pending(&studio).sending,
+        "a staged-paste poll in flight defers the press"
+    );
+    studio.bridge.paste_fetch_pending = false;
 
     // By now a tick has sighted the publication and stamped it; the
     // press still waits out the agent's apply grace from that sighting.
@@ -926,6 +886,58 @@ fn tick_restarts_an_exited_bridge_for_a_launched_vm() {
     stop_bridge(&mut studio);
 }
 
+/// A host text post stamps the echo guards only once the bridge accepted
+/// it: a failed post must leave them untouched so the next capture round
+/// retries the same text instead of treating it as already synced.
+#[test]
+fn a_failed_host_text_post_is_retried() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    // Text-only policy: the read takes the direct text decision, no typed
+    // capture round in between.
+    studio.form.clipboard = reims_core::prelude::ClipboardPolicy {
+        sync_files: false,
+        sync_images: false,
+        ..reims_core::prelude::ClipboardPolicy::default()
+    };
+    studio.bridge.clipboard_local = String::from("old");
+    studio.bridge.clipboard_remote = String::from("old");
+
+    let task = update(
+        &mut studio,
+        Message::HostClipboardRead(Some(String::from("fresh"))),
+    );
+    assert!(task.units() > 0, "a changed text starts the post");
+    assert_eq!(
+        studio.bridge.clipboard_local, "old",
+        "the post in flight is not stamped yet"
+    );
+
+    let _ = update(
+        &mut studio,
+        Message::ClipboardPosted(Err(String::from("bridge unreachable"))),
+    );
+    assert_eq!(
+        studio.bridge.clipboard_local, "old",
+        "a failed post leaves the echo guard so it retries"
+    );
+    assert_eq!(studio.bridge.clipboard_remote, "old");
+
+    // The same host text is posted again (it still differs from both
+    // guards), and only this success stamps them.
+    let task = update(
+        &mut studio,
+        Message::HostClipboardRead(Some(String::from("fresh"))),
+    );
+    assert!(task.units() > 0, "the failed text is retried");
+    let _ = update(
+        &mut studio,
+        Message::ClipboardPosted(Ok(String::from("fresh"))),
+    );
+    assert_eq!(studio.bridge.clipboard_local, "fresh");
+    assert_eq!(studio.bridge.clipboard_remote, "fresh");
+}
+
 /// A failed clipboard post delivered nothing, so the Windows capture
 /// probe must forget the sequence it remembered at round start: the next
 /// tick then retries the same clipboard content instead of waiting for
@@ -946,7 +958,10 @@ fn a_failed_clipboard_post_forgets_the_probed_sequence() {
         "a failed text post must be retried"
     );
     studio.bridge.clipboard_probe_sequence = 42;
-    let _ = update(&mut studio, Message::ClipboardPosted(Ok(())));
+    let _ = update(
+        &mut studio,
+        Message::ClipboardPosted(Ok(String::from("posted"))),
+    );
     assert_eq!(
         studio.bridge.clipboard_probe_sequence, 42,
         "a successful post keeps the probe"

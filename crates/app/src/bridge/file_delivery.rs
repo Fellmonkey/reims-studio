@@ -22,10 +22,6 @@ use reims_platform::FrontmostExplorer;
 pub(crate) struct FilesDeliveryTarget {
     /// Folder the payload is delivered into.
     pub(crate) folder: PathBuf,
-    /// Whether the Explorer hint was ambiguous. Kept for the warning
-    /// plumbing; a direct delivery is never ambiguous any more (an
-    /// unnamable tab is no target).
-    pub(crate) ambiguous: bool,
 }
 
 /// Whether two spellings name the same folder. Case is folded through
@@ -55,10 +51,7 @@ pub(crate) fn files_delivery_target(
         FrontmostExplorer::Folder(path)
             if path.is_dir() && !same_folder(&path, desktop.as_deref()) =>
         {
-            Some(FilesDeliveryTarget {
-                folder: path,
-                ambiguous: false,
-            })
+            Some(FilesDeliveryTarget { folder: path })
         }
         // A closed tab, no Explorer at all, an unnamed tab or the Desktop
         // itself: no direct destination, the clipboard path delivers.
@@ -211,8 +204,8 @@ mod tests {
     use reims_platform::FrontmostExplorer;
 
     /// Expected target value, spelled once per assertion.
-    fn at(folder: std::path::PathBuf, ambiguous: bool) -> FilesDeliveryTarget {
-        FilesDeliveryTarget { folder, ambiguous }
+    fn at(folder: std::path::PathBuf) -> FilesDeliveryTarget {
+        FilesDeliveryTarget { folder }
     }
 
     #[test]
@@ -255,12 +248,12 @@ mod tests {
                 FrontmostExplorer::Folder(frontmost.clone()),
                 Some(directory.path().join("Desktop"))
             ),
-            Some(at(frontmost.clone(), false))
+            Some(at(frontmost.clone()))
         );
         // Without a desktop probe the folder is still a target.
         assert_eq!(
             files_delivery_target(FrontmostExplorer::Folder(frontmost.clone()), None),
-            Some(at(frontmost, false))
+            Some(at(frontmost))
         );
     }
 
@@ -279,8 +272,9 @@ mod tests {
 
         let delivered =
             deliver_files_to_folder(std::slice::from_ref(&src), &folder).expect("delivered");
-        // The caller seeds the host clipboard with exactly what landed,
-        // so the collision name is part of the contract.
+        // The caller reports exactly what landed, so the collision name is
+        // part of that contract; on a folder delivery the host clipboard is
+        // deliberately left untouched (the landed files are the delivery).
         assert_eq!(delivered, vec![folder.join("report copy.docx")]);
         assert_eq!(
             std::fs::read(folder.join("report.docx")).expect("existing kept"),

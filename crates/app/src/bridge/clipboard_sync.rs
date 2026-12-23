@@ -18,7 +18,6 @@ pub(crate) fn post_clipboard(
     agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
-        .header("X-Reims-Clip-Origin", "host")
         // Causal predecessor: the newest guest payload this host had
         // consumed when the copy was made. The bridge refuses a post that
         // predates the current slot content from the other origin.
@@ -68,9 +67,10 @@ pub(crate) enum HostTypedCapture {
 }
 
 /// What the OS clipboard write of a staged guest payload did, as far as
-/// the host can tell. The distinction matters for the ack: a payload that
-/// could not be written because no backend exists is still delivered as
-/// the staged folder, but a write that failed must be retried.
+/// the host can tell. The distinction decides whether the payload is
+/// consumed: a payload that could not be written because no backend
+/// exists is still delivered as the staged folder, but a write that
+/// failed must be retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardWrite {
     /// The OS clipboard now holds the payload.
@@ -78,7 +78,7 @@ pub(crate) enum ClipboardWrite {
     /// No clipboard write backend exists on this host: nothing was
     /// attempted, and the staged folder is the delivery.
     Unsupported,
-    /// A backend exists but the write failed: keep the payload unacked
+    /// A backend exists but the write failed: keep the payload unapplied
     /// so the next poll retries it.
     Failed,
 }
@@ -86,17 +86,14 @@ pub(crate) enum ClipboardWrite {
 /// Where one guest files payload ended up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FilesDelivery {
-    /// Delivered into a real folder (frontmost Explorer, the Desktop, or
-    /// the share's `incoming` fallback): the payload was acked, nothing
-    /// references the staging copy, and the OS clipboard was left
-    /// untouched — the landed files are the one delivery; seeding them
-    /// would make the next manual paste a second, colliding copy.
+    /// Delivered into a real folder (the frontmost Explorer window's):
+    /// the payload was consumed, nothing references the staging copy, and the
+    /// OS clipboard was left untouched — the landed files are the one
+    /// delivery; seeding them would make the next manual paste a second,
+    /// colliding copy.
     Folder {
         /// Destinations that landed.
         files: Vec<PathBuf>,
-        /// True when the frontmost Explorer tab could not be identified,
-        /// so the folder is the Desktop fallback and the user is warned.
-        ambiguous: bool,
     },
     /// No folder target: the staging folder stays and this is what the
     /// OS clipboard write did.
@@ -106,7 +103,7 @@ pub(crate) enum FilesDelivery {
 impl ClipboardWrite {
     /// Whether this outcome settles the payload: the handler may mark it
     /// consumed for `Applied` (it landed) and `Unsupported` (the staged
-    /// folder is the delivery). `Failed` stays unacked and is retried.
+    /// folder is the delivery). `Failed` stays unconsumed and is retried.
     pub(crate) fn is_settled(self) -> bool {
         matches!(self, Self::Applied | Self::Unsupported)
     }
@@ -167,10 +164,10 @@ fn classify_clipboard_write(applied: bool, supported: bool) -> ClipboardWrite {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum GuestTypedClipboard {
     /// Nothing to apply: the longpoll expired (`id` 0), or the payload was
-    /// the host's own echo / already applied and was acked (`id` is that
-    /// payload). The handler must advance its longpoll `since` past `id`,
-    /// or the next poll reads the same payload again and the echo-ack
-    /// repeats in a tight loop.
+    /// the host's own echo / already applied (`id` is that payload). The
+    /// handler must advance its longpoll `since` past `id`, or the next
+    /// poll reads the same payload again and the echo repeats in a tight
+    /// loop.
     Unchanged {
         /// Bridge payload id consumed, 0 when nothing was delivered.
         id: u64,
@@ -285,17 +282,21 @@ pub(super) fn cleanup_clipboard_guest_at_start(parent: &Path) {
     }
 }
 
-/// Maps a host file name onto the bridge's clipboard-name charset
-/// (alphanumerics, `._-` and internal spaces — the bridge's
-/// `is_valid_clipboard_name` policy), de-duplicated within one payload.
-/// Only characters outside that set are renamed (to `_`); `my notes.txt`
-/// keeps its name. The result is capped at the bridge's 128-byte limit
-/// (the mapped name is pure ASCII, so truncation stays on a boundary).
+/// Maps a host file name onto the bridge's clipboard-name policy
+/// ([`reims_guest_bridge::is_valid_clipboard_name`]), de-duplicated
+/// within one payload. Only the characters the policy refuses become
+/// `_` (path separators, controls and bidi controls, quotes, the
+/// Windows-reserved set): UTF-8 letters, emoji and internal spaces keep
+/// their name, so a Cyrillic file arrives as `отчёт (1).pdf`, not as
+/// underscores. Edge spaces and dots are trimmed and a leading dot
+/// (hidden name) is dropped, as before. The result is capped at the
+/// policy's byte limit on a character boundary, so a multibyte name is
+/// never cut mid-character.
 pub(super) fn safe_clipboard_name(raw: &str, taken: &mut Vec<String>) -> String {
     let mut cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+            if reims_guest_bridge::is_clipboard_name_char(c) {
                 c
             } else {
                 '_'
@@ -321,10 +322,7 @@ pub(super) fn safe_clipboard_name(raw: &str, taken: &mut Vec<String>) -> String 
             break;
         }
     }
-    if cleaned.len() > 128 {
-        cleaned.truncate(128);
-        cleaned = cleaned.trim_matches(' ').to_owned();
-    }
+    truncate_to_clipboard_cap(&mut cleaned);
     if cleaned.is_empty() {
         cleaned = String::from("file");
     }
@@ -343,20 +341,20 @@ pub(super) fn safe_clipboard_name(raw: &str, taken: &mut Vec<String>) -> String 
         } else {
             format!(" copy {suffix}")
         };
-        // The dedup suffix must fit the same 128-byte cap: truncate the
-        // stem first, then re-trim a trailing space the cut may expose.
-        let budget = 128usize
+        // The dedup suffix must fit the same byte cap: truncate the
+        // stem first (on a character boundary), then re-trim a trailing
+        // space the cut may expose.
+        let budget = reims_guest_bridge::MAX_FILE_NAME_BYTES
             .saturating_sub(suffix_text.len())
             .saturating_sub(ext_part.len());
         let mut truncated = stem_part.clone();
-        truncated.truncate(budget);
+        truncate_on_char_boundary(&mut truncated, budget);
         let truncated = truncated.trim_end_matches(' ').to_owned();
         candidate = format!("{truncated}{suffix_text}{ext_part}");
-        if candidate.len() > 128 {
+        if candidate.len() > reims_guest_bridge::MAX_FILE_NAME_BYTES {
             // The extension alone busts the cap: fall back to a plain
             // truncation of the whole candidate (still bridge-valid).
-            candidate.truncate(128);
-            candidate = candidate.trim_end_matches([' ', '.']).to_owned();
+            truncate_to_clipboard_cap(&mut candidate);
             if candidate.is_empty() {
                 candidate = String::from("file");
             }
@@ -366,6 +364,29 @@ pub(super) fn safe_clipboard_name(raw: &str, taken: &mut Vec<String>) -> String 
     debug_assert!(reims_guest_bridge::is_valid_clipboard_name(&candidate));
     taken.push(candidate.clone());
     candidate
+}
+
+/// Truncates `text` to `max_bytes` without splitting a UTF-8 character:
+/// the longest prefix that ends on a character boundary.
+fn truncate_on_char_boundary(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+}
+
+/// Brings a mapped name under the clipboard policy's byte cap, cutting on
+/// a character boundary, then drops the edge space or dot the cut may have
+/// exposed (the policy refuses both at the edges).
+fn truncate_to_clipboard_cap(name: &mut String) {
+    truncate_on_char_boundary(name, reims_guest_bridge::MAX_FILE_NAME_BYTES);
+    while name.ends_with([' ', '.']) {
+        name.pop();
+    }
 }
 
 /// Fingerprint of a files payload (`name:size,…`), used to recognize the
@@ -698,7 +719,6 @@ pub(crate) fn post_typed_clipboard(
     agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
-        .header("X-Reims-Clip-Origin", "host")
         // Same causal stamps as the legacy text post (see `post_clipboard`).
         .header("X-Reims-Origin", "host")
         .header("X-Reims-Seen-Id", seen_id.to_string())
@@ -846,36 +866,28 @@ fn meta_body_limit(policy: &ClipboardPolicy) -> u64 {
         .saturating_add(reims_guest_bridge::MAX_BODY_BYTES as u64)
 }
 
-/// Acknowledges a bridge clipboard payload id (plain-text body).
-fn post_clipboard_ack(agent: &ureq::Agent, port: u16, token: &str, id: u64) {
-    let url = format!("http://127.0.0.1:{port}/clipboard/ack");
-    let _ = agent
-        .post(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("X-Reims-Clip-Origin", "host")
-        .send(id.to_string());
-}
-
 /// Reads the typed bridge clipboard and applies files/image to the host.
-/// Blocking; call on a worker. `posted_fingerprint` and `applied_id`
-/// recognize the host's own echo payloads. `delivery` resolves the folder
-/// a files payload is handed to directly (frontmost Explorer, Desktop or
-/// the incoming fallback, resolved lazily only when a files payload
-/// arrives) and whether the Explorer tab was ambiguous; resolving to
-/// `None` keeps the clipboard delivery. A folder
+/// Blocking; call on a worker. `posted_fingerprint` and `since`
+/// recognize the host's own echo payloads: `since` is the longpoll
+/// position (the last payload id this host had consumed when the poll
+/// started) — the payload echo is recognized the same way, by poll
+/// position and content fingerprint. `delivery` resolves the folder
+/// a files payload is handed to directly (the frontmost Explorer
+/// window's folder, resolved lazily only when a files payload
+/// arrives); resolving to `None` keeps the clipboard delivery. A folder
 /// delivery deliberately does not seed the OS clipboard with the landed
 /// paths: the landed file already is the delivery, and a seeded path
 /// would invite a second copy (Explorer's same-name dialogs) on the
 /// user's next paste.
 ///
 /// The meta read is a longpoll: it asks for the payload after
-/// `applied_id`, waiting up to 5 s bridge-side; a `304` (nothing new)
+/// `since`, waiting up to 5 s bridge-side; a `304` (nothing new)
 /// answers [`GuestTypedClipboard::Unchanged`] and the caller restarts
 /// the wait at once instead of polling on the tick. `policy` gates the
 /// payload kind before anything is downloaded or applied: a forbidden
 /// kind answers [`GuestTypedClipboard::Forbidden`] untouched. `host` is
 /// the OS clipboard seam: its answer decides the [`ClipboardWrite`]
-/// outcome, and only an applied write is acked to the bridge.
+/// outcome.
 #[expect(
     clippy::too_many_arguments,
     reason = "the endpoint, staging root, delivery and clipboard seams, echo guards and policy travel together; a struct would only rename the same fields"
@@ -886,13 +898,13 @@ pub(crate) fn guest_typed_clipboard(
     root: &Path,
     delivery: &dyn Fn() -> Option<FilesDeliveryTarget>,
     posted_fingerprint: &str,
-    applied_id: u64,
+    since: u64,
     policy: &ClipboardPolicy,
     host: &dyn HostClipboard,
 ) -> Result<GuestTypedClipboard, String> {
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(10));
     let auth = format!("Bearer {token}");
-    let meta_url = format!("http://127.0.0.1:{port}/clipboard.json?since={applied_id}&wait=5");
+    let meta_url = format!("http://127.0.0.1:{port}/clipboard.json?since={since}&wait=5");
     let mut response = match agent.get(&meta_url).header("Authorization", &auth).call() {
         Ok(response) => response,
         // ureq 3 surfaces the longpoll timeout as a status error.
@@ -918,21 +930,18 @@ pub(crate) fn guest_typed_clipboard(
     // the `ClipboardMeta` parse above instead of reaching this match.
     match meta.kind {
         reims_guest_bridge::ClipboardKind::Text => {
-            if id == applied_id && id != 0 {
+            if id == since && id != 0 {
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let text = meta.text.unwrap_or_default();
-            post_clipboard_ack(&agent, port, token, id);
             Ok(GuestTypedClipboard::Text { id, text })
         }
         reims_guest_bridge::ClipboardKind::Files => {
             let files = &meta.files;
             let fingerprint =
                 files_fingerprint(files.iter().map(|entry| (entry.name.as_str(), entry.size)));
-            if id == applied_id
-                || (!posted_fingerprint.is_empty() && fingerprint == posted_fingerprint)
+            if id == since || (!posted_fingerprint.is_empty() && fingerprint == posted_fingerprint)
             {
-                post_clipboard_ack(&agent, port, token, id);
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let dir = root.join("clipboard-guest").join(id.to_string());
@@ -967,11 +976,10 @@ pub(crate) fn guest_typed_clipboard(
                 paths.push(path);
             }
             // Direct folder delivery first: a real destination (the
-            // frontmost Explorer folder, the Desktop, or the share's
-            // explicit incoming fallback) is where the user is looking,
-            // so the files move there and the payload is acked. Only a
-            // failed delivery falls back to the OS clipboard.
-            if let Some(FilesDeliveryTarget { folder, ambiguous }) = delivery()
+            // frontmost Explorer window's folder) is where the user is
+            // looking, so the files move there and the payload is consumed.
+            // Only a failed delivery falls back to the OS clipboard.
+            if let Some(FilesDeliveryTarget { folder }) = delivery()
                 && !paths.is_empty()
                 && let Some(delivered) =
                     super::file_delivery::deliver_files_to_folder(&paths, &folder)
@@ -984,17 +992,13 @@ pub(crate) fn guest_typed_clipboard(
                 // self-copy dialog when pasting into the delivery
                 // folder, Replace/Skip against a same-named file
                 // elsewhere). The landed file is the one delivery.
-                post_clipboard_ack(&agent, port, token, id);
                 // The staging dir is gone; bound whatever older payload
                 // dirs a previous session left behind.
                 cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
                 return Ok(GuestTypedClipboard::Files {
                     id,
                     dir: folder,
-                    delivery: FilesDelivery::Folder {
-                        files: delivered,
-                        ambiguous,
-                    },
+                    delivery: FilesDelivery::Folder { files: delivered },
                 });
             }
             // CF_HDROP needs absolute paths (see `absolutize_paths`):
@@ -1013,9 +1017,6 @@ pub(crate) fn guest_typed_clipboard(
             } else {
                 classify_clipboard_write(applied, host.supports())
             };
-            if write == ClipboardWrite::Applied {
-                post_clipboard_ack(&agent, port, token, id);
-            }
             // Bound the staging dirs whether or not the OS write landed
             // (see cleanup_stale_payload_dirs): this payload supersedes
             // the previous one, and a host without a working platform
@@ -1029,8 +1030,7 @@ pub(crate) fn guest_typed_clipboard(
         }
         reims_guest_bridge::ClipboardKind::Image => {
             let size = meta.size.unwrap_or(0);
-            if id == applied_id {
-                post_clipboard_ack(&agent, port, token, id);
+            if id == since {
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let url = format!("http://127.0.0.1:{port}/clipboard/image");
@@ -1053,7 +1053,6 @@ pub(crate) fn guest_typed_clipboard(
             // once the bytes are here: a different PNG of the same size is
             // not our payload and must be applied.
             if !posted_fingerprint.is_empty() && image_fingerprint(&png) == posted_fingerprint {
-                post_clipboard_ack(&agent, port, token, id);
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
             // Stage before applying, exactly like the Files branch: when the
@@ -1066,9 +1065,6 @@ pub(crate) fn guest_typed_clipboard(
             std::fs::write(dir.join("image.png"), &png).map_err(|error| error.to_string())?;
             let applied = host.write_png(&png);
             let write = classify_clipboard_write(applied, host.supports());
-            if write == ClipboardWrite::Applied {
-                post_clipboard_ack(&agent, port, token, id);
-            }
             // Same bound as the Files branch: staging a new payload
             // supersedes the previous one even when the platform write
             // is unavailable and the staged PNG is the delivery.
@@ -1290,6 +1286,84 @@ mod streaming_tests {
         assert_eq!(body_len, expected_len, "exactly the declared body bytes");
         assert_eq!(trailing, 0, "no bytes past the declared length");
         assert_eq!(fingerprint, capture_fingerprint(&capture));
+    }
+}
+
+#[cfg(test)]
+mod clipboard_name_tests {
+    use super::safe_clipboard_name;
+
+    /// Host names map onto the shared clipboard-name policy: UTF-8 keeps
+    /// its characters (a Cyrillic name must arrive spelled, not as
+    /// underscores), only refused characters become `_`, and both the cap
+    /// and the dedup suffix cut on character boundaries.
+    #[test]
+    fn clipboard_names_keep_utf8_and_still_reject_unsafe_shapes() {
+        let mut taken = Vec::new();
+        // Internal spaces and unicode survive (the bridge policy accepts
+        // them); only policy-refused characters become `_`.
+        assert_eq!(
+            safe_clipboard_name("my notes (final).txt", &mut taken),
+            "my notes (final).txt"
+        );
+        assert_eq!(
+            safe_clipboard_name("my notes (final).txt", &mut taken),
+            "my notes (final) copy.txt"
+        );
+        assert_eq!(
+            safe_clipboard_name("  padded name.txt  ", &mut taken),
+            "padded name.txt"
+        );
+        assert_eq!(safe_clipboard_name("...hidden", &mut taken), "hidden");
+        // Trimming the space exposes a leading dot; the loop strips both.
+        assert_eq!(safe_clipboard_name(" .hidden", &mut taken), "hidden copy");
+        // UTF-8 names keep their own characters instead of underscores.
+        assert_eq!(safe_clipboard_name("тест.txt", &mut taken), "тест.txt");
+        assert_eq!(safe_clipboard_name("тест.txt", &mut taken), "тест copy.txt");
+        assert_eq!(
+            safe_clipboard_name("отчёт (1).pdf", &mut taken),
+            "отчёт (1).pdf"
+        );
+        // The emoji joiner is not a bidi control: the family sequence stays.
+        assert_eq!(
+            safe_clipboard_name("family 👨‍👩‍👧‍👦.txt", &mut taken),
+            "family 👨‍👩‍👧‍👦.txt"
+        );
+        // Path separators, quotes, controls and a bidi override are replaced.
+        assert_eq!(
+            safe_clipboard_name("a/b\\c\"d\u{7}e.txt", &mut taken),
+            "a_b_c_d_e.txt"
+        );
+        assert_eq!(
+            safe_clipboard_name("evil\u{202E}exe.txt", &mut taken),
+            "evil_exe.txt"
+        );
+        assert_eq!(safe_clipboard_name("", &mut taken), "file");
+        // A trailing dot would be stripped by Windows path handling and
+        // fail the bridge predicate; the mapped name drops it too.
+        assert_eq!(safe_clipboard_name("notes.", &mut taken), "notes");
+        assert!(reims_guest_bridge::is_valid_clipboard_name("notes"));
+
+        // The dedup suffix respects the policy's byte cap.
+        let long = "a".repeat(255);
+        assert_eq!(safe_clipboard_name(&long, &mut taken).len(), 255);
+        let deduped = safe_clipboard_name(&long, &mut taken);
+        assert_eq!(deduped.len(), 255);
+        assert!(deduped.ends_with(" copy"), "{deduped}");
+        assert!(reims_guest_bridge::is_valid_clipboard_name(&deduped));
+
+        // A multibyte name past the cap is cut on a character boundary, never
+        // mid-character, and the dedup cut stays on one too.
+        let wide = "ä".repeat(200); // 400 bytes
+        let cut = safe_clipboard_name(&wide, &mut taken);
+        assert!(cut.len() <= 255, "{} bytes", cut.len());
+        assert!(cut.chars().all(|character| character == 'ä'));
+        assert!(reims_guest_bridge::is_valid_clipboard_name(&cut));
+        let wide_dedup = safe_clipboard_name(&wide, &mut taken);
+        assert!(wide_dedup.len() <= 255, "{} bytes", wide_dedup.len());
+        assert!(wide_dedup.ends_with(" copy"), "{wide_dedup}");
+        assert!(wide_dedup.chars().filter(|c| *c == 'ä').count() < 200);
+        assert!(reims_guest_bridge::is_valid_clipboard_name(&wide_dedup));
     }
 }
 

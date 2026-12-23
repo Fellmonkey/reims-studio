@@ -37,6 +37,19 @@ async fn longpoll_answers_immediately_when_id_differs_and_since_is_zero() {
         response.contains("X-Clip-Policy: enabled=1;dir=bidirectional;text=1;files=1;images=1"),
         "got: {response}"
     );
+    // The header also carries the bridge session epoch (additive, after the
+    // policy bits): payload ids restart at 1 per session, so the guest
+    // agent keys its id-scoped markers by it.
+    let policy_line = response
+        .lines()
+        .find(|line| line.starts_with("X-Clip-Policy:"))
+        .expect("policy header line");
+    let epoch = policy_line
+        .split(';')
+        .find_map(|part| part.strip_prefix("epoch="))
+        .expect("epoch field");
+    assert_ne!(epoch, "0", "the epoch is never the agent's no-epoch 0");
+    assert!(epoch.parse::<u64>().is_ok(), "numeric epoch: {epoch}");
     assert!(response.ends_with("kind=text\nid=1\n"), "got: {response:?}");
     // Any id unequal to the current SET slot's id also answers
     // immediately — including a stale `since` above it left over from
@@ -150,7 +163,7 @@ fn never_set_slot_is_only_the_initial_id_zero_text() {
 async fn longpoll_on_never_set_slot_waits_then_304() {
     // S8c regression: `since=0&wait=1` on the empty initial slot used
     // to answer 200 (kind=text id=0) instantly, so the guest agent
-    // spun at full speed applying/acking nothing. It must now wait
+    // spun at full speed re-applying nothing. It must now wait
     // like an unchanged id and answer 304 at the deadline.
     let fixture = fixture().await;
     let started = std::time::Instant::now();
@@ -334,4 +347,15 @@ async fn longpoll_waking_into_a_disabled_policy_answers_503() {
         "got: {response}"
     );
     assert!(response.contains("Retry-After: 5"), "got: {response}");
+}
+
+/// Session epochs are fresh per bridge instance and never 0 (the guest
+/// agent reads 0 as "no epoch"), so an id-scoped marker from one session
+/// can never match another's.
+#[test]
+fn bridge_session_epochs_are_fresh_and_nonzero() {
+    let first = crate::next_session_epoch();
+    let second = crate::next_session_epoch();
+    assert_ne!(first, 0);
+    assert_ne!(first, second);
 }
