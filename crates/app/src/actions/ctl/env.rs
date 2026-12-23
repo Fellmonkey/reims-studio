@@ -40,6 +40,14 @@ pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -
 pub(crate) const HOST_DROP_URL_ENV: &str = "REIMS_HOST_DROP_URL";
 pub(crate) const HOST_DROP_TOKEN_ENV: &str = "REIMS_HOST_DROP_TOKEN";
 
+/// Environment switch a drag-out-capable engine reads at start: a folder
+/// the launcher hands the staged files of a guest drag through. The engine
+/// takes `request` (one host path a line) when the guest's drag reaches its
+/// window's edge and writes `result` (`dropped` or `cancelled`) back; the
+/// launcher stages, waits, and falls back to a folder delivery when no
+/// drag happens (see `bridge::clipboard_sync`).
+pub(crate) const DRAG_OUT_DIR_ENV: &str = "REIMS_DRAG_OUT_DIR";
+
 /// Whether a start should hand the engine the host-drop env: the
 /// bundle advertises the `host-drop` capability AND the VM's
 /// `drop_to_guest` toggle is on. The env is set even when no GUI

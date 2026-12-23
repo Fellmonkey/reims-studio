@@ -88,12 +88,23 @@ pub use clipboard::{
 #[cfg(windows)]
 mod drag_out;
 #[cfg(windows)]
-pub use drag_out::drag_files;
+pub use drag_out::{DragOutcome, drag_files};
 /// No host drag source off Windows yet: the files stay where the caller staged them.
 #[cfg(not(windows))]
-pub fn drag_files(paths: &[std::path::PathBuf]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragOutcome {
+    /// A target took the files.
+    Dropped,
+    /// The drag ended without a drop.
+    Cancelled,
+    /// No drag ran at all: the caller should hand the files over some other way.
+    Unheld,
+}
+/// No host drag source off Windows yet: the files stay where the caller staged them.
+#[cfg(not(windows))]
+pub fn drag_files(paths: &[std::path::PathBuf]) -> DragOutcome {
     let _ = paths;
-    false
+    DragOutcome::Unheld
 }
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
 pub use dns::{host_dns_servers, ordered_dns_servers, parse_resolv_conf, probe_host_dns_servers};
