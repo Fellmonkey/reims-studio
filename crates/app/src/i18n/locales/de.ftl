@@ -1848,3 +1848,15 @@ act-data-migrate-failed-log = Migration des Datenordners fehlgeschlagen: { $erro
 act-data-migrate-cancelled = Verschieben des Datenordners abgebrochen. Das Ziel behält seine Markierung für unvollständige Migration und kann fortgesetzt werden.
 act-data-migrate-cancelled-log = Migration des Datenordners abgebrochen.
 act-data-migrate-cancelling = Verschieben des Datenordners wird abgebrochen…
+# Guest tools switch (per VM)
+cfg-guest-tools = Gastwerkzeuge
+cfg-guest-tools-tip = Installiert den Zwischenablage-Agenten und die Hilfsprogramme im Gast und hält sie aktuell. Ausschalten stoppt die Automatik; bereits installierte Dateien bleiben.
+settings-vm-guest-tools = Gastwerkzeuge
+settings-vm-guest-tools-note = Standardmäßig an. Aus liefert keine Werkzeuge und Updates mehr; im Gast wird nichts deinstalliert. Gilt ab dem nächsten Start.
+act-vm-guest-tools-saved = Gastwerkzeug-Einstellung gespeichert - sie gilt ab dem nächsten Start.
+act-vm-guest-tools-saved-log = Gastwerkzeug-Einstellung in vm.toml gespeichert.
+act-vm-guest-tools-not-saved = Gastwerkzeug-Einstellung wurde nicht gespeichert: { $error }
+dash-guest-tools-off = Gastwerkzeuge aus
+dash-guest-tools-off-hint = Für diese VM werden keine Werkzeuge oder Updates geliefert. Der bereits installierte Agent läuft weiter; schalten Sie die Gastwerkzeuge wieder ein, um ihn zu verwalten.
+act-guest-agent-reinstall-disabled = Gastwerkzeuge sind für diese VM aus; schalten Sie sie vor einer Neuinstallation des Agenten ein.
+act-bridge-folder-tools-overlap-log = Der freigegebene Ordner { $id } überschneidet sich mit dem guest-tools-Verzeichnis und wurde nicht eingebunden: der Gast darf die Werkzeuge, die er ausführt, niemals ersetzen können.

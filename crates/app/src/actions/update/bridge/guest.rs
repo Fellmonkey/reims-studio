@@ -2,7 +2,7 @@
 
 use iced::{Task, clipboard};
 
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio, current_clipboard_policy};
 
 use super::bridge_credentials;
@@ -150,6 +150,11 @@ pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
             // auto-typing (neither the QMP Spotlight path nor the agent's
             // `/input/type` queue): both type into whatever has focus,
             // which is exactly what a reinstall must not gamble on.
+            if !studio.form.guest_tools {
+                studio.status = Notice::key(Tone::Warning, "act-guest-agent-reinstall-disabled");
+                studio.push_log(studio.locale.tr("act-guest-agent-reinstall-disabled"));
+                return Task::none();
+            }
             let Some((port, token)) = bridge_credentials(studio) else {
                 studio.status =
                     Notice::error(studio.locale.tr("act-guest-agent-reinstall-no-port"));
@@ -161,6 +166,7 @@ pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
                 &port.to_string(),
                 current_clipboard_policy(studio).limits.max_text_bytes,
                 studio.form.network_mode,
+                true,
             ) {
                 Err(error) => {
                     let text = studio

@@ -218,6 +218,7 @@ fn every_message() -> Vec<Message> {
         Message::ToggleAutoInstallSla(true),
         Message::ToggleProvision(true),
         Message::ToggleProvisionSla(true),
+        Message::ToggleGuestTools(true),
         Message::AutoInstallStart,
         Message::AutoInstallPause,
         Message::AutoInstallResume,
@@ -612,6 +613,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleProvision(_)
         | Message::ToggleProvisionSla(_)
+        | Message::ToggleGuestTools(_)
         | Message::ToggleVmAudio(_)
         | Message::SetVmGraphics(_)
         | Message::SetVmDiskBus(_)

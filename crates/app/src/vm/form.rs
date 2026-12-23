@@ -42,6 +42,9 @@ pub(crate) struct VmForm<'a> {
     pub(crate) borderless: bool,
     pub(crate) drop_to_guest: bool,
     pub(crate) ime_bridge: bool,
+    /// Serve and maintain the guest tools (default on; off leaves the
+    /// guest's installed files alone and only stops the automation).
+    pub(crate) guest_tools: bool,
     pub(crate) clipboard: reims_core::prelude::ClipboardPolicy,
     pub(crate) keymap: KeymapConfig,
     /// The wizard asked to import an existing disk: the config carries
@@ -196,6 +199,7 @@ impl VmForm<'_> {
         config.borderless = self.borderless;
         config.drop_to_guest = self.drop_to_guest;
         config.ime_bridge = self.ime_bridge;
+        config.guest_tools = self.guest_tools;
         config.set_clipboard_policy(self.clipboard);
         config.keymap = self.keymap.clone();
         config.audio = self.audio;
@@ -263,6 +267,7 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         borderless: studio.form.borderless,
         drop_to_guest: studio.form.drop_to_guest,
         ime_bridge: studio.form.ime_bridge,
+        guest_tools: studio.form.guest_tools,
         clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
         existing_disk: studio.installer.kind == InstallerKind::ExistingDisk,

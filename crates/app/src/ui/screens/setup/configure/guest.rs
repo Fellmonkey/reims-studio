@@ -17,7 +17,12 @@ pub(super) fn guest_presets<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> 
     let tr = &studio.locale;
     let rtl = studio.locale.rtl();
     let existing_disk = studio.installer.kind == InstallerKind::ExistingDisk;
-    let mut rows: Vec<Ui<'a>> = Vec::new();
+    let mut rows: Vec<Ui<'a>> = vec![t::hint(
+        checkbox(studio.form.guest_tools)
+            .label(tr.tr("cfg-guest-tools"))
+            .on_toggle(Message::ToggleGuestTools),
+        tr.tr("cfg-guest-tools-tip"),
+    )];
     if !existing_disk {
         rows.push(t::divider());
         rows.push(

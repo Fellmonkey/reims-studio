@@ -241,6 +241,10 @@ if [ -f "$GT_SRC/${GT_PREFIX}guest-agent" ]; then
         cp "$GT_SRC/${GT_PREFIX}reims-clip-agent.plist" "$H/Library/LaunchAgents/reims-clip-agent.plist"
         chmod 644 "$H/Library/LaunchAgents/reims-clip-agent.plist"
     fi
+    if [ -f "$GT_SRC/${GT_PREFIX}guest-tools.conf" ]; then
+        cp "$GT_SRC/${GT_PREFIX}guest-tools.conf" "$AGENT_DIR/guest-tools.conf"
+        chmod 600 "$AGENT_DIR/guest-tools.conf"
+    fi
     [ -f "$AGENT_DIR/overlay.conf" ] || printf 'position=top-right\nautohide_secs=6\nclickthrough=0\nshow_on_start=1\n' > "$AGENT_DIR/overlay.conf" || true
     [ -e "$H/Desktop/ReimsShare" ] || ln -s "/Users/$ACCOUNT/ReimsShare" "$H/Desktop/ReimsShare" 2>/dev/null || true
     log "installed Reims guest agent LaunchAgent"

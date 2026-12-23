@@ -8,13 +8,15 @@ usage: vm create <name> [--cpus N] [--memory SIZE] [--disk-size SIZE] \
 [--disk-controller nvme|ahci] [--audio|--no-audio] \
 [--macos-version latest|NAME|26|26.4|26.4.1|25G83] \
 [--installer-kind online|offline] [--installer <path>] [--skip-installer] \
-[--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] [--start]";
+[--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] \
+[--no-guest-tools] [--start]";
 
 pub(crate) const IMPORT_USAGE: &str = "\
 usage: vm import <name> --disk <path> [--cpus N] [--memory SIZE] \
 [--resolution WxH] [--displays 1..4] [--graphics reims|svga-safe] \
 [--disk-controller nvme|ahci] [--audio|--no-audio] \
-[--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] [--start]";
+[--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] \
+[--no-guest-tools] [--start]";
 
 pub(crate) const SET_USAGE: &str = "\
 usage: vm set [--vm <name>] [--cpus N] [--memory SIZE] [--resolution WxH] \
@@ -355,6 +357,8 @@ pub(crate) struct CreateArgs {
     pub(crate) forward_smb: bool,
     pub(crate) forward_screen_sharing: bool,
     pub(crate) gpu: Option<String>,
+    /// Serve and maintain the guest tools (on unless `--no-guest-tools`).
+    pub(crate) guest_tools: bool,
     pub(crate) start: bool,
 }
 
@@ -374,6 +378,8 @@ pub(crate) struct ImportArgs {
     pub(crate) forward_smb: bool,
     pub(crate) forward_screen_sharing: bool,
     pub(crate) gpu: Option<String>,
+    /// Serve and maintain the guest tools (on unless `--no-guest-tools`).
+    pub(crate) guest_tools: bool,
     pub(crate) start: bool,
 }
 
@@ -500,7 +506,13 @@ pub(crate) fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
         "--installer",
     ]);
     let mut booleans: Vec<&str> = FORWARD_BOOLS.to_vec();
-    booleans.extend(["--audio", "--no-audio", "--skip-installer", "--start"]);
+    booleans.extend([
+        "--audio",
+        "--no-audio",
+        "--skip-installer",
+        "--no-guest-tools",
+        "--start",
+    ]);
     let scan = scan_flags(args, &valued, &booleans).map_err(|e| format!("{e}\n{CREATE_USAGE}"))?;
     let SizingFlags {
         cpus,
@@ -577,6 +589,7 @@ pub(crate) fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
         forward_smb: scan.has_bool("--forward-smb"),
         forward_screen_sharing: scan.has_bool("--forward-screen-sharing"),
         gpu,
+        guest_tools: !scan.has_bool("--no-guest-tools"),
         start: scan.has_bool("--start"),
     })
 }
@@ -587,7 +600,7 @@ pub(crate) fn parse_import_args(args: &[String]) -> Result<ImportArgs, String> {
     let mut valued: Vec<&str> = SIZING_VALUED.to_vec();
     valued.push("--disk");
     let mut booleans: Vec<&str> = FORWARD_BOOLS.to_vec();
-    booleans.extend(["--audio", "--no-audio", "--start"]);
+    booleans.extend(["--audio", "--no-audio", "--no-guest-tools", "--start"]);
     let scan = scan_flags(args, &valued, &booleans).map_err(|e| format!("{e}\n{IMPORT_USAGE}"))?;
     let SizingFlags {
         cpus,
@@ -613,6 +626,7 @@ pub(crate) fn parse_import_args(args: &[String]) -> Result<ImportArgs, String> {
         forward_smb: scan.has_bool("--forward-smb"),
         forward_screen_sharing: scan.has_bool("--forward-screen-sharing"),
         gpu,
+        guest_tools: !scan.has_bool("--no-guest-tools"),
         start: scan.has_bool("--start"),
     })
 }

@@ -299,11 +299,20 @@ pub(crate) fn build_provision_image(
                 data,
             });
         }
-        files.push(hfs::HfsPlusFile {
-            name: guest_agent::PLIST_FILE,
-            mode: 0o100644,
-            data: payload.plist.as_bytes(),
-        });
+        for file in &payload.files {
+            files.push(hfs::HfsPlusFile {
+                name: file.name,
+                mode: file.mode,
+                data: &file.data,
+            });
+        }
+        if let Some(script) = &payload.tools_script {
+            files.push(hfs::HfsPlusFile {
+                name: guest_agent::TOOLS_SCRIPT_FILE,
+                mode: 0o100755,
+                data: script.as_bytes(),
+            });
+        }
     }
     let image_bytes = hfs::build_hfs_plus_image_bytes(PROVISION_VOLUME_NAME, &files)?;
 

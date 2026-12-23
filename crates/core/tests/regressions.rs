@@ -923,7 +923,7 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         legs: &["windows-latest"],
     },
     OsScopedGuard {
-        test: "prepare_writes_token_bearing_share_files_owner_only",
+        test: "prepare_writes_token_bearing_tools_files_owner_only",
         active_on: &[Os::Linux, Os::Macos],
         legs: &["ubuntu-22.04"],
     },

@@ -48,6 +48,7 @@ fn group(message: &Message) -> Option<FormGroup> {
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleProvision(_)
         | Message::ToggleProvisionSla(_)
+        | Message::ToggleGuestTools(_)
         | Message::ToggleVmAudio(_)
         | Message::SetVmGraphics(_)
         | Message::SetVmDiskBus(_)

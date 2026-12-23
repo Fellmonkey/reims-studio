@@ -1832,3 +1832,15 @@ act-data-migrate-failed-log = Data folder migration failed: { $error }
 act-data-migrate-cancelled = Data folder move cancelled. The destination keeps its incomplete-migration marker and can be resumed.
 act-data-migrate-cancelled-log = Data folder migration cancelled.
 act-data-migrate-cancelling = Cancelling the data folder move…
+# Guest tools switch (per VM)
+cfg-guest-tools = Guest tools
+cfg-guest-tools-tip = Installs and keeps the clipboard agent and helpers up to date in the guest. Turn it off to stop the automation; files already installed stay.
+settings-vm-guest-tools = Guest tools
+settings-vm-guest-tools-note = On by default. Off stops serving the tools and their updates; nothing is uninstalled from the guest. Applies at the next start.
+act-vm-guest-tools-saved = Guest tools setting saved - it applies at the next start.
+act-vm-guest-tools-saved-log = Guest tools setting saved to vm.toml.
+act-vm-guest-tools-not-saved = Guest tools setting was not saved: { $error }
+dash-guest-tools-off = Guest tools off
+dash-guest-tools-off-hint = No tools or updates are served for this VM. The agent already in the guest keeps running; turn guest tools back on to manage it.
+act-guest-agent-reinstall-disabled = Guest tools are off for this VM; turn them on before reinstalling the agent.
+act-bridge-folder-tools-overlap-log = Shared folder { $id } overlaps the guest-tools directory and was not mounted: the guest must never be able to replace the tools it runs.

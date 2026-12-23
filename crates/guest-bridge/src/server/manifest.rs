@@ -24,7 +24,7 @@ pub(super) async fn handle_bootstrap(
             return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
         }
     }
-    serve_share_file(stream, state, "install.sh").await
+    serve_file(stream, &state.tools_dir, "install.sh", "text/x-shellscript").await
 }
 
 /// The `?secret=` value of a `/bootstrap` request target (the install
@@ -54,14 +54,58 @@ async fn serve_share_file(
     state: &State,
     name: &str,
 ) -> Result<(), BridgeError> {
-    match tokio::fs::read(state.share_dir.join(name)).await {
-        Ok(content) => respond(stream, "200 OK", "text/x-shellscript", &content).await,
+    serve_file(stream, &state.share_dir, name, "text/x-shellscript").await
+}
+
+/// Serves one flat file from `dir`. `name` has already passed the caller's
+/// segment validation; a missing file is a plain 404.
+async fn serve_file(
+    stream: &mut TcpStream,
+    dir: &Path,
+    name: &str,
+    content_type: &str,
+) -> Result<(), BridgeError> {
+    match tokio::fs::read(dir.join(name)).await {
+        Ok(content) => respond(stream, "200 OK", content_type, &content).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             respond(stream, "404 Not Found", "text/plain", b"not found").await
         }
         Err(error) => Err(error.into()),
     }
 }
+
+/// `GET /tools/<name>`: one file of the guest-tools payload from the
+/// host-only tools directory (already bearer-gated and switch-checked by
+/// the dispatcher). Only a single flat segment is served: no separators,
+/// drive prefixes or dot segments can join the tools root, and nothing is
+/// ever read from the guest-writable share.
+pub(super) async fn handle_tools(
+    stream: &mut TcpStream,
+    state: &State,
+    target: &str,
+) -> Result<(), BridgeError> {
+    let name = target.strip_prefix("/tools/").unwrap_or_default();
+    let join_safe = !name.is_empty()
+        && !reims_core::contracts::has_windows_prefix(name)
+        && !name.contains(':')
+        && !name.contains('/')
+        && !name.contains('\\');
+    if !join_safe || !reims_core::contracts::is_safe_name(name) {
+        return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
+    }
+    // The version manifest is text; everything else is an opaque payload
+    // (binary or script) the client saves verbatim.
+    let content_type = if name == MANIFEST_NAME {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    serve_file(stream, &state.tools_dir, name, content_type).await
+}
+
+/// File name of the guest-tools version manifest (served at
+/// `/tools/guest-agent.version`).
+pub(crate) const MANIFEST_NAME: &str = "guest-agent.version";
 
 /// `GET /dav-manifest/<folder-id>`: one tab-separated line per regular
 /// file below the folder — base64 relative path, size, mtime epoch

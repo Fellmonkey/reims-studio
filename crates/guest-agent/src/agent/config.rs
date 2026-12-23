@@ -339,29 +339,17 @@ impl AgentConfig {
         Self::new(addr.to_string(), token, state_dir)
     }
 
-    /// Reads the configuration from the environment, as the shell
-    /// agent does at startup.
+    /// Reads the configuration at startup: the served
+    /// `guest-tools.conf` (bridge host, port, token, clipboard cap) when
+    /// present, with the environment as the fallback for everything it
+    /// omits.
     ///
     /// # Errors
     ///
-    /// Returns [`AgentConfigError::MissingToken`] when
-    /// `REIMS_BRIDGE_TOKEN` is unset or empty.
+    /// Returns [`AgentConfigError::MissingToken`] when neither the conf
+    /// nor `REIMS_BRIDGE_TOKEN` provides a non-empty token.
     pub fn from_env() -> Result<Self, AgentConfigError> {
-        let token = std::env::var("REIMS_BRIDGE_TOKEN")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or(AgentConfigError::MissingToken)?;
         let non_empty = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let port = non_empty("REIMS_BRIDGE_PORT").unwrap_or_else(|| SLIRP_BRIDGE_PORT.to_string());
-        // The host placeholder is rewritten to the slirp gateway by
-        // the launcher when it generates the guest plist (the same
-        // token substitution the DNS proxy's default documents), so
-        // it stays a literal token rather than the gateway value.
-        let host = non_empty("REIMS_BRIDGE_HOST")
-            .unwrap_or_else(|| String::from("REPLACE_WITH_SLIRP_GATEWAY"));
-        let max_bytes = non_empty("REIMS_CLIPBOARD_MAX_BYTES")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_BYTES);
         let state_dir = match std::env::var_os("REIMS_AGENT_STATE_DIR") {
             Some(value) if !value.is_empty() => PathBuf::from(value),
             _ => match std::env::var_os("HOME") {
@@ -372,6 +360,39 @@ impl AgentConfig {
                 _ => PathBuf::from(".local/share/reims"),
             },
         };
+        // The static LaunchAgent carries no mutable setting: the conf is
+        // where host/port/token/cap come from. A path override lets the
+        // daemon tests point at a fixture.
+        let conf_path = std::env::var_os("REIMS_GUEST_TOOLS_CONF")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| state_dir.join(crate::update::CONF_NAME), PathBuf::from);
+        let conf = std::fs::read_to_string(&conf_path)
+            .map(|text| crate::update::parse_conf(&text))
+            .unwrap_or_default();
+        let token = conf
+            .token
+            .or_else(|| non_empty("REIMS_BRIDGE_TOKEN"))
+            .ok_or(AgentConfigError::MissingToken)?;
+        let port = conf
+            .port
+            .map(|port| port.to_string())
+            .or_else(|| non_empty("REIMS_BRIDGE_PORT"))
+            .unwrap_or_else(|| SLIRP_BRIDGE_PORT.to_string());
+        // The host placeholder is rewritten to the slirp gateway by
+        // the launcher when it generates the guest plist (the same
+        // token substitution the DNS proxy's default documents), so
+        // it stays a literal token rather than the gateway value.
+        let host = conf
+            .host
+            .or_else(|| non_empty("REIMS_BRIDGE_HOST"))
+            .unwrap_or_else(|| String::from("REPLACE_WITH_SLIRP_GATEWAY"));
+        let max_bytes = conf
+            .clipboard_max_bytes
+            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+            .or_else(|| {
+                non_empty("REIMS_CLIPBOARD_MAX_BYTES").and_then(|value| value.parse::<usize>().ok())
+            })
+            .unwrap_or(DEFAULT_MAX_BYTES);
         let home_dir = env_home_dir();
         Ok(Self {
             authority: format!("{host}:{port}"),

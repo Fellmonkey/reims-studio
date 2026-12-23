@@ -206,6 +206,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         borderless: studio.form.borderless,
         drop_to_guest: studio.form.drop_to_guest,
         ime_bridge: studio.form.ime_bridge,
+        guest_tools: studio.form.guest_tools,
         clipboard: studio.form.clipboard,
         keymap: studio.form.keymap.clone(),
         // The existing-disk source rides the job, not the config: the
@@ -245,6 +246,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         borderless: job.borderless,
         drop_to_guest: job.drop_to_guest,
         ime_bridge: job.ime_bridge,
+        guest_tools: job.guest_tools,
         clipboard: job.clipboard,
         keymap: job.keymap.clone(),
         existing_disk: job.disk_import.is_some() || job.disk_kind == DiskKind::Raw,
@@ -326,6 +328,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 .limits
                 .max_text_bytes,
             reims_core::contracts::effective_network_config(&config).mode,
+            config.guest_tools,
         );
         crate::provision::build_provision_image(
             &vm_dir,
@@ -355,6 +358,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 .limits
                 .max_text_bytes,
             reims_core::contracts::effective_network_config(&config).mode,
+            config.guest_tools,
         )?;
     }
     Ok(config)

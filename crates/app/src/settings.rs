@@ -452,6 +452,7 @@ fn hash_vm_form(hasher: &mut std::collections::hash_map::DefaultHasher, studio: 
     form.borderless.hash(hasher);
     form.drop_to_guest.hash(hasher);
     form.ime_bridge.hash(hasher);
+    form.guest_tools.hash(hasher);
     hash_debug(hasher, &form.clipboard);
     hash_debug(hasher, &form.keymap);
     form.audio.hash(hasher);
@@ -540,19 +541,54 @@ pub(crate) fn bridge_port_in(root: &std::path::Path) -> u16 {
     )
 }
 
-/// The bridge port the guest-agent plist in `share/` was last
-/// rendered with, when one is there to read.
+/// The bridge port the served guest-tools conf in `guest-tools/` was
+/// last rendered with, when one is there to read.
 ///
 /// This is the most honest host-side source for "the port the
 /// installed guest agent still uses": `prepare_guest_agent` renders
-/// exactly this plist (and is re-run at every bridge start), and the
+/// exactly this conf (and is re-run at every bridge start), and the
 /// guest pulls exactly this file when guest tools are (re)installed
 /// — so the port in it is the port the agent boots with until the
 /// next reinstall, whatever `settings.toml` has said since. The
 /// agent's own copy inside the guest is not readable from the host.
+/// A pre-conf install is still read from the old `share/` plist, so an
+/// upgrade discovers the port it must keep listening on.
 pub(crate) fn guest_agent_port_in(root: &std::path::Path) -> Option<u16> {
+    if let Ok(conf) = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf"))
+        && let Some(port) = parse_conf_port(&conf)
+    {
+        return Some(port);
+    }
     let plist = std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist")).ok()?;
     parse_guest_agent_port(&plist)
+}
+
+/// The `port=` value of a served `guest-tools.conf` (one `key=value`
+/// per line), when it parses as a TCP port.
+pub(crate) fn parse_conf_port(conf: &str) -> Option<u16> {
+    conf_value(conf, "port").and_then(|value| value.parse().ok())
+}
+
+/// The `legacy_port=` value of a served `guest-tools.conf`: the previous
+/// agent port the bridge keeps listening on (and the management guestfwd
+/// keeps mapped) until the agent has migrated to `port=`.
+pub(crate) fn parse_conf_legacy_port(conf: &str) -> Option<u16> {
+    conf_value(conf, "legacy_port").and_then(|value| value.parse().ok())
+}
+
+/// First value of `key=` in a flat conf.
+fn conf_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
+    conf.lines().find_map(|line| {
+        let (name, value) = line.trim_end_matches('\r').split_once('=')?;
+        (name.trim() == key).then(|| value.trim())
+    })
+}
+
+/// The previous agent port recorded in `guest-tools/guest-tools.conf`,
+/// when one is there to read (the dual-listen/guestfwd grace port).
+pub(crate) fn guest_agent_legacy_port_in(root: &std::path::Path) -> Option<u16> {
+    let conf = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf")).ok()?;
+    parse_conf_legacy_port(&conf)
 }
 
 /// Extracts the `REIMS_BRIDGE_PORT` value from a rendered guest

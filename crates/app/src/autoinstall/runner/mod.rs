@@ -630,11 +630,37 @@ impl Runner {
         // unchanged frames (prompt back) ends the wait. Exhausting
         // the budget proceeds anyway — the finish restart either
         // way, and a half-run script only costs the manual fallback.
+        polls = self.wait_for_stable_terminal(polls, &mut errors)?;
+        // The tools-only daemon payload runs in the same root terminal,
+        // no password: the image carries the root LaunchDaemon and its
+        // root-only conf, and the daemon starts on the next boot. A
+        // missing script just prints a shell error and the stable-frame
+        // wait ends again; the finish path is unchanged.
+        self.type_text("sh /Volumes/REIMSPROV/provision-tools.sh")?;
+        self.press(&["ret"])?;
+        let _ = self.wait_for_stable_terminal(polls, &mut errors)?;
+        self.checkpoint.provision_done = true;
+        self.persist(true);
+        self.transition(
+            Stage::FinishInstall,
+            "provision script ran; finishing install",
+        );
+        Ok(())
+    }
+
+    /// Waits until the terminal output stops changing for a few frames (the
+    /// prompt is back), returning the updated poll count. Frame-confirmed:
+    /// it never presses a key and never needs a password.
+    fn wait_for_stable_terminal(
+        &mut self,
+        mut polls: usize,
+        errors: &mut usize,
+    ) -> Result<usize, Flow> {
         let mut prev: Option<RgbaFrame> = None;
         let mut stable = 0usize;
         while polls <= self.limits.provision_max_polls {
             self.gate()?;
-            let Some(frame) = self.next_frame(&mut errors)? else {
+            let Some(frame) = self.next_frame(errors)? else {
                 continue;
             };
             polls += 1;
@@ -648,13 +674,7 @@ impl Runner {
             }
             self.clock.sleep(self.limits.poll_interval);
         }
-        self.checkpoint.provision_done = true;
-        self.persist(true);
-        self.transition(
-            Stage::FinishInstall,
-            "provision script ran; finishing install",
-        );
-        Ok(())
+        Ok(polls)
     }
 
     fn step_install_wait(&mut self) -> Result<(), Flow> {

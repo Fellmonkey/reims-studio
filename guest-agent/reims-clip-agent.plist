@@ -9,15 +9,6 @@
     <string>/usr/local/bin/guest-agent</string>
     <string>--agent</string>
   </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>REIMS_BRIDGE_TOKEN</key>
-    <string>REPLACE_WITH_GENERATED_TOKEN</string>
-    <key>REIMS_BRIDGE_HOST</key>
-    <string>REPLACE_WITH_SLIRP_GATEWAY</string>
-    <key>REIMS_BRIDGE_PORT</key>
-    <string>8080</string>
-  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

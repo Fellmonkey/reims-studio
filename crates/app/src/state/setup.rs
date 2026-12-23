@@ -63,6 +63,9 @@ pub(crate) struct VmCreateJob {
     pub(crate) drop_to_guest: bool,
     /// Windows IME bridge chosen in the wizard/settings form.
     pub(crate) ime_bridge: bool,
+    /// Serve and maintain the guest tools (default on; the wizard's
+    /// checkbox and `--no-guest-tools` are the only switches).
+    pub(crate) guest_tools: bool,
     /// Clipboard sync policy chosen in the wizard.
     pub(crate) clipboard: ClipboardPolicy,
     /// Per-modifier mapping for host key chords sent to the guest.
@@ -118,6 +121,7 @@ impl std::fmt::Debug for VmCreateJob {
             .field("borderless", &self.borderless)
             .field("drop_to_guest", &self.drop_to_guest)
             .field("ime_bridge", &self.ime_bridge)
+            .field("guest_tools", &self.guest_tools)
             .field("clipboard", &self.clipboard)
             .field("keymap", &self.keymap)
             .field("disk_import", &self.disk_import)

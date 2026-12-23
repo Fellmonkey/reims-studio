@@ -1848,3 +1848,15 @@ act-data-migrate-failed-log = Falha na migração da pasta de dados: { $error }
 act-data-migrate-cancelled = Movimentação da pasta de dados cancelada. O destino mantém seu marcador de migração incompleta e pode ser retomado.
 act-data-migrate-cancelled-log = Migração da pasta de dados cancelada.
 act-data-migrate-cancelling = Cancelando a movimentação da pasta de dados…
+# Guest tools switch (per VM)
+cfg-guest-tools = Ferramentas do convidado
+cfg-guest-tools-tip = Instala e mantém atualizados o agente da área de transferência e os auxiliares no convidado. Desative para parar a automação; os arquivos já instalados permanecem.
+settings-vm-guest-tools = Ferramentas do convidado
+settings-vm-guest-tools-note = Ativado por padrão. Desativado deixa de servir as ferramentas e suas atualizações; nada é desinstalado do convidado. Aplica-se na próxima inicialização.
+act-vm-guest-tools-saved = Configuração das ferramentas do convidado salva - aplica-se na próxima inicialização.
+act-vm-guest-tools-saved-log = Configuração das ferramentas do convidado salva em vm.toml.
+act-vm-guest-tools-not-saved = A configuração das ferramentas do convidado não foi salva: { $error }
+dash-guest-tools-off = Ferramentas do convidado desativadas
+dash-guest-tools-off-hint = Nenhuma ferramenta ou atualização é servida para esta VM. O agente já instalado no convidado continua funcionando; reative as ferramentas para gerenciá-lo.
+act-guest-agent-reinstall-disabled = As ferramentas do convidado estão desativadas para esta VM; ative-as antes de reinstalar o agente.
+act-bridge-folder-tools-overlap-log = A pasta compartilhada { $id } se sobrepõe ao diretório guest-tools e não foi montada: o convidado nunca deve poder substituir as ferramentas que executa.

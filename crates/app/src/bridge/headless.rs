@@ -90,7 +90,11 @@ pub(crate) fn start_headless(
     // fresh unguessable value that is never printed: the route stays closed
     // to every caller (including the guest) while `/reims-install`, which
     // carries no secrets, stays public for Recovery.
+    let guest_tools =
+        crate::read_vm_config(root, vm_name).map_or(true, |config| config.guest_tools);
     let config = reims_guest_bridge::BridgeConfig::new(port, token, root.join("share"))
+        .with_tools_dir(crate::vm::guest_tools_dir(root))
+        .with_guest_tools(guest_tools)
         .with_install_secret(Some(crate::vm::new_bridge_token()));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (ready, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();

@@ -44,8 +44,18 @@ pub(super) async fn dispatch(
     // is a permanent guest-only credential endpoint, not one-time: anyone
     // who can reach the bridge from inside the guest can refetch install.sh
     // (and the token embedded in it) for the VM's lifetime — accepted
-    // under the SLIRP trust boundary.
+    // under the SLIRP trust boundary. With guest tools off the route is
+    // explicitly closed instead of serving a stale payload.
     if method == "GET" && (target == "/bootstrap" || target.starts_with("/bootstrap?")) {
+        if !state.guest_tools {
+            return respond(
+                stream,
+                "403 Forbidden",
+                "text/plain",
+                b"guest tools disabled",
+            )
+            .await;
+        }
         return manifest::handle_bootstrap(stream, state, target).await;
     }
     // Recovery-phase autoinstall script: public for the same
@@ -64,6 +74,26 @@ pub(super) async fn dispatch(
     }
     if target == "/host-drop-events" && method == "GET" {
         return handle_host_drop_events(stream, state, header).await;
+    }
+    // The guest-tools payload lives outside every share root and is served
+    // only here, bearer-gated. With the feature off the route answers 403
+    // before authentication, so a stale agent learns the switch is off
+    // instead of retrying a 404 forever.
+    let tools_path = target.split_once('?').map_or(target, |(path, _)| path);
+    if method == "GET" && tools_path.starts_with("/tools/") {
+        if !state.guest_tools {
+            return respond(
+                stream,
+                "403 Forbidden",
+                "text/plain",
+                b"guest tools disabled",
+            )
+            .await;
+        }
+        if !authorized(header, &state.token) {
+            return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
+        }
+        return manifest::handle_tools(stream, state, tools_path).await;
     }
     if !authorized(header, &state.token) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;

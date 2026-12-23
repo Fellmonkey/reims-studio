@@ -194,7 +194,14 @@ fn generate_outcome(
     // bridge token is the one the running launcher serves with
     // (bridge.token beside vm.toml); a VM without one gets an
     // account-only image, never a plist with an empty credential.
-    let guest_agent = if parsed.no_guest_tools {
+    // The per-VM switch is the same one the bridge serves: `--no-guest-tools`
+    // records it off for this VM as well as skipping the payload now, so a
+    // later start does not silently install what this command declined.
+    if parsed.no_guest_tools && config.guest_tools {
+        let _ = crate::vm::apply_vm_update(root, name, |config| config.guest_tools = false);
+    }
+    let guest_tools = config.guest_tools && !parsed.no_guest_tools;
+    let guest_agent = if !guest_tools {
         None
     } else {
         let token = std::fs::read_to_string(vm_dir.join("bridge.token")).unwrap_or_default();
@@ -206,6 +213,7 @@ fn generate_outcome(
                 .limits
                 .max_text_bytes,
             reims_core::contracts::effective_network_config(&config).mode,
+            guest_tools,
         )
     };
     if let Err(error) = crate::provision::build_provision_image(

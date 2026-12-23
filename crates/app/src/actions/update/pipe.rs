@@ -789,7 +789,7 @@ mod tests {
         assert!(
             studio
                 .portable_root
-                .join("share")
+                .join("guest-tools")
                 .join("reims-clip-agent.plist")
                 .is_file(),
             "the message refreshed the staged agent files"

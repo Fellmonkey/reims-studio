@@ -341,6 +341,32 @@ fn import_parses_disk_and_rejects_create_only_flags() {
     }
 }
 
+/// `--no-guest-tools` is the per-VM switch: create and import parse it,
+/// and the default stays on so release users do nothing.
+#[test]
+fn no_guest_tools_flag_turns_the_vm_switch_off() {
+    assert!(
+        parse_create_args(&args(&["vm1"]))
+            .expect("create default")
+            .guest_tools
+    );
+    assert!(
+        !parse_create_args(&args(&["vm1", "--no-guest-tools"]))
+            .expect("create off")
+            .guest_tools
+    );
+    assert!(
+        parse_import_args(&args(&["vm1", "--disk", "x"]))
+            .expect("import default")
+            .guest_tools
+    );
+    assert!(
+        !parse_import_args(&args(&["vm1", "--disk", "x", "--no-guest-tools"]))
+            .expect("import off")
+            .guest_tools
+    );
+}
+
 #[test]
 fn set_parses_fields_and_audio_conflict() {
     let parsed: SetArgs =
@@ -382,6 +408,7 @@ fn build_job_maps_forwards_and_existing_disk() {
         8080,
         Some(PathBuf::from("src.qcow2")),
         "eng-1",
+        true,
     );
     assert_eq!(job.forwards.len(), 2);
     assert_eq!(job.forwards[0].host_port, 2222);
@@ -409,6 +436,7 @@ fn build_job_maps_forwards_and_existing_disk() {
         borderless: job.borderless,
         drop_to_guest: job.drop_to_guest,
         ime_bridge: job.ime_bridge,
+        guest_tools: job.guest_tools,
         clipboard: job.clipboard,
         keymap: job.keymap.clone(),
         existing_disk: job.disk_import.is_some(),
@@ -451,6 +479,7 @@ fn fake_create_vm(job: &crate::VmCreateJob) -> crate::AppResult<reims_core::prel
         borderless: job.borderless,
         drop_to_guest: job.drop_to_guest,
         ime_bridge: job.ime_bridge,
+        guest_tools: job.guest_tools,
         clipboard: job.clipboard,
         keymap: job.keymap.clone(),
         existing_disk: job.disk_import.is_some(),

@@ -22,6 +22,10 @@ use super::sizing::{
 /// the same VM the wizard would have made). `create_vm` re-parses the
 /// string fields through `VmForm::config`, so the job and a wizard
 /// creation cannot drift.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one flat builder for the CLI's independent create flags, kept beside their parsing"
+)]
 pub(super) fn build_create_job(
     root: &Path,
     name: &str,
@@ -30,6 +34,7 @@ pub(super) fn build_create_job(
     bridge_port: u16,
     disk_import: Option<PathBuf>,
     engine_id: &str,
+    guest_tools: bool,
 ) -> crate::VmCreateJob {
     crate::VmCreateJob {
         root: root.to_path_buf(),
@@ -55,6 +60,7 @@ pub(super) fn build_create_job(
         borderless: false,
         drop_to_guest: false,
         ime_bridge: false,
+        guest_tools,
         clipboard: reims_core::prelude::ClipboardPolicy::from_legacy_files_enabled(true),
         keymap: reims_core::prelude::KeymapConfig::raw(),
         disk_import,
@@ -260,6 +266,7 @@ where
         preflight.settings.bridge_port,
         None,
         &preflight.engine_id,
+        parsed.guest_tools,
     );
     if let Err(error) = create(&job) {
         // `create_vm` writes the skeleton (`vm.toml`, token) before the
@@ -498,6 +505,7 @@ where
         preflight.settings.bridge_port,
         Some(disk_src.clone()),
         &preflight.engine_id,
+        parsed.guest_tools,
     );
     if let Err(error) = create(&job) {
         return stage_failure(

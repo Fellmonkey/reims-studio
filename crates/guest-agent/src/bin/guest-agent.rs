@@ -41,6 +41,7 @@ guest-agent (Reims guest clipboard agent)
 
 USAGE:
   guest-agent --dns-proxy    run the guest DNS proxy on 127.0.0.1:53 (root daemon)
+  guest-agent --tools-daemon run the root guest-tools daemon (install/update the user agent)
   guest-agent --agent        run the agent tick loop (typed sync)
   guest-agent --probe-once   print one pasteboard probe (key=value lines)
   guest-agent --selftest     text/files/image write+read-back round-trips
@@ -66,12 +67,15 @@ fn updater_from(config: &AgentConfig) -> Option<Updater> {
     // Resolve a symlinked launch path to the real binary so the atomic
     // rename replaces the file launchd will exec, not the link.
     let install_path = std::fs::canonicalize(&install_path).unwrap_or(install_path);
-    Some(Updater::new(
-        BridgeClient::new(config.bridge_authority(), config.bridge_token()),
-        config.state_dir().to_path_buf(),
-        install_path,
-        env!("CARGO_PKG_VERSION"),
-    ))
+    Some(
+        Updater::new(
+            BridgeClient::new(config.bridge_authority(), config.bridge_token()),
+            config.state_dir().to_path_buf(),
+            install_path,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_home_dir(config.home_dir()),
+    )
 }
 
 /// `--agent`: build the loop from the environment and run it until
@@ -148,6 +152,57 @@ fn run_dns_proxy() -> i32 {
             1
         }
     }
+}
+
+/// `--tools-daemon`: the root LaunchDaemon that keeps the console user's
+/// agent installed and loaded. It reads its root-only conf for the bridge
+/// address, runs until killed, and exits after replacing its own binary
+/// (launchd `KeepAlive` restarts it). A missing or incomplete conf is a
+/// loud startup failure so the daemon's log shows it.
+fn run_tools_daemon() -> i32 {
+    use reims_guest_agent::tools_daemon::{
+        BridgeTransport, DaemonConf, DaemonConfig, DaemonPaths, SystemHost, ToolsDaemon,
+    };
+    let paths = DaemonPaths::production();
+    let conf = match DaemonConf::load(&paths.conf) {
+        Ok(Some(conf)) => conf,
+        Ok(None) => {
+            eprintln!(
+                "guest-agent tools-daemon: {} is missing",
+                paths.conf.display()
+            );
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("guest-agent tools-daemon: {error}");
+            return 1;
+        }
+    };
+    let (Some(host), Some(port), Some(token)) = (conf.host, conf.port, conf.token) else {
+        eprintln!(
+            "guest-agent tools-daemon: {} needs host, port and token",
+            paths.conf.display()
+        );
+        return 1;
+    };
+    let transport =
+        match BridgeTransport::new(format!("{host}:{port}"), token, std::env::temp_dir()) {
+            Ok(transport) => transport,
+            Err(error) => {
+                eprintln!("guest-agent tools-daemon: {error}");
+                return 1;
+            }
+        };
+    let mut daemon = ToolsDaemon::new(
+        SystemHost,
+        transport,
+        DaemonConfig {
+            paths,
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.run();
+    0
 }
 
 fn probe_once(pasteboard: &dyn Pasteboard) -> i32 {
@@ -288,6 +343,7 @@ fn main() {
         }
         ["--agent"] => run_agent(),
         ["--dns-proxy"] => run_dns_proxy(),
+        ["--tools-daemon"] => run_tools_daemon(),
         ["--probe-once"] => probe_once(pasteboard.as_ref()),
         ["--selftest"] => selftest(pasteboard.as_ref()),
         _ => {

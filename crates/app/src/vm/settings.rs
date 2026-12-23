@@ -465,6 +465,15 @@ pub(crate) fn set_vm_graphics(studio: &mut Studio, graphics: GraphicsMode) -> Ap
     })
 }
 
+/// Replaces the VM's guest-tools switch and saves it. Applies at the next
+/// bridge start: off stops serving the tools manifest and payload, and no
+/// update is pushed; files already installed in the guest are kept.
+pub(crate) fn set_vm_guest_tools(studio: &mut Studio, enabled: bool) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.guest_tools = enabled;
+    })
+}
+
 /// Replaces the VM's audio choice and saves it. Applies at the next
 /// start, where registration passes `--audio` from the saved config.
 pub(crate) fn set_vm_audio(studio: &mut Studio, audio: bool) -> AppResult<()> {

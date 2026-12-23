@@ -518,4 +518,6 @@ mod liveness_probe_tests {
 }
 
 #[cfg(test)]
+mod guest_tools_tests;
+#[cfg(test)]
 mod tests;

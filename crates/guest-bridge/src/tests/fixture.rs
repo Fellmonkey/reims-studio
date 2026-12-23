@@ -15,6 +15,9 @@ pub(crate) struct Fixture {
     pub(crate) address: SocketAddr,
     pub(crate) server: tokio::task::JoinHandle<Result<(), BridgeError>>,
     pub(crate) share: PathBuf,
+    /// The host-only guest-tools payload root (`guest-tools` beside the
+    /// share), which the bridge serves at `/tools/...`.
+    pub(crate) tools: PathBuf,
     pub(crate) extra: PathBuf,
     pub(crate) readonly: PathBuf,
 }
@@ -56,6 +59,10 @@ pub(crate) async fn fixture_with_policy(
             _directory: directory,
             address,
             server,
+            tools: share
+                .parent()
+                .expect("share has a parent")
+                .join("guest-tools"),
             share,
             extra: PathBuf::from("unused"),
             readonly: PathBuf::from("unused"),
@@ -86,6 +93,10 @@ pub(crate) async fn fixture_with_dns_resolver(
         _directory: directory,
         address,
         server,
+        tools: share
+            .parent()
+            .expect("share has a parent")
+            .join("guest-tools"),
         share,
         extra: PathBuf::from("unused"),
         readonly: PathBuf::from("unused"),
@@ -135,6 +146,10 @@ async fn fixture_inner(extra_folders: bool) -> Fixture {
         _directory: directory,
         address,
         server,
+        tools: share
+            .parent()
+            .expect("share has a parent")
+            .join("guest-tools"),
         share,
         extra,
         readonly,

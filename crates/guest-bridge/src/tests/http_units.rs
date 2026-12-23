@@ -34,10 +34,10 @@ async fn health_is_public() {
 #[tokio::test]
 async fn bootstrap_script_is_public() {
     let fixture = fixture().await;
-    tokio::fs::create_dir_all(&fixture.share)
+    tokio::fs::create_dir_all(&fixture.tools)
         .await
-        .expect("share dir");
-    tokio::fs::write(fixture.share.join("install.sh"), b"echo bootstrap")
+        .expect("tools dir");
+    tokio::fs::write(fixture.tools.join("install.sh"), b"echo bootstrap")
         .await
         .expect("write script");
     let response = request(
@@ -49,18 +49,24 @@ async fn bootstrap_script_is_public() {
     assert!(response.ends_with("echo bootstrap"));
 }
 
+/// The tools payload is served from the host-only `guest-tools` root, never
+/// from the guest-writable share: the same file name in the share is not
+/// what `/tools` or `/bootstrap` answer, and the share's copy is not
+/// reachable as a tools alias.
 #[tokio::test]
 async fn bootstrap_requires_the_install_secret_when_configured() {
     let directory = tempfile::tempdir().expect("temp dir");
     let share = directory.path().join("share");
-    tokio::fs::create_dir_all(&share).await.expect("share");
-    tokio::fs::write(share.join("install.sh"), b"echo gated")
+    let tools = directory.path().join("guest-tools");
+    tokio::fs::create_dir_all(&tools).await.expect("tools");
+    tokio::fs::write(tools.join("install.sh"), b"echo gated")
         .await
         .expect("write script");
     let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
         .await
         .expect("bind");
     let config = crate::BridgeConfig::new(0, "secret", share)
+        .with_tools_dir(tools)
         .with_install_secret(Some(String::from("abc123")));
     let server = tokio::spawn(crate::serve_on(listener, config));
     for target in [

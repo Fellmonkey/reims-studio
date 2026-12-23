@@ -1844,3 +1844,15 @@ act-data-migrate-failed-log = La migración de la carpeta de datos falló: { $er
 act-data-migrate-cancelled = Movimiento de la carpeta de datos cancelado. El destino conserva su marca de migración incompleta y puede reanudarse.
 act-data-migrate-cancelled-log = Migración de la carpeta de datos cancelada.
 act-data-migrate-cancelling = Cancelando el movimiento de la carpeta de datos…
+# Guest tools switch (per VM)
+cfg-guest-tools = Herramientas del invitado
+cfg-guest-tools-tip = Instala y mantiene actualizados el agente del portapapeles y sus ayudantes en el invitado. Desactívelo para detener la automatización; los archivos ya instalados permanecen.
+settings-vm-guest-tools = Herramientas del invitado
+settings-vm-guest-tools-note = Activado por defecto. Desactivado deja de servir las herramientas y sus actualizaciones; no se desinstala nada del invitado. Se aplica en el próximo inicio.
+act-vm-guest-tools-saved = Ajuste de herramientas del invitado guardado: se aplica en el próximo inicio.
+act-vm-guest-tools-saved-log = Ajuste de herramientas del invitado guardado en vm.toml.
+act-vm-guest-tools-not-saved = No se guardó el ajuste de herramientas del invitado: { $error }
+dash-guest-tools-off = Herramientas del invitado desactivadas
+dash-guest-tools-off-hint = No se sirven herramientas ni actualizaciones para esta VM. El agente ya instalado en el invitado sigue funcionando; reactive las herramientas para gestionarlo.
+act-guest-agent-reinstall-disabled = Las herramientas del invitado están desactivadas para esta VM; actívelas antes de reinstalar el agente.
+act-bridge-folder-tools-overlap-log = La carpeta compartida { $id } se solapa con el directorio guest-tools y no se montó: el invitado nunca debe poder reemplazar las herramientas que ejecuta.

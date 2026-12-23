@@ -538,6 +538,14 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 Message::ToggleVmVerbose,
                 "settings-vm-verbose-note",
             ),
+            toggle_row(
+                studio,
+                theme,
+                "settings-vm-guest-tools",
+                studio.form.guest_tools,
+                Message::ToggleGuestTools,
+                "settings-vm-guest-tools-note",
+            ),
             column![
                 field(
                     studio.locale.rtl(),

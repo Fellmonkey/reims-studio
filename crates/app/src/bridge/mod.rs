@@ -208,11 +208,19 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
         .unwrap_or_else(|_| studio.bridge.token.clone());
+    // The port the installed agent still dials, read before the payload below
+    // is rewritten: a settings change must not strand it, so the old port is
+    // kept listening beside the new one until the agent migrates.
+    let previous_agent_port = crate::settings::effective_guest_agent_port(&studio.portable_root);
+    let guest_tools = studio.form.guest_tools;
     let mut config = reims_guest_bridge::BridgeConfig::new(
         port,
         token.trim(),
         studio.portable_root.join("share"),
     )
+    .with_tools_dir(crate::vm::guest_tools_dir(&studio.portable_root))
+    .with_guest_tools(guest_tools)
+    .with_extra_ports((previous_agent_port != port).then_some(previous_agent_port))
     .with_clipboard_policy(crate::current_clipboard_policy(studio))
     .with_dns_policy(current_dns_config(studio))
     .with_dns_resolver(std::sync::Arc::new(dns::HostDnsResolver::new()))
@@ -238,17 +246,32 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // the default share under /davf/<id>/. A folder whose configured path
     // would escape the portable root was already refused by validation;
     // resolve defensively anyway and skip anything suspicious.
-    if let Some(vm_config) = &studio.vm_config {
-        for folder in &vm_config.shared_folders {
-            let dir = studio.portable_root.join(&folder.path);
-            if dir.starts_with(&studio.portable_root) {
-                config = config.with_folder(reims_guest_bridge::SharedFolderMount {
-                    id: folder.id.clone(),
-                    dir,
-                    writable: folder.writable,
-                });
-            }
+    let shared_folders = studio
+        .vm_config
+        .as_ref()
+        .map(|config| config.shared_folders.clone())
+        .unwrap_or_default();
+    let tools_dir = crate::vm::guest_tools_dir(&studio.portable_root);
+    for folder in &shared_folders {
+        let dir = studio.portable_root.join(&folder.path);
+        if !dir.starts_with(&studio.portable_root) {
+            continue;
         }
+        // A mount overlapping the tools root would expose the payload the
+        // guest is told to run (and, when writable, let it replace it):
+        // skip it with a visible line instead of silently not mounting.
+        if dir.starts_with(&tools_dir) || tools_dir.starts_with(&dir) {
+            studio.push_log(studio.locale.tr_args(
+                "act-bridge-folder-tools-overlap-log",
+                &crate::i18n::make_args([("id", crate::i18n::owned_arg(folder.id.clone()))]),
+            ));
+            continue;
+        }
+        config = config.with_folder(reims_guest_bridge::SharedFolderMount {
+            id: folder.id.clone(),
+            dir,
+            writable: folder.writable,
+        });
     }
     // Tell the guest agent which extra mounts to create: one folder id per
     // line in <share>/.reims-folders, which it reads on its mount retries.
@@ -288,9 +311,12 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
                 .tr_error("act-bridge-folders-log", error.to_string()),
         );
     }
-    // Refresh the served guest-agent files on every bridge start, so a VM
-    // created by an older launcher picks up the current agent script the
-    // next time its bootstrap runs — not only at creation time.
+    // Refresh the staged guest-tools payload on every bridge start, so a VM
+    // created by an older launcher picks up the current agent the next time
+    // its bootstrap runs — not only at creation time. With guest tools off
+    // the bridge refuses to serve it, but the payload (and its recorded
+    // previous port) is still staged so turning the switch back on, or just
+    // changing the bridge port, never strands the installed agent.
     if let Err(error) = crate::vm::prepare_guest_agent(
         &studio.portable_root,
         token.trim(),
@@ -299,6 +325,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
             .limits
             .max_text_bytes,
         studio.form.network_mode,
+        guest_tools,
     ) {
         studio.push_log(
             studio

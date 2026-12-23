@@ -373,6 +373,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleScreenSharingForward(_)
         | Message::ToggleProvision(_)
         | Message::ToggleProvisionSla(_)
+        | Message::ToggleGuestTools(_)
         | Message::ToggleVmAudio(_)
         | Message::SetVmGraphics(_)
         | Message::SetVmDiskBus(_)

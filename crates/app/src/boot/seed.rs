@@ -377,6 +377,7 @@ pub(super) fn form_state(
         borderless: seed_borderless,
         drop_to_guest: seed_drop_to_guest,
         ime_bridge: seed_ime_bridge,
+        guest_tools: vm_config.is_none_or(|config| config.guest_tools),
         clipboard: seed_clipboard,
         clipboard_limit_text_mib: seed_limit_text_mib,
         clipboard_limit_image_mib: seed_limit_image_mib,

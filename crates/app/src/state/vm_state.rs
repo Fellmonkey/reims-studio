@@ -86,6 +86,10 @@ pub(crate) struct VmFormState {
     /// Bridge Windows IME text into the guest (Windows host only;
     /// default off — see `VmConfig::ime_bridge`).
     pub(crate) ime_bridge: bool,
+    /// Serve and maintain the guest tools for this VM (default on, see
+    /// `VmConfig::guest_tools`). Off stops the automation without
+    /// uninstalling anything already in the guest.
+    pub(crate) guest_tools: bool,
     /// Clipboard sync policy (enabled, direction, per-kind toggles),
     /// seeded from the saved VM's effective policy at boot — the whole
     /// policy rides the form like the keymap does.

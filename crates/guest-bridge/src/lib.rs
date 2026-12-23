@@ -252,6 +252,24 @@ pub struct BridgeConfig {
     pub install_secret: Option<String>,
     /// Directory for the file portal.
     pub share_dir: PathBuf,
+    /// Directory serving the guest-tools payload (agent binary, helpers,
+    /// version manifest, install scripts, static plist and conf). It must
+    /// live outside every served share root: the guest can write the share
+    /// (`POST /files`, DAV `PUT`), and it must never be able to replace the
+    /// tools it is asked to run. The launcher points this at
+    /// `<portable>/guest-tools/`; [`serve_on`] refuses a configuration
+    /// whose tools directory overlaps a served root.
+    pub tools_dir: PathBuf,
+    /// Whether the guest-tools routes (`/bootstrap`, `/tools/...`) are
+    /// served at all. Off stops the automation: both answer `403` and no
+    /// payload is served. Files already installed in the guest are never
+    /// touched by the host.
+    pub guest_tools: bool,
+    /// Extra loopback ports the bridge also listens on, so a guest agent
+    /// installed against an older bridge port can still reach the bridge
+    /// after the port setting changed (the agent then migrates itself to
+    /// the port the served conf names). Bind failures are skipped.
+    pub extra_ports: Vec<u16>,
     /// Shared folders served over WebDAV. [`BridgeConfig::new`] seeds this
     /// with one writable mount, `{ id: "share", dir: share_dir }`, which is
     /// also the target of the legacy `/dav/...` paths. Private so mounts
@@ -288,6 +306,9 @@ impl std::fmt::Debug for BridgeConfig {
             .field("drop_token", &self.drop_token)
             .field("install_secret", &self.install_secret)
             .field("share_dir", &self.share_dir)
+            .field("tools_dir", &self.tools_dir)
+            .field("guest_tools", &self.guest_tools)
+            .field("extra_ports", &self.extra_ports)
             .field("folders", &self.folders)
             .field("clipboard_policy", &self.clipboard_policy)
             .field("dns_policy", &self.dns_policy)
@@ -299,10 +320,45 @@ impl std::fmt::Debug for BridgeConfig {
     }
 }
 
+/// The default tools directory: a `guest-tools` sibling of the share root,
+/// never inside it (the share is guest-writable). A root with no parent
+/// falls back to the plain relative name.
+fn default_tools_dir(share_dir: &std::path::Path) -> PathBuf {
+    match share_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("guest-tools"),
+        _ => PathBuf::from("guest-tools"),
+    }
+}
+
+/// True when one path contains the other, compared lexically (`.` dropped,
+/// `..` popped) after resolving both as far as they exist: a tools
+/// directory inside a served root would be guest-reachable, and a served
+/// root inside it would expose the tools through the same portal.
+fn paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let normalize = |path: &std::path::Path| -> PathBuf {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut out = PathBuf::new();
+        for component in resolved.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    let left = normalize(left);
+    let right = normalize(right);
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
 impl BridgeConfig {
     /// Creates a bridge configuration.
     pub fn new(port: u16, token: impl Into<String>, share_dir: impl Into<PathBuf>) -> Self {
         let share_dir = share_dir.into();
+        let tools_dir = default_tools_dir(&share_dir);
         Self {
             port,
             token: token.into(),
@@ -314,6 +370,9 @@ impl BridgeConfig {
                 writable: true,
             }],
             share_dir,
+            tools_dir,
+            guest_tools: true,
+            extra_ports: Vec::new(),
             clipboard_policy: Arc::new(RwLock::new(ClipboardPolicy {
                 sync_files: true,
                 sync_images: true,
@@ -406,6 +465,22 @@ impl BridgeConfig {
                 "bridge token must not be empty",
             )));
         }
+        // The guest-tools root must stay outside every served share root:
+        // the guest can write those, and a tools file reachable there could
+        // be replaced with one the agent is asked to run. `with_folder`
+        // already refuses such a mount; this re-check catches a
+        // `with_tools_dir` called after the folders were registered.
+        if self.guest_tools {
+            for folder in &self.folders {
+                if paths_overlap(&folder.dir, &self.tools_dir) {
+                    return Err(BridgeError::InvalidRequest(format!(
+                        "guest-tools directory {} overlaps the served folder {}",
+                        self.tools_dir.display(),
+                        folder.dir.display()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -423,10 +498,45 @@ impl BridgeConfig {
     pub fn with_folder(mut self, mount: SharedFolderMount) -> Self {
         if !is_valid_safe_segment(&mount.id)
             || self.folders.iter().any(|folder| folder.id == mount.id)
+            // A mount overlapping the tools directory would expose it as a
+            // DAV alias (readable, and writable when the mount is), so it is
+            // refused like an invalid id: the tools root must stay
+            // unreachable from every share path.
+            || paths_overlap(&mount.dir, &self.tools_dir)
         {
             return self;
         }
         self.folders.push(mount);
+        self
+    }
+
+    /// Sets the guest-tools payload directory (see
+    /// [`BridgeConfig::tools_dir`]).
+    #[must_use]
+    pub fn with_tools_dir(mut self, tools_dir: impl Into<PathBuf>) -> Self {
+        self.tools_dir = tools_dir.into();
+        self
+    }
+
+    /// Turns the guest-tools routes on or off (see
+    /// [`BridgeConfig::guest_tools`]). Off answers `/bootstrap` and
+    /// `/tools/...` with `403` and serves no payload.
+    #[must_use]
+    pub fn with_guest_tools(mut self, enabled: bool) -> Self {
+        self.guest_tools = enabled;
+        self
+    }
+
+    /// Adds loopback ports the bridge also listens on (see
+    /// [`BridgeConfig::extra_ports`]); the configured port itself and
+    /// duplicates are ignored.
+    #[must_use]
+    pub fn with_extra_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        for port in ports {
+            if port != 0 && port != self.port && !self.extra_ports.contains(&port) {
+                self.extra_ports.push(port);
+            }
+        }
         self
     }
 
@@ -459,6 +569,9 @@ impl PartialEq for BridgeConfig {
             && self.drop_token == other.drop_token
             && self.install_secret == other.install_secret
             && self.share_dir == other.share_dir
+            && self.tools_dir == other.tools_dir
+            && self.guest_tools == other.guest_tools
+            && self.extra_ports == other.extra_ports
             && self.folders == other.folders
             && *self
                 .clipboard_policy
@@ -664,6 +777,10 @@ struct State {
     /// [`MAX_HOST_DROP_QUEUE`] (oldest dropped past the cap).
     host_drop_queue: Mutex<std::collections::VecDeque<DropEvent>>,
     share_dir: PathBuf,
+    /// Host-only guest-tools payload root (never inside a served share).
+    tools_dir: PathBuf,
+    /// Whether `/bootstrap` and `/tools/...` are served.
+    guest_tools: bool,
     folders: Vec<SharedFolderMount>,
     clipboard: Mutex<ClipboardState>,
     /// This bridge instance's opaque session epoch (see

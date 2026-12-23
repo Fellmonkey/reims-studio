@@ -40,6 +40,8 @@ pub(crate) struct NetworkFragments<'a> {
     tap_ifname: Option<String>,
     bridge_socket: &'a Path,
     bridge_port: u16,
+    /// The previous agent port kept mapped for the dual-listen grace.
+    legacy_bridge_port: Option<u16>,
 }
 
 impl<'a> NetworkFragments<'a> {
@@ -72,6 +74,7 @@ impl<'a> NetworkFragments<'a> {
             tap_ifname: tap_ifname.map(str::to_owned),
             bridge_socket: &sockets.bridge,
             bridge_port: sockets.bridge_port,
+            legacy_bridge_port: sockets.legacy_bridge_port,
         }
     }
 
@@ -136,13 +139,29 @@ impl<'a> NetworkFragments<'a> {
                 self.bridge_port
             ),
         ));
+        let mut guestfwd = format!(
+            "guestfwd=tcp:{MGMT_GATEWAY}:{}-chardev:reimstools-guestfwd",
+            self.bridge_port
+        );
+        // A bridge-port change keeps the previous port mapped too, so the
+        // agent installed against it still reaches the bridge and can
+        // migrate itself to the served conf's port.
+        if let Some(legacy) = self.legacy_bridge_port {
+            fragments.push((
+                "-chardev",
+                format!(
+                    "socket,id=reimstools-guestfwd-legacy,host=127.0.0.1,port={legacy},reconnect-ms=2000"
+                ),
+            ));
+            guestfwd.push_str(&format!(
+                ",guestfwd=tcp:{MGMT_GATEWAY}:{legacy}-chardev:reimstools-guestfwd-legacy"
+            ));
+        }
         fragments.push((
             "-netdev",
             format!(
                 "user,id=reimstools-net,ipv6=off,net=10.222.0.0/24,host={MGMT_GATEWAY},\
-                 dhcpstart=10.222.0.15,\
-                 guestfwd=tcp:{MGMT_GATEWAY}:{0}-chardev:reimstools-guestfwd",
-                self.bridge_port
+                 dhcpstart=10.222.0.15,{guestfwd}"
             ),
         ));
         fragments.push(("-device", mgmt_device));
@@ -402,6 +421,7 @@ mod tests {
         NetworkSockets {
             bridge: dir.join("bridge.sock"),
             bridge_port: 8080,
+            legacy_bridge_port: None,
         }
     }
 
@@ -628,6 +648,41 @@ mod tests {
         assert_eq!(
             join_tokens(&split_tokens(&extras.extra_args)),
             extras.extra_args
+        );
+    }
+
+    /// A recorded previous agent port renders a second chardev and a second
+    /// guestfwd on the same management netdev, so the old agent can still
+    /// reach the bridge after a port change.
+    #[test]
+    fn a_legacy_bridge_port_renders_a_second_guestfwd() {
+        let mut endpoints = sockets("/tmp/root");
+        endpoints.legacy_bridge_port = Some(9090);
+        let config = config(NetworkMode::Off, Some("52:54:00:aa:bb:cc"));
+        let rendered = NetworkFragments::with_tap(&config, &endpoints, None).render();
+        assert!(
+            rendered.contains("socket,id=reimstools-guestfwd,host=127.0.0.1,port=8080"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("socket,id=reimstools-guestfwd-legacy,host=127.0.0.1,port=9090"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("guestfwd=tcp:10.222.0.2:8080-chardev:reimstools-guestfwd"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("guestfwd=tcp:10.222.0.2:9090-chardev:reimstools-guestfwd-legacy"),
+            "{rendered}"
+        );
+        // One netdev carries both mappings, and no legacy pair renders when
+        // no port change was recorded.
+        assert_eq!(rendered.matches("user,id=reimstools-net").count(), 1);
+        assert!(
+            !NetworkFragments::with_tap(&config, &sockets("/tmp/root"), None)
+                .render()
+                .contains("guestfwd-legacy")
         );
     }
 }

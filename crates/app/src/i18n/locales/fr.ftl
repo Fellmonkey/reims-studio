@@ -1848,3 +1848,15 @@ act-data-migrate-failed-log = Échec de la migration du dossier de données : { 
 act-data-migrate-cancelled = Déplacement du dossier de données annulé. La destination conserve son marqueur de migration incomplète et peut être reprise.
 act-data-migrate-cancelled-log = Migration du dossier de données annulée.
 act-data-migrate-cancelling = Annulation du déplacement du dossier de données…
+# Guest tools switch (per VM)
+cfg-guest-tools = Outils invité
+cfg-guest-tools-tip = Installe et maintient à jour l'agent du presse-papiers et ses assistants dans l'invité. Désactivez pour arrêter l'automatisation ; les fichiers déjà installés restent.
+settings-vm-guest-tools = Outils invité
+settings-vm-guest-tools-note = Activé par défaut. Désactivé, les outils et leurs mises à jour ne sont plus servis ; rien n'est désinstallé de l'invité. S'applique au prochain démarrage.
+act-vm-guest-tools-saved = Réglage des outils invité enregistré - il s'applique au prochain démarrage.
+act-vm-guest-tools-saved-log = Réglage des outils invité enregistré dans vm.toml.
+act-vm-guest-tools-not-saved = Le réglage des outils invité n'a pas été enregistré : { $error }
+dash-guest-tools-off = Outils invité désactivés
+dash-guest-tools-off-hint = Aucun outil ni mise à jour n'est servi pour cette VM. L'agent déjà présent dans l'invité continue de fonctionner ; réactivez les outils invité pour le gérer.
+act-guest-agent-reinstall-disabled = Les outils invité sont désactivés pour cette VM ; activez-les avant de réinstaller l'agent.
+act-bridge-folder-tools-overlap-log = Le dossier partagé { $id } chevauche le répertoire guest-tools et n'a pas été monté : l'invité ne doit jamais pouvoir remplacer les outils qu'il exécute.

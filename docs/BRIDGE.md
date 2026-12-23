@@ -60,6 +60,18 @@ strict:
   in the bootstrap command it shows. The headless CLI bridge configures a
   random unprinted one, so the route is closed there. Only a standalone
   bridge built without an install secret serves it publicly.
+- `GET /tools/<name>` serves the guest-tools payload (agent, helpers,
+  version manifest, static LaunchAgent, conf, install and DNS scripts)
+  behind the same bearer token as the rest of the guest routes. The
+  payload lives in `<portable>/guest-tools/`, a host-only directory
+  **outside** every shared folder: the guest can write the share
+  (`POST /files`, DAV `PUT`) but never the tools it is asked to run. A
+  mount or share root overlapping the tools directory is refused, so the
+  payload is not reachable through a DAV alias either.
+- With the VM's guest-tools switch off, `/bootstrap` and `/tools/...`
+  answer `403 Forbidden` (`guest tools disabled`) and no payload is
+  served; nothing already installed in the guest is uninstalled. The
+  switch is `guest_tools` in `vm.toml`, on by default.
 - `POST /host-drop` and `GET /host-drop-events` authorize with the host
   drop token only, never the guest bridge token. The drain route returns
   host file paths and consumes the queue the host tick needs, so it is
@@ -68,6 +80,11 @@ strict:
 - `GET /health` and `GET /reims-install` stay public. The first is a
   liveness probe; the second is the Recovery-phase script and carries no
   secrets.
+
+The bridge also listens on the previous agent port while one is recorded
+(`legacy_port=` in `guest-tools.conf`), and the management NIC maps it too,
+so changing the bridge port cannot strand an installed agent: it reaches
+the bridge on the old port, reconciles its conf to the new one and restarts.
 
 ## Windows: direct TAP, or capture hub (Npcap)
 

@@ -22,6 +22,10 @@ async fn fixture_with_drop_token() -> Fixture {
         _directory: directory,
         address,
         server,
+        tools: share
+            .parent()
+            .expect("share has a parent")
+            .join("guest-tools"),
         share,
         extra: PathBuf::from("unused"),
         readonly: PathBuf::from("unused"),

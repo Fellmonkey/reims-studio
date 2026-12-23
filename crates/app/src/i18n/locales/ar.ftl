@@ -1962,3 +1962,15 @@ act-data-migrate-failed-log = فشل ترحيل مجلد البيانات: { $er
 act-data-migrate-cancelled = تم إلغاء نقل مجلد البيانات. تحتفظ الوجهة بعلامة الترحيل غير المكتمل ويمكن استئنافها.
 act-data-migrate-cancelled-log = تم إلغاء ترحيل مجلد البيانات.
 act-data-migrate-cancelling = جارٍ إلغاء نقل مجلد البيانات…
+# Guest tools switch (per VM)
+cfg-guest-tools = أدوات الضيف
+cfg-guest-tools-tip = تثبّت وكيل الحافظة والأدوات المساعدة في الضيف وتبقيها محدّثة. أوقفها لإيقاف الأتمتة؛ الملفات المثبّتة مسبقًا تبقى.
+settings-vm-guest-tools = أدوات الضيف
+settings-vm-guest-tools-note = مفعّلة افتراضيًا. عند الإيقاف لا تُقدَّم الأدوات ولا تحديثاتها؛ ولا يُزال شيء من الضيف. يُطبَّق عند التشغيل التالي.
+act-vm-guest-tools-saved = حُفظ إعداد أدوات الضيف — يُطبَّق عند التشغيل التالي.
+act-vm-guest-tools-saved-log = حُفظ إعداد أدوات الضيف في vm.toml.
+act-vm-guest-tools-not-saved = لم يُحفظ إعداد أدوات الضيف: { $error }
+dash-guest-tools-off = أدوات الضيف متوقفة
+dash-guest-tools-off-hint = لا تُقدَّم أدوات أو تحديثات لهذه الآلة. الوكيل المثبّت في الضيف يظل يعمل؛ أعد تفعيل أدوات الضيف لإدارته.
+act-guest-agent-reinstall-disabled = أدوات الضيف متوقفة لهذه الآلة؛ فعّلها قبل إعادة تثبيت الوكيل.
+act-bridge-folder-tools-overlap-log = المجلد المشترك { $id } يتداخل مع دليل guest-tools ولم يُوصَل: لا يجوز أن يتمكن الضيف أبدًا من استبدال الأدوات التي يشغّلها.

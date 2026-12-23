@@ -35,6 +35,21 @@ pub(super) fn on_vm_toggles(studio: &mut Studio, message: Message) -> Task<Messa
             studio.form.provision_sla_accepted = on;
             Task::none()
         }
+        Message::ToggleGuestTools(on) => {
+            studio.form.guest_tools = on;
+            if studio.vm_config.is_some() {
+                let result = crate::vm::set_vm_guest_tools(studio, on);
+                announce_vm_save(
+                    studio,
+                    result,
+                    "act-vm-guest-tools-saved",
+                    "act-vm-guest-tools-saved-log",
+                    "act-vm-guest-tools-not-saved",
+                    SaveTiming::NextStart,
+                );
+            }
+            Task::none()
+        }
         Message::ToggleVmAudio(on) => {
             studio.form.audio = on;
             if studio.vm_config.is_some() {

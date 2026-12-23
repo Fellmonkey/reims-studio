@@ -85,25 +85,51 @@ pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DI
 /// stays the manual fallback.
 pub(crate) const GUEST_AGENT_EXPECTED_VERSION: &str = env!("GUEST_AGENT_VERSION");
 
-/// Version manifest served beside the agent binary at
-/// `/files/guest-agent.version`: the agent's self-update compares
-/// `version=` against its own and verifies the download against `size=`
-/// and `sha256=`.
+/// Version manifest served beside the tools at
+/// `/tools/guest-agent.version`: the agent's self-update compares
+/// `version=` against its own, verifies the agent download against
+/// `size=`/`sha256=`, and every further `file=<name> size=<n> sha256=<h>`
+/// line covers the helpers, the static LaunchAgent and the served conf, so
+/// each one is hash-checked before it is installed.
 pub(crate) const GUEST_AGENT_VERSION_FILE: &str = "guest-agent.version";
 
-/// Renders [`GUEST_AGENT_VERSION_FILE`]'s content for the embedded agent:
-/// the version it reports, its exact byte length and its lowercase hex
-/// SHA-256 (the hash the guest verifies before swapping the binary).
-fn guest_agent_manifest() -> String {
-    let digest = Sha256::digest(GUEST_AGENT_BIN);
+/// Name of the served guest-tools conf (host, port, token, enabled and the
+/// clipboard cap). The static LaunchAgent only names the agent binary, so a
+/// changed token/port/cap is a conf rewrite, never a plist reload.
+pub(crate) const GUEST_TOOLS_CONF_FILE: &str = "guest-tools.conf";
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut sha256 = String::with_capacity(64);
     for byte in digest {
         sha256.push_str(&format!("{byte:02x}"));
     }
-    format!(
-        "version={GUEST_AGENT_EXPECTED_VERSION}\nsize={}\nsha256={sha256}\n",
-        GUEST_AGENT_BIN.len()
-    )
+    sha256
+}
+
+/// Renders [`GUEST_AGENT_VERSION_FILE`]'s content: the agent's version and
+/// exact length plus a hashed entry for every other served tool file. The
+/// guest verifies each hash before it installs or runs anything.
+fn guest_agent_manifest(plist: &str, conf: &str) -> String {
+    let mut manifest = format!(
+        "version={GUEST_AGENT_EXPECTED_VERSION}\nsize={}\nsha256={}\n",
+        GUEST_AGENT_BIN.len(),
+        sha256_hex(GUEST_AGENT_BIN)
+    );
+    for (name, bytes) in [
+        ("wingeom", GUEST_WINGEOM_BIN),
+        ("overlayd", GUEST_OVERLAYD_BIN),
+        ("reims-clip-agent.plist", plist.as_bytes()),
+        (GUEST_TOOLS_CONF_FILE, conf.as_bytes()),
+    ] {
+        manifest.push_str(&format!(
+            "file={name} size={} sha256={}\n",
+            bytes.len(),
+            sha256_hex(bytes)
+        ));
+    }
+    manifest
 }
 
 /// Names of the embedded guest binaries that are empty in this build.
@@ -128,56 +154,18 @@ pub(crate) fn shell_quote(value: &str) -> String {
     crate::args::shell_quote_str(value)
 }
 
-/// XML-escapes `&`, `<` and `>` for the plist token value, `&` first so
-/// the escapes introduced for the other two are not themselves escaped.
-pub(crate) fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Renders the LaunchAgent plist for the guest: the bridge token and the
-/// guest-to-host bridge address are substituted into the template's environment and the
-/// bridge port replaces the template's `8080`. A non-default clipboard
-/// text limit rides along as `REIMS_CLIPBOARD_MAX_BYTES` (the guest
-/// agent's legacy-text cap), inserted right after the port entry — the
-/// template itself carries no such entry, and at the default limit the
-/// rendered plist stays byte-identical to the historical form. The
-/// `ProgramArguments`
-/// binary path keeps the `/usr/local/bin/guest-agent` placeholder: the
-/// guest home is unknown on the host, so the install script rewrites it
-/// to the absolute `$HOME/.local/share/reims/guest-agent` with `sed`.
-pub(crate) fn render_guest_plist(
-    token: &str,
-    bridge_port: u16,
-    clipboard_text_max_bytes: u64,
-    mode: NetworkMode,
-) -> String {
-    let plist = GUEST_AGENT_PLIST
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace("REPLACE_WITH_GENERATED_TOKEN", &xml_escape(token))
-        .replace("REPLACE_WITH_SLIRP_GATEWAY", constants::bridge_host(mode))
-        .replace(
-            &format!("<string>{}</string>", constants::DEFAULT_BRIDGE_PORT),
-            &format!("<string>{bridge_port}</string>"),
-        );
-    const DEFAULT_TEXT_MAX_BYTES: u64 = reims_core::contracts::DEFAULT_CLIPBOARD_TEXT_BYTES as u64;
-    if clipboard_text_max_bytes == DEFAULT_TEXT_MAX_BYTES {
-        plist
-    } else {
-        // The port entry is the insertion anchor: it is unique in the
-        // template, and the XML-escaped token above cannot contain a
-        // literal `<string>…</string>` spelling. The value is decimal
-        // digits only, so it needs no escaping.
-        plist.replace(
-            &format!("<string>{bridge_port}</string>"),
-            &format!(
-                "<string>{bridge_port}</string>\n    <key>REIMS_CLIPBOARD_MAX_BYTES</key>\n    <string>{clipboard_text_max_bytes}</string>"
-            ),
-        )
-    }
+/// Renders the LaunchAgent plist for the guest. It is static: it names the
+/// agent binary and `--agent` only, and the agent reads the bridge host,
+/// port, token, enabled switch and clipboard cap from
+/// [`GUEST_TOOLS_CONF_FILE`]. A changed token or port therefore rewrites one
+/// small conf file instead of reloading the plist.
+///
+/// The `ProgramArguments` binary path keeps the
+/// `/usr/local/bin/guest-agent` placeholder: the guest home is unknown on
+/// the host, so the install script rewrites it to the absolute
+/// `$HOME/.local/share/reims/guest-agent` with `sed`.
+pub(crate) fn render_guest_plist() -> String {
+    GUEST_AGENT_PLIST.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Directory under the guest user's home that holds the agent binaries
@@ -193,15 +181,32 @@ pub(crate) const GUEST_AGENT_HOME_DIR: &str = ".local/share/reims";
 /// The provision image knows the guest account before first boot, so it
 /// renders the final `/Users/<account>/.local/share/reims/guest-agent`
 /// path directly: no placeholder rewrite has to happen inside the guest.
-pub(crate) fn render_guest_plist_at(
-    binary_path: &str,
+pub(crate) fn render_guest_plist_at(binary_path: &str) -> String {
+    render_guest_plist().replace("/usr/local/bin/guest-agent", binary_path)
+}
+
+/// Renders [`GUEST_TOOLS_CONF_FILE`]: the one mutable input of the installed
+/// tools. Values are written one per line as `key=value`; any control
+/// character in a value is dropped so a hostile token or host string cannot
+/// inject a second key (`enabled=false`).
+pub(crate) fn guest_tools_conf(
     token: &str,
+    bridge_host: &str,
     bridge_port: u16,
     clipboard_text_max_bytes: u64,
-    mode: NetworkMode,
+    enabled: bool,
 ) -> String {
-    render_guest_plist(token, bridge_port, clipboard_text_max_bytes, mode)
-        .replace("/usr/local/bin/guest-agent", binary_path)
+    let value = |text: &str| -> String {
+        text.chars()
+            .filter(|character| !character.is_control())
+            .collect()
+    };
+    format!(
+        "host={}\nport={bridge_port}\ntoken={}\nenabled={}\nclipboard_max_bytes={clipboard_text_max_bytes}\n",
+        value(bridge_host.trim()),
+        value(token.trim()),
+        if enabled { "true" } else { "false" }
+    )
 }
 
 /// The `curl` options every guest bridge download shares: bounded
@@ -238,12 +243,13 @@ fn guest_smoke_block(binary: &str, message: &str) -> String {
     )
 }
 
-/// Builds the guest-side install script served as `share/install.sh`.
-/// It downloads the embedded binaries and the plist from the bridge
-/// `/files/` channel into `.tmp` siblings, smoke-checks the agent
-/// binary with `--version` (a failure aborts the install with a visible
-/// error before the running agent is touched), only then unloads the
-/// old job, renames everything into place, rewrites the plist binary
+/// Builds the guest-side install script served as `/bootstrap`
+/// (`install.sh` in the tools directory).
+/// It downloads the embedded binaries, the static plist and the conf from
+/// the bridge `/tools/` channel into `.tmp` siblings, smoke-checks the
+/// agent binary with `--version` (a failure aborts the install with a
+/// visible error before the running agent is touched), only then unloads
+/// the old job, renames everything into place, rewrites the plist binary
 /// path (guarded: a missing placeholder before the `sed`, or one left
 /// behind after it, aborts loudly instead of silently loading a
 /// LaunchAgent pointing at a nonexistent path), removes the stale
@@ -259,15 +265,18 @@ pub(crate) fn guest_install_script(token: &str, bridge_port: u16, mode: NetworkM
     );
     format!(
         "{header}mkdir -p \"$HOME/Library/LaunchAgents\" \"$HOME/.local/bin\" \"$HOME/.local/share/reims\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/guest-agent\" -o \"$HOME/.local/share/reims/guest-agent.tmp\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/wingeom\" -o \"$HOME/.local/share/reims/wingeom.tmp\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/overlayd\" -o \"$HOME/.local/share/reims/overlayd.tmp\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/guest-agent\" -o \"$HOME/.local/share/reims/guest-agent.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/wingeom\" -o \"$HOME/.local/share/reims/wingeom.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/overlayd\" -o \"$HOME/.local/share/reims/overlayd.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/reims-clip-agent.plist\" -o \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/{GUEST_TOOLS_CONF_FILE}\" -o \"$HOME/.local/share/reims/{GUEST_TOOLS_CONF_FILE}.tmp\"\n\
          chmod +x \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/overlayd.tmp\"\n\
          {smoke}launchctl unload \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\" 2>/dev/null || true\n\
          mv \"$HOME/.local/share/reims/guest-agent.tmp\" \"$HOME/.local/share/reims/guest-agent\"\n\
          mv \"$HOME/.local/share/reims/wingeom.tmp\" \"$HOME/.local/share/reims/wingeom\"\n\
          mv \"$HOME/.local/share/reims/overlayd.tmp\" \"$HOME/.local/share/reims/overlayd\"\n\
+         chmod 600 \"$HOME/.local/share/reims/{GUEST_TOOLS_CONF_FILE}.tmp\"\n\
+         mv \"$HOME/.local/share/reims/{GUEST_TOOLS_CONF_FILE}.tmp\" \"$HOME/.local/share/reims/{GUEST_TOOLS_CONF_FILE}\"\n\
          mv \"$HOME/Library/LaunchAgents/reims-clip-agent.plist.tmp\" \"$HOME/Library/LaunchAgents/reims-clip-agent.plist\"\n\
          agent_bin=\"$HOME/.local/share/reims/guest-agent\"\n\
          agent_bin_escaped=$(printf '%s' \"$agent_bin\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/&/\\\\&/g' -e 's/|/\\\\|/g')\n\
@@ -372,13 +381,13 @@ pub(crate) fn guest_dns_apply_script(token: &str, bridge_port: u16, mode: Networ
          exit 1\n\
          fi\n\
          sudo install -d -o root -g wheel -m 0755 \"$dns_dir\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/guest-agent\" -o \"/tmp/reims-dns-guest-agent.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/guest-agent\" -o \"/tmp/reims-dns-guest-agent.tmp\"\n\
          chmod +x \"/tmp/reims-dns-guest-agent.tmp\"\n\
          {smoke}sudo install -m 0755 -o root -g wheel \"/tmp/reims-dns-guest-agent.tmp\" \"$dns_dir/guest-agent\"\n\
          printf 'host={gateway}\\nport={bridge_port}\\ntoken=%s\\n' \"$token\" | sudo tee \"$dns_dir/dns-proxy.conf.tmp\" >/dev/null\n\
          sudo chmod 0600 \"$dns_dir/dns-proxy.conf.tmp\"\n\
          sudo mv \"$dns_dir/dns-proxy.conf.tmp\" \"$dns_dir/dns-proxy.conf\"\n\
-         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/files/reims-dns-proxy.plist\" -o \"/tmp/reims-dns-proxy.plist.tmp\"\n\
+         curl -fsS {curl_opts} -H \"Authorization: Bearer $token\" \"$base/tools/reims-dns-proxy.plist\" -o \"/tmp/reims-dns-proxy.plist.tmp\"\n\
          sudo install -m 0644 -o root -g wheel \"/tmp/reims-dns-proxy.plist.tmp\" \"/Library/LaunchDaemons/$label.plist\"\n\
          sudo launchctl bootout \"system/$label\" 2>/dev/null || true\n\
          sudo launchctl bootstrap system \"/Library/LaunchDaemons/$label.plist\"\n\
@@ -457,13 +466,22 @@ pub(crate) fn guest_dns_disable_script() -> String {
     )
 }
 
-/// Writes the guest agent files into the bridge's share folder. The guest
-/// fetches them over the existing HTTP bridge (the bundled QEMU has no 9p):
-/// the embedded binaries, the rendered plist and the generated install
-/// script. `clipboard_text_max_bytes` is the VM policy's text limit:
-/// a non-default value reaches the installed agent as
-/// `REIMS_CLIPBOARD_MAX_BYTES` in the plist (see
-/// [`render_guest_plist`]), so a reinstall picks up the current cap.
+/// The guest-tools directory of one portable root: `<root>/guest-tools`.
+/// It sits beside, never inside, `share/` (the guest can write the share),
+/// and the bridge serves exactly this directory at `/tools/...`.
+pub(crate) fn guest_tools_dir(root: &Path) -> PathBuf {
+    root.join("guest-tools")
+}
+
+/// Writes the guest-tools payload into [`guest_tools_dir`]. The guest
+/// fetches it over the existing HTTP bridge (the bundled QEMU has no 9p)
+/// from the bearer-gated `/tools/` route: the embedded binaries, the static
+/// LaunchAgent, the conf carrying host/port/token/cap, the generated
+/// install and DNS scripts, and the manifest covering them all.
+/// `enabled` mirrors the VM's guest-tools switch into the served conf: off
+/// still serves the payload (the guest must see the switch to stop), while
+/// the bridge route itself answers 403 when the launcher decides not to
+/// serve at all.
 /// A build without the embedded binaries (empty `include_bytes!`
 /// placeholders from `build.rs`) is refused here with a clear error.
 pub(crate) fn prepare_guest_agent(
@@ -472,8 +490,9 @@ pub(crate) fn prepare_guest_agent(
     bridge_port: &str,
     clipboard_text_max_bytes: u64,
     mode: NetworkMode,
+    enabled: bool,
 ) -> AppResult<()> {
-    // The port is interpolated into a shell script and a plist: parse it
+    // The port is interpolated into a shell script and the conf: parse it
     // to the numeric value actually used, never trust the raw text.
     let bridge_port: u16 = bridge_port.trim().parse().map_err(|error| {
         AppError::Invalid(format!("invalid bridge port '{bridge_port}': {error}"))
@@ -489,31 +508,50 @@ pub(crate) fn prepare_guest_agent(
             missing.join(", ")
         )));
     }
-    let share = root.join("share");
-    std::fs::create_dir_all(&share).map_err(AppError::io)?;
-    // The share carries the bridge bearer token in the scripts and the
-    // plist: owner-only on Unix, both the directory and the files.
+    let tools = guest_tools_dir(root);
+    std::fs::create_dir_all(&tools).map_err(AppError::io)?;
+    // The tools carry the bridge bearer token in the scripts and the conf:
+    // owner-only on Unix, both the directory and the files.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // Best effort: a filesystem that refuses chmod (CIFS, some mounts)
         // must not abort VM creation or the bridge start. The token files
         // themselves are created 0600 regardless.
-        let _ = std::fs::set_permissions(&share, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(0o700));
     }
-    let plist = render_guest_plist(token, bridge_port, clipboard_text_max_bytes, mode);
+    let host = constants::bridge_host(mode);
+    let plist = render_guest_plist();
+    let mut conf = guest_tools_conf(token, host, bridge_port, clipboard_text_max_bytes, enabled);
+    // Keep the port the installed agent may still dial reachable for one
+    // more generation: the host bridge listens on it too and the management
+    // guestfwd maps it, so a port change can never strand the agent. The
+    // previous port is carried forward until the agent has migrated.
+    let existing_conf =
+        std::fs::read_to_string(tools.join(GUEST_TOOLS_CONF_FILE)).unwrap_or_default();
+    let old_port = crate::settings::parse_conf_port(&existing_conf)
+        .or_else(|| crate::settings::guest_agent_port_in(root));
+    let old_legacy = crate::settings::parse_conf_legacy_port(&existing_conf);
+    let legacy_port = match old_port {
+        Some(old) if old != bridge_port => Some(old),
+        _ => old_legacy.filter(|port| *port != bridge_port),
+    };
+    if let Some(legacy) = legacy_port {
+        conf.push_str(&format!("legacy_port={legacy}\n"));
+    }
     let install = guest_install_script(token, bridge_port, mode);
     let dns_apply = guest_dns_apply_script(token, bridge_port, mode);
     let dns_disable = guest_dns_disable_script();
     let dns_plist = guest_dns_plist(mode);
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
+        (GUEST_TOOLS_CONF_FILE, conf.as_str()),
         ("install.sh", install.as_str()),
         ("apply-dns.sh", dns_apply.as_str()),
         ("disable-dns.sh", dns_disable.as_str()),
         ("reims-dns-proxy.plist", dns_plist.as_str()),
     ] {
-        crate::fsutil::write_atomic_private(&share.join(name), content.as_bytes())
+        crate::fsutil::write_atomic_private(&tools.join(name), content.as_bytes())
             .map_err(AppError::io)?;
     }
     for (name, bytes) in [
@@ -521,14 +559,14 @@ pub(crate) fn prepare_guest_agent(
         ("wingeom", GUEST_WINGEOM_BIN),
         ("overlayd", GUEST_OVERLAYD_BIN),
     ] {
-        std::fs::write(share.join(name), bytes).map_err(AppError::io)?;
+        std::fs::write(tools.join(name), bytes).map_err(AppError::io)?;
     }
-    // The agent's self-update manifest, written last and atomically: it
-    // only ever describes a binary already in place, and the guest's hash
-    // check rejects a manifest that raced a rewrite anyway.
-    let manifest_tmp = share.join(format!("{GUEST_AGENT_VERSION_FILE}.tmp"));
-    std::fs::write(&manifest_tmp, guest_agent_manifest()).map_err(AppError::io)?;
-    std::fs::rename(&manifest_tmp, share.join(GUEST_AGENT_VERSION_FILE)).map_err(AppError::io)?;
+    // The tools manifest, written last and atomically: it only ever
+    // describes files already in place, and the guest's hash check rejects
+    // a manifest that raced a rewrite anyway.
+    let manifest_tmp = tools.join(format!("{GUEST_AGENT_VERSION_FILE}.tmp"));
+    std::fs::write(&manifest_tmp, guest_agent_manifest(&plist, &conf)).map_err(AppError::io)?;
+    std::fs::rename(&manifest_tmp, tools.join(GUEST_AGENT_VERSION_FILE)).map_err(AppError::io)?;
     Ok(())
 }
 
@@ -581,12 +619,13 @@ mod tests {
             "8080",
             1_048_576,
             NetworkMode::Nat,
+            true,
         )
         .expect("prepare guest agent");
         let manifest = std::fs::read_to_string(
             directory
                 .path()
-                .join("share")
+                .join("guest-tools")
                 .join(super::GUEST_AGENT_VERSION_FILE),
         )
         .expect("version manifest");
@@ -670,24 +709,23 @@ mod tests {
     #[test]
     fn plist_at_installs_the_agent_path_without_the_placeholder() {
         let binary = format!("/Users/alex/{GUEST_AGENT_HOME_DIR}/guest-agent");
-        let plist = render_guest_plist_at(&binary, "tok", 8080, 0, NetworkMode::Nat);
+        let plist = render_guest_plist_at(&binary);
         assert!(
             plist.contains(&format!("<string>{binary}</string>")),
             "{plist}"
         );
         assert!(!plist.contains("/usr/local/bin/guest-agent"), "{plist}");
-        // The rest of the template is untouched: same token, host and port
-        // the placeholder form renders.
-        let base = render_guest_plist("tok", 8080, 0, NetworkMode::Nat);
+        // The rest of the template is untouched.
+        let base = render_guest_plist();
         assert_eq!(plist, base.replace("/usr/local/bin/guest-agent", &binary));
     }
 
-    /// The share's scripts and plists carry the bridge bearer token: on
-    /// Unix both the share directory and those files must be owner-only,
+    /// The tools' scripts and conf carry the bridge bearer token: on
+    /// Unix both the tools directory and those files must be owner-only,
     /// otherwise any local user can read the token and drive the bridge.
     #[cfg(unix)]
     #[test]
-    fn prepare_writes_token_bearing_share_files_owner_only() {
+    fn prepare_writes_token_bearing_tools_files_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         if GUEST_AGENT_BIN.is_empty() {
             return;
@@ -699,27 +737,29 @@ mod tests {
             "8080",
             1_048_576,
             NetworkMode::Nat,
+            true,
         )
         .expect("prepare guest agent");
-        let share = directory.path().join("share");
+        let tools = directory.path().join("guest-tools");
         assert_eq!(
-            std::fs::metadata(&share)
-                .expect("share dir")
+            std::fs::metadata(&tools)
+                .expect("tools dir")
                 .permissions()
                 .mode()
                 & 0o777,
             0o700,
-            "the share directory is owner-only"
+            "the tools directory is owner-only"
         );
         for name in [
             "reims-clip-agent.plist",
+            "guest-tools.conf",
             "install.sh",
             "apply-dns.sh",
             "disable-dns.sh",
             "reims-dns-proxy.plist",
         ] {
             assert_eq!(
-                std::fs::metadata(share.join(name))
+                std::fs::metadata(tools.join(name))
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
                     .permissions()
                     .mode()

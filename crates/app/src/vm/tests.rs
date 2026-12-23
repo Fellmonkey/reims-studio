@@ -1,26 +1,28 @@
 use super::{
     GUEST_AGENT_BIN, GuestForward, VmConfig, VmForm, guest_dns_apply_script,
-    guest_dns_disable_script, guest_dns_plist, guest_install_script, prepare_guest_agent,
-    preset_forwards, render_guest_plist, shell_quote, vm_config, xml_escape,
+    guest_dns_disable_script, guest_dns_plist, guest_install_script, guest_tools_conf,
+    prepare_guest_agent, preset_forwards, render_guest_plist, shell_quote, vm_config,
 };
 use reims_core::prelude::{KeymapConfig, NetworkMode};
 
 #[test]
 fn guest_scripts_use_the_qemu_default_gateway() {
-    // The install script and plist are pure renderings (token/port in,
-    // text out), so their shapes stay pinned even in dev builds whose
-    // embedded guest binaries are empty placeholders; prepare_guest_agent
-    // itself refuses those builds (see the embed test below).
+    // The install script and plist are pure renderings, so their shapes
+    // stay pinned even in dev builds whose embedded guest binaries are
+    // empty placeholders; prepare_guest_agent itself refuses those builds
+    // (see the embed test below).
     let install = guest_install_script("token-123", 8080, NetworkMode::Nat);
-    let plist = render_guest_plist("token-123", 8080, 1_048_576, NetworkMode::Nat);
+    let plist = render_guest_plist();
+    let conf = guest_tools_conf("token-123", "10.0.2.2", 8080, 1_048_576, true);
     // Guest shells choke on CR: a Windows checkout must not leak CRLF through.
     assert!(!install.contains('\r'));
     assert!(!plist.contains('\r'));
     assert!(install.contains("http://10.0.2.2:8080"));
-    assert!(plist.contains("<string>10.0.2.2</string>"));
+    assert!(conf.contains("host=10.0.2.2\n"), "{conf}");
+    assert!(conf.contains("port=8080\n"), "{conf}");
     assert!(
-        !plist.contains("REIMS_CLIPBOARD_MAX_BYTES"),
-        "the default text cap keeps the historical plist byte-identical"
+        !plist.contains("REIMS_CLIPBOARD_MAX_BYTES") && !plist.contains("REIMS_BRIDGE_TOKEN"),
+        "the static plist carries no mutable setting: {plist}"
     );
     assert!(!install.contains("10.222.0.2"));
     assert!(!plist.contains("REPLACE_WITH_SLIRP_GATEWAY"));
@@ -102,7 +104,7 @@ fn guest_artefacts_use_the_mode_specific_bridge_host() {
         (NetworkMode::Off, "10.222.0.2"),
     ] {
         let install = guest_install_script("token-123", 8080, mode);
-        let plist = render_guest_plist("token-123", 8080, 1_048_576, mode);
+        let conf = guest_tools_conf("token-123", host, 8080, 1_048_576, true);
         let apply = guest_dns_apply_script("token-123", 8080, mode);
         let dns_plist = guest_dns_plist(mode);
         assert!(
@@ -110,8 +112,8 @@ fn guest_artefacts_use_the_mode_specific_bridge_host() {
             "{mode:?} install.sh:\n{install}"
         );
         assert!(
-            plist.contains(&format!("<string>{host}</string>")),
-            "{mode:?} plist:\n{plist}"
+            conf.contains(&format!("host={host}\n")),
+            "{mode:?} conf:\n{conf}"
         );
         assert!(
             apply.contains(&format!("http://{host}:8080")),
@@ -128,14 +130,13 @@ fn guest_artefacts_use_the_mode_specific_bridge_host() {
     }
 }
 
-/// A hostile bridge token (shell + XML metacharacters) must reach
-/// install.sh only single-quoted and the plist only XML-escaped — never
-/// bare, where it would break the script or the plist structure.
+/// A hostile bridge token (shell metacharacters, and a newline that could
+/// inject a second conf key) must reach install.sh only single-quoted and
+/// the conf only on one sanitized `token=` line.
 #[test]
 fn guest_agent_escapes_a_hostile_token() {
     let hostile = "tok'en<&>|\\$`x`";
     let install = guest_install_script(hostile, 8080, NetworkMode::Nat);
-    let plist = render_guest_plist(hostile, 8080, 1_048_576, NetworkMode::Nat);
     let quoted = shell_quote(hostile);
     assert!(
         install.contains(&format!("token={quoted}")),
@@ -145,14 +146,16 @@ fn guest_agent_escapes_a_hostile_token() {
         !install.contains(&format!("token={hostile}")),
         "the bare hostile token must not appear in install.sh"
     );
-    let escaped = xml_escape(hostile);
-    assert!(
-        plist.contains(&escaped),
-        "plist must carry the XML-escaped token:\n{plist}"
-    );
-    assert!(
-        !plist.contains(hostile),
-        "the bare hostile token must not appear in the plist"
+    // A token with an embedded newline cannot forge a second conf key:
+    // control characters are dropped before the value is written.
+    let conf = guest_tools_conf("evil\nenabled=false", "10.0.2.2", 8080, 0, true);
+    assert!(conf.contains("token=evilenabled=false\n"), "{conf}");
+    assert!(conf.contains("enabled=true\n"), "{conf}");
+    assert_eq!(
+        conf.lines()
+            .filter(|line| line.starts_with("enabled="))
+            .count(),
+        1
     );
 
     // The DNS apply script carries the token only single-quoted,
@@ -193,7 +196,7 @@ fn guest_dns_scripts_render_in_the_safe_order() {
         "port 53 checked before the daemon loads"
     );
     assert!(
-        position("/files/reims-dns-proxy.plist") < position("launchctl bootstrap"),
+        position("/tools/reims-dns-proxy.plist") < position("launchctl bootstrap"),
         "plist fetched from the bridge before bootstrap"
     );
     assert!(
@@ -254,25 +257,6 @@ fn guest_dns_scripts_render_in_the_safe_order() {
     );
 }
 
-/// A non-default policy text limit reaches the installed guest
-/// agent as `REIMS_CLIPBOARD_MAX_BYTES` right after the port entry,
-/// in both directions (raised and lowered); the default renders
-/// the historical plist with no such entry.
-#[test]
-fn guest_plist_carries_a_nondefault_text_cap_only() {
-    for cap in [2 * 1024 * 1024_u64, 1024] {
-        let plist = render_guest_plist("token-123", 8091, cap, NetworkMode::Nat);
-        let entry = format!(
-            "<string>8091</string>\n    <key>REIMS_CLIPBOARD_MAX_BYTES</key>\n    <string>{cap}</string>"
-        );
-        assert!(plist.contains(&entry), "plist:\n{plist}");
-        assert!(!plist.contains('\r'));
-    }
-    let default_plist = render_guest_plist("token-123", 8091, 1_048_576, NetworkMode::Nat);
-    assert!(!default_plist.contains("REIMS_CLIPBOARD_MAX_BYTES"));
-    assert!(default_plist.contains("<string>8091</string>"));
-}
-
 /// A build without the embedded guest binaries (plain dev build: the
 /// empty placeholders `build.rs` stages when `assets-prebuilt/` has no
 /// artifacts) must refuse to prepare a guest with a clear error naming
@@ -287,6 +271,7 @@ fn prepare_guest_agent_requires_embedded_binaries() {
         "8080",
         1_048_576,
         NetworkMode::Nat,
+        true,
     );
     if GUEST_AGENT_BIN.is_empty() {
         let error = result.expect_err("empty embed must be refused");
@@ -294,17 +279,27 @@ fn prepare_guest_agent_requires_embedded_binaries() {
             error.to_string().contains("not bundled"),
             "refusal must be explicit: {error}"
         );
-        assert!(!directory.path().join("share").join("guest-agent").exists());
+        assert!(
+            !directory
+                .path()
+                .join("guest-tools")
+                .join("guest-agent")
+                .exists()
+        );
     } else {
         result.expect("embedded binaries");
-        let share = directory.path().join("share");
+        let tools = directory.path().join("guest-tools");
         for name in ["guest-agent", "wingeom", "overlayd"] {
-            let bytes = std::fs::read(share.join(name)).expect("binary in share");
+            let bytes = std::fs::read(tools.join(name)).expect("binary in guest-tools");
             assert!(!bytes.is_empty(), "{name} must be written non-empty");
         }
-        assert!(!share.join("clip-agent.sh").exists());
-        assert!(share.join("install.sh").is_file());
-        assert!(share.join("reims-clip-agent.plist").is_file());
+        assert!(!tools.join("clip-agent.sh").exists());
+        assert!(tools.join("install.sh").is_file());
+        assert!(tools.join("reims-clip-agent.plist").is_file());
+        assert!(tools.join("guest-tools.conf").is_file());
+        assert!(tools.join("guest-agent.version").is_file());
+        // The payload lives outside the guest-writable share.
+        assert!(!directory.path().join("share").join("guest-agent").exists());
     }
 }
 
@@ -325,6 +320,7 @@ fn form_with_disk(disk_size_gib: &str) -> VmForm<'_> {
         borderless: false,
         drop_to_guest: false,
         ime_bridge: false,
+        guest_tools: true,
         clipboard: reims_core::prelude::ClipboardPolicy::default(),
         keymap: KeymapConfig::default(),
         existing_disk: false,
@@ -1092,16 +1088,6 @@ fn enable_bridge_mac_mints_once_for_bridge_and_off_only() {
     let mut nat = VmConfig::new("vm1");
     enable_bridge_mac(&mut nat, &[]);
     assert_eq!(nat.network, None);
-}
-
-#[test]
-fn xml_escape_escapes_ampersand_first() {
-    let hostile = "a'b<c>d&e";
-    assert_eq!(xml_escape(hostile), "a'b&lt;c&gt;d&amp;e");
-    // `&` first: a pre-existing entity's ampersand is escaped, not
-    // preserved, and escapes introduced afterwards are not doubled.
-    assert_eq!(xml_escape("&lt;"), "&amp;lt;");
-    assert_eq!(xml_escape("plain"), "plain");
 }
 
 /// The arm64 capability is one predicate: the Create button, its

@@ -31,6 +31,10 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         None => format!("curl -fsS {bridge_url}/bootstrap | sh"),
     };
     let tr = &studio.locale;
+    // The per-VM switch: off stops serving the tools payload and every
+    // update, and the card hides the bootstrap/reinstall actions (nothing
+    // is uninstalled in the guest - the existing agent keeps working).
+    let guest_tools = studio.form.guest_tools;
     let (bridge_state, bridge_tone) = if studio.vm.launched && studio.bridge.healthy {
         (tr.tr("dash-bridge-running"), t::Tone::Success)
     } else if studio.vm.launched {
@@ -150,11 +154,15 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         studio.bridge.network_report.as_deref(),
         crate::vm::GUEST_AGENT_EXPECTED_VERSION,
     );
-    let agent_badge = format::guest_agent_badge(
-        &agent_state,
-        crate::vm::GUEST_AGENT_EXPECTED_VERSION,
-        &tr.translator,
-    );
+    let agent_badge = guest_tools
+        .then(|| {
+            format::guest_agent_badge(
+                &agent_state,
+                crate::vm::GUEST_AGENT_EXPECTED_VERSION,
+                &tr.translator,
+            )
+        })
+        .flatten();
     let network = network_editor(studio, theme);
     let body: Ui<'a> = column![
         row![
@@ -163,6 +171,14 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ]
         .spacing(tokens::GAP_XS)
         .wrap(),
+        format::maybe((!guest_tools).then(|| {
+            column![
+                t::badge(tr.tr("dash-guest-tools-off"), t::Tone::Warning),
+                t::muted(theme, tr.tr("dash-guest-tools-off-hint")),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed()
+        })),
         t::muted(theme, tr.tr("dash-tools-clipboard")),
         clipboard_status,
         format::maybe(agent_badge.map(|(text, tone)| {
@@ -191,18 +207,20 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ),
         format::maybe(ime_hint.then(|| t::muted(theme, tr.tr("dash-ime-hint"))),),
         format::maybe(
-            (!studio.bridge.agent_active && policy.enabled)
+            (!studio.bridge.agent_active && policy.enabled && guest_tools)
                 .then(|| t::code(theme, bootstrap.clone())),
         ),
-        format::maybe((!studio.bridge.agent_active && policy.enabled).then(|| {
-            row![t::secondary(
-                tr.tr("dash-copy-command"),
-                Message::CopyText(bootstrap.clone())
-            )]
-            .spacing(tokens::GAP_SM)
-            .wrap()
-            ._boxed()
-        })),
+        format::maybe(
+            (!studio.bridge.agent_active && policy.enabled && guest_tools).then(|| {
+                row![t::secondary(
+                    tr.tr("dash-copy-command"),
+                    Message::CopyText(bootstrap.clone())
+                )]
+                .spacing(tokens::GAP_SM)
+                .wrap()
+                ._boxed()
+            })
+        ),
         network,
         format::maybe(studio.bridge.network_report.as_ref().map(|report| {
             let lines = report.trim().replace('\n', " · ");

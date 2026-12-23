@@ -108,6 +108,10 @@ pub(crate) enum Message {
     /// Accept Apple's license terms for offline provisioning (the SLA
     /// checkbox beside the toggle; form-only like the toggle).
     ToggleProvisionSla(bool),
+    /// Serve and maintain the guest tools for this VM (wizard checkbox and
+    /// the VM card switch; persisted at once when a VM already exists).
+    /// Off stops the automation but never uninstalls the guest's files.
+    ToggleGuestTools(bool),
     /// Start the unattended-install worker for the running VM.
     AutoInstallStart,
     /// Pause the worker at its next gate.

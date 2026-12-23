@@ -342,6 +342,11 @@ fn process_spawning_stays_in_known_modules() {
         // its fake QMP server runs a stub executable written by testkit, so
         // as a separate file it is outside the inline #[cfg(test)] strip.
         "crates/app/src/qmp/tests.rs",
+        // The root guest-tools daemon owns its host commands by design
+        // (`stat`/`dscl`/`id` for the console user, `launchctl` for the
+        // per-user agent). It is the one door for that daemon; everything
+        // else in the crate goes through the seams.
+        "crates/guest-agent/src/tools_daemon/host.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(

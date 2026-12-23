@@ -362,14 +362,8 @@ pub async fn serve_on(listener: TcpListener, config: BridgeConfig) -> Result<(),
     serve_on_with_connection_cap(listener, config, MAX_CONNECTIONS).await
 }
 
-/// [`serve_on`] with an explicit connection cap, so a test can hold the
-/// whole cap with one connection and watch a second one wait for its slot.
-async fn serve_on_with_connection_cap(
-    listener: TcpListener,
-    config: BridgeConfig,
-    max_connections: usize,
-) -> Result<(), BridgeError> {
-    config.validate_for_serve(false)?;
+/// Builds the shared per-bridge state from a validated configuration.
+fn build_state(config: BridgeConfig) -> State {
     // Probe each share root once: case folding of lock keys must follow the
     // filesystem, not the OS (a Linux host can serve exFAT, which is
     // case-insensitive, while a case-sensitive filesystem on Windows or
@@ -386,12 +380,14 @@ async fn serve_on_with_connection_cap(
             .entry(dir.clone())
             .or_insert_with(|| crate::dav::case_insensitive_root(dir));
     }
-    let state = Arc::new(State {
+    State {
         token: config.token,
         drop_token: config.drop_token,
         install_secret: config.install_secret,
         host_drop_queue: Mutex::new(std::collections::VecDeque::new()),
         share_dir: config.share_dir,
+        tools_dir: config.tools_dir,
+        guest_tools: config.guest_tools,
         folders: config.folders,
         clipboard: Mutex::new(ClipboardState::default()),
         session_epoch: crate::next_session_epoch(),
@@ -405,9 +401,39 @@ async fn serve_on_with_connection_cap(
         clipboard_stats: Mutex::new(crate::ClipboardStats::default()),
         dns_policy: config.dns_policy.clone(),
         dns_resolver: config.dns_resolver.clone(),
-    });
-    let body_budget = Arc::new(Semaphore::new(MAX_BUFFERED_BODY_BYTES));
-    let connection_slots = Arc::new(Semaphore::new(max_connections));
+    }
+}
+
+/// [`serve_on`] with an explicit connection cap, so a test can hold the
+/// whole cap with one connection and watch a second one wait for its slot.
+async fn serve_on_with_connection_cap(
+    listener: TcpListener,
+    config: BridgeConfig,
+    max_connections: usize,
+) -> Result<(), BridgeError> {
+    config.validate_for_serve(false)?;
+    // Extra listeners keep an agent installed against an older bridge port
+    // reachable after a port change. A port that cannot be bound (another
+    // VM's bridge, a foreign process) is simply skipped: the primary port
+    // is the one the launcher promised.
+    let mut extras = Vec::new();
+    for port in &config.extra_ports {
+        if let Ok(extra) = TcpListener::bind(("127.0.0.1", *port)).await {
+            extras.push(extra);
+        }
+    }
+    serve_on_listeners(listener, extras, config, max_connections).await
+}
+
+/// The accept-loop core shared by the primary and every extra listener. The
+/// caller owns this future: dropping it drops the connection `JoinSet`
+/// below and with it every in-flight handler.
+async fn accept_loop(
+    listener: TcpListener,
+    state: Arc<State>,
+    body_budget: Arc<Semaphore>,
+    connection_slots: Arc<Semaphore>,
+) -> Result<(), BridgeError> {
     // The serving future owns every connection task: a shutdown (VM stop,
     // abort, error) drops this set and with it every handler still
     // running, so none keeps writing the share or mutating the clipboard
@@ -456,6 +482,47 @@ async fn serve_on_with_connection_cap(
             let _ = handle_connection(stream, state, body_budget).await;
         });
     }
+}
+
+/// Runs one primary accept loop plus any number of extra listener loops
+/// over the same state. The extra loops live in a `JoinSet` owned by this
+/// future: dropping it (the app's stop token, a test abort) aborts them and
+/// their connections with the primary loop.
+async fn serve_on_listeners(
+    listener: TcpListener,
+    extras: Vec<TcpListener>,
+    config: BridgeConfig,
+    max_connections: usize,
+) -> Result<(), BridgeError> {
+    let state = Arc::new(build_state(config));
+    let body_budget = Arc::new(Semaphore::new(MAX_BUFFERED_BODY_BYTES));
+    let connection_slots = Arc::new(Semaphore::new(max_connections));
+    let mut extra_loops = tokio::task::JoinSet::new();
+    for extra in extras {
+        extra_loops.spawn(accept_loop(
+            extra,
+            Arc::clone(&state),
+            Arc::clone(&body_budget),
+            Arc::clone(&connection_slots),
+        ));
+    }
+    let result = accept_loop(listener, state, body_budget, connection_slots).await;
+    // An error in an extra loop never stops the primary portal; the set is
+    // only reaped so finished loops do not accumulate.
+    while extra_loops.try_join_next().is_some() {}
+    result
+}
+
+/// Test seam: serve an already bound primary plus extra listeners, so a
+/// dual-listen test knows every port it can connect to.
+#[cfg(test)]
+pub(crate) async fn serve_on_with_extra_listeners(
+    listener: TcpListener,
+    extras: Vec<TcpListener>,
+    config: BridgeConfig,
+) -> Result<(), BridgeError> {
+    config.validate_for_serve(false)?;
+    serve_on_listeners(listener, extras, config, MAX_CONNECTIONS).await
 }
 
 #[cfg(test)]
@@ -663,6 +730,33 @@ mod tests {
             "got: {}",
             String::from_utf8_lossy(&buffer[..read])
         );
+        server.abort();
+    }
+
+    /// A second listener (the guest agent's previous bridge port) serves the
+    /// same bridge state as the primary one, so a port change cannot strand
+    /// an agent that still dials the old port.
+    #[tokio::test]
+    async fn an_extra_listener_serves_the_same_bridge() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (primary, primary_addr) = reims_testkit::bind_ephemeral_with_retry_addr()
+            .await
+            .expect("bind primary");
+        let (extra, extra_addr) = reims_testkit::bind_ephemeral_with_retry_addr()
+            .await
+            .expect("bind extra");
+        assert_ne!(primary_addr, extra_addr);
+        let config = crate::BridgeConfig::new(0, "secret", directory.path().join("share"));
+        let server = tokio::spawn(serve_on_with_extra_listeners(primary, vec![extra], config));
+        for address in [primary_addr, extra_addr] {
+            let response = timeout(
+                Duration::from_secs(5),
+                request(address, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await
+            .expect("both listeners answer");
+            assert!(response.contains("200 OK"), "{address}: {response}");
+        }
         server.abort();
     }
 

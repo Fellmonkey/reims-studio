@@ -1,0 +1,157 @@
+//! The daemon's bridge seam: fetch the manifest and one file from the
+//! bearer-gated `/tools` route. Production is [`BridgeTransport`] over
+//! [`BridgeClient`]; tests substitute a fake that records what was asked.
+
+use std::path::{Path, PathBuf};
+
+use crate::bridge::{BridgeClient, ExchangeError, TransferOutcome};
+use crate::update::{AgentManifest, MAX_AGENT_BYTES, TOOLS_PREFIX, VERSION_MANIFEST_NAME};
+
+/// Cap on the manifest body (it is a few short lines per file).
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
+
+/// What the manifest route answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    /// The payload's manifest.
+    Manifest(AgentManifest),
+    /// `403`: the VM's guest-tools switch is off.
+    Off,
+    /// `404`: no payload is staged (yet).
+    Absent,
+}
+
+/// The bridge operations the daemon needs, one method per route read.
+pub trait ToolsTransport {
+    /// Fetches `/tools/guest-agent.version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport or parse failure.
+    fn manifest(&mut self) -> Result<Fetched, String>;
+
+    /// Streams `/tools/<name>` to `dest`, enforcing `size` as a hard bound,
+    /// and verifies the SHA-256 before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport, size or hash failure; `dest` may hold a
+    /// partial file the caller removes.
+    fn download(
+        &mut self,
+        name: &str,
+        dest: &Path,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<(), String>;
+}
+
+/// The production transport: a [`BridgeClient`] driven by a private
+/// current-thread runtime (the daemon loop itself is synchronous).
+pub struct BridgeTransport {
+    client: BridgeClient,
+    runtime: tokio::runtime::Runtime,
+    scratch: PathBuf,
+}
+
+impl std::fmt::Debug for BridgeTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BridgeTransport")
+            .field("scratch", &self.scratch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BridgeTransport {
+    /// Creates a transport for `authority` (`host:port`) authenticated with
+    /// `token`; `scratch` holds the temporary manifest file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime build failure.
+    pub fn new(
+        authority: impl Into<String>,
+        token: impl Into<String>,
+        scratch: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("tools runtime: {error}"))?;
+        Ok(Self {
+            client: BridgeClient::new(authority, token),
+            runtime,
+            scratch: scratch.into(),
+        })
+    }
+}
+
+impl ToolsTransport for BridgeTransport {
+    fn manifest(&mut self) -> Result<Fetched, String> {
+        let tmp = self.scratch.join(format!(
+            "{VERSION_MANIFEST_NAME}.daemon-{}",
+            std::process::id()
+        ));
+        let path = format!("{TOOLS_PREFIX}{VERSION_MANIFEST_NAME}");
+        let result = self.runtime.block_on(
+            self.client
+                .download_to_file(&path, &tmp, |bytes| bytes > MAX_MANIFEST_BYTES),
+        );
+        let fetched = match result {
+            Ok(TransferOutcome::Completed { .. }) => std::fs::read_to_string(&tmp)
+                .map_err(|error| format!("manifest read: {error}"))
+                .and_then(|text| {
+                    AgentManifest::parse(&text)
+                        .map(Fetched::Manifest)
+                        .ok_or_else(|| String::from("malformed tools manifest"))
+                }),
+            Ok(TransferOutcome::Cancelled { .. }) => Err(String::from("manifest too large")),
+            Err(ExchangeError::Status { status: 403, .. }) => Ok(Fetched::Off),
+            Err(ExchangeError::Status { status: 404, .. }) => Ok(Fetched::Absent),
+            Err(error) => Err(format!("manifest: {error}")),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        fetched
+    }
+
+    fn download(
+        &mut self,
+        name: &str,
+        dest: &Path,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<(), String> {
+        if size == 0 || size > MAX_AGENT_BYTES {
+            return Err(format!("refusing a {size}-byte tool"));
+        }
+        let path = format!("{TOOLS_PREFIX}{name}");
+        let outcome = self
+            .runtime
+            .block_on(
+                self.client
+                    .download_to_file(&path, dest, |bytes| bytes > size),
+            )
+            .map_err(|error| format!("{name}: {error}"))?;
+        let bytes = match outcome {
+            TransferOutcome::Completed { bytes } => bytes,
+            TransferOutcome::Cancelled { bytes } => {
+                return Err(format!("{name} exceeded {size} bytes (at {bytes})"));
+            }
+        };
+        if bytes != size {
+            return Err(format!(
+                "{name} size mismatch: expected {size} bytes, got {bytes}"
+            ));
+        }
+        let actual = std::fs::read(dest).map_err(|error| format!("{name} read: {error}"))?;
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(&actual);
+        let mut actual_hash = [0_u8; 32];
+        actual_hash.copy_from_slice(&digest);
+        if actual.len() as u64 != size || actual_hash != sha256 {
+            return Err(format!("{name} sha256 mismatch"));
+        }
+        Ok(())
+    }
+}
