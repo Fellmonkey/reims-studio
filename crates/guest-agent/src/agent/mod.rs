@@ -701,6 +701,17 @@ impl Agent {
     /// change-gated; a failed probe assumes files (the safe legacy guard).
     async fn sync_guest_typed(&mut self) {
         self.clip_has_files = false;
+        // A drag in progress is the person's gesture: its files go with the
+        // `drag` method, which the host turns into its own drag, and the
+        // general pasteboard is not uploaded this tick.
+        if let Ok(Some(drag)) = self.pasteboard.drag_probe()
+            && !drag.file_paths().is_empty()
+        {
+            let change_count = u64::try_from(drag.change_count).unwrap_or(0);
+            let paths: Vec<String> = drag.file_paths().to_vec();
+            self.sync_guest_files(change_count, &paths, true).await;
+            return;
+        }
         if let Some(has_files) = self.change_gate.open(
             self.pasteboard.as_ref(),
             self.config.state_dir(),
@@ -721,7 +732,7 @@ impl Agent {
         if self.clip_has_files {
             let change_count = u64::try_from(probe.change_count).unwrap_or(0);
             let paths: Vec<String> = probe.file_paths().to_vec();
-            self.sync_guest_files(change_count, &paths).await;
+            self.sync_guest_files(change_count, &paths, false).await;
             return;
         }
         self.sync_guest_image().await;

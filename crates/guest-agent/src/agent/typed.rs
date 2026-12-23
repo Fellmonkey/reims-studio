@@ -31,7 +31,8 @@ impl Agent {
     /// cc) uploads again. Files staged under
     /// `~/ReimsClipboard-*` (our own host-applied payloads) are
     /// never re-uploaded.
-    pub(super) async fn sync_guest_files(&mut self, change_count: u64, paths: &[String]) {
+    pub(super) async fn sync_guest_files(&mut self, change_count: u64, paths: &[String], drag: bool) {
+        let method = if drag { "drag" } else { "copy" };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum WorkStatus {
             Ok,
@@ -54,7 +55,7 @@ impl Agent {
         let home = self.config.home_dir().to_path_buf();
         let count = paths.len();
         // Pass 1: signature + per-file status.
-        let mut sig_input = format!("cc={change_count}");
+        let mut sig_input = format!("cc={change_count} drag={drag}");
         let mut total_size: u64 = 0;
         let mut first_name = String::new();
         let mut all_echo = true;
@@ -207,7 +208,7 @@ impl Agent {
             "",
             "started",
             HOST_CLIPBOARD_DEST,
-            "copy",
+            method,
             "",
         );
         let upload_count = uploads.len();
@@ -298,7 +299,7 @@ impl Agent {
                         "",
                         "progress",
                         HOST_CLIPBOARD_DEST,
-                        "copy",
+                        method,
                         &dim,
                     );
                 }
@@ -320,7 +321,7 @@ impl Agent {
             .collect();
         let client = self.client.clone();
         match client
-            .register_from_files_with_requested_id(&names, guest_counter_next)
+            .register_from_files_with_requested_id(&names, guest_counter_next, drag)
             .await
         {
             Err(_) => {
@@ -366,7 +367,7 @@ impl Agent {
                     "",
                     "done",
                     HOST_CLIPBOARD_DEST,
-                    "copy",
+                    method,
                     &dim,
                 );
             }

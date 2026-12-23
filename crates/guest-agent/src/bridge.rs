@@ -536,8 +536,11 @@ fn parse_meta_body(body: &[u8]) -> Result<ClipboardMetaWire, ExchangeError> {
 /// registration calls: the `id=` line (the requested payload id for
 /// wire compatibility; the bridge assigns the real id) followed by
 /// one `name=` line per portal file, in order.
-fn from_files_body(id: u64, names: &[String]) -> String {
+fn from_files_body(id: u64, names: &[String], drag: bool) -> String {
     let mut body = format!("id={id}\n");
+    if drag {
+        body.push_str("method=drag\n");
+    }
     for name in names {
         body.push_str(&format!("name={name}\n"));
     }
@@ -991,13 +994,14 @@ impl BridgeClient {
         &self,
         names: &[String],
         requested_id: u64,
+        drag: bool,
     ) -> Result<u64, ExchangeError> {
         if names.is_empty() {
             return Err(ExchangeError::BadResponse(String::from(
                 "no files to register",
             )));
         }
-        let body = from_files_body(requested_id, names);
+        let body = from_files_body(requested_id, names, drag);
         let response = self
             .request_retrying(
                 "POST",
@@ -1707,9 +1711,13 @@ mod tests {
     #[test]
     fn from_files_body_carries_the_id_and_name_lines() {
         assert_eq!(
-            from_files_body(7, &[String::from("a.txt"), String::from("b c.bin")]),
+            from_files_body(7, &[String::from("a.txt"), String::from("b c.bin")], false),
             "id=7\nname=a.txt\nname=b c.bin\n"
         );
-        assert_eq!(from_files_body(1, &[]), "id=1\n");
+        assert_eq!(from_files_body(1, &[], false), "id=1\n");
+        assert_eq!(
+            from_files_body(2, &[String::from("a.txt")], true),
+            "id=2\nmethod=drag\nname=a.txt\n"
+        );
     }
 }

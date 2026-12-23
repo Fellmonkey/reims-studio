@@ -30,6 +30,17 @@ fn general() -> Retained<NSPasteboard> {
 
 #[expect(
     unsafe_code,
+    reason = "reads the AppKit-exported NSPasteboardNameDrag static"
+)]
+fn drag() -> Retained<NSPasteboard> {
+    // SAFETY: `NSPasteboardNameDrag` is a valid `&'static NSPasteboardName`
+    // exported by AppKit; the pasteboard handle is fresh and not held.
+    let name: &objc2_app_kit::NSPasteboardName = unsafe { objc2_app_kit::NSPasteboardNameDrag };
+    NSPasteboard::pasteboardWithName(name)
+}
+
+#[expect(
+    unsafe_code,
     reason = "reads the AppKit-exported NSPasteboardTypeString static and retains it immediately"
 )]
 fn string_type() -> Retained<NSString> {
@@ -266,6 +277,14 @@ impl Pasteboard for MacPasteboard {
 
     fn probe_detection(&self) -> Result<Probe, PasteboardError> {
         Ok(probe_fields(&general(), false))
+    }
+
+    fn drag_probe(&self) -> Result<Option<Probe>, PasteboardError> {
+        let drag = drag();
+        if types_of(&drag).is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(probe_fields(&drag, false)))
     }
 
     fn types(&self) -> Result<Vec<String>, PasteboardError> {

@@ -346,6 +346,19 @@ pub trait Pasteboard {
         self.probe()
     }
 
+    /// One detection probe of the drag pasteboard, which a drag in progress
+    /// fills with what it carries: `None` where the backend has no drag
+    /// pasteboard or no drag is in progress. The files it names are uploaded
+    /// with the `drag` method, so the host can start its own drag of them
+    /// rather than write the clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PasteboardError`] when the backend itself fails.
+    fn drag_probe(&self) -> Result<Option<Probe>, PasteboardError> {
+        Ok(None)
+    }
+
     /// The advertised pasteboard types/flavours, in backend order.
     ///
     /// # Errors

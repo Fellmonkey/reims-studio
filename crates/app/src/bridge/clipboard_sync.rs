@@ -98,6 +98,13 @@ pub(crate) enum FilesDelivery {
     /// No folder target: the staging folder stays and this is what the
     /// OS clipboard write did.
     Clipboard(ClipboardWrite),
+    /// The host's own drag of the staged files was started (the guest's
+    /// `method=drag`): a thread of the launcher runs it to its drop and
+    /// removes the staging folder then.
+    Drag {
+        /// The absolute host paths the drag carries.
+        files: Vec<PathBuf>,
+    },
 }
 
 impl ClipboardWrite {
@@ -974,6 +981,35 @@ pub(crate) fn guest_typed_clipboard(
                 let path = dir.join(name);
                 std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
                 paths.push(path);
+            }
+            // A guest drag is the person's gesture: the host's own drag of
+            // the staged files, run to its drop on a thread of its own (OLE
+            // owns the pointer there), and the staging folder goes once it
+            // ends.
+            if meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag)
+                && !paths.is_empty()
+            {
+                let absolute_paths = absolutize_paths(
+                    &paths,
+                    &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                );
+                let staged = dir.clone();
+                let files = absolute_paths.clone();
+                std::thread::Builder::new()
+                    .name(String::from("reims-studio.drag-out"))
+                    .spawn(move || {
+                        let _dropped = reims_platform::drag_files(&files);
+                        let _ = std::fs::remove_dir_all(&staged);
+                    })
+                    .map_err(|error| error.to_string())?;
+                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
+                return Ok(GuestTypedClipboard::Files {
+                    id,
+                    dir,
+                    delivery: FilesDelivery::Drag {
+                        files: absolute_paths,
+                    },
+                });
             }
             // Direct folder delivery first: a real destination (the
             // frontmost Explorer window's folder) is where the user is
