@@ -51,6 +51,16 @@ this list):
   both platforms ships that handler, so every channel advertises it; the
   launcher sets the report env at start when the VM's `drop_to_guest` toggle
   is on, and the bridge stages and pastes the dropped files into the guest.
+- Drag-out is the same window in the other direction: the launcher sets
+  `REIMS_DRAG_OUT_DIR` at every start, stages a guest drag's files there
+  as a `request` (one path a line), and the engine's window takes it
+  when the guest's drag reaches the image's edge (or has already locked
+  past it), then runs the host's own OLE drag so the pointer leaves the
+  window and the drop lands where the mouse is. The engine writes
+  `result` (`dropped`/`cancelled`) back;
+  with no drop the launcher hands the files to the frontmost Explorer
+  folder instead. An engine that does not know the switch ignores it,
+  and the request simply times out into the folder delivery.
 - `vm-suspend` is advertised only where the device-snapshot support
   actually ships — the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel
