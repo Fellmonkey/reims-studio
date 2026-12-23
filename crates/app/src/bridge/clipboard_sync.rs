@@ -982,10 +982,14 @@ pub(crate) fn guest_typed_clipboard(
                 std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
                 paths.push(path);
             }
-            // A guest drag is the person's gesture: the host's own drag of
-            // the staged files, run to its drop on a thread of its own (OLE
-            // owns the pointer there), and the staging folder goes once it
-            // ends.
+            // A guest drag is the person's gesture, and its drag must leave
+            // the window: the engine's window owns the pointer, so the drag
+            // is handed to it. The staged paths go in a request file the
+            // engine takes when the guest's drag reaches its window's edge,
+            // and its result comes back beside it. An engine that never
+            // takes it, or a drag that ended with no drop, hands the files
+            // to the folder the person is looking at instead, so nothing is
+            // lost.
             if meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag)
                 && !paths.is_empty()
             {
@@ -993,13 +997,83 @@ pub(crate) fn guest_typed_clipboard(
                     &paths,
                     &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 );
+                // Resolved before the thread, which cannot hold the
+                // delivery seam.
+                let fallback_folder = delivery().map(|target| target.folder);
+                let exchange = root.join("drag-out");
                 let staged = dir.clone();
                 let files = absolute_paths.clone();
+                // The hand-off runs on its own thread with no UI to report
+                // to: a line per step in a log beside the staging root is
+                // the only trace of how it ended.
+                let log_path = staged
+                    .parent()
+                    .unwrap_or(&staged)
+                    .join("drag-out.log");
                 std::thread::Builder::new()
                     .name(String::from("reims-studio.drag-out"))
                     .spawn(move || {
-                        let _dropped = reims_platform::drag_files(&files);
+                        let log = |line: &str| {
+                            use std::io::Write as _;
+                            if let Ok(mut file) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&log_path)
+                            {
+                                let _ = writeln!(file, "id={id} {line}");
+                            }
+                        };
+                        let _ = std::fs::create_dir_all(&exchange);
+                        let request = exchange.join("request");
+                        let result = exchange.join("result");
+                        let _ = std::fs::remove_file(&result);
+                        let listing = files
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        match std::fs::write(&request, listing) {
+                            Ok(()) => log(&format!("request written for {} file(s)", files.len())),
+                            Err(error) => log(&format!("request write failed: {error}")),
+                        }
+                        // The engine takes the request (deletes it) at the
+                        // guest drag's edge; then its result lands.
+                        let mut taken = false;
+                        for _ in 0..60 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if !request.exists() {
+                                taken = true;
+                                break;
+                            }
+                        }
+                        if !taken {
+                            let _ = std::fs::remove_file(&request);
+                        }
+                        let mut outcome = String::new();
+                        if taken {
+                            for _ in 0..60 {
+                                if let Ok(text) = std::fs::read_to_string(&result) {
+                                    outcome = text.trim().to_string();
+                                    let _ = std::fs::remove_file(&result);
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                        }
+                        log(&format!("outcome={outcome:?} taken={taken}"));
+                        if outcome != "dropped"
+                            && let Some(folder) = fallback_folder
+                            && let Some(delivered) =
+                                super::file_delivery::deliver_files_to_folder(&files, &folder)
+                        {
+                            log(&format!(
+                                "fallback delivered {} file(s) to {}",
+                                delivered.len(),
+                                folder.display()
+                            ));
+                        }
                         let _ = std::fs::remove_dir_all(&staged);
+                        log("staging removed");
                     })
                     .map_err(|error| error.to_string())?;
                 cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);

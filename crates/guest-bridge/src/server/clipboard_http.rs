@@ -802,6 +802,7 @@ pub(super) async fn handle_clipboard_from_files(
         return respond(stream, "400 Bad Request", "text/plain", b"bad body").await;
     };
     let mut requested_id: Option<u64> = None;
+    let mut method: Option<ClipboardMethod> = None;
     let mut names: Vec<String> = Vec::new();
     let mut first_line = true;
     for raw_line in text.lines() {
@@ -829,6 +830,11 @@ pub(super) async fn handle_clipboard_from_files(
                     return respond(stream, "400 Bad Request", "text/plain", b"bad id").await;
                 }
             }
+        } else if let Some(value) = line.strip_prefix("method=") {
+            // The transfer method the guest names (a drag sends `drag`):
+            // display metadata, parsed and kept with the payload, never a
+            // name and never a reason to refuse it.
+            method = ClipboardMethod::from_wire(value);
         } else if let Some(value) = line.strip_prefix("name=") {
             names.push(value.trim().to_string());
         } else {
@@ -908,14 +914,15 @@ pub(super) async fn handle_clipboard_from_files(
         total = total.saturating_add(bytes.len());
         entries.push((name.clone(), Arc::from(bytes)));
     }
-    // Guest uploads are clipboard copies by construction (the user
-    // copied the files in the guest), so the payload carries `copy`
-    // for any reader of its meta.
-    let assigned_id = state.clipboard.lock().await.set_files_with_method(
-        entries,
-        Some(ClipboardMethod::Copy),
-        origin,
-    );
+    // The payload keeps the method the guest named (a drag stays a drag,
+    // so the host starts its own drag instead of writing the clipboard);
+    // a body without the line is a clipboard copy by construction.
+    let method = method.or(Some(ClipboardMethod::Copy));
+    let assigned_id = state
+        .clipboard
+        .lock()
+        .await
+        .set_files_with_method(entries, method, origin);
     // The payload now owns the bytes in memory (downloadable by id);
     // the isolated portal staging copy of this batch has served its
     // purpose. Best-effort: a leftover dir is harmless — the next
@@ -1115,5 +1122,37 @@ mod tests {
         )
         .await;
         assert!(response.contains("200 OK"), "got: {response}");
+    }
+
+    /// The from-files body's `method=` line is metadata, never a file
+    /// name: a drag registration is accepted and keeps `drag` on the
+    /// payload's meta, so the host starts its own drag instead of
+    /// writing the clipboard (a body without the line stays `copy`).
+    #[tokio::test]
+    async fn clipboard_from_files_keeps_the_named_method() {
+        let fixture = fixture().await;
+        tokio::fs::create_dir_all(&fixture.share)
+            .await
+            .expect("share dir");
+        tokio::fs::write(fixture.share.join("a.txt"), b"abc")
+            .await
+            .expect("file");
+        let response = request(
+            fixture.address,
+            &http_request(
+                "POST",
+                "/clipboard/from-files",
+                b"id=3\nmethod=drag\nname=a.txt\n",
+            ),
+        )
+        .await;
+        assert!(response.contains("200 OK"), "got: {response}");
+        let meta = request(
+            fixture.address,
+            &http_request("GET", "/clipboard/meta", b""),
+        )
+        .await;
+        assert!(meta.contains("method=drag"), "got: {meta}");
+        assert!(meta.contains("name=a.txt"), "got: {meta}");
     }
 }

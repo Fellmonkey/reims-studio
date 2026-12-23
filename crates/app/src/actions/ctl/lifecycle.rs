@@ -12,7 +12,7 @@ use crate::vm::NetworkSessionToken;
 
 use super::launch::{delete_help_supports_keep_files, write_vm_launch_log};
 use super::{
-    ASPECT_LOCK_ENV, CtlClient, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, ctl_registered_displays,
+    ASPECT_LOCK_ENV, CtlClient, DRAG_OUT_DIR_ENV, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, ctl_registered_displays,
     ctl_registered_resolution, ctl_vm_dir, delete_args, host_drop_env_enabled, plain_absolute_arg,
     qmp_socket_path, resume_resolution_update, wait_qemu_dead,
 };
@@ -286,6 +286,11 @@ impl CtlClient {
                 crate::host_drop_token(&self.root.join("vms").join(name)),
             );
         }
+        // Drag-out: the engine's window owns the pointer a guest drag has to
+        // leave through, so it starts the host's own drag from the staged
+        // files the launcher leaves here (see `DRAG_OUT_DIR_ENV`). Set for
+        // every engine: one that does not know the switch ignores it.
+        command.env(DRAG_OUT_DIR_ENV, self.root.join("drag-out"));
         let attempt = AttemptSnapshot::capture(self, name);
         let output = match Self::bounded_output_typed(&mut command, timeout) {
             Ok(output) => output,
