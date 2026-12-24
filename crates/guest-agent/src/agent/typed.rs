@@ -9,6 +9,11 @@
 
 use super::*;
 
+/// The manifest a guest drag uploads before its files: the launcher's
+/// drag-ingress watcher finds it in the portal staging directory and
+/// starts the host drag while the files' bytes are still streaming.
+pub(super) const DRAG_MANIFEST_NAME: &str = "reims-drag-manifest.txt";
+
 /// Persists one marker file and reports (never hides) a failure: a lost
 /// marker makes the next tick repeat the work it was meant to suppress
 /// (re-apply or re-upload the same clipboard item), so the error must
@@ -199,6 +204,45 @@ impl Agent {
             write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
+        // A drag announces its files before their bytes: the manifest
+        // reaches the launcher's portal staging dir in milliseconds, so
+        // the engine starts the host drag while the bytes stream, instead
+        // of the drag ending before a large file finishes uploading.
+        let mut drag_via_watcher = false;
+        if drag {
+            let mut manifest = format!("id={guest_counter_next}\n");
+            for entry in &uploads {
+                manifest.push_str(&format!(
+                    "name={}\nsize={}\n",
+                    entry.upload_name, entry.size
+                ));
+            }
+            let upload_id_text = guest_counter_next.to_string();
+            let portal_path = format!(
+                "/files/{}",
+                percent_encode_segment(DRAG_MANIFEST_NAME)
+            );
+            let client = self.client.clone();
+            let outcome = client
+                .post_bytes_streaming_with_headers(
+                    &portal_path,
+                    manifest.as_bytes(),
+                    GUEST_UPLOAD_SMALL_MAX_TIME,
+                    &[(PORTAL_UPLOAD_ID_HEADER, upload_id_text.as_str())],
+                    |_sent| false,
+                )
+                .await;
+            if matches!(outcome, Ok(TransferOutcome::Completed { .. })) {
+                drag_via_watcher = true;
+                // The batch id is spent now: a failed upload retries
+                // under the next one instead of reusing a staging dir
+                // whose manifest already went out.
+                write_marker(
+                    self.state_path("clipboard-guest-counter"),
+                    guest_counter_next.to_string(),
+                );
+            }
+        }
         self.overlay_note_event_full(
             "g2h",
             "files",
@@ -312,6 +356,36 @@ impl Agent {
             }
         }
         self.overlay_transfer_clear();
+        if drag && drag_via_watcher {
+            // The launcher's drag-ingress watcher owns these staged
+            // files now: it found the manifest, started the host drag,
+            // copies the portal files into its staging dir and marks
+            // them ready. No clipboard payload is registered, so the
+            // normal guest-to-host clipboard path never sees them.
+            self.clear_retry_record("clipboard-guest-files.retry", &sig);
+            write_marker(
+                self.state_path("clipboard-guest-counter"),
+                guest_counter_next.to_string(),
+            );
+            write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
+            for _ in 0..upload_count {
+                self.bump_counter("guest_files_uploaded");
+            }
+            let dim = journal::png_dimensions_of_file(Path::new(&first_upload_path));
+            self.overlay_note_event_full(
+                "g2h",
+                "files",
+                &first_upload_base,
+                upload_bytes_total,
+                "ok",
+                "",
+                "done",
+                HOST_CLIPBOARD_DEST,
+                method,
+                &dim,
+            );
+            return;
+        }
         // Register once for the whole batch. The id= line keeps the
         // request shape older bridges expect; the bridge assigns the
         // real id and returns it in the body (fallback: our counter).

@@ -876,12 +876,12 @@ fn meta_body_limit(policy: &ClipboardPolicy) -> u64 {
 /// Serializes publishing a drag-out request: the newest generation is written under this lock,
 /// which is never held across a wait. The engine takes the request file and records which
 /// generation it took in `taken`, and the launcher watches for the engine's `result`.
-static DRAG_OUT_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static DRAG_OUT_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The newest drag-out generation the launcher published.
-static DRAG_OUT_CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static DRAG_OUT_CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `gen=<n>` a generation-stamped exchange file starts with.
-fn exchange_generation(text: &str) -> Option<u64> {
+pub(super) fn exchange_generation(text: &str) -> Option<u64> {
     text.lines()
         .next()?
         .trim()
@@ -892,7 +892,7 @@ fn exchange_generation(text: &str) -> Option<u64> {
 
 /// Writes the launcher's `request` for `generation`: its generation, then one staged path a
 /// line. Atomic (a temp file then a rename over `request`), so the engine never reads half.
-fn publish_drag_out_request(exchange: &Path, generation: u64, files: &[PathBuf]) {
+pub(super) fn publish_drag_out_request(exchange: &Path, generation: u64, files: &[PathBuf]) {
     let _ = std::fs::create_dir_all(exchange);
     let mut text = format!("gen={generation}\n");
     for file in files {
@@ -918,7 +918,7 @@ fn publish_drag_out_request(exchange: &Path, generation: u64, files: &[PathBuf])
 
 /// Takes the engine's `result` when it is for `generation`: renames the file aside first, so a
 /// later drag's result is not lost, and puts back one that was not ours.
-fn take_drag_out_result(exchange: &Path, generation: u64) -> Option<bool> {
+pub(super) fn take_drag_out_result(exchange: &Path, generation: u64) -> Option<bool> {
     let result = exchange.join("result");
     let claimed = exchange.join(format!("result.claimed-{generation}"));
     let _ = std::fs::remove_file(&claimed);
