@@ -52,15 +52,19 @@ this list):
   launcher sets the report env at start when the VM's `drop_to_guest` toggle
   is on, and the bridge stages and pastes the dropped files into the guest.
 - Drag-out is the same window in the other direction: the launcher sets
-  `REIMS_DRAG_OUT_DIR` at every start, stages a guest drag's files there
-  as a `request` (one path a line), and the engine's window takes it
-  when the guest's drag reaches the image's edge (or has already locked
-  past it), then runs the host's own OLE drag so the pointer leaves the
-  window and the drop lands where the mouse is. The engine writes
-  `result` (`dropped`/`cancelled`) back;
-  with no drop the launcher hands the files to the frontmost Explorer
-  folder instead. An engine that does not know the switch ignores it,
-  and the request simply times out into the folder delivery.
+  `REIMS_DRAG_OUT_DIR` at every start and, when a guest drag starts (the
+  guest agent watches the drag pasteboard at 10 ms), stages its files
+  there and writes a generation-stamped `request` (a `gen=` line, then
+  one path a line). The engine's window polls for it every UI-loop pass
+  (waking its SDL wait as soon as one lands) and, while the guest's drag
+  has a button held at the image's edge, takes it: the window records
+  the generation in `taken` and runs the host's own OLE drag so the
+  pointer leaves the window and the drop lands where the mouse is. At
+  the drag's end it writes `result` (`dropped`/`cancelled`) for that
+  generation and lifts the guest's buttons so the guest's drag ends with
+  it. A drag that never reaches the edge, is superseded by a newer drag
+  or ends without a drop leaves the files where they were: nothing is
+  copied to a host folder behind the person's back.
 - `vm-suspend` is advertised only where the device-snapshot support
   actually ships — the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel
