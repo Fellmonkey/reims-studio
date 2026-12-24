@@ -51,14 +51,26 @@ pub fn spawn_drag_watcher(wake: std::sync::Arc<tokio::sync::Notify>) {
         .spawn(move || {
             let drag = drag();
             let mut seen_change: Option<i64> = None;
+            let mut confirm_at: Option<std::time::Instant> = None;
             loop {
                 let types = types_of(&drag);
                 if types.is_empty() {
                     seen_change = None;
+                    confirm_at = None;
                 } else {
                     let change = change_count_of(&drag);
                     if seen_change != Some(change) {
                         seen_change = Some(change);
+                        wake.notify_one();
+                        // One more wake shortly after: Finder can publish
+                        // the pasteboard's types a moment before its file
+                        // URLs are readable, and the second look catches
+                        // that without polling the tick every few ms.
+                        confirm_at = Some(
+                            std::time::Instant::now() + std::time::Duration::from_millis(80),
+                        );
+                    } else if confirm_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                        confirm_at = None;
                         wake.notify_one();
                     }
                 }
