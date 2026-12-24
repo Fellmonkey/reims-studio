@@ -873,10 +873,81 @@ fn meta_body_limit(policy: &ClipboardPolicy) -> u64 {
         .saturating_add(reims_guest_bridge::MAX_BODY_BYTES as u64)
 }
 
-/// One drag-out exchange at a time: the request and result are one pair
-/// of files in the shared drag-out directory, so two guest drags at once
-/// would overwrite each other's request and read each other's outcome.
-static DRAG_OUT_EXCHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes publishing a drag-out request: the newest generation is written under this lock,
+/// which is never held across a wait. The engine takes the request file and records which
+/// generation it took in `taken`, and the launcher watches for the engine's `result`.
+static DRAG_OUT_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The newest drag-out generation the launcher published.
+static DRAG_OUT_CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The `gen=<n>` a generation-stamped exchange file starts with.
+fn exchange_generation(text: &str) -> Option<u64> {
+    text.lines()
+        .next()?
+        .trim()
+        .strip_prefix("gen=")?
+        .parse()
+        .ok()
+}
+
+/// Writes the launcher's `request` for `generation`: its generation, then one staged path a
+/// line. Atomic (a temp file then a rename over `request`), so the engine never reads half.
+fn publish_drag_out_request(exchange: &Path, generation: u64, files: &[PathBuf]) {
+    let _ = std::fs::create_dir_all(exchange);
+    let mut text = format!("gen={generation}\n");
+    for file in files {
+        text.push_str(&file.display().to_string());
+        text.push('\n');
+    }
+    let tmp = exchange.join(format!("request.tmp-{generation}"));
+    if std::fs::write(&tmp, &text).is_err() {
+        return;
+    }
+    let request = exchange.join("request");
+    for _ in 0..40 {
+        if std::fs::rename(&tmp, &request).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The engine held `request` open for a moment: replace it outright.
+    let _ = std::fs::remove_file(&request);
+    let _ = std::fs::rename(&tmp, &request);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// Takes the engine's `result` when it is for `generation`: renames the file aside first, so a
+/// later drag's result is not lost, and puts back one that was not ours.
+fn take_drag_out_result(exchange: &Path, generation: u64) -> Option<bool> {
+    let result = exchange.join("result");
+    let claimed = exchange.join(format!("result.claimed-{generation}"));
+    let _ = std::fs::remove_file(&claimed);
+    if std::fs::rename(&result, &claimed).is_err() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&claimed).unwrap_or_default();
+    let mut lines = text.lines();
+    let got = lines
+        .next()
+        .and_then(|line| line.trim().strip_prefix("gen="))
+        .and_then(|value| value.parse::<u64>().ok());
+    let verdict = lines.next().map(str::trim);
+    if got == Some(generation) {
+        let _ = std::fs::remove_file(&claimed);
+        return match verdict {
+            Some("dropped") => Some(true),
+            Some("cancelled") => Some(false),
+            _ => None,
+        };
+    }
+    // Another drag's result: put it back for that drag's thread unless a newer one is there.
+    if !result.exists() {
+        let _ = std::fs::rename(&claimed, &result);
+    } else {
+        let _ = std::fs::remove_file(&claimed);
+    }
+    None
+}
 
 /// Reads the typed bridge clipboard and applies files/image to the host.
 /// Blocking; call on a worker. `posted_fingerprint` and `since`
@@ -991,10 +1062,10 @@ pub(crate) fn guest_typed_clipboard(
             // the window: the engine's window owns the pointer, so the drag
             // is handed to it. The staged paths go in a request file the
             // engine takes when the guest's drag reaches its window's edge,
-            // and its result comes back beside it. An engine that never
-            // takes it, or a drag that ended with no drop, hands the files
-            // to the folder the person is looking at instead, so nothing is
-            // lost.
+            // and its result comes back beside it. Nothing is delivered when
+            // the engine never takes it or the drag ends without a drop: a
+            // guest drag that stayed inside the guest is not a copy to the
+            // host, and a cancelled host drag is a cancel.
             if meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag)
                 && !paths.is_empty()
             {
@@ -1002,9 +1073,6 @@ pub(crate) fn guest_typed_clipboard(
                     &paths,
                     &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 );
-                // Resolved before the thread, which cannot hold the
-                // delivery seam.
-                let fallback_folder = delivery().map(|target| target.folder);
                 let exchange = root.join("drag-out");
                 let staged = dir.clone();
                 let files = absolute_paths.clone();
@@ -1028,79 +1096,92 @@ pub(crate) fn guest_typed_clipboard(
                                 let _ = writeln!(file, "id={id} {line}");
                             }
                         };
-                        let _ = std::fs::create_dir_all(&exchange);
-                        let request = exchange.join("request");
-                        let result = exchange.join("result");
-                        // The request and result are one pair of files for
-                        // every drag: wait for the earlier exchange to
-                        // settle so two drags never share them.
-                        let exchange_lock = DRAG_OUT_EXCHANGE
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        // No other exchange runs now, so an older staging
-                        // dir is stale for good.
-                        cleanup_stale_payload_dirs(staged.parent().unwrap_or(&staged), id);
-                        let _ = std::fs::remove_file(&result);
-                        let listing = files
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        match std::fs::write(&request, listing) {
-                            Ok(()) => log(&format!("request written for {} file(s)", files.len())),
-                            Err(error) => log(&format!("request write failed: {error}")),
-                        }
-                        // The engine takes the request (deletes it) at the
-                        // guest drag's edge; then its result lands. Both
-                        // waits are long: a drag can take a while to reach
-                        // the edge, and a drop target answers at release.
+                        let staged = staged;
+                        // Publish this drag as the newest generation. The
+                        // lock only orders the generation and its request
+                        // write; the waits below run without it.
+                        let generation = {
+                            let _publish = DRAG_OUT_FILES
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let generation = DRAG_OUT_CURRENT
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                + 1;
+                            publish_drag_out_request(&exchange, generation, &files);
+                            generation
+                        };
+                        log(&format!(
+                            "gen={generation} request written for {} file(s)",
+                            files.len()
+                        ));
+                        let started = std::time::Instant::now();
                         let mut taken = false;
-                        for _ in 0..240 {
-                            std::thread::sleep(std::time::Duration::from_millis(250));
-                            if !request.exists() {
-                                taken = true;
+                        let mut taken_at: Option<std::time::Instant> = None;
+                        let mut outcome = String::new();
+                        loop {
+                            if let Some(dropped) = take_drag_out_result(&exchange, generation) {
+                                outcome.push_str(if dropped { "dropped" } else { "cancelled" });
                                 break;
                             }
-                        }
-                        if !taken {
-                            let _ = std::fs::remove_file(&request);
-                        }
-                        let mut outcome = String::new();
-                        if taken {
-                            for _ in 0..240 {
-                                if let Ok(text) = std::fs::read_to_string(&result) {
-                                    outcome = text.trim().to_string();
-                                    let _ = std::fs::remove_file(&result);
-                                    break;
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            if !taken
+                                && let Ok(text) =
+                                    std::fs::read_to_string(exchange.join("taken"))
+                                && exchange_generation(&text) == Some(generation)
+                            {
+                                taken = true;
+                                taken_at = Some(std::time::Instant::now());
+                                log(&format!("gen={generation} taken by the engine"));
                             }
+                            let current =
+                                DRAG_OUT_CURRENT.load(std::sync::atomic::Ordering::Acquire);
+                            if !taken && current != generation {
+                                // A newer guest drag published its request
+                                // over this one before the engine took it:
+                                // this drag's files can no longer leave.
+                                log(&format!(
+                                    "gen={generation} superseded by gen={current} before it was taken"
+                                ));
+                                break;
+                            }
+                            if !taken && started.elapsed() > std::time::Duration::from_secs(20) {
+                                let _publish = DRAG_OUT_FILES
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if DRAG_OUT_CURRENT.load(std::sync::atomic::Ordering::Acquire)
+                                    == generation
+                                {
+                                    let request = exchange.join("request");
+                                    let ours = std::fs::read_to_string(&request)
+                                        .ok()
+                                        .and_then(|text| exchange_generation(&text))
+                                        == Some(generation);
+                                    if ours {
+                                        let _ = std::fs::remove_file(&request);
+                                    }
+                                }
+                                log(&format!(
+                                    "gen={generation} not taken within 20 s; request withdrawn"
+                                ));
+                                break;
+                            }
+                            if taken
+                                && taken_at.is_some_and(|at| {
+                                    at.elapsed() > std::time::Duration::from_secs(300)
+                                })
+                            {
+                                log(&format!("gen={generation} taken but no result within 300 s"));
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
                         }
-                        log(&format!("outcome={outcome:?} taken={taken}"));
-                        drop(exchange_lock);
-                        if taken && outcome.is_empty() {
-                            // The engine holds the drag: its drop may still
-                            // read the staged files, so they stay. A stale
-                            // staging dir is cleaned at the next bridge
-                            // start.
-                            log("outcome unknown; the drag may still run, staging kept");
-                            return;
-                        }
-                        if outcome != "dropped"
-                            && let Some(folder) = fallback_folder
-                            && let Some(delivered) =
-                                super::file_delivery::deliver_files_to_folder(&files, &folder)
-                        {
-                            log(&format!(
-                                "fallback delivered {} file(s) to {}",
-                                delivered.len(),
-                                folder.display()
-                            ));
-                        }
+                        log(&format!(
+                            "gen={generation} outcome={outcome:?} taken={taken}"
+                        ));
                         let _ = std::fs::remove_dir_all(&staged);
-                        log("staging removed");
+                        log(&format!("gen={generation} staging removed"));
                     })
                     .map_err(|error| error.to_string())?;
+                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
                 return Ok(GuestTypedClipboard::Files {
                     id,
                     dir,
