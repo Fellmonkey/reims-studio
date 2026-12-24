@@ -1276,12 +1276,27 @@ impl BridgeClient {
         path: &str,
         body: &[u8],
         max_time: Duration,
+        on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        self.post_bytes_streaming_with_headers(path, body, max_time, &[], on_progress)
+            .await
+    }
+
+    /// [`Self::post_bytes_streaming`] with extra request headers (the
+    /// drag manifest's batch id rides [`PORTAL_UPLOAD_ID_HEADER`] so the
+    /// bridge writes it into the same portal staging dir as the files).
+    pub async fn post_bytes_streaming_with_headers(
+        &self,
+        path: &str,
+        body: &[u8],
+        max_time: Duration,
+        extra_headers: &[(&str, &str)],
         mut on_progress: impl FnMut(u64) -> bool,
     ) -> Result<TransferOutcome, ExchangeError> {
         let started = Instant::now();
         let mut stream = Self::connect_stream(&self.authority).await?;
         let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        let request = self.request_head("POST", path, body_len, &[]);
+        let request = self.request_head("POST", path, body_len, extra_headers);
         stream.write_all(request.as_bytes()).await?;
         if on_progress(0) {
             return Ok(TransferOutcome::Cancelled { bytes: 0 });

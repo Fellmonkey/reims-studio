@@ -1,6 +1,7 @@
 //! Guest bridge: file copying into the shared folder and the in-process
 //! clipboard bridge.
 mod clipboard_sync;
+mod drag_ingress;
 mod dns;
 mod drop_files;
 mod file_delivery;
@@ -205,6 +206,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // keep only the freshest delivery so they cannot accumulate across
     // restarts.
     clipboard_sync::cleanup_clipboard_guest_at_start(&studio.portable_root.join("clipboard-guest"));
+    drag_ingress::start(studio.portable_root.clone());
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
         .unwrap_or_else(|_| studio.bridge.token.clone());
