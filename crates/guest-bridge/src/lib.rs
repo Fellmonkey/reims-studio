@@ -23,7 +23,7 @@ mod clipboard_meta;
 mod clipboard_state;
 mod dav;
 mod dav_propfind;
-mod host_drop;
+mod host_drag;
 mod http;
 mod server;
 
@@ -32,14 +32,15 @@ mod clipboard_limits_tests;
 #[cfg(test)]
 mod clipboard_method_tests;
 #[cfg(test)]
-mod host_drop_tests;
-#[cfg(test)]
 mod tests;
 
 pub use clipboard_meta::{ClipboardFileMeta, ClipboardMeta};
 pub(crate) use clipboard_state::{ClipOrigin, ClipboardPayload, ClipboardState, parse_seen_id};
 pub use dav::percent_encode_segment;
-pub use host_drop::{DropEvent, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_PATHS, MAX_HOST_DROP_QUEUE};
+pub use host_drag::{
+    DragEffect, DragInCommand, DragInGuestEvent, DragInGuestSink, DragInRelay, HostDragEvent,
+    HostDragHandler, HostDragPhase, MAX_DRAG_IN_FILES, MAX_HOST_DRAG_BYTES, MAX_HOST_DRAG_PATHS,
+};
 pub use http::base64_encode;
 pub use reims_core::contracts::{
     MAX_FILE_NAME_BYTES, is_clipboard_name_char, is_valid_clipboard_name,
@@ -239,11 +240,14 @@ pub struct BridgeConfig {
     pub port: u16,
     /// Bearer token shared with the guest agent.
     pub token: String,
-    /// Bearer token for `POST /host-drop` (engine drop reports). A
+    /// Bearer token for `POST /host-drag` (live engine drag events). A
     /// separate secret from the guest bridge token — the guest must
-    /// never learn it. `None` (the default) disables the route with
-    /// `503`; a present-but-unmatched credential answers `401`.
+    /// never learn it. `None` (the default, or an empty value) disables the
+    /// route with `503`; a present-but-unmatched credential answers `401`.
     pub drop_token: Option<String>,
+    /// Live drag-in relay: engine drag events go to its handler and guest
+    /// drag reports come back through it. `None` disables the live drag routes.
+    pub drag_in: Option<DragInRelay>,
     /// Query secret required by `GET /bootstrap` when set. The install
     /// script embeds the bridge bearer token, so a host-local peer that
     /// cannot read the owner-only token file must not fetch it. `None`
@@ -304,6 +308,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("port", &self.port)
             .field("token", &self.token)
             .field("drop_token", &self.drop_token)
+            .field("drag_in", &self.drag_in)
             .field("install_secret", &self.install_secret)
             .field("share_dir", &self.share_dir)
             .field("tools_dir", &self.tools_dir)
@@ -363,6 +368,7 @@ impl BridgeConfig {
             port,
             token: token.into(),
             drop_token: None,
+            drag_in: None,
             install_secret: None,
             folders: vec![SharedFolderMount {
                 id: String::from("share"),
@@ -540,13 +546,20 @@ impl BridgeConfig {
         self
     }
 
-    /// Installs the `POST /host-drop` bearer token (see
+    /// Installs the `POST /host-drag` bearer token (see
     /// [`BridgeConfig::drop_token`]). `Some("")` is treated as no token
     /// by the route handler comparison — callers pass a generated
     /// secret, never an empty string.
     #[must_use]
     pub fn with_drop_token(mut self, drop_token: Option<String>) -> Self {
         self.drop_token = drop_token;
+        self
+    }
+
+    /// Installs the live drag-in relay (see [`BridgeConfig::drag_in`]).
+    #[must_use]
+    pub fn with_drag_in(mut self, drag_in: Option<DragInRelay>) -> Self {
+        self.drag_in = drag_in;
         self
     }
 
@@ -567,6 +580,11 @@ impl PartialEq for BridgeConfig {
         self.port == other.port
             && self.token == other.token
             && self.drop_token == other.drop_token
+            && match (&self.drag_in, &other.drag_in) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.ptr_eq(right),
+                _ => false,
+            }
             && self.install_secret == other.install_secret
             && self.share_dir == other.share_dir
             && self.tools_dir == other.tools_dir
@@ -768,14 +786,12 @@ pub(crate) struct DavLock {
 
 struct State {
     token: String,
-    /// `POST /host-drop` credential; `None` disables the route (`503`).
+    /// `POST /host-drag` credential; `None` or empty disables the route (`503`).
     drop_token: Option<String>,
+    /// Live host-drag / guest drag-in relay; `None` disables its routes.
+    drag_in: Option<DragInRelay>,
     /// `?secret=` required by `GET /bootstrap`; `None` keeps it public.
     install_secret: Option<String>,
-    /// Engine drop reports buffered for the host tick's
-    /// `GET /host-drop-events` drain, oldest first, capped at
-    /// [`MAX_HOST_DROP_QUEUE`] (oldest dropped past the cap).
-    host_drop_queue: Mutex<std::collections::VecDeque<DropEvent>>,
     share_dir: PathBuf,
     /// Host-only guest-tools payload root (never inside a served share).
     tools_dir: PathBuf,

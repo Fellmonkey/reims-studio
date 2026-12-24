@@ -79,7 +79,7 @@ fn download_agent_with_https(timeout: Duration, https_only: bool) -> ureq::Agent
 ///
 /// The agent is shared per timeout class instead of rebuilt per call: a
 /// ureq Agent owns its connection pool, and the bridge polls (clipboard
-/// longpoll, paste, host-drop, active window) run on every tick. A fresh
+/// longpoll, paste, active window) run on every tick. A fresh
 /// agent per poll threw the pool away and opened a new loopback TCP
 /// connection each time, accumulating TIME_WAIT sockets until the
 /// ephemeral-port pool ran out. Clones share the pool, so every caller

@@ -267,8 +267,8 @@ pub(crate) fn set_vm_disk_size(studio: &mut Studio, disk_size_gib: u64) -> AppRe
 
 /// Persists the display form toggles into the saved VM config and
 /// refreshes the in-memory copy, so ticks and the next start see them
-/// without a reload. Aspect lock, auto-resolution and host-drop apply
-/// at the next start (the drop env is a start-time switch); borderless
+/// without a reload. Aspect lock, auto-resolution and host drag-in apply
+/// at the next start (the drag env is a start-time switch); borderless
 /// takes effect on the running VM. (The clipboard policy has its own
 /// saver, [`set_vm_clipboard_policy`].)
 pub(crate) fn set_vm_display_settings(studio: &mut Studio) -> AppResult<()> {

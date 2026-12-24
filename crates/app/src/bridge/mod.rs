@@ -1,8 +1,9 @@
 //! Guest bridge: file copying into the shared folder and the in-process
 //! clipboard bridge.
 mod clipboard_sync;
-mod drag_ingress;
 mod dns;
+mod drag_in;
+mod drag_ingress;
 mod drop_files;
 mod file_delivery;
 mod headless;
@@ -23,11 +24,7 @@ pub(crate) use clipboard_sync::{
     new_paste_claim_token, post_clipboard,
 };
 pub(crate) use dns::dns_test_task;
-#[cfg(test)]
-pub(crate) use drop_files::DroppedFileFailure;
-pub(crate) use drop_files::{
-    StagedDrop, collect_incoming_files, copy_dropped_file, new_incoming_files, stage_dropped_files,
-};
+pub(crate) use drop_files::{collect_incoming_files, copy_dropped_file, new_incoming_files};
 #[cfg(test)]
 pub(crate) use file_delivery::FilesDeliveryTarget;
 pub(crate) use tasks::{
@@ -35,21 +32,9 @@ pub(crate) use tasks::{
     frontmost_clipboard_write_task, frontmost_paste_press_task, guest_active_window_task,
     guest_agent_state, guest_clipboard_stats_task, guest_dns_state, guest_network_task,
     guest_paste_pending_task, guest_paste_send_task, guest_typed_clipboard_task,
-    host_drop_events_task, host_typed_capture_task, parse_guest_activity,
-    typed_clipboard_post_task,
+    host_typed_capture_task, parse_guest_activity, typed_clipboard_post_task,
 };
 pub(crate) use typing::{click_at, press_keys, type_text};
-
-/// A staged host drop with the given files and no per-file
-/// failures (the pre-failure payload shape older handler tests
-/// were written against).
-#[cfg(test)]
-pub(crate) fn staged_drop(files: Vec<std::path::PathBuf>) -> StagedDrop {
-    StagedDrop {
-        files,
-        failures: Vec::new(),
-    }
-}
 
 #[cfg(test)]
 pub(crate) use clipboard_sync::{
@@ -63,11 +48,11 @@ use drop_files::{
 use crate::{Message, Studio};
 use iced::Task;
 
-/// File name of the persistent host-drop token inside a VM's launcher
+/// File name of the persistent host-drag token inside a VM's launcher
 /// folder (`vms/<name>/`), beside `bridge.token`.
 pub(crate) const HOST_DROP_TOKEN_FILE: &str = "host-drop.token";
 
-/// Path of a VM's host-drop token file: `host-drop.token` in the
+/// Path of a VM's host-drag token file: `host-drop.token` in the
 /// launcher VM folder — the same folder that holds `bridge.token`,
 /// NOT the `reims-ctl/vms/<name>` copy (see `bridge_credentials` in
 /// `actions::update::bridge` for why the distinction matters).
@@ -85,7 +70,7 @@ fn valid_host_drop_token(text: &str) -> Option<String> {
         .then(|| token.to_ascii_lowercase())
 }
 
-/// A fresh host-drop token: 32 random bytes as 64 lowercase hex
+/// A fresh host-drag token: 32 random bytes as 64 lowercase hex
 /// characters.
 fn generate_host_drop_token() -> String {
     let bytes: [u8; 32] = rand::random();
@@ -96,14 +81,14 @@ fn generate_host_drop_token() -> String {
     hex
 }
 
-/// The persistent host-drop token for the VM in `vm_dir`: load-or-create
+/// The persistent host-drag token for the VM in `vm_dir`: load-or-create
 /// from [`host_drop_token_file`], so the value survives a GUI restart
 /// and an engine started by an earlier launcher process keeps matching
 /// the bridge instead of being answered 401 forever. A missing, empty,
 /// or garbage file is regenerated exactly once and rewritten
 /// atomically (temp + rename via [`crate::fsutil::write_atomic_private`],
 /// like the other launcher-owned state files); a valid file is only
-/// ever read. Both halves of the host-drop handshake read this one
+/// ever read. Both halves of the host-drag handshake read this one
 /// value — [`start_bridge`] installs it on the bridge config and the
 /// `reims-ctl start` env in `actions::ctl` hands the same secret to
 /// the engine — so the two sides agree without threading the secret
@@ -115,7 +100,7 @@ fn generate_host_drop_token() -> String {
 /// file cannot be written, the freshly minted token is still returned
 /// (the bridge and the start env each call separately, so they agree
 /// only when the file could be written — an unwritable VM folder has
-/// bigger problems than host-drop).
+/// bigger problems than host drag-in).
 pub(crate) fn host_drop_token(vm_dir: &std::path::Path) -> String {
     let path = host_drop_token_file(vm_dir);
     if let Ok(text) = std::fs::read_to_string(&path)
@@ -207,6 +192,10 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // restarts.
     clipboard_sync::cleanup_clipboard_guest_at_start(&studio.portable_root.join("clipboard-guest"));
     drag_ingress::start(studio.portable_root.clone());
+    let drag_in_relay = reims_guest_bridge::DragInRelay::new();
+    if let Err(error) = drag_in::start(&studio.portable_root, &studio.vm.name, &drag_in_relay) {
+        eprintln!("{error}");
+    }
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
         .unwrap_or_else(|_| studio.bridge.token.clone());
@@ -226,13 +215,14 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     .with_clipboard_policy(crate::current_clipboard_policy(studio))
     .with_dns_policy(current_dns_config(studio))
     .with_dns_resolver(std::sync::Arc::new(dns::HostDnsResolver::new()))
-    // The engine host-drop route always carries this VM's persistent
-    // token (the same file the start env in `actions::ctl` hands the
-    // engine, so a GUI restart does not strand a running engine on a
-    // stale secret); whether the engine is told the URL at all is the
-    // start-time env gate in `actions::ctl` (capability +
-    // `drop_to_guest`), so an untold engine simply never posts.
+    // The live host-drag route always carries this VM's persistent token
+    // (the same file the start env in `actions::ctl` hands the engine, so
+    // a GUI restart does not strand a running engine on a stale secret);
+    // whether the engine is told the URL at all is the start-time env gate
+    // in `actions::ctl` (capability + `drop_to_guest`), so an untold engine
+    // simply never posts.
     .with_drop_token(Some(host_drop_token(&vm_dir)))
+    .with_drag_in(Some(drag_in_relay))
     .with_install_secret(Some(install_secret(token.trim())));
     // The UI renders the bootstrap command from this pair: it is stamped
     // with the VM it belongs to, so a command is never shown for another VM
@@ -396,9 +386,6 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.frontmost_paste = None;
     studio.bridge.frontmost_write_pending = false;
     studio.bridge.frontmost_write_method = reims_guest_bridge::ClipboardMethod::Copy;
-    studio.bridge.host_drop_pending = false;
-    studio.bridge.host_drop_queue.clear();
-    studio.bridge.host_drop_staging = false;
     // The IME hook must not intercept into a dead session either:
     // its agent gate closes with the reset (the tick re-syncs it
     // from `agent_active` while a session is live).
@@ -416,8 +403,8 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
 /// capture/apply gate and the bridge handle install read through this
 /// one helper so the layers cannot disagree.
 pub(crate) fn current_clipboard_policy(studio: &Studio) -> reims_core::prelude::ClipboardPolicy {
-    studio.vm_config.as_ref().map_or_else(
-        || studio.form.clipboard,
+    studio.vm_config.as_ref().map_or(
+        studio.form.clipboard,
         reims_core::contracts::effective_clipboard_policy,
     )
 }
@@ -495,23 +482,10 @@ mod reset_tests {
             started_at: std::time::Instant::now(),
             published_at: None,
             sending: false,
-            pre_click: None,
             method: ClipboardMethod::Copy,
         });
         studio.bridge.frontmost_write_pending = true;
         studio.bridge.frontmost_write_method = ClipboardMethod::Drag;
-        studio.bridge.host_drop_pending = true;
-        studio
-            .bridge
-            .host_drop_queue
-            .push_back(reims_guest_bridge::DropEvent {
-                display_index: 0,
-                norm_x: 0.5,
-                norm_y: 0.5,
-                in_image: true,
-                paths: vec![String::from("C:/drop/report.txt")],
-            });
-        studio.bridge.host_drop_staging = true;
         studio
             .bridge
             .ime_healthy_flag
@@ -552,9 +526,6 @@ mod reset_tests {
         assert!(studio.bridge.frontmost_paste.is_none());
         assert!(!studio.bridge.frontmost_write_pending);
         assert_eq!(studio.bridge.frontmost_write_method, ClipboardMethod::Copy);
-        assert!(!studio.bridge.host_drop_pending);
-        assert!(studio.bridge.host_drop_queue.is_empty());
-        assert!(!studio.bridge.host_drop_staging);
         assert!(
             !studio
                 .bridge

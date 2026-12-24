@@ -531,28 +531,9 @@ pub(crate) enum Message {
         /// Copy outcome (the dropped-file summary, or why it failed).
         result: Result<String, String>,
     },
-    /// Engine drop reports drained from the bridge
-    /// (`GET /host-drop-events`): the tick handler stages each report's
-    /// files and pastes them into the guest frontmost app.
-    HostDropEvents(Result<Vec<reims_guest_bridge::DropEvent>, String>),
-    /// Result of staging one host drop's files into
-    /// `share/.host-drop/<id>/`: `Ok` carries the staged files plus
-    /// any per-file staging failures (a partial batch still
-    /// delivers its valid files and reports the rest); `pre_click`
-    /// is the absolute-tablet point to click before the paste chord
-    /// (`Some` only for drops inside the display image).
-    HostDropStaged {
-        /// Absolute-tablet click armed for the press, when the drop
-        /// landed inside the display image.
-        pre_click: Option<(u32, u32)>,
-        /// Staging outcome: staged drop (files + failures), or why
-        /// staging failed as a whole.
-        result: Result<crate::bridge::StagedDrop, String>,
-    },
     /// Result of writing frontmost-send files to the host clipboard:
-    /// `Ok` carries the files, the fingerprint the capture contour
-    /// will stamp when it posts them, and the send's optional
-    /// pre-press tablet click (host drops only).
+    /// `Ok` carries the files and the fingerprint the capture contour
+    /// will stamp when it posts them.
     FrontmostClipboardWritten(Result<crate::bridge::FrontmostWrittenPayload, String>),
     /// Result of pressing Cmd+V in the guest for a frontmost send.
     FrontmostPastePressed(Result<(), String>),

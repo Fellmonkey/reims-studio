@@ -1,0 +1,555 @@
+//! Native drag-in coordinator: the launcher end of the live host-drag
+//! protocol. Engine events start a real macOS drag source inside the guest
+//! through the agent's longpoll/overlay helper, drive it with QMP absolute
+//! pointer events while the host drag is over the image, and answer the
+//! engine's drop with whether the guest accepted the files.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use reims_guest_bridge::{
+    DragEffect, DragInCommand, DragInGuestEvent, DragInRelay, HostDragEvent, HostDragPhase,
+};
+use serde_json::{Value, json};
+
+/// How long the guest's native drag source has to come on screen before the
+/// session is abandoned.
+const READY_WAIT: Duration = Duration::from_millis(2500);
+/// How long a dropped guest drag has to end before the engine is answered
+/// with no effect.
+const DROP_WAIT: Duration = Duration::from_secs(6);
+/// How long accepted drags stay readable for the target's copy from `~/ReimsShare`.
+const ACCEPTED_CLEANUP_DELAY: Duration = Duration::from_secs(600);
+/// How long a cancelled or rejected staging dir is kept.
+const CANCELLED_CLEANUP_DELAY: Duration = Duration::from_secs(5);
+
+/// One message to the coordinator thread.
+enum Message {
+    Engine {
+        event: HostDragEvent,
+        reply: Option<tokio::sync::oneshot::Sender<DragEffect>>,
+    },
+    Guest(DragInGuestEvent),
+}
+
+/// One live drag-in session.
+struct Active {
+    id: u64,
+    staged_dir: PathBuf,
+    ready_at: Instant,
+    position: (f64, f64),
+    in_image: bool,
+    started: bool,
+    dropped_at: Option<Instant>,
+    drop_reply: Option<tokio::sync::oneshot::Sender<DragEffect>>,
+}
+
+/// Installs the live drag-in handlers on `relay` and starts its coordinator thread.
+pub(crate) fn start(root: &Path, vm: &str, relay: &DragInRelay) -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel::<Message>();
+    let engine_sender = sender.clone();
+    relay.set_host_handler(Arc::new(move |event, reply| {
+        let _ = engine_sender.send(Message::Engine { event, reply });
+    }));
+    let guest_sender = sender.clone();
+    relay.set_guest_sink(Arc::new(move |event| {
+        let _ = guest_sender.send(Message::Guest(event));
+    }));
+    let root = root.to_path_buf();
+    let vm = vm.to_owned();
+    let relay = relay.clone();
+    std::thread::Builder::new()
+        .name(String::from("reims-studio.drag-in"))
+        .spawn(move || run(&root, &vm, relay, receiver))
+        .map(|_| ())
+        .map_err(|error| format!("drag-in coordinator did not start: {error}"))
+}
+
+fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
+    let share = root.join("share");
+    let socket = crate::actions::ctl::qmp_socket_path(root, vm);
+    let staging = share.join(".drag-in");
+    let _ = std::fs::remove_dir_all(&staging);
+    let mut active: Option<Active> = None;
+    let mut next_id = 0_u64;
+    loop {
+        let wait = if active.is_some() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_secs(60)
+        };
+        match receiver.recv_timeout(wait) {
+            Ok(Message::Engine { event, reply }) => {
+                handle_engine(
+                    &share,
+                    &socket,
+                    &relay,
+                    &mut active,
+                    &mut next_id,
+                    event,
+                    reply,
+                );
+            }
+            Ok(Message::Guest(event)) => {
+                handle_guest(&relay, &socket, &mut active, event);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                expire(&relay, &socket, &mut active);
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn handle_engine(
+    share: &Path,
+    socket: &Path,
+    relay: &DragInRelay,
+    active: &mut Option<Active>,
+    next_id: &mut u64,
+    event: HostDragEvent,
+    reply: Option<tokio::sync::oneshot::Sender<DragEffect>>,
+) {
+    match event.phase {
+        HostDragPhase::Enter => {
+            if let Some(old) = active.take() {
+                abort_session(relay, socket, old, false);
+            }
+            *next_id = next_id.saturating_add(1);
+            let id = *next_id;
+            match stage_files(share, id, &event.paths) {
+                Ok((staged_dir, files)) => {
+                    let (x, y) = (event.norm_x, event.norm_y);
+                    relay.send_command(DragInCommand::Start { id, x, y, files });
+                    *active = Some(Active {
+                        id,
+                        staged_dir,
+                        ready_at: Instant::now(),
+                        position: (x, y),
+                        in_image: event.in_image,
+                        started: false,
+                        dropped_at: None,
+                        drop_reply: None,
+                    });
+                }
+                Err(error) => {
+                    eprintln!("drag-in: could not stage host files: {error}");
+                    if let Some(reply) = reply {
+                        let _ = reply.send(DragEffect::None);
+                    }
+                }
+            }
+        }
+        HostDragPhase::Over => {
+            if let Some(session) = active.as_mut() {
+                session.position = (event.norm_x, event.norm_y);
+                session.in_image = event.in_image;
+                if session.started {
+                    let _ = move_pointer(socket, session.position);
+                }
+            }
+        }
+        HostDragPhase::Leave => {
+            if let Some(session) = active.take() {
+                abort_session(relay, socket, session, false);
+            }
+        }
+        HostDragPhase::Drop => {
+            let Some(session) = active.as_mut() else {
+                if let Some(reply) = reply {
+                    let _ = reply.send(DragEffect::None);
+                }
+                return;
+            };
+            session.position = (event.norm_x, event.norm_y);
+            session.dropped_at = Some(Instant::now());
+            session.drop_reply = reply;
+            if session.started
+                && let Err(error) = send_button(socket, false)
+            {
+                eprintln!("drag-in: drop pointer release failed: {error}");
+                if let Some(reply) = session.drop_reply.take() {
+                    let _ = reply.send(DragEffect::None);
+                }
+                if let Some(old) = active.take() {
+                    abort_session(relay, socket, old, true);
+                }
+            }
+        }
+    }
+}
+
+fn handle_guest(
+    relay: &DragInRelay,
+    socket: &Path,
+    active: &mut Option<Active>,
+    event: DragInGuestEvent,
+) {
+    match event {
+        DragInGuestEvent::Ready { id } => {
+            let Some(session) = active.as_mut() else {
+                return;
+            };
+            if session.id != id || session.started {
+                return;
+            }
+            if !session.in_image {
+                finish_without_guest(relay, active, DragEffect::None);
+                return;
+            }
+            match start_drag(socket, session.position) {
+                Ok(()) => {
+                    session.started = true;
+                    session.ready_at = Instant::now();
+                    if session.dropped_at.is_some()
+                        && let Err(error) = send_button(socket, false)
+                    {
+                        eprintln!("drag-in: quick drop pointer release failed: {error}");
+                        if let Some(old) = active.take() {
+                            abort_session(relay, socket, old, true);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("drag-in: starting guest drag failed: {error}");
+                    if let Some(old) = active.take() {
+                        abort_session(relay, socket, old, true);
+                    }
+                }
+            }
+        }
+        DragInGuestEvent::Ended { id, accepted } => {
+            let Some(session) = active.as_ref() else {
+                return;
+            };
+            if session.id != id {
+                return;
+            }
+            let effect = if accepted {
+                DragEffect::Copy
+            } else {
+                DragEffect::None
+            };
+            if let Some(mut session) = active.take() {
+                if let Some(reply) = session.drop_reply.take() {
+                    let _ = reply.send(effect);
+                }
+                crate::qmp::invalidate_qmp_session();
+                schedule_cleanup(
+                    session.staged_dir,
+                    if accepted {
+                        ACCEPTED_CLEANUP_DELAY
+                    } else {
+                        CANCELLED_CLEANUP_DELAY
+                    },
+                );
+            }
+        }
+        DragInGuestEvent::Failed { id, reason } => {
+            eprintln!("drag-in: guest source failed ({id}): {reason}");
+            crate::qmp::invalidate_qmp_session();
+            if active.as_ref().is_some_and(|session| session.id == id) {
+                finish_without_guest(relay, active, DragEffect::None);
+            }
+        }
+    }
+}
+
+fn expire(relay: &DragInRelay, socket: &Path, active: &mut Option<Active>) {
+    let Some(session) = active.as_mut() else {
+        return;
+    };
+    if !session.started && session.ready_at.elapsed() > READY_WAIT {
+        if let Some(old) = active.take() {
+            abort_session(relay, socket, old, true);
+        }
+        return;
+    }
+    if session
+        .dropped_at
+        .is_some_and(|at| at.elapsed() > DROP_WAIT)
+        && let Some(old) = active.take()
+    {
+        abort_session(relay, socket, old, true);
+    }
+}
+
+fn finish_without_guest(relay: &DragInRelay, active: &mut Option<Active>, effect: DragEffect) {
+    if let Some(mut session) = active.take() {
+        relay.send_command(DragInCommand::Cancel { id: session.id });
+        if let Some(reply) = session.drop_reply.take() {
+            let _ = reply.send(effect);
+        }
+        schedule_cleanup(session.staged_dir, CANCELLED_CLEANUP_DELAY);
+    }
+}
+
+fn abort_session(relay: &DragInRelay, socket: &Path, mut session: Active, cancel_in_guest: bool) {
+    if session.started && cancel_in_guest {
+        cancel_pointer(socket);
+    } else {
+        relay.send_command(DragInCommand::Cancel { id: session.id });
+        if session.started {
+            cancel_pointer(socket);
+        }
+    }
+    if let Some(reply) = session.drop_reply.take() {
+        let _ = reply.send(DragEffect::None);
+    }
+    crate::qmp::invalidate_qmp_session();
+    schedule_cleanup(session.staged_dir, CANCELLED_CLEANUP_DELAY);
+}
+
+/// Caps on one staged host drag: the same bounds the launcher's dropped-file
+/// copy enforces, so dragging a huge folder cannot fill the share.
+const MAX_STAGE_ENTRIES: u64 = 256;
+const MAX_STAGE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_STAGE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Running totals while staging one host drag, shared across its entries.
+#[derive(Default)]
+struct StageBudget {
+    entries: u64,
+    bytes: u64,
+}
+
+fn stage_files(share: &Path, id: u64, paths: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    if paths.is_empty() || paths.len() > 64 {
+        return Err(format!("{} files in one drag", paths.len()));
+    }
+    let dir = share.join(".drag-in").join(id.to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|error| format!("creating staging: {error}"))?;
+    let mut files = Vec::with_capacity(paths.len());
+    let mut budget = StageBudget::default();
+    for (index, source) in paths.iter().enumerate() {
+        let source = Path::new(source);
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            .ok_or_else(|| format!("bad file name for {}", source.display()))?;
+        let name = unique_name(&dir, name, index);
+        let destination = dir.join(&name);
+        let staged = match std::fs::symlink_metadata(source) {
+            Ok(metadata) if metadata.is_dir() => stage_directory(source, &destination, &mut budget),
+            Ok(metadata) if metadata.is_file() => {
+                stage_file(source, &destination, metadata.len(), &mut budget)
+            }
+            Ok(_) => Err(format!("unsupported file type for {}", source.display())),
+            Err(error) => Err(format!("{}: {error}", source.display())),
+        };
+        if let Err(error) = staged {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("staging {}: {error}", source.display()));
+        }
+        files.push(format!(".drag-in/{id}/{name}"));
+    }
+    Ok((dir, files))
+}
+
+/// Stages one file: a hard link when the filesystems allows it (the host
+/// file never changes under the guest's read), else a copy.
+fn stage_file(
+    source: &Path,
+    destination: &Path,
+    size: u64,
+    budget: &mut StageBudget,
+) -> Result<(), String> {
+    if size > MAX_STAGE_FILE_BYTES {
+        return Err(format!(
+            "file is larger than {} bytes",
+            MAX_STAGE_FILE_BYTES
+        ));
+    }
+    budget.bytes = budget.bytes.saturating_add(size);
+    if budget.bytes > MAX_STAGE_TOTAL_BYTES {
+        return Err(format!(
+            "files are larger than {} bytes in total",
+            MAX_STAGE_TOTAL_BYTES
+        ));
+    }
+    if std::fs::hard_link(source, destination).is_err() {
+        std::fs::copy(source, destination).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Copies one directory tree into the staging dir, skipping symlinks and
+/// enforcing the same entry and byte caps as files.
+fn stage_directory(
+    source: &Path,
+    destination: &Path,
+    budget: &mut StageBudget,
+) -> Result<(), String> {
+    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        budget.entries = budget.entries.saturating_add(1);
+        if budget.entries > MAX_STAGE_ENTRIES {
+            return Err(format!("more than {MAX_STAGE_ENTRIES} entries"));
+        }
+        let metadata = std::fs::symlink_metadata(&from).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            std::fs::create_dir_all(&to).map_err(|error| error.to_string())?;
+            for entry in std::fs::read_dir(&from).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                pending.push((entry.path(), to.join(entry.file_name())));
+            }
+        } else if metadata.is_file() {
+            stage_file(&from, &to, metadata.len(), budget)?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_name(dir: &Path, name: &str, index: usize) -> String {
+    if !dir.join(name).exists() {
+        return name.to_owned();
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    for attempt in 1..=64 {
+        let suffix = index + attempt;
+        let candidate = match extension {
+            Some(ext) => format!("{stem}-{suffix}.{ext}"),
+            None => format!("{stem}-{suffix}"),
+        };
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}-{index}")
+}
+
+fn schedule_cleanup(dir: PathBuf, delay: Duration) {
+    let _ = std::thread::Builder::new()
+        .name(String::from("reims-studio.drag-in-clean"))
+        .spawn(move || {
+            std::thread::sleep(delay);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to the 0..=32767 device range, so the rounded value fits u32 non-negatively"
+)]
+fn units(norm: f64) -> u32 {
+    (norm.clamp(0.0, 1.0) * 32_767.0).round() as u32
+}
+
+fn pointer_move(position: (f64, f64)) -> Value {
+    let (x, y) = (units(position.0), units(position.1));
+    json!({
+        "execute": "input-send-event",
+        "arguments": { "events": [
+            { "type": "abs", "data": { "axis": "x", "value": x } },
+            { "type": "abs", "data": { "axis": "y", "value": y } },
+        ] },
+    })
+}
+
+fn pointer_button(down: bool) -> Value {
+    json!({
+        "execute": "input-send-event",
+        "arguments": { "events": [
+            { "type": "btn", "data": { "button": "left", "down": down } },
+        ] },
+    })
+}
+
+fn qmp_commands(socket: &Path, commands: &[Value]) -> Result<(), String> {
+    let key = crate::qmp::SessionKey::new(Some(socket.to_path_buf()), 0);
+    crate::qmp::with_qmp_session(&key, |reader| {
+        for (index, command) in commands.iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            crate::qmp::send(reader, command)?;
+            let reply = crate::qmp::read_reply(reader)?;
+            if let Some(error) = reply.get("error") {
+                return Err(format!("QMP error: {error}"));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn move_pointer(socket: &Path, position: (f64, f64)) -> Result<(), String> {
+    qmp_commands(socket, &[pointer_move(position)])
+}
+
+fn send_button(socket: &Path, down: bool) -> Result<(), String> {
+    qmp_commands(socket, &[pointer_button(down)])
+}
+
+fn start_drag(socket: &Path, position: (f64, f64)) -> Result<(), String> {
+    qmp_commands(socket, &[pointer_move(position), pointer_button(true)])
+}
+
+fn cancel_pointer(socket: &Path) {
+    let escape = crate::qmp::send_key_command(&["esc"]);
+    let _ = qmp_commands(socket, &[escape, pointer_button(false)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_files_and_directories_with_collision_names() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let share = directory.path().join("share");
+        std::fs::create_dir_all(share.join(".drag-in")).expect("staging root");
+        let source = directory.path().join("host");
+        std::fs::create_dir_all(source.join("folder/nested")).expect("folders");
+        std::fs::write(source.join("a.txt"), b"hello").expect("file");
+        std::fs::write(source.join("folder/nested/b.txt"), b"nested").expect("nested file");
+        std::fs::write(source.join("folder/c.txt"), b"c").expect("folder file");
+
+        let paths = vec![
+            source.join("a.txt").display().to_string(),
+            source.join("folder").display().to_string(),
+        ];
+        let (staged_dir, files) = stage_files(&share, 7, &paths).expect("staged");
+        assert_eq!(files, vec![".drag-in/7/a.txt", ".drag-in/7/folder"]);
+        assert_eq!(
+            std::fs::read(staged_dir.join("a.txt")).expect("file"),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(staged_dir.join("folder/nested/b.txt")).expect("nested"),
+            b"nested"
+        );
+        assert_eq!(
+            std::fs::read(staged_dir.join("folder/c.txt")).expect("folder file"),
+            b"c"
+        );
+    }
+
+    #[test]
+    fn refuses_a_batch_over_the_entry_cap() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let share = directory.path().join("share");
+        std::fs::create_dir_all(share.join(".drag-in")).expect("staging root");
+        let source = directory.path().join("big");
+        std::fs::create_dir_all(&source).expect("folder");
+        for index in 0..=MAX_STAGE_ENTRIES {
+            std::fs::write(source.join(format!("f{index}")), b"x").expect("file");
+        }
+        let paths = vec![source.display().to_string()];
+        let error = stage_files(&share, 8, &paths).expect_err("over cap");
+        assert!(error.contains("entries"), "{error}");
+        assert!(!share.join(".drag-in/8").exists());
+    }
+}

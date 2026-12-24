@@ -65,13 +65,11 @@ fn typed_payload_json_stamps_the_method() {
 }
 
 /// The capture-side method decision: a capture whose fingerprint
-/// matches the armed frontmost send posts with that send's
-/// method (the host-drop kick's files coming back through the
-/// capture contour are `drag`); a capture that races the write
-/// answer falls back to the in-flight write's method; anything
-/// else is a plain clipboard capture (`copy`).
+/// matches the armed frontmost send posts with that send's method; a
+/// capture that races the write answer falls back to the in-flight
+/// write's method; anything else is a plain clipboard capture (`copy`).
 #[test]
-fn method_for_capture_marks_drop_sends_drag_and_captures_copy() {
+fn method_for_capture_follows_the_armed_send_and_defaults_to_copy() {
     let files = HostTypedCapture::Files {
         sequence: 3,
         entries: vec![(String::from("a.txt"), b"hello".to_vec())],
@@ -83,7 +81,6 @@ fn method_for_capture_marks_drop_sends_drag_and_captures_copy() {
             started_at: std::time::Instant::now(),
             published_at: None,
             sending: false,
-            pre_click: None,
             method,
         };
     let drop_pending = pending("a.txt:5", ClipboardMethod::Drag);

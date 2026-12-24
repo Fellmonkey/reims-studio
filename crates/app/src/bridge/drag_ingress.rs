@@ -144,31 +144,24 @@ fn parse_manifest(text: &str) -> Option<Manifest> {
             batch = Some(id);
         } else if let Some(value) = line.strip_prefix("name=") {
             if let Some((name, size)) = current.take() {
-                files.push(ManifestFile {
-                    name,
-                    size: size?,
-                });
+                files.push(ManifestFile { name, size: size? });
             }
             if !reims_guest_bridge::is_valid_clipboard_name(value) {
                 return None;
             }
             current = Some((value.to_string(), None));
-        } else if let Some(value) = line.strip_prefix("size=") {
+        } else {
+            let value = line.strip_prefix("size=")?;
             let size = value.parse().ok()?;
             let (_, slot) = current.as_mut()?;
             if slot.is_some() {
                 return None;
             }
             *slot = Some(size);
-        } else {
-            return None;
         }
     }
     if let Some((name, size)) = current.take() {
-        files.push(ManifestFile {
-            name,
-            size: size?,
-        });
+        files.push(ManifestFile { name, size: size? });
     }
     if files.is_empty() || files.len() > MANIFEST_FILES_MAX {
         return None;
@@ -182,9 +175,7 @@ fn parse_manifest(text: &str) -> Option<Manifest> {
 fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
     let batch = manifest.batch;
     let log = |line: &str| log_line(root, &format!("batch={batch} {line}"));
-    let staged = root
-        .join("clipboard-guest")
-        .join(format!("drag-{batch}"));
+    let staged = root.join("clipboard-guest").join(format!("drag-{batch}"));
     if std::fs::create_dir_all(&staged).is_err() {
         log("cannot create its staging dir");
         return;
@@ -205,8 +196,7 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
         let _publish = DRAG_OUT_FILES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let generation =
-            DRAG_OUT_CURRENT.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = DRAG_OUT_CURRENT.fetch_add(1, Ordering::AcqRel) + 1;
         publish_drag_out_request(&exchange, generation, &paths);
         generation
     };
@@ -249,10 +239,7 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
             || std::fs::rename(&tmp, &paths[index]).is_err()
         {
             let _ = std::fs::remove_file(&tmp);
-            log(&format!(
-                "gen={generation} could not stage {}",
-                file.name
-            ));
+            log(&format!("gen={generation} could not stage {}", file.name));
             withdraw_request(&exchange, generation);
             let _ = std::fs::remove_dir_all(&staged);
             return;
@@ -311,9 +298,7 @@ fn wait_for_outcome(root: &Path, exchange: &Path, generation: u64, staged: &Path
         }
         let current = DRAG_OUT_CURRENT.load(Ordering::Acquire);
         if !taken && current != generation {
-            log(&format!(
-                "superseded by gen={current} before it was taken"
-            ));
+            log(&format!("superseded by gen={current} before it was taken"));
             break;
         }
         if !taken && started.elapsed() > Duration::from_secs(20) {
@@ -321,9 +306,7 @@ fn wait_for_outcome(root: &Path, exchange: &Path, generation: u64, staged: &Path
             log("not taken within 20 s; request withdrawn");
             break;
         }
-        if taken
-            && taken_at.is_some_and(|at| at.elapsed() > Duration::from_secs(300))
-        {
+        if taken && taken_at.is_some_and(|at| at.elapsed() > Duration::from_secs(300)) {
             log("taken but no result within 300 s");
             break;
         }

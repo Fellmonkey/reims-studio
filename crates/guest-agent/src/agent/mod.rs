@@ -32,6 +32,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod change_gate;
 mod clip_echo;
 mod config;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drag_in;
 mod finder;
 mod journal;
 mod session;
@@ -1141,6 +1143,8 @@ impl Agent {
         // the moment Finder starts the drag (see `drag_wake`).
         #[cfg(target_os = "macos")]
         crate::macos::spawn_drag_watcher(Arc::clone(&self.drag_wake));
+        #[cfg(target_os = "macos")]
+        drag_in::spawn(self.client.clone(), self.config.state_dir().to_path_buf());
         loop {
             if self.shutdown_requested() {
                 break;

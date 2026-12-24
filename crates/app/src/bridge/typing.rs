@@ -74,9 +74,9 @@ mod tests {
     use crate::qmp::SessionKey;
     use crate::qmp::with_qmp_session;
 
-    /// The pre-click the host-drop press sends is the CLI click's
-    /// command construction: absolute move first, then left press and
-    /// release as their own commands (the tablet polls between them).
+    /// The CLI click's command construction: absolute move first, then
+    /// left press and release as their own commands (the tablet polls
+    /// between them).
     #[test]
     fn click_commands_move_then_press_and_release() {
         let commands = crate::cli_cmd::pointer_commands(16_384, 8_192, true);

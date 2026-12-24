@@ -61,17 +61,16 @@ impl Agent {
 
     /// [`Self::overlay_note_event_dest`] with the transfer method
     /// and pixel dimensions: `method` names how the payload reached
-    /// the pasteboard (`drag` for a host drop onto the guest window,
-    /// `copy` for a clipboard capture in either direction, `typing`
-    /// for queued host typing; the legacy `drop` spelling normalizes
-    /// to `drag`, anything else — including the empty default of the
-    /// wrappers above — records an empty method the panel renders
-    /// without a chip, exactly like journal lines written before
-    /// methods existed). `dim` is the `"<width>x<height>"` of an
-    /// image payload when its PNG header was readable, empty
-    /// otherwise. Both fields are additive schema v1: older helpers
-    /// ignore them, and the snapshot embeds ring lines verbatim, so
-    /// pre-method lines round-trip untouched.
+    /// the pasteboard (`drag` for a drag payload, `copy` for a
+    /// clipboard capture in either direction, `typing` for queued host
+    /// typing; the legacy `drop` spelling normalizes to `drag`, anything
+    /// else - including the empty default of the wrappers above - records
+    /// an empty method the panel renders without a chip, exactly like
+    /// journal lines written before methods existed). `dim` is the
+    /// `"<width>x<height>"` of an image payload when its PNG header was
+    /// readable, empty otherwise. Both fields are additive schema v1:
+    /// older helpers ignore them, and the snapshot embeds ring lines
+    /// verbatim, so pre-method lines round-trip untouched.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the shell overlay_note_event positional contract"

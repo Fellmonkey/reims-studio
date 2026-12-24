@@ -8,9 +8,10 @@ use super::{clipboard_bytes, clipboard_http};
 use crate::dav::{dispatch_dav, ensure_share_containment, is_dav_path};
 use crate::http::{authorized, base64_encode, header_value, respond, respond_file};
 use crate::{
-    BridgeError, DropEvent, MAX_ACTIVE_WINDOW_BYTES, MAX_HOST_DROP_BYTES, MAX_HOST_DROP_QUEUE,
-    MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES, MAX_NETWORK_REPORT_CHARS, PORTAL_UPLOAD_ID_HEADER,
-    State, parse_portal_upload_id, portal_upload_dir,
+    BridgeError, DragEffect, DragInGuestEvent, HostDragEvent, HostDragPhase,
+    MAX_ACTIVE_WINDOW_BYTES, MAX_HOST_DRAG_BYTES, MAX_INPUT_QUEUE, MAX_INPUT_TEXT_BYTES,
+    MAX_NETWORK_REPORT_CHARS, PORTAL_UPLOAD_ID_HEADER, State, parse_portal_upload_id,
+    portal_upload_dir,
 };
 
 /// Decodes and validates one `/files/<name>` portal segment: clients
@@ -64,16 +65,11 @@ pub(super) async fn dispatch(
     if target == "/reims-install" && method == "GET" {
         return manifest::handle_reims_install(stream, state).await;
     }
-    // Engine host-drop reports carry their own token (the guest never
-    // learns it), so this route is authorized against the drop token
-    // before the guest bridge-token gate below. The drain is host-only
-    // for the same reason: it returns host file paths and consumes the
-    // queue the host tick needs.
-    if target == "/host-drop" && method == "POST" {
-        return handle_host_drop(stream, state, &body, header).await;
-    }
-    if target == "/host-drop-events" && method == "GET" {
-        return handle_host_drop_events(stream, state, header).await;
+    // Live host-drag events carry their own token (the guest never learns
+    // it), so this route is authorized against the drop token before the
+    // guest bridge-token gate below. A drop waits for the guest's effect.
+    if target == "/host-drag" && method == "POST" {
+        return handle_host_drag(stream, state, &body, header).await;
     }
     // The guest-tools payload lives outside every share root and is served
     // only here, bearer-gated. With the feature off the route answers 403
@@ -114,6 +110,8 @@ pub(super) async fn dispatch(
     };
     match (method, path) {
         ("POST", "/dns-query") => dns::handle_dns_query(stream, state, &body).await,
+        ("GET", "/drag-in/poll") => handle_drag_in_poll(stream, state, query).await,
+        ("POST", "/drag-in/event") => handle_drag_in_event(stream, state, &body).await,
         ("GET", "/clipboard") => clipboard_http::handle_clipboard_get(stream, state).await,
         ("POST", "/clipboard") => {
             clipboard_http::handle_clipboard_post(stream, state, &body, header).await
@@ -309,26 +307,10 @@ pub(super) async fn dispatch(
     }
 }
 
-/// `POST /host-drop`: one engine drop report, authorized by the drop
-/// token (never the guest bridge token). No drop token configured
-/// answers `503` (the route exists but the feature is off); a present
-/// token with an unmatched credential answers `401`. The body caps at
-/// [`MAX_HOST_DROP_BYTES`], must be UTF-8 JSON matching [`DropEvent`]
-/// exactly (unknown fields are refused), and must validate
-/// ([`DropEvent::is_valid`]). Accepted reports queue for the host
-/// tick's `GET /host-drop-events` drain, capped at
-/// [`MAX_HOST_DROP_QUEUE`] with the oldest dropped past the cap.
-/// The configured host-drop token, `None` when the feature is off. An
-/// empty token is "off": `authorized` never accepts an empty expected
-/// credential (Basic `Og==` decodes to an empty user and password).
-fn drop_token(state: &State) -> Option<&str> {
-    state
-        .drop_token
-        .as_deref()
-        .filter(|token| !token.is_empty())
-}
-
-async fn handle_host_drop(
+/// `POST /host-drag`: one live engine drag event, authorized by the
+/// host-drag token. Enter/over/leave answer `204`; a drop waits for the
+/// guest's effect and answers `{"effect":"copy"|"none"}`.
+async fn handle_host_drag(
     stream: &mut TcpStream,
     state: &State,
     body: &[u8],
@@ -339,55 +321,130 @@ async fn handle_host_drop(
             stream,
             "503 Service Unavailable",
             "text/plain",
-            b"host drop disabled",
+            b"host drag disabled",
         )
         .await;
     };
     if !authorized(header, token) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
     }
-    if body.len() > MAX_HOST_DROP_BYTES {
+    let Some(relay) = state.drag_in.clone() else {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"host drag disabled",
+        )
+        .await;
+    };
+    if body.len() > MAX_HOST_DRAG_BYTES {
         return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
     }
     if std::str::from_utf8(body).is_err() {
         return respond(stream, "400 Bad Request", "text/plain", b"not utf8").await;
     }
-    let Ok(event) = serde_json::from_slice::<DropEvent>(body) else {
+    let Ok(event) = serde_json::from_slice::<HostDragEvent>(body) else {
         return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
     };
     if !event.is_valid() {
-        return respond(stream, "400 Bad Request", "text/plain", b"invalid drop").await;
+        return respond(stream, "400 Bad Request", "text/plain", b"invalid drag").await;
     }
-    let mut queue = state.host_drop_queue.lock().await;
-    if queue.len() >= MAX_HOST_DROP_QUEUE {
-        queue.pop_front();
+    if event.phase != HostDragPhase::Drop {
+        relay.handle_host_event(event, None);
+        return respond(stream, "204 No Content", "text/plain", b"").await;
     }
-    queue.push_back(event);
-    respond(stream, "204 No Content", "text/plain", b"").await
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let handled = relay.handle_host_event(event, Some(reply_tx));
+    let effect = if handled {
+        tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(DragEffect::None)
+    } else {
+        DragEffect::None
+    };
+    respond(
+        stream,
+        "200 OK",
+        "application/json",
+        effect.answer().as_bytes(),
+    )
+    .await
 }
 
-/// `GET /host-drop-events`: drains the engine drop queue as one JSON
-/// array for the host tick. Authorized by the drop token, never the
-/// guest bridge token: the queue carries host file paths and the guest
-/// must not consume what the host tick drains.
-async fn handle_host_drop_events(
+/// `GET /drag-in/poll?wait=<secs>`: one pending drag-in command for the guest
+/// agent, long-polled up to `wait` seconds (`25` by default, at most `60`), or
+/// `204` when none arrives.
+async fn handle_drag_in_poll(
     stream: &mut TcpStream,
     state: &State,
-    header: &str,
+    query: Option<&str>,
 ) -> Result<(), BridgeError> {
-    let Some(token) = drop_token(state) else {
+    let Some(relay) = state.drag_in.clone() else {
         return respond(
             stream,
             "503 Service Unavailable",
             "text/plain",
-            b"host drop disabled",
+            b"drag-in disabled",
         )
         .await;
     };
-    if !authorized(header, token) {
-        return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
+    let wait_secs = query
+        .and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("wait=")))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(25)
+        .clamp(1, 60);
+    match relay
+        .next_command(std::time::Duration::from_secs(wait_secs))
+        .await
+    {
+        Some(command) => {
+            if !command.is_valid() {
+                return respond(stream, "400 Bad Request", "text/plain", b"bad command").await;
+            }
+            let body = serde_json::to_string(&command).unwrap_or_default();
+            respond(stream, "200 OK", "application/json", body.as_bytes()).await
+        }
+        None => respond(stream, "204 No Content", "text/plain", b"").await,
     }
-    let events: Vec<DropEvent> = state.host_drop_queue.lock().await.drain(..).collect();
-    let body = serde_json::to_string(&events).unwrap_or_default();
-    respond(stream, "200 OK", "application/json", body.as_bytes()).await
+}
+
+/// `POST /drag-in/event`: one state report from the guest agent's native
+/// drag source (`ready`, `ended`, `failed`).
+async fn handle_drag_in_event(
+    stream: &mut TcpStream,
+    state: &State,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    let Some(relay) = state.drag_in.clone() else {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"drag-in disabled",
+        )
+        .await;
+    };
+    if body.len() > 16 * 1024 {
+        return respond(stream, "413 Payload Too Large", "text/plain", b"too large").await;
+    }
+    let Ok(event) = serde_json::from_slice::<DragInGuestEvent>(body) else {
+        return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
+    };
+    if event.id() == 0 {
+        return respond(stream, "400 Bad Request", "text/plain", b"invalid id").await;
+    }
+    relay.handle_guest_event(event);
+    respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+/// The configured host-drag token, `None` when the route is off. An
+/// empty token is "off": `authorized` never accepts an empty expected
+/// credential (Basic `Og==` decodes to an empty user and password).
+fn drop_token(state: &State) -> Option<&str> {
+    state
+        .drop_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
 }

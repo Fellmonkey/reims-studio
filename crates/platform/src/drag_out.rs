@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
-    FALSE, GlobalFree, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, TRUE, WPARAM,
+    FALSE, GlobalFree, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, TRUE,
+    WPARAM,
 };
 use windows::Win32::System::Com::{
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -22,7 +23,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_HDROP, DoDragDrop, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropSource,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
     IDropSource_Impl, OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
@@ -150,7 +151,12 @@ fn watch_for_an_unheld_button(unheld: Arc<AtomicBool>, finished: Arc<AtomicBool>
                     // SAFETY: the tracker is a window of the drag's
                     // thread; the escape message is what its loop reads.
                     let posted = unsafe {
-                        PostMessageW(Some(tracker), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0))
+                        PostMessageW(
+                            Some(tracker),
+                            WM_KEYDOWN,
+                            WPARAM(VK_ESCAPE.0 as usize),
+                            LPARAM(0),
+                        )
                     };
                     debug_log(&format!(
                         "watchdog: escape posted to tracker {tracker:?} posted={posted:?}"
@@ -263,11 +269,7 @@ impl IDataObject_Impl for DragFiles_Impl {
         // SAFETY: the caller's format pointer, for this call.
         let asked = unsafe { asks_for_hdrop(pformatetc) };
         debug_log(&format!("QueryGetData asked_hdrop={asked}"));
-        if asked {
-            S_OK
-        } else {
-            DV_E_FORMATETC
-        }
+        if asked { S_OK } else { DV_E_FORMATETC }
     }
 
     fn GetCanonicalFormatEtc(
@@ -319,12 +321,11 @@ impl IDataObject_Impl for DragFiles_Impl {
 }
 
 impl IDropSource_Impl for DragFiles_Impl {
-    fn QueryContinueDrag(
-        &self,
-        fescapepressed: BOOL,
-        grfkeystate: MODIFIERKEYS_FLAGS,
-    ) -> HRESULT {
-        debug_log(&format!("QueryContinueDrag escape={} keys={grfkeystate:?}", fescapepressed.as_bool()));
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
+        debug_log(&format!(
+            "QueryContinueDrag escape={} keys={grfkeystate:?}",
+            fescapepressed.as_bool()
+        ));
         if fescapepressed.as_bool() {
             DRAGDROP_S_CANCEL
         } else if grfkeystate.contains(MK_LBUTTON) {

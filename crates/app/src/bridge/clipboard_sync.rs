@@ -561,15 +561,14 @@ pub(crate) fn capture_fingerprint(capture: &HostTypedCapture) -> String {
     }
 }
 
-/// The transfer method a typed capture should post with: `drag`
-/// when the capture is the payload an armed frontmost send is
-/// waiting for (the host-drop kick writes its files to the host
-/// clipboard, and this capture is that write coming back — the
-/// fingerprints matching is what ties the two together), falling
-/// back to the in-flight write's method while that send's pending
-/// is not armed yet (its clipboard write just landed and the
-/// capture contour raced the write's answer). Everything else is a
-/// plain host clipboard capture: `copy`.
+/// The transfer method a typed capture should post with: the armed
+/// frontmost send's method when the capture is its payload coming back
+/// (the send writes its files to the host clipboard, and this capture is
+/// that write returning - matching fingerprints tie the two together),
+/// falling back to the in-flight write's method while that send's pending
+/// is not armed yet (its clipboard write just landed and the capture
+/// contour raced the write's answer). Everything else is a plain host
+/// clipboard capture: `copy`.
 pub(crate) fn method_for_capture(
     capture: &HostTypedCapture,
     frontmost_paste: Option<&crate::state::PendingFrontmostPaste>,
@@ -878,7 +877,8 @@ fn meta_body_limit(policy: &ClipboardPolicy) -> u64 {
 /// generation it took in `taken`, and the launcher watches for the engine's `result`.
 pub(super) static DRAG_OUT_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The newest drag-out generation the launcher published.
-pub(super) static DRAG_OUT_CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static DRAG_OUT_CURRENT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// The `gen=<n>` a generation-stamped exchange file starts with.
 pub(super) fn exchange_generation(text: &str) -> Option<u64> {
@@ -1066,9 +1066,7 @@ pub(crate) fn guest_typed_clipboard(
             // the engine never takes it or the drag ends without a drop: a
             // guest drag that stayed inside the guest is not a copy to the
             // host, and a cancelled host drag is a cancel.
-            if meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag)
-                && !paths.is_empty()
-            {
+            if meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag) && !paths.is_empty() {
                 let absolute_paths = absolutize_paths(
                     &paths,
                     &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -1079,10 +1077,7 @@ pub(crate) fn guest_typed_clipboard(
                 // The hand-off runs on its own thread with no UI to report
                 // to: a line per step in a log beside the staging root is
                 // the only trace of how it ended.
-                let log_path = staged
-                    .parent()
-                    .unwrap_or(&staged)
-                    .join("drag-out.log");
+                let log_path = staged.parent().unwrap_or(&staged).join("drag-out.log");
                 std::thread::Builder::new()
                     .name(String::from("reims-studio.drag-out"))
                     .spawn(move || {

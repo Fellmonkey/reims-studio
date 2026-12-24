@@ -12,9 +12,10 @@ use crate::vm::NetworkSessionToken;
 
 use super::launch::{delete_help_supports_keep_files, write_vm_launch_log};
 use super::{
-    ASPECT_LOCK_ENV, CtlClient, DRAG_OUT_DIR_ENV, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, ctl_registered_displays,
-    ctl_registered_resolution, ctl_vm_dir, delete_args, host_drop_env_enabled, plain_absolute_arg,
-    qmp_socket_path, resume_resolution_update, wait_qemu_dead,
+    ASPECT_LOCK_ENV, CtlClient, DRAG_OUT_DIR_ENV, HOST_DRAG_TOKEN_ENV, HOST_DRAG_URL_ENV,
+    ctl_registered_displays, ctl_registered_resolution, ctl_vm_dir, delete_args,
+    host_drop_env_enabled, plain_absolute_arg, qmp_socket_path, resume_resolution_update,
+    wait_qemu_dead,
 };
 
 /// Slack when comparing a process creation time with wall-clock stamps:
@@ -265,26 +266,20 @@ impl CtlClient {
         if set_legacy_aspect_lock_env {
             command.env(ASPECT_LOCK_ENV, "1");
         }
-        // Host-drop: a capable engine whose VM opted in learns where
-        // to report drops onto its window (see `host_drop_env_enabled`
-        // for why the env goes out even without a GUI bridge).
+        // Live host-drag: a capable engine whose VM opted in learns where
+        // to report drags over its window (see `host_drop_env_enabled` for
+        // why the env goes out even without a GUI bridge).
         let drop_enabled = host_drop_env_enabled(
             crate::engine_supports_host_drop(&self.root, &self.engine_id),
             crate::load_vm_config(&self.root, name).is_some_and(|config| config.drop_to_guest),
         );
         if drop_enabled {
-            command.env(
-                HOST_DROP_URL_ENV,
-                format!(
-                    "http://127.0.0.1:{}/host-drop",
-                    crate::bridge_port_in(&self.root)
-                ),
-            );
+            let port = crate::bridge_port_in(&self.root);
+            let drag_url = format!("http://127.0.0.1:{port}/host-drag");
             // Same persisted token file `start_bridge` installs.
-            command.env(
-                HOST_DROP_TOKEN_ENV,
-                crate::host_drop_token(&self.root.join("vms").join(name)),
-            );
+            let token = crate::host_drop_token(&self.root.join("vms").join(name));
+            command.env(HOST_DRAG_URL_ENV, &drag_url);
+            command.env(HOST_DRAG_TOKEN_ENV, &token);
         }
         // Drag-out: the engine's window owns the pointer a guest drag has to
         // leave through, so it starts the host's own drag from the staged

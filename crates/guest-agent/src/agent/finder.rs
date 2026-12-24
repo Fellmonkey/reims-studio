@@ -2,10 +2,9 @@
 //! downloaded batch into a folder with Finder-style collision names,
 //! and resolving the mounted share. The Finder front-window delivery
 //! is gone: a clipboard copy only ever puts file URLs on the pasteboard
-//! (the user pastes where they want), and a host drop keeps the
-//! pasteboard for the host's pre-click + paste chord. The share stays
-//! the last resort when the guest has no usable pasteboard at all, so a
-//! launcher send still reaches the host instead of being lost.
+//! (the user pastes where they want). The share stays the last resort
+//! when the guest has no usable pasteboard at all, so a launcher send
+//! still reaches the host instead of being lost.
 
 use super::*;
 

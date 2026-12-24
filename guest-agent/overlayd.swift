@@ -1257,6 +1257,144 @@ final class OverlayController: NSObject {
     }
 }
 
+
+// MARK: - Native drag-in source
+
+final class DragInPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class DragInView: NSView {
+    weak var controller: DragInController?
+    var dragID: UInt64 = 0
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        controller?.beginDrag(id: dragID, event: event, view: self)
+    }
+}
+
+final class DragInController: NSObject, NSDraggingSource {
+    let stateDir = NSHomeDirectory() + "/.local/share/reims"
+    var commandPath: String { stateDir + "/drag-in-cmd.json" }
+    var eventsPath: String { stateDir + "/drag-in-events.log" }
+    let side: CGFloat = 24
+    var timer: Timer?
+    var sourceWindow: DragInPanel?
+    var pendingID: UInt64?
+    var pendingAt: Date?
+    var activeID: UInt64?
+    var files: [URL] = []
+
+    func start() {
+        timer = Timer.scheduledTimer(timeInterval: 0.01, target: self, selector: #selector(poll), userInfo: nil, repeats: true)
+    }
+
+    func emit(_ line: String) {
+        if !FileManager.default.fileExists(atPath: eventsPath) {
+            FileManager.default.createFile(atPath: eventsPath, contents: nil)
+        }
+        guard let handle = FileHandle(forWritingAtPath: eventsPath) else { return }
+        handle.seekToEndOfFile()
+        handle.write((line + "\n").data(using: .utf8)!)
+        handle.closeFile()
+    }
+
+    func uint64(_ value: Any?) -> UInt64? {
+        if let n = value as? NSNumber { return n.uint64Value }
+        return nil
+    }
+
+    @objc func poll() {
+        if let pending = pendingID, activeID == nil,
+           let since = pendingAt, Date().timeIntervalSince(since) > 2.0 {
+            finish()
+            emit("failed \(pending) no-press")
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: commandPath)) else { return }
+        try? FileManager.default.removeItem(atPath: commandPath)
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let op = object["op"] as? String,
+              let id = uint64(object["id"]) else { return }
+        if op == "cancel" {
+            if pendingID == id && activeID == nil {
+                finish()
+                emit("ended \(id) 0")
+            }
+            return
+        }
+        guard op == "start", pendingID == nil,
+              let x = object["x"] as? NSNumber,
+              let y = object["y"] as? NSNumber,
+              let paths = object["files"] as? [String], !paths.isEmpty else { return }
+        let urls = paths.map { URL(fileURLWithPath: $0) }
+        guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            emit("failed \(id) missing-file")
+            return
+        }
+        let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1216, height: 728)
+        let px = frame.minX + CGFloat(truncating: x) * frame.width
+        let py = frame.minY + (1.0 - CGFloat(truncating: y)) * frame.height
+        let rect = NSRect(x: px - side / 2, y: py - side / 2, width: side, height: side)
+        let panel = DragInPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .popUpMenu
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let view = DragInView(frame: NSRect(x: 0, y: 0, width: side, height: side))
+        view.controller = self
+        view.dragID = id
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        sourceWindow = panel
+        pendingID = id
+        pendingAt = Date()
+        files = urls
+        emit("ready \(id)")
+    }
+
+    func beginDrag(id: UInt64, event: NSEvent, view: NSView) {
+        guard pendingID == id, !files.isEmpty else { return }
+        activeID = id
+        pendingAt = nil
+        let items: [NSDraggingItem] = files.enumerated().map { index, url in
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            icon.size = NSSize(width: 48, height: 48)
+            let offset = CGFloat(index) * 6
+            item.setDraggingFrame(NSRect(x: offset, y: offset, width: 48, height: 48), contents: icon)
+            return item
+        }
+        let session = view.beginDraggingSession(with: items, event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        session.draggingFormation = .pile
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        return .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let id = activeID ?? pendingID ?? 0
+        emit("ended \(id) \(operation.isEmpty ? 0 : 1)")
+        finish()
+    }
+
+    func finish() {
+        sourceWindow?.orderOut(nil)
+        sourceWindow = nil
+        pendingID = nil
+        pendingAt = nil
+        activeID = nil
+        files = []
+    }
+}
+
+let dragIn = DragInController()
+dragIn.start()
+
 let controller = OverlayController()
 controller.start()
 NSApplication.shared.run()

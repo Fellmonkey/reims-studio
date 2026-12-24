@@ -11,10 +11,6 @@ fn bridge_messages_route_to_their_group() {
             Message::GuestNetworkRead(Ok(String::new())),
             BridgeGroup::Guest,
         ),
-        (
-            Message::HostDropEvents(Ok(Vec::new())),
-            BridgeGroup::HostDrop,
-        ),
         (Message::SendIncomingToGuest, BridgeGroup::Frontmost),
         (
             Message::FrontmostPastePressed(Ok(())),

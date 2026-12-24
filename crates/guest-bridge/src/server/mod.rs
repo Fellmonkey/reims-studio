@@ -383,8 +383,8 @@ fn build_state(config: BridgeConfig) -> State {
     State {
         token: config.token,
         drop_token: config.drop_token,
+        drag_in: config.drag_in,
         install_secret: config.install_secret,
-        host_drop_queue: Mutex::new(std::collections::VecDeque::new()),
         share_dir: config.share_dir,
         tools_dir: config.tools_dir,
         guest_tools: config.guest_tools,

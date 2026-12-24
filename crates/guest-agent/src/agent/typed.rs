@@ -36,7 +36,12 @@ impl Agent {
     /// cc) uploads again. Files staged under
     /// `~/ReimsClipboard-*` (our own host-applied payloads) are
     /// never re-uploaded.
-    pub(super) async fn sync_guest_files(&mut self, change_count: u64, paths: &[String], drag: bool) {
+    pub(super) async fn sync_guest_files(
+        &mut self,
+        change_count: u64,
+        paths: &[String],
+        drag: bool,
+    ) {
         let method = if drag { "drag" } else { "copy" };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum WorkStatus {
@@ -218,10 +223,7 @@ impl Agent {
                 ));
             }
             let upload_id_text = guest_counter_next.to_string();
-            let portal_path = format!(
-                "/files/{}",
-                percent_encode_segment(DRAG_MANIFEST_NAME)
-            );
+            let portal_path = format!("/files/{}", percent_encode_segment(DRAG_MANIFEST_NAME));
             let client = self.client.clone();
             let outcome = client
                 .post_bytes_streaming_with_headers(
@@ -477,12 +479,10 @@ impl Agent {
     /// cancel polling, is renamed into place only at the
     /// meta-advertised size (unknown/0 from an older bridge: curl
     /// success is enough), and only then published to the pasteboard
-    /// as file URLs. Both a clipboard copy and a host drop stay on the
-    /// pasteboard: a copy must let the user paste where they want
-    /// (never auto-deliver into a Finder window or the Desktop), and
-    /// the drop's host pre-click already focuses the exact drop point
-    /// before the paste chord. With no usable pasteboard at all the
-    /// shared folder receives the payload instead of losing it. A
+    /// as file URLs. A clipboard copy or a launcher send stays on the
+    /// pasteboard: the user pastes where they want (never auto-deliver
+    /// into a Finder window or the Desktop). With no usable pasteboard at
+    /// all the shared folder receives the payload instead of losing it. A
     /// size mismatch or a failed download refuses the whole payload
     /// before any write and never records it as applied.
     pub(super) async fn apply_typed_files_from_host(
@@ -652,13 +652,11 @@ impl Agent {
             // timeout-after-write can be probed instead of counted
             // as a failure.
             let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
-            // Pasteboard delivery only, for every method: a clipboard
-            // copy puts file URLs on the pasteboard so the user pastes
-            // where they want (the Finder front window - visible or
-            // minimized - is never an implicit destination), and a host
-            // drop keeps it for the host's restored pre-click + paste
-            // chord. The staging files stay referenced by the pasteboard
-            // until the next apply supersedes them.
+            // Pasteboard delivery only, for every method: the files go on
+            // the pasteboard so the user pastes where they want (the
+            // Finder front window - visible or minimized - is never an
+            // implicit destination). The staging files stay referenced by
+            // the pasteboard until the next apply supersedes them.
             // The journal destination is the frontmost application at
             // apply time, or the share when that is the last resort.
             let mut delivery_dest = self.pasteboard_dest();

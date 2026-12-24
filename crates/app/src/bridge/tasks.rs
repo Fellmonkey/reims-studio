@@ -2,12 +2,11 @@ use super::clipboard_sync::{
     HostTypedCapture, PlatformHostClipboard, capture_typed_clipboard, claim_paste,
     confirm_paste_done, guest_typed_clipboard, new_paste_claim_token, post_typed_clipboard,
 };
-use super::typing::{click_at, press_keys};
+use super::typing::press_keys;
 
-/// The `FrontmostClipboardWritten` success payload: the written files,
-/// the fingerprint the capture contour will stamp for them, and the
-/// send's optional pre-press tablet click (host drops only).
-pub(crate) type FrontmostWrittenPayload = (Vec<PathBuf>, String, Option<(u32, u32)>);
+/// The `FrontmostClipboardWritten` success payload: the written files and
+/// the fingerprint the capture contour will stamp for them.
+pub(crate) type FrontmostWrittenPayload = (Vec<PathBuf>, String);
 use crate::Message;
 use iced::Task;
 use std::path::PathBuf;
@@ -93,8 +92,8 @@ pub(crate) fn host_typed_capture_task(
 }
 
 /// Posts one typed capture on a worker thread, stamped with the
-/// transfer `method` the capture handler decided (host-drop files
-/// post as `drag`, clipboard captures as `copy`).
+/// transfer `method` the capture handler decided (ordinary clipboard
+/// captures and dashboard sends post as `copy`).
 pub(crate) fn typed_clipboard_post_task(
     port: u16,
     token: String,
@@ -588,12 +587,8 @@ pub(crate) fn guest_paste_send_task(
 /// (predicted under the effective policy's `max_files_bytes`, the cap
 /// the capture itself enforces). The caller arms its pending frontmost
 /// paste from that fingerprint.
-/// `pre_click` (an absolute tablet point) rides along untouched: the
-/// sends that carry one are host drops, whose press task clicks the drop
-/// point before the paste chord (see [`frontmost_paste_press_task`]).
 pub(crate) fn frontmost_clipboard_write_task(
     files: Vec<PathBuf>,
-    pre_click: Option<(u32, u32)>,
     max_files_bytes: u64,
 ) -> Task<Message> {
     Task::perform(
@@ -604,7 +599,7 @@ pub(crate) fn frontmost_clipboard_write_task(
                 }
                 let fingerprint =
                     super::clipboard_sync::expected_files_fingerprint(&files, max_files_bytes);
-                Ok((files, fingerprint, pre_click))
+                Ok((files, fingerprint))
             })
             .await
             .unwrap_or_else(|error| Err(format!("clipboard write task failed: {error}")))
@@ -618,102 +613,39 @@ pub(crate) fn frontmost_clipboard_write_task(
 /// pasteboard on its own when the bridge publishes them, it never stages
 /// a `/input/paste` request for files, so there is no sequence to claim.
 /// Runs on a blocking thread: the QMP socket is synchronous.
-///
-/// `pre_click`, when armed by a host drop, clicks the absolute tablet
-/// point first so the app under the drop point holds focus when the
-/// chord lands (same QMP session, immediately before the press).
 pub(crate) fn frontmost_paste_press_task(
     keys: Vec<String>,
     socket: std::path::PathBuf,
-    pre_click: Option<(u32, u32)>,
 ) -> Task<Message> {
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                press_frontmost_paste_blocking(keys, socket, pre_click)
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("frontmost paste task failed: {error}")))
+            tokio::task::spawn_blocking(move || press_frontmost_paste_blocking(keys, socket))
+                .await
+                .unwrap_or_else(|error| Err(format!("frontmost paste task failed: {error}")))
         },
         Message::FrontmostPastePressed,
     )
 }
 
 /// The blocking body of [`frontmost_paste_press_task`]: one QMP session
-/// that clicks the drop point (when armed) and then presses the paste
-/// chord. Split out so tests can drive it against a fake QMP peer without
-/// an iced executor.
+/// that presses the paste chord. Split out so tests can drive it against a
+/// fake QMP peer without an iced executor.
 fn press_frontmost_paste_blocking(
     keys: Vec<String>,
     socket: std::path::PathBuf,
-    pre_click: Option<(u32, u32)>,
 ) -> Result<(), String> {
     let session_key = crate::qmp::SessionKey::new(Some(socket), 0);
     crate::qmp::with_qmp_session(&session_key, |reader| {
-        if let Some((x, y)) = pre_click {
-            click_at(reader, x, y)?;
-        }
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         press_keys(reader, &refs)
     })
 }
 
-/// Parses one `GET /host-drop-events` body: a JSON array of drop
-/// reports. Empty arrays parse to an empty vec; anything else —
-/// non-JSON, a non-array, malformed entries — is an `Err` the handler
-/// ignores like the other silent polls (the next tick re-polls; a
-/// report the bridge already drained is gone either way).
-pub(crate) fn parse_host_drop_events(
-    body: &str,
-) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
-    serde_json::from_str(body).map_err(|error| error.to_string())
-}
-
-/// Drains the bridge's buffered engine drop reports
-/// (`GET /host-drop-events`) and parses them. The drain is authorized by
-/// the VM's persistent drop token (never the guest bridge token), read in
-/// this worker thread. Blocking; call on a worker.
-fn drain_host_drop_events(
-    port: u16,
-    vm_dir: &std::path::Path,
-    locale: crate::i18n::Locale,
-) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
-    let token = crate::bridge::host_drop_token(vm_dir);
-    let body = bridge_get_text(
-        port,
-        &token,
-        "/host-drop-events",
-        locale,
-        "clip-network-read-failed",
-        "clip-network-body-failed",
-    )?;
-    parse_host_drop_events(&body)
-}
-
-/// Drains the bridge's buffered engine drop reports
-/// (`GET /host-drop-events`) on a worker thread, for the tick handler
-/// to stage and paste into the guest.
-pub(crate) fn host_drop_events_task(
-    port: u16,
-    vm_dir: std::path::PathBuf,
-    locale: crate::i18n::Locale,
-) -> Task<Message> {
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &vm_dir, locale))
-                .await
-                .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
-        },
-        Message::HostDropEvents,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestAgentState, GuestDnsState, cached_error_text, drain_host_drop_events,
-        guest_agent_state, guest_dns_state, parse_guest_paste_pending, parse_host_drop_events,
-        press_frontmost_paste_blocking,
+        GuestAgentState, GuestDnsState, cached_error_text, guest_agent_state, guest_dns_state,
+        parse_guest_paste_pending, press_frontmost_paste_blocking,
     };
     use crate::i18n::Locale;
 
@@ -884,25 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn host_drop_events_parse_the_drained_array() {
-        let events = parse_host_drop_events(
-            r#"[{"display_index":1,"norm_x":0.5,"norm_y":0.25,"in_image":true,"paths":["C:/a.txt"]}]"#,
-        )
-        .expect("valid events");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].display_index, 1);
-        assert_eq!(events[0].norm_x, 0.5);
-        assert_eq!(events[0].paths, ["C:/a.txt"]);
-        assert_eq!(parse_host_drop_events("[]").expect("empty"), Vec::new());
-        for body in ["not json", "{}", "[{\"display_index\":0}]"] {
-            assert!(
-                parse_host_drop_events(body).is_err(),
-                "{body:?} must not parse as events"
-            );
-        }
-    }
-
-    #[test]
     fn guest_paste_pending_parses_empty_and_sequence() {
         assert_eq!(parse_guest_paste_pending("", Locale::ENGLISH), Ok(None));
         assert_eq!(parse_guest_paste_pending("  \n", Locale::ENGLISH), Ok(None));
@@ -979,7 +892,6 @@ mod tests {
     /// the peer captured.
     fn run_frontmost_press(
         keys: &[&str],
-        pre_click: Option<(u32, u32)>,
         mut respond: impl FnMut(&serde_json::Value) -> crate::qmp::FakeAction + Send + 'static,
     ) -> (Result<(), String>, Vec<serde_json::Value>) {
         let _session_lock = crate::qmp::lock_for_test();
@@ -991,7 +903,7 @@ mod tests {
             crate::qmp::serve_fake_qmp(stream, |request, _captured| respond(request))
         });
         let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
-        let outcome = press_frontmost_paste_blocking(keys, socket, pre_click);
+        let outcome = press_frontmost_paste_blocking(keys, socket);
         // Drop the cached session so the fake peer sees EOF and the
         // server thread can return what it captured.
         crate::qmp::invalidate_qmp_session();
@@ -1010,52 +922,8 @@ mod tests {
     }
 
     #[test]
-    fn frontmost_press_clicks_then_sends_the_paste_chord() {
-        let (outcome, captured) =
-            run_frontmost_press(&["meta_l", "v"], Some((1234, 5678)), |_request| {
-                crate::qmp::FakeAction::AutoReply
-            });
-        outcome.expect("the press succeeds");
-        assert_eq!(
-            press_requests(&captured),
-            vec![
-                serde_json::json!({
-                    "execute": "input-send-event",
-                    "arguments": { "events": [
-                        { "type": "abs", "data": { "axis": "x", "value": 1234 } },
-                        { "type": "abs", "data": { "axis": "y", "value": 5678 } },
-                    ] },
-                }),
-                serde_json::json!({
-                    "execute": "input-send-event",
-                    "arguments": { "events": [
-                        { "type": "btn", "data": { "button": "left", "down": true } },
-                    ] },
-                }),
-                serde_json::json!({
-                    "execute": "input-send-event",
-                    "arguments": { "events": [
-                        { "type": "btn", "data": { "button": "left", "down": false } },
-                    ] },
-                }),
-                serde_json::json!({
-                    "execute": "send-key",
-                    "arguments": {
-                        "keys": [
-                            { "type": "qcode", "data": "meta_l" },
-                            { "type": "qcode", "data": "v" },
-                        ],
-                        "hold-time": 40,
-                    },
-                }),
-            ],
-            "the drop point is clicked (move, press, release) before the chord"
-        );
-    }
-
-    #[test]
-    fn frontmost_press_without_a_drop_point_sends_no_pointer_event() {
-        let (outcome, captured) = run_frontmost_press(&["meta_l", "v"], None, |_request| {
+    fn frontmost_press_sends_only_the_paste_chord() {
+        let (outcome, captured) = run_frontmost_press(&["meta_l", "v"], |_request| {
             crate::qmp::FakeAction::AutoReply
         });
         outcome.expect("the press succeeds");
@@ -1076,37 +944,11 @@ mod tests {
         );
     }
 
-    /// A QMP error while clicking the drop point aborts the press: the
-    /// chord must not land in whatever window the failed click left
-    /// frontmost.
-    #[test]
-    fn frontmost_press_click_error_aborts_before_the_chord() {
-        let (outcome, captured) =
-            run_frontmost_press(&["meta_l", "v"], Some((10, 20)), |request| {
-                if request["execute"] == "input-send-event" {
-                    crate::qmp::FakeAction::Reply(serde_json::json!({
-                        "error": { "class": "GenericError", "desc": "no tablet" },
-                    }))
-                } else {
-                    crate::qmp::FakeAction::AutoReply
-                }
-            });
-        let error = outcome.expect_err("the click error surfaces");
-        assert!(error.contains("click at (10, 20) failed"), "{error}");
-        assert!(error.contains("no tablet"), "{error}");
-        assert!(
-            captured
-                .iter()
-                .all(|request| request["execute"] != "send-key"),
-            "a failed click must abort before the chord: {captured:?}"
-        );
-    }
-
     /// A rejected chord surfaces with the press context: the qcodes in
     /// the error are the ones actually attempted.
     #[test]
     fn frontmost_press_chord_error_keeps_its_context() {
-        let (outcome, _captured) = run_frontmost_press(&["meta_l", "v"], None, |request| {
+        let (outcome, _captured) = run_frontmost_press(&["meta_l", "v"], |request| {
             if request["execute"] == "send-key" {
                 crate::qmp::FakeAction::Reply(serde_json::json!({
                     "error": { "class": "GenericError", "desc": "no keyboard" },
@@ -1124,7 +966,7 @@ mod tests {
     /// context instead of hanging or swallowing the failure.
     #[test]
     fn frontmost_press_chord_disconnect_keeps_its_context() {
-        let (outcome, _captured) = run_frontmost_press(&["meta_l", "v"], None, |request| {
+        let (outcome, _captured) = run_frontmost_press(&["meta_l", "v"], |request| {
             if request["execute"] == "send-key" {
                 crate::qmp::FakeAction::DropWithoutReply
             } else {
@@ -1133,46 +975,5 @@ mod tests {
         });
         let error = outcome.expect_err("the dropped connection surfaces");
         assert!(error.starts_with("send-key meta_l+v failed:"), "{error}");
-    }
-
-    // Cross-module seams for the host-drop pipeline test in
-    // `actions::update::tests`: `tasks` is a private module, so tests
-    // outside it reach these helpers as methods on the studio (inherent
-    // impls resolve without naming the module).
-    impl crate::Studio {
-        /// Presses what the reducer armed on the pending send: its drop
-        /// point plus the paste chord `keys`, over a fake QMP peer.
-        /// Returns only the press's own requests (the session handshake
-        /// is filtered out).
-        pub(crate) fn press_pending_frontmost_for_test(
-            &self,
-            keys: &[&str],
-            respond: impl FnMut(&serde_json::Value) -> crate::qmp::FakeAction + Send + 'static,
-        ) -> (Result<(), String>, Vec<serde_json::Value>) {
-            let pre_click = self
-                .bridge
-                .frontmost_paste
-                .as_ref()
-                .and_then(|pending| pending.pre_click);
-            let (outcome, captured) = run_frontmost_press(keys, pre_click, respond);
-            let requests = captured
-                .into_iter()
-                .filter(|request| request["execute"] != "qmp_capabilities")
-                .collect();
-            (outcome, requests)
-        }
-
-        /// Drains the bridge's buffered drop reports through
-        /// [`drain_host_drop_events`] on a worker.
-        pub(crate) async fn drain_host_drop_events_for_test(
-            &self,
-            port: u16,
-            vm_dir: std::path::PathBuf,
-        ) -> Result<Vec<reims_guest_bridge::DropEvent>, String> {
-            let locale = self.locale.active;
-            tokio::task::spawn_blocking(move || drain_host_drop_events(port, &vm_dir, locale))
-                .await
-                .unwrap_or_else(|error| Err(format!("host drop events task failed: {error}")))
-        }
     }
 }

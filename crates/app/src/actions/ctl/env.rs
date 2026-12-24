@@ -32,13 +32,14 @@ pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -
     config.lock_aspect_ratio && config.graphics.supports_aspect_lock() && !shape_supported
 }
 
-/// Environment switches a host-drop-capable engine reads at start: the
-/// loopback URL of the launcher bridge's `POST /host-drop` route (the
-/// engine reports files dropped onto its window there, with the
-/// normalized position) and the persistent per-VM token that route
-/// requires (see `crate::bridge::host_drop_token`; the guest never learns it).
-pub(crate) const HOST_DROP_URL_ENV: &str = "REIMS_HOST_DROP_URL";
-pub(crate) const HOST_DROP_TOKEN_ENV: &str = "REIMS_HOST_DROP_TOKEN";
+/// Environment switches a drag-in-capable engine reads at start: the loopback
+/// URL of the launcher bridge's `POST /host-drag` route (a window with a real
+/// OS drop target reports live drag enter/over/leave/drop events there with
+/// the dragged host paths and normalized position) and the persistent per-VM
+/// token that route requires (see `crate::bridge::host_drop_token`; the guest
+/// never learns it).
+pub(crate) const HOST_DRAG_URL_ENV: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_URL";
+pub(crate) const HOST_DRAG_TOKEN_ENV: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN";
 
 /// Environment switch a drag-out-capable engine reads at start: a folder
 /// the launcher hands the staged files of a guest drag through. The engine
@@ -48,11 +49,11 @@ pub(crate) const HOST_DROP_TOKEN_ENV: &str = "REIMS_HOST_DROP_TOKEN";
 /// drag happens (see `bridge::clipboard_sync`).
 pub(crate) const DRAG_OUT_DIR_ENV: &str = "REIMS_DRAG_OUT_DIR";
 
-/// Whether a start should hand the engine the host-drop env: the
+/// Whether a start should hand the engine the live host-drag env: the
 /// bundle advertises the `host-drop` capability AND the VM's
 /// `drop_to_guest` toggle is on. The env is set even when no GUI
 /// bridge will receive the reports (a CLI in-process start): the
-/// engine then gets a connection refusal on a drop and warns in its
+/// engine then gets a connection refusal on a drag and warns in its
 /// own log, which is preferable to the toggle silently doing nothing
 /// in the GUI case.
 /// (resume goes through the same `start`, so it inherits this.)

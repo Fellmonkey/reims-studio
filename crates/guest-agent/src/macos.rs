@@ -66,9 +66,8 @@ pub fn spawn_drag_watcher(wake: std::sync::Arc<tokio::sync::Notify>) {
                         // the pasteboard's types a moment before its file
                         // URLs are readable, and the second look catches
                         // that without polling the tick every few ms.
-                        confirm_at = Some(
-                            std::time::Instant::now() + std::time::Duration::from_millis(80),
-                        );
+                        confirm_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(80));
                     } else if confirm_at.is_some_and(|at| std::time::Instant::now() >= at) {
                         confirm_at = None;
                         wake.notify_one();

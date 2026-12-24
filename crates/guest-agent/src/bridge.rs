@@ -727,6 +727,39 @@ impl BridgeClient {
             .await
     }
 
+    /// One drag-in command longpoll (`GET /drag-in/poll?wait=`): `204`
+    /// is no command, `200` carries one JSON command body.
+    pub async fn longpoll_drag_in(&self, wait_secs: u64) -> Result<Option<Vec<u8>>, ExchangeError> {
+        let path = format!("/drag-in/poll?wait={wait_secs}");
+        let total = Duration::from_secs(wait_secs).saturating_add(Duration::from_secs(5));
+        let response = self
+            .request_timed("GET", &path, b"", &[], FAST_CONNECT_TIMEOUT, total)
+            .await?;
+        match response.status {
+            204 => Ok(None),
+            200 => Ok(Some(response.body)),
+            _ => {
+                response.ensure_success()?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Reports one drag-source state event (`POST /drag-in/event`).
+    pub async fn post_drag_in_event(&self, body: &[u8]) -> Result<(), ExchangeError> {
+        let response = self
+            .request_timed(
+                "POST",
+                "/drag-in/event",
+                body,
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()
+    }
+
     /// Maps one longpoll HTTP answer to a [`MetaResponse`]. `503`
     /// (policy disabled, still carrying the `X-Clip-Policy` header) is
     /// a successful mapping only when `allow_disabled` is set — the
