@@ -63,20 +63,29 @@ this list):
   `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` to `<portable>/drag-out` at every start
   (the engine reads it on Windows, and requires every staged path to lie inside
   that directory). A guest drag uploads a `reims-drag-manifest.txt` into its
-  portal staging dir first; the launcher's watcher creates placeholders inside
-  the exchange and writes a generation-stamped `request` (`gen=<n>`, then one
-  absolute path a line), copies each portal file over its placeholder as it
-  lands, and writes `ready` (`gen=<n>`) once all files are whole. A direct
-  hand-off without a manifest writes `request` and `ready` together after its
-  downloads finish. The engine leaves a request alone until `ready` matches and
-  takes it only while the left button is held with the guest's drag at an edge:
-  it writes `taken`, runs the host's own OLE drag (files marked as from the
+  portal staging dir first; the simple format is `id=<batch>` then flat
+  `name=<upload name>` / `size=<bytes>` pairs, while a drag carrying folders
+  (or renamed paths) also writes `extended=1`, `item=<top-level item>`,
+  `dir=<relative folder path>` and a `path=<relative file path>` after each
+  file's size. The guest agent expands folders recursively (empty folders
+  included, links skipped), uploads their files flat to the portal and keeps
+  the logical tree in that manifest. The launcher's watcher recreates the
+  folders and placeholder files inside the exchange, publishes a
+  generation-stamped `request` (`gen=<n>`, then one absolute staged path per
+  top-level item) and copies each portal file over its placeholder as it
+  lands, then writes `ready` (`gen=<n>`) once all files are whole. It accepts
+  at most 64 top-level items, 1024 files and 2048 folders, 16 GiB together.
+  A direct hand-off without a manifest writes `request` and `ready` together
+  after its downloads finish. The engine leaves a request alone until `ready`
+  matches and takes it only while the left button is held with the guest's
+  drag at an edge: it writes `taken`, runs the host's own OLE drag (folders
+  go out whole with their trees, every regular file marked as from the
   internet) so the pointer leaves the window and the drop lands where the mouse
   is, then writes `result` (`dropped`/`cancelled`) and lifts the guest's
   buttons. A request that waits as the button goes down or up is answered
-  `cancelled`, and a drag that never reaches the edge or is superseded leaves the
-  files where they were: nothing is copied to a host folder behind the person's
-  back. The old `REIMS_DRAG_OUT_DIR` name is no longer read.
+  `cancelled`, and a drag that never reaches the edge or is superseded leaves
+  the files where they were: nothing is copied to a host folder behind the
+  person's back. The old `REIMS_DRAG_OUT_DIR` name is no longer read.
 - `vm-suspend` is advertised only where the device-snapshot support
   actually ships — the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel

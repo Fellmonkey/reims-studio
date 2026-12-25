@@ -32,8 +32,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod change_gate;
 mod clip_echo;
 mod config;
+mod drag_files;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod drag_in;
+mod file_upload;
 mod finder;
 mod guest_sync;
 mod journal;

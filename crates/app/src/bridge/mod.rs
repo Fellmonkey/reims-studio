@@ -5,6 +5,7 @@ mod dns;
 mod drag_in;
 mod drag_ingress;
 mod drag_out;
+mod drag_out_manifest;
 mod drop_files;
 mod file_delivery;
 mod headless;
