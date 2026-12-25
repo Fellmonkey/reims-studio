@@ -48,13 +48,23 @@ The repository is also a Nix flake (`flake.nix`, `nix/package.nix`,
 `nix/module.nix`): `packages.<system>.reims-studio` builds the launcher from
 source for x86-64 and ARM64 Linux; `apps.default` runs it; `overlays.default`
 exposes `pkgs.reims-studio`; `nixosModules.default` adds
-`programs.reims-studio.enable` (and an optional `package`). The wrapper
-supplies the X11/Wayland libraries and `libxkbcommon-x11` through
-`LD_LIBRARY_PATH`, appends `/run/opengl-driver/lib` for NixOS Vulkan drivers,
-defaults `REIMS_PORTABLE_DIR` to `$XDG_DATA_HOME/reims-studio`, and sets
-`REIMS_PACKAGE_MANAGER=nix` so the in-app updater refuses to overwrite the
-store and names Nix as the update path. Source checkouts commit the prebuilt
-macOS guest helpers under `crates/app/assets-prebuilt/`, so the default source
+`programs.reims-studio.enable` (plus optional `package` and `hostTuning`,
+default true). The wrapper supplies the X11/Wayland libraries,
+`libxkbcommon-x11` and the Vulkan loader through `LD_LIBRARY_PATH`, appends
+`/run/opengl-driver/lib` for NixOS Vulkan drivers, defaults `REIMS_PORTABLE_DIR`
+to `$XDG_DATA_HOME/reims-studio`, and sets `REIMS_PACKAGE_MANAGER=nix` so the
+in-app updater refuses to overwrite the store and names Nix as the update path.
+`reims-clip-tool` is installed beside the launcher in `libexec/` (with a `bin/`
+symlink) so clipboard sync resolves it. `hostTuning` is a set of independent
+fixes, all enabled by default: `vulkan` (adds `vulkan-loader` to
+`hardware.graphics.extraPackages`), `kvmIgnoreMsrs` (persists
+`options kvm ignore_msrs=Y`), `maxMapCount` (sets `vm.max_map_count = 4194304`),
+and `udevRules` (installs the USB passthrough and raw-disk rules at
+`70-reims-ctl-usb.rules` and `71-reims-ctl-disk.rules`, the paths Doctor reads).
+Doctor's USB usability probe skips hub nodes (`bDeviceClass` 09) because the
+upstream passthrough rule intentionally excludes hubs. Source checkouts commit
+the prebuilt macOS guest helpers under `crates/app/assets-prebuilt/`, so the
+default source
 and Nix builds embed them like the official bundles; `guestAssets` (a directory
 with `guest-agent`, `wingeom` and `overlayd`) can override that baseline.
 
