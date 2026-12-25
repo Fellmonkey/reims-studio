@@ -18,5 +18,7 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
+    hardware.graphics.enable = lib.mkDefault true;
+    hardware.graphics.extraPackages = [ pkgs.vulkan-loader ];
   };
 }
