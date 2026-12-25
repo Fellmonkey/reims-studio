@@ -357,8 +357,6 @@ fn domain(message: &Message) -> Domain {
         | Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
-        | Message::HostDropEvents(_)
-        | Message::HostDropStaged { .. }
         | Message::FrontmostClipboardWritten(_)
         | Message::FrontmostPastePressed(_) => Domain::Bridge,
         Message::MetricsFetched(_)

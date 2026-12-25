@@ -154,7 +154,7 @@ local/153	The ARM host fetched the shared engines-<channel> index or cached it u
 local/154	The ARM master fallback pointed at the x86_64 master index	arm_master_fallback_never_points_at_the_x64_master
 local/155	A missing ARM master index was a catalog error instead of an empty catalog	arm_master_404_yields_an_empty_catalog
 local/156	A failed clipboard post left the Windows capture probe advanced, so the same clipboard content was never retried	a_failed_clipboard_post_forgets_the_probed_sequence
-local/157	Files dropped onto the engine window stopped reaching the guest when the launcher-window transfer was removed	host_drop_pipeline_from_bridge_post_to_paste_chord
+local/157	Files dropped onto the engine window stopped reaching the guest when the launcher-window transfer was removed	host_drag_live_route_reaches_the_guest_drag_relay
 local/158	The guest-to-host clipboard contour had no end-to-end guard across the bridge	guest_clipboard_round_trips_to_the_host
 local/159	One lost loopback health probe under the guest agent's connection storm stopped every bridge poll and read as a flapping bridge	a_single_failed_probe_keeps_the_bridge_session
 local/160	Guest files landed in share/incoming or were seeded as a second clipboard copy to paste, instead of landing once in the frontmost Explorer folder or Desktop	guest_files_round_trip_to_the_host
@@ -167,7 +167,7 @@ local/166	Windows accept inherited the listener's non-blocking mode, so the firs
 local/167	The elevated TAP install interpolated the portable root into PowerShell script text, so a folder named $(calc) executed elevated	tap_install_command_quotes_the_portable_root
 local/168	Token-bearing guest scripts and plists were world-readable in the share	prepare_writes_token_bearing_tools_files_owner_only
 local/169	/bootstrap served install.sh (with the bearer token) to any local peer	bootstrap_requires_the_install_secret_when_configured
-local/170	/host-drop-events returned host paths to, and let the guest drain, the host queue	host_drop_events_requires_the_drop_token
+local/170	Files dropped onto the engine window must reach the guest drag relay under the host-only drag token, never the guest bridge token	host_drag_route_requires_the_host_only_drag_token
 local/171	An empty expected credential matched Basic Og== (empty user and password)	empty_expected_token_authorizes_nothing
 local/172	The rendered install command and the bridge gate could disagree on the bootstrap secret	install_secret_is_derived_from_the_bridge_token
 local/173	A hub being shut down could still be handed out from the registry	hub_registry_never_hands_out_a_hub_being_released
@@ -356,3 +356,6 @@ local/355	The daemon could be steered by a manifest planted in the guest-writabl
 local/356	The tools-only Recovery payload created an account instead of only installing the daemon	tools_only_payload_installs_the_daemon_without_an_account
 local/357	guest_tools defaulted false (or was serialized at true), breaking existing VMs and the zero-touch default	vm_config_guest_tools_defaults_true_and_round_trips
 local/358	The CLI ignored --no-guest-tools, so headless-created VMs could not opt out	no_guest_tools_flag_turns_the_vm_switch_off
+local/359	The launcher set the retired REIMS_DRAG_OUT_DIR, so the engine never saw the drag-out exchange	drag_out_env_names_the_engine_window_variable
+local/360	The drag-ingress watcher staged files outside the engine's drag-out directory and could mark a superseded generation ready	drag_ingress_stages_inside_the_engine_exchange_directory
+local/361	The direct guest-drag hand-off staged files outside the engine's drag-out directory and never wrote ready	guest_drag_payload_is_staged_inside_the_engine_exchange_directory

@@ -9,8 +9,6 @@ use reims_core::prelude::{ClipKind, ClipboardPolicy};
 use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio, current_clipboard_policy};
 
-use super::host_drop::kick_host_drop;
-
 /// The Cmd+V chord for a guest paste, parsed through the VM keymap with
 /// the bare `meta_l` fallback QEMU accepts (shared by the staged-paste
 /// press and the frontmost-app send).
@@ -141,17 +139,10 @@ pub(crate) fn frontmost_paste_action(
 /// notice, never a clipboard write), an empty list is the no-files
 /// notice, then the host-clipboard write runs on a worker. The pending
 /// state is armed by [`Message::FrontmostClipboardWritten`] once the
-/// write lands. `pre_click` is the host-drop-only tablet click armed
-/// into the pending (dashboard sends pass `None`). `is_drop` marks
-/// the send as an engine-window host drop: the pending (and the
-/// payload the capture contour then posts) carries method `drag`
-/// instead of `copy`, so the guest overlay labels the batch by how
-/// it arrived.
+/// write lands.
 pub(super) fn start_frontmost_send(
     studio: &mut Studio,
     files: Vec<std::path::PathBuf>,
-    pre_click: Option<(u32, u32)>,
-    is_drop: bool,
 ) -> Task<Message> {
     if frontmost_gate_refused(studio) {
         return Task::none();
@@ -165,14 +156,9 @@ pub(super) fn start_frontmost_send(
         return Task::none();
     }
     studio.bridge.frontmost_write_pending = true;
-    studio.bridge.frontmost_write_method = if is_drop {
-        reims_guest_bridge::ClipboardMethod::Drag
-    } else {
-        reims_guest_bridge::ClipboardMethod::Copy
-    };
+    studio.bridge.frontmost_write_method = reims_guest_bridge::ClipboardMethod::Copy;
     crate::frontmost_clipboard_write_task(
         files,
-        pre_click,
         current_clipboard_policy(studio).limits.max_files_bytes,
     )
 }
@@ -184,14 +170,14 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
         Message::FrontmostClipboardWritten(result) => {
             studio.bridge.frontmost_write_pending = false;
             match result {
-                Ok((files, fingerprint, pre_click)) => {
+                Ok((files, fingerprint)) => {
                     if fingerprint.is_empty() {
                         // Every file was over the capture caps: no
                         // publication can ever match, so say so at once
                         // instead of arming a pending that only times out.
                         studio.status =
                             Notice::error(studio.locale.tr("act-frontmost-not-syncable"));
-                        kick_host_drop(studio)
+                        Task::none()
                     } else if studio.bridge.frontmost_paste.is_none() {
                         studio.bridge.frontmost_paste = Some(crate::state::PendingFrontmostPaste {
                             files,
@@ -199,7 +185,6 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                             started_at: std::time::Instant::now(),
                             published_at: None,
                             sending: false,
-                            pre_click,
                             method: studio.bridge.frontmost_write_method,
                         });
                         studio.status = Notice::info(studio.locale.tr("act-frontmost-sending"));
@@ -214,7 +199,7 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                         .tr_error("act-frontmost-clip-write-failed", error.clone());
                     studio.status = Notice::error(text.clone());
                     studio.push_log(text);
-                    kick_host_drop(studio)
+                    Task::none()
                 }
             }
         }
@@ -228,6 +213,7 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                         studio.status = Notice::success(text.clone());
                         studio.push_log(text);
                     }
+                    Task::none()
                 }
                 Err(error) => {
                     // A pending that is already gone means the session
@@ -240,15 +226,14 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                         studio.status = Notice::error(text.clone());
                         studio.push_log(text);
                     }
+                    Task::none()
                 }
             }
-            // The send slot is free again: stage the next queued drop.
-            kick_host_drop(studio)
         }
         Message::SendIncomingToGuest => {
             let incoming = studio.portable_root.join("share").join("incoming");
             let files = crate::bridge::collect_incoming_files(&incoming);
-            start_frontmost_send(studio, files, None, false)
+            start_frontmost_send(studio, files)
         }
         Message::PickFilesForGuest => {
             // Gates first: no dialog opens for a send that cannot start.
@@ -312,7 +297,7 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                 let incoming = studio.portable_root.join("share").join("incoming");
                 let after = crate::bridge::collect_incoming_files(&incoming);
                 let files = crate::bridge::new_incoming_files(&before, &after);
-                start_frontmost_send(studio, files, None, false)
+                start_frontmost_send(studio, files)
             }
         },
         _ => Task::none(),

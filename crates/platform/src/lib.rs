@@ -85,8 +85,10 @@ pub use clipboard::{
     bundled_clip_tool_resolved, clipboard_sequence, read_clipboard_files, read_clipboard_image_png,
     write_clipboard_files, write_clipboard_png,
 };
+mod drag_out;
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
 pub use dns::{host_dns_servers, ordered_dns_servers, parse_resolv_conf, probe_host_dns_servers};
+pub use drag_out::{DragOutcome, drag_files};
 pub use explorer::{
     FrontmostExplorer, desktop_folder, frontmost_explorer, frontmost_explorer_folder,
 };

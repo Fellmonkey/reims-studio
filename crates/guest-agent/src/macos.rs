@@ -30,6 +30,59 @@ fn general() -> Retained<NSPasteboard> {
 
 #[expect(
     unsafe_code,
+    reason = "reads the AppKit-exported NSPasteboardNameDrag static"
+)]
+fn drag() -> Retained<NSPasteboard> {
+    // SAFETY: `NSPasteboardNameDrag` is a valid `&'static NSPasteboardName`
+    // exported by AppKit; the pasteboard handle is fresh and not held.
+    let name: &objc2_app_kit::NSPasteboardName = unsafe { objc2_app_kit::NSPasteboardNameDrag };
+    NSPasteboard::pasteboardWithName(name)
+}
+
+/// Starts the fast watcher of the drag pasteboard (`NSPasteboardNameDrag`), on a
+/// thread of its own: the tick loop is paced by the bridge's longpoll, so a
+/// drag starting between ticks would otherwise wait up to a second before its
+/// files begin to upload. `wake` is signalled at each new drag (the drag
+/// pasteboard's content changed); the agent's tick then polls the pasteboard
+/// itself and uploads the dragged files.
+pub fn spawn_drag_watcher(wake: std::sync::Arc<tokio::sync::Notify>) {
+    let spawned = std::thread::Builder::new()
+        .name(String::from("reims-guest-drag-watch"))
+        .spawn(move || {
+            let drag = drag();
+            let mut seen_change: Option<i64> = None;
+            let mut confirm_at: Option<std::time::Instant> = None;
+            loop {
+                let types = types_of(&drag);
+                if types.is_empty() {
+                    seen_change = None;
+                    confirm_at = None;
+                } else {
+                    let change = change_count_of(&drag);
+                    if seen_change != Some(change) {
+                        seen_change = Some(change);
+                        wake.notify_one();
+                        // One more wake shortly after: Finder can publish
+                        // the pasteboard's types a moment before its file
+                        // URLs are readable, and the second look catches
+                        // that without polling the tick every few ms.
+                        confirm_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(80));
+                    } else if confirm_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                        confirm_at = None;
+                        wake.notify_one();
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("guest-agent: drag pasteboard watcher did not start: {error}");
+    }
+}
+
+#[expect(
+    unsafe_code,
     reason = "reads the AppKit-exported NSPasteboardTypeString static and retains it immediately"
 )]
 fn string_type() -> Retained<NSString> {
@@ -266,6 +319,14 @@ impl Pasteboard for MacPasteboard {
 
     fn probe_detection(&self) -> Result<Probe, PasteboardError> {
         Ok(probe_fields(&general(), false))
+    }
+
+    fn drag_probe(&self) -> Result<Option<Probe>, PasteboardError> {
+        let drag = drag();
+        if types_of(&drag).is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(probe_fields(&drag, false)))
     }
 
     fn types(&self) -> Result<Vec<String>, PasteboardError> {

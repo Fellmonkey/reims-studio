@@ -26,13 +26,18 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod change_gate;
 mod clip_echo;
 mod config;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drag_in;
 mod finder;
+mod guest_sync;
 mod journal;
+mod mount_retry;
 mod session;
 mod share;
 mod staged;
@@ -364,6 +369,10 @@ pub struct Agent {
     /// The graceful-shutdown trigger shared with the signal
     /// watcher and with tests (phase 2e).
     shutdown: ShutdownHandle,
+    /// Signalled by the fast drag watcher when a guest drag starts: the
+    /// tick's idle longpoll yields at once, so the drag's files upload
+    /// while the person is still carrying them to the edge.
+    drag_wake: Arc<tokio::sync::Notify>,
 }
 
 impl Agent {
@@ -416,6 +425,7 @@ impl Agent {
             sync_ticks: 0,
             helpers: supervision::HelperState::default(),
             shutdown: ShutdownHandle::default(),
+            drag_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -697,145 +707,6 @@ impl Agent {
         });
     }
 
-    /// Guest detection and typed upload (the shell `sync_guest_typed`),
-    /// change-gated; a failed probe assumes files (the safe legacy guard).
-    async fn sync_guest_typed(&mut self) {
-        self.clip_has_files = false;
-        if let Some(has_files) = self.change_gate.open(
-            self.pasteboard.as_ref(),
-            self.config.state_dir(),
-            &self.policy,
-        ) {
-            self.clip_has_files = has_files;
-            return;
-        }
-        let probe = match self.pasteboard.probe_detection() {
-            Ok(probe) => probe,
-            Err(_) => {
-                self.change_gate.invalidate();
-                self.clip_has_files = true;
-                return;
-            }
-        };
-        self.clip_has_files = self.change_gate.record(!probe.file_paths().is_empty());
-        if self.clip_has_files {
-            let change_count = u64::try_from(probe.change_count).unwrap_or(0);
-            let paths: Vec<String> = probe.file_paths().to_vec();
-            self.sync_guest_files(change_count, &paths).await;
-            return;
-        }
-        self.sync_guest_image().await;
-    }
-
-    /// Uploads the changed pasteboard image: PNG first, raw TIFF second.
-    async fn sync_guest_image(&mut self) {
-        // Policy gate first: a forbidden image kind must not even
-        // pay the capture below.
-        if !self.policy.guest_upload_allowed("image") {
-            return;
-        }
-        let captured = match self.pasteboard.image_png() {
-            Ok(Some(bytes)) if !bytes.is_empty() => Some(bytes),
-            _ => match self.pasteboard.image_tiff() {
-                Ok(Some(bytes)) if !bytes.is_empty() => Some(bytes),
-                _ => None,
-            },
-        };
-        let Some(bytes) = captured else {
-            return;
-        };
-        let size = bytes.len();
-        if size == 0 || size > GUEST_IMAGE_MAX_BYTES {
-            return;
-        }
-        let sig = file_checksum_bytes(&bytes);
-        if read_state_text(&self.state_path(clip_echo::IMAGE_ECHO_STATE)) == sig {
-            return;
-        }
-        if self.retry_backed_off("clipboard-guest-image.retry", &sig) {
-            return;
-        }
-        self.overlay_transfer_set(
-            "g2h",
-            "image",
-            "image",
-            1,
-            1,
-            0,
-            u64::try_from(size).unwrap_or(0),
-        );
-        let client = self.client.clone();
-        let result = client
-            .post_bytes_streaming(
-                "/clipboard/image",
-                &bytes,
-                GUEST_UPLOAD_LARGE_MAX_TIME,
-                |_sent| {
-                    self.overlay_write_state();
-                    self.overlay_take_cancel()
-                },
-            )
-            .await;
-        self.overlay_transfer_clear();
-        let size_u64 = u64::try_from(size).unwrap_or(0);
-        match result {
-            Ok(TransferOutcome::Cancelled { .. }) => {
-                // Cancelled: remember this capture so it is not
-                // resent unprompted; a different image (different
-                // checksum) uploads normally.
-                let _ = fs::write(self.state_path(clip_echo::IMAGE_ECHO_STATE), &sig);
-                self.overlay_last_error = String::from("cancelled");
-                let dim = journal::png_dimensions(&bytes);
-                self.overlay_note_event_full(
-                    "g2h",
-                    "image",
-                    "image",
-                    size_u64,
-                    "failed",
-                    "cancelled",
-                    "done",
-                    HOST_CLIPBOARD_DEST,
-                    "copy",
-                    &dim,
-                );
-            }
-            Ok(TransferOutcome::Completed { .. }) => {
-                let _ = fs::write(self.state_path(clip_echo::IMAGE_ECHO_STATE), &sig);
-                self.clear_retry_record("clipboard-guest-image.retry", &sig);
-                let dim = journal::png_dimensions(&bytes);
-                self.overlay_note_event_full(
-                    "g2h",
-                    "image",
-                    "image",
-                    size_u64,
-                    "ok",
-                    "",
-                    "done",
-                    HOST_CLIPBOARD_DEST,
-                    "copy",
-                    &dim,
-                );
-            }
-            Err(_) => {
-                self.record_retry_after("clipboard-guest-image.retry", &sig);
-                self.overlay_last_error = String::from("upload-failed");
-                let dim = journal::png_dimensions(&bytes);
-                self.overlay_note_event_full(
-                    "g2h",
-                    "image",
-                    "image",
-                    size_u64,
-                    "failed",
-                    "upload-failed",
-                    "done",
-                    HOST_CLIPBOARD_DEST,
-                    "copy",
-                    &dim,
-                );
-            }
-        }
-    }
-
     /// The legacy host-to-guest text apply (shell main loop): fetch
     /// the plaintext mirror and, when it is new and not already the
     /// local clipboard, write it to the pasteboard, advancing both
@@ -994,14 +865,33 @@ impl Agent {
 
         // 1. Foreground longpoll: refreshes the cached policy and the
         // meta snapshot the blocks below consume. since=lp_since; the
-        // never-set slot waits like any unchanged id (S8c).
+        // never-set slot waits like any unchanged id (S8c). A guest
+        // drag starting wakes the wait at once: its files must reach
+        // the bridge while the person is still carrying them to the
+        // window's edge, not up to a longpoll later.
         let mut clipboard_block_ok = true;
-        match self
-            .client
-            .longpoll_meta_full(self.lp_since, self.config.longpoll_wait_secs)
-            .await
-        {
-            Ok(response) => {
+        let mut drag_wake_skipped = false;
+        let answer = {
+            let longpoll = self
+                .client
+                .longpoll_meta_full(self.lp_since, self.config.longpoll_wait_secs);
+            tokio::pin!(longpoll);
+            tokio::select! {
+                biased;
+                _ = self.drag_wake.notified() => {
+                    drag_wake_skipped = true;
+                    None
+                }
+                got = &mut longpoll => Some(got),
+            }
+        };
+        match answer {
+            None => {
+                // The drag's upload is this tick's work; the host's
+                // payloads are left for the next tick's longpoll.
+                clipboard_block_ok = false;
+            }
+            Some(Ok(response)) => {
                 self.lp_status = response.status.to_string();
                 if let Some(policy) = &response.policy {
                     self.policy.apply(policy);
@@ -1026,7 +916,7 @@ impl Agent {
                     }
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 self.lp_status = error
                     .status()
                     .map_or_else(|| String::from("000"), |code| code.to_string());
@@ -1034,7 +924,7 @@ impl Agent {
             }
         }
         outcome.lp_status.clone_from(&self.lp_status);
-        outcome.clipboard_block_ok = clipboard_block_ok;
+        outcome.clipboard_block_ok = clipboard_block_ok || drag_wake_skipped;
 
         // 2. Cadences that run even when the longpoll failed: mount
         // maintenance (with the wingeom/overlay starters and the
@@ -1100,6 +990,18 @@ impl Agent {
     /// overlay publish, like the trap) before returning.
     pub async fn run(&mut self) {
         self.install_signal_watcher();
+        // The drag pasteboard is watched on a thread of its own, faster
+        // than the tick loop's longpoll: a drag's files start uploading
+        // the moment Finder starts the drag (see `drag_wake`).
+        #[cfg(target_os = "macos")]
+        crate::macos::spawn_drag_watcher(Arc::clone(&self.drag_wake));
+        #[cfg(target_os = "macos")]
+        drag_in::spawn(self.client.clone(), self.config.state_dir().to_path_buf());
+        // A fresh agent clears an earlier process's mount retry stamp and
+        // starts the mount pass at once, so a manual start after a boot-time
+        // attempt without network gets the live WebDAV mount without waiting.
+        mount_retry::clear_mount_attempts(self.config.state_dir());
+        self.maybe_start_mount_tick();
         loop {
             if self.shutdown_requested() {
                 break;

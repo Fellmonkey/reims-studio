@@ -323,7 +323,8 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // keeps the payload for the next poll instead of acking
                     // it away.
                     let settled = match &delivery {
-                        crate::bridge::FilesDelivery::Folder { .. } => true,
+                        crate::bridge::FilesDelivery::Folder { .. }
+                        | crate::bridge::FilesDelivery::Drag { .. } => true,
                         crate::bridge::FilesDelivery::Clipboard(write) => write.is_settled(),
                     };
                     if settled {
@@ -348,6 +349,9 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                 )]),
                             );
                             studio.push_log(text);
+                        }
+                        crate::bridge::FilesDelivery::Drag { files } => {
+                            let _ = files;
                         }
                         crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Applied) => {
                             let count =

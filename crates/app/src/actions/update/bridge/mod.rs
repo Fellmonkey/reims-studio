@@ -14,12 +14,8 @@ use crate::{Message, Studio};
 mod clipboard;
 mod frontmost;
 mod guest;
-mod host_drop;
 
 pub(crate) use frontmost::{FrontmostPasteAction, frontmost_paste_action, paste_chord_keys};
-#[cfg(test)]
-pub(crate) use host_drop::host_drop_pre_click;
-pub(crate) use host_drop::kick_host_drop;
 
 /// Which group module owns a bridge message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +24,6 @@ enum BridgeGroup {
     Clipboard,
     /// Guest polls: clipboard stats, network, active window and paste.
     Guest,
-    /// Engine host drops onto the VM window and their staging queue.
-    HostDrop,
     /// The frontmost-app send state machine and the dashboard actions
     /// that start one.
     Frontmost,
@@ -58,7 +52,6 @@ fn group(message: &Message) -> Option<BridgeGroup> {
         | Message::PickedFilesCopied { .. }
         | Message::FrontmostClipboardWritten(_)
         | Message::FrontmostPastePressed(_) => BridgeGroup::Frontmost,
-        Message::HostDropEvents(_) | Message::HostDropStaged { .. } => BridgeGroup::HostDrop,
         _ => return None,
     })
 }
@@ -81,7 +74,7 @@ pub(super) fn bridge_credentials(studio: &Studio) -> Option<(u16, String)> {
 /// storm is documented to make Windows ephemeral-port collisions lose short
 /// loopback connects while the listener is up and serving
 /// (`LESSONS.local.md`, 2026-12-11); clearing `healthy` on one collision
-/// stops every bridge poll (both clipboard directions, paste, host drop)
+/// stops every bridge poll (both clipboard directions, paste, network)
 /// until the next probe, which reads as the bridge flapping. Three
 /// consecutive failures (~4 s at the fast tick) are an outage; one is not.
 const HEALTH_FAILURES_BEFORE_DOWN: u32 = 3;
@@ -158,7 +151,6 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
         message => match group(&message) {
             Some(BridgeGroup::Clipboard) => clipboard::on_clipboard(studio, message),
             Some(BridgeGroup::Guest) => guest::on_guest(studio, message),
-            Some(BridgeGroup::HostDrop) => host_drop::on_host_drop(studio, message),
             Some(BridgeGroup::Frontmost) => frontmost::on_frontmost(studio, message),
             None => Task::none(),
         },

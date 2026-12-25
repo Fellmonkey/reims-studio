@@ -3,8 +3,7 @@
 use iced::{Task, clipboard};
 
 use super::super::bridge::{
-    FrontmostPasteAction, bridge_credentials, frontmost_paste_action, kick_host_drop,
-    paste_chord_keys,
+    FrontmostPasteAction, bridge_credentials, frontmost_paste_action, paste_chord_keys,
 };
 use crate::{Message, Studio, guest_network_task, guest_paste_pending_task, vm_qmp_socket};
 
@@ -81,8 +80,8 @@ pub(super) fn tick_clipboard_contours(
     }
 }
 
-/// Bridge polls: network report, active window, staged paste and engine
-/// host-drop events, each with one request in flight at a time.
+/// Bridge polls: network report, active window and staged paste, each
+/// with one request in flight at a time.
 pub(super) fn tick_bridge_polls(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
     // The guest reports its addresses about once a minute; reading them back
     // less often than the clipboard loop keeps this to one loopback GET.
@@ -145,23 +144,6 @@ pub(super) fn tick_bridge_polls(studio: &mut Studio, tasks: &mut Vec<Task<Messag
         studio.bridge.paste_fetch_pending = true;
         tasks.push(guest_paste_pending_task(port, token, studio.locale.active));
     }
-    // Engine host-drop reports: the bridge buffers each report until
-    // this poll drains it (whole queue per GET). Same short cycle and
-    // one-at-a-time rule as the staged-paste poll above; the handler
-    // stages and sends them one at a time through the frontmost slot.
-    if studio.vm.launched
-        && studio.bridge.healthy
-        && !studio.bridge.host_drop_pending
-        && studio.ticks.is_multiple_of(2)
-        && let Some((port, _token)) = bridge_credentials(studio)
-    {
-        studio.bridge.host_drop_pending = true;
-        tasks.push(crate::bridge::host_drop_events_task(
-            port,
-            studio.portable_root.join("vms").join(&studio.vm.name),
-            studio.locale.active,
-        ));
-    }
 }
 
 /// Frontmost-app paste chord press, timeout and stop cleanup.
@@ -196,17 +178,12 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
         });
         match action {
             Some(FrontmostPasteAction::Press) => {
-                let pre_click = studio
-                    .bridge
-                    .frontmost_paste
-                    .as_ref()
-                    .and_then(|pending| pending.pre_click);
                 if let Some(pending) = studio.bridge.frontmost_paste.as_mut() {
                     pending.sending = true;
                 }
                 let keys = paste_chord_keys(studio);
                 let socket = vm_qmp_socket(studio);
-                tasks.push(crate::frontmost_paste_press_task(keys, socket, pre_click));
+                tasks.push(crate::frontmost_paste_press_task(keys, socket));
             }
             Some(FrontmostPasteAction::Timeout) => {
                 studio.bridge.frontmost_paste = None;
@@ -215,8 +192,6 @@ pub(super) fn tick_frontmost_paste(studio: &mut Studio, tasks: &mut Vec<Task<Mes
                     "act-frontmost-paste-timeout",
                 );
                 studio.push_log(studio.locale.tr("act-frontmost-paste-timeout"));
-                // The send slot is free again: stage the next queued drop.
-                tasks.push(kick_host_drop(studio));
             }
             Some(FrontmostPasteAction::Wait) | None => {}
         }
@@ -477,7 +452,6 @@ mod tests {
             started_at: std::time::Instant::now(),
             published_at: None,
             sending: true,
-            pre_click: None,
             method: reims_guest_bridge::ClipboardMethod::Copy,
         });
         let mut tasks = Vec::new();

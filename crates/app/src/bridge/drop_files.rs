@@ -239,56 +239,6 @@ pub(crate) fn copy_dropped_file(
     Ok(copied_message(count))
 }
 
-/// One dropped path that staging could not deliver: its display
-/// name (for the user's warning) and the localized copy failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DroppedFileFailure {
-    /// File name of the dropped path (the raw path when it has none).
-    pub name: String,
-    /// Why staging failed, already localized by the copy worker.
-    pub error: String,
-}
-
-/// Outcome of staging one multi-path drop: the files that made it
-/// into the stage dir's `incoming` tree, plus one failure entry per
-/// path that did not. A partial failure is data, not a silent drop:
-/// the caller delivers `files` as usual and reports `failures`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct StagedDrop {
-    /// Staged files under `<stage_dir>/incoming`, in walk order.
-    pub files: Vec<PathBuf>,
-    /// Per-path staging failures, in drop order.
-    pub failures: Vec<DroppedFileFailure>,
-}
-
-/// Stages every path of one host drop into `stage_dir` (the same
-/// per-path [`copy_dropped_file`] the single-file drop uses),
-/// collecting each failure instead of aborting on the first one:
-/// one vanished file must not strand the rest of the batch, and
-/// must not disappear silently either.
-pub(crate) fn stage_dropped_files(
-    paths: &[String],
-    stage_dir: &Path,
-    tr: &crate::i18n::Translator,
-) -> StagedDrop {
-    let mut failures = Vec::new();
-    for raw in paths {
-        let source = Path::new(raw);
-        if let Err(error) = copy_dropped_file(source, stage_dir, tr) {
-            failures.push(DroppedFileFailure {
-                name: source
-                    .file_name()
-                    .map_or_else(|| raw.clone(), |name| name.to_string_lossy().into_owned()),
-                error,
-            });
-        }
-    }
-    StagedDrop {
-        files: collect_incoming_files(&stage_dir.join("incoming")),
-        failures,
-    }
-}
-
 /// The macOS collision name for `file_name` at collision `counter`
 /// (1-based: `name copy.ext`, then `name copy 2.ext`, …), with the
 /// suffix inserted before the final extension — the same convention

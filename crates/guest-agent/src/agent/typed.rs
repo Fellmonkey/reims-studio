@@ -31,7 +31,13 @@ impl Agent {
     /// cc) uploads again. Files staged under
     /// `~/ReimsClipboard-*` (our own host-applied payloads) are
     /// never re-uploaded.
-    pub(super) async fn sync_guest_files(&mut self, change_count: u64, paths: &[String]) {
+    pub(super) async fn sync_guest_files(
+        &mut self,
+        change_count: u64,
+        paths: &[String],
+        drag: bool,
+    ) {
+        let method = if drag { "drag" } else { "copy" };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum WorkStatus {
             Ok,
@@ -54,7 +60,7 @@ impl Agent {
         let home = self.config.home_dir().to_path_buf();
         let count = paths.len();
         // Pass 1: signature + per-file status.
-        let mut sig_input = format!("cc={change_count}");
+        let mut sig_input = format!("cc={change_count} drag={drag}");
         let mut total_size: u64 = 0;
         let mut first_name = String::new();
         let mut all_echo = true;
@@ -198,6 +204,18 @@ impl Agent {
             write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
             return;
         }
+        // A drag announces its files before their bytes: the manifest
+        // reaches the launcher's portal staging dir in milliseconds, so
+        // the engine starts the host drag while the bytes stream, instead
+        // of the drag ending before a large file finishes uploading.
+        let mut drag_via_watcher = false;
+        if drag {
+            let files: Vec<(String, u64)> = uploads
+                .iter()
+                .map(|entry| (entry.upload_name.clone(), entry.size))
+                .collect();
+            drag_via_watcher = self.upload_drag_manifest(guest_counter_next, &files).await;
+        }
         self.overlay_note_event_full(
             "g2h",
             "files",
@@ -207,7 +225,7 @@ impl Agent {
             "",
             "started",
             HOST_CLIPBOARD_DEST,
-            "copy",
+            method,
             "",
         );
         let upload_count = uploads.len();
@@ -298,7 +316,7 @@ impl Agent {
                         "",
                         "progress",
                         HOST_CLIPBOARD_DEST,
-                        "copy",
+                        method,
                         &dim,
                     );
                 }
@@ -311,6 +329,36 @@ impl Agent {
             }
         }
         self.overlay_transfer_clear();
+        if drag && drag_via_watcher {
+            // The launcher's drag-ingress watcher owns these staged
+            // files now: it found the manifest, started the host drag,
+            // copies the portal files into its staging dir and marks
+            // them ready. No clipboard payload is registered, so the
+            // normal guest-to-host clipboard path never sees them.
+            self.clear_retry_record("clipboard-guest-files.retry", &sig);
+            write_marker(
+                self.state_path("clipboard-guest-counter"),
+                guest_counter_next.to_string(),
+            );
+            write_marker(self.state_path("clipboard-guest-files.hash"), &sig);
+            for _ in 0..upload_count {
+                self.bump_counter("guest_files_uploaded");
+            }
+            let dim = journal::png_dimensions_of_file(Path::new(&first_upload_path));
+            self.overlay_note_event_full(
+                "g2h",
+                "files",
+                &first_upload_base,
+                upload_bytes_total,
+                "ok",
+                "",
+                "done",
+                HOST_CLIPBOARD_DEST,
+                method,
+                &dim,
+            );
+            return;
+        }
         // Register once for the whole batch. The id= line keeps the
         // request shape older bridges expect; the bridge assigns the
         // real id and returns it in the body (fallback: our counter).
@@ -320,7 +368,7 @@ impl Agent {
             .collect();
         let client = self.client.clone();
         match client
-            .register_from_files_with_requested_id(&names, guest_counter_next)
+            .register_from_files_with_requested_id(&names, guest_counter_next, drag)
             .await
         {
             Err(_) => {
@@ -366,7 +414,7 @@ impl Agent {
                     "",
                     "done",
                     HOST_CLIPBOARD_DEST,
-                    "copy",
+                    method,
                     &dim,
                 );
             }
@@ -402,12 +450,10 @@ impl Agent {
     /// cancel polling, is renamed into place only at the
     /// meta-advertised size (unknown/0 from an older bridge: curl
     /// success is enough), and only then published to the pasteboard
-    /// as file URLs. Both a clipboard copy and a host drop stay on the
-    /// pasteboard: a copy must let the user paste where they want
-    /// (never auto-deliver into a Finder window or the Desktop), and
-    /// the drop's host pre-click already focuses the exact drop point
-    /// before the paste chord. With no usable pasteboard at all the
-    /// shared folder receives the payload instead of losing it. A
+    /// as file URLs. A clipboard copy or a launcher send stays on the
+    /// pasteboard: the user pastes where they want (never auto-deliver
+    /// into a Finder window or the Desktop). With no usable pasteboard at
+    /// all the shared folder receives the payload instead of losing it. A
     /// size mismatch or a failed download refuses the whole payload
     /// before any write and never records it as applied.
     pub(super) async fn apply_typed_files_from_host(
@@ -577,13 +623,11 @@ impl Agent {
             // timeout-after-write can be probed instead of counted
             // as a failure.
             let cc_before = self.pasteboard.probe().ok().map(|probe| probe.change_count);
-            // Pasteboard delivery only, for every method: a clipboard
-            // copy puts file URLs on the pasteboard so the user pastes
-            // where they want (the Finder front window - visible or
-            // minimized - is never an implicit destination), and a host
-            // drop keeps it for the host's restored pre-click + paste
-            // chord. The staging files stay referenced by the pasteboard
-            // until the next apply supersedes them.
+            // Pasteboard delivery only, for every method: the files go on
+            // the pasteboard so the user pastes where they want (the
+            // Finder front window - visible or minimized - is never an
+            // implicit destination). The staging files stay referenced by
+            // the pasteboard until the next apply supersedes them.
             // The journal destination is the frontmost application at
             // apply time, or the share when that is the last resort.
             let mut delivery_dest = self.pasteboard_dest();

@@ -41,8 +41,8 @@ pub(crate) use registration::{controller_set_args, disk_cache_set_args, usb_set_
 pub(crate) use socket::{qmp_socket_for_dir, qmp_socket_path};
 
 pub(crate) use env::{
-    ASPECT_LOCK_ENV, HOST_DROP_TOKEN_ENV, HOST_DROP_URL_ENV, graphics_flag_value,
-    host_drop_env_enabled, legacy_aspect_lock_env, win32_native_aio_refusal,
+    ASPECT_LOCK_ENV, DRAG_OUT_DIR_ENV, HOST_DRAG_TOKEN_ENV, HOST_DRAG_URL_ENV, drag_in_env_enabled,
+    graphics_flag_value, legacy_aspect_lock_env, win32_native_aio_refusal,
 };
 pub(crate) use fragments::owned_network_fragments;
 #[cfg(test)]

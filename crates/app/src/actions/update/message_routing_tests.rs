@@ -159,12 +159,7 @@ fn every_message() -> Vec<Message> {
             before: Vec::new(),
             result: Ok(String::from("copied")),
         },
-        Message::HostDropEvents(Ok(Vec::new())),
-        Message::HostDropStaged {
-            pre_click: None,
-            result: Ok(crate::bridge::staged_drop(Vec::new())),
-        },
-        Message::FrontmostClipboardWritten(Ok((Vec::new(), String::from("a.txt:1"), None))),
+        Message::FrontmostClipboardWritten(Ok((Vec::new(), String::from("a.txt:1")))),
         Message::FrontmostPastePressed(Ok(())),
         Message::VmTuningDone(Err(String::from("x"))),
         Message::SnapshotVm,
@@ -597,8 +592,6 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SendIncomingToGuest
         | Message::PickFilesForGuest
         | Message::PickedFilesCopied { .. }
-        | Message::HostDropEvents(_)
-        | Message::HostDropStaged { .. }
         | Message::FrontmostClipboardWritten(_)
         | Message::FrontmostPastePressed(_) => Domain::Bridge,
         Message::MetricsFetched(_)

@@ -51,7 +51,23 @@ pub(super) fn parse_user_id(raw: Option<&str>) -> u32 {
 fn qmp_runtime_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        std::env::temp_dir().join("reims-ctl")
+        // `reims-ctl\run` in `%LOCALAPPDATA%`, never `%TEMP%` (a temp
+        // cleaner can delete a running VM's socket there). A profile whose
+        // local data path is not ASCII keeps the ASCII temp fallback, as in
+        // `reims-ctl`: QEMU and Winsock would spell the socket differently.
+        let short = qmp_short_runtime_dir();
+        let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        else {
+            return short;
+        };
+        let ascii = |path: &Path| path.as_os_str().as_encoded_bytes().is_ascii();
+        if ascii(&short) && !ascii(&local) {
+            short
+        } else {
+            local.join("reims-ctl").join("run")
+        }
     }
     #[cfg(not(windows))]
     {
@@ -84,11 +100,12 @@ pub(super) fn qmp_runtime_dir_in(
 }
 
 /// The short runtime directory for a socket path that leaves the runtime
-/// directory no room; Windows has no shorter one, as in `reims-ctl`.
+/// directory no room, and where a `reims-ctl` before 2026-12-24 kept every
+/// VM's socket on Windows.
 fn qmp_short_runtime_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        qmp_runtime_dir()
+        std::env::temp_dir().join("reims-ctl")
     }
     #[cfg(not(windows))]
     {
@@ -142,17 +159,30 @@ pub(super) fn qmp_socket_made_at(dir: &Path, name: &str, runtime: &Path, short: 
     }
 }
 
-/// The QMP socket of the VM in `dir`: the one a current `reims-ctl` start
-/// makes, or `qmp.sock` in the directory where only that one is there (a
-/// VM an older `reims-ctl` started, still running after an update).
+/// The QMP socket of the VM in `dir`: the one that is there, outside the
+/// VM's directory where a current `reims-ctl` start makes it (or in the
+/// `%TEMP%` runtime directory an earlier one used on Windows), else
+/// `qmp.sock` in the directory where only that one is there (a VM an older
+/// `reims-ctl` started, still running after an update).
 pub(crate) fn qmp_socket_for_dir(dir: &Path, name: &str) -> PathBuf {
     let made = qmp_socket_made(dir, name);
-    let earlier = dir.join(OWN_QMP_SOCKET);
-    if made != earlier
-        && std::fs::symlink_metadata(&made).is_err()
-        && std::fs::symlink_metadata(&earlier).is_ok()
+    if std::fs::symlink_metadata(&made).is_ok() {
+        return made;
+    }
+    #[cfg(windows)]
     {
-        earlier
+        let _ = name;
+        let spelled = crate::fsutil::canonical_or_self(dir);
+        let hashed = hashed_socket_name(spelled.as_os_str().as_encoded_bytes());
+        let earlier = qmp_short_runtime_dir().join(hashed);
+        if earlier != made && std::fs::symlink_metadata(&earlier).is_ok() {
+            return earlier;
+        }
+    }
+    let _ = name;
+    let own = dir.join(OWN_QMP_SOCKET);
+    if made != own && std::fs::symlink_metadata(&own).is_ok() {
+        own
     } else {
         made
     }

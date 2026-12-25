@@ -1507,11 +1507,13 @@ pub struct VmConfig {
     /// never removes the ability to close or move the window by keyboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub borderless: bool,
-    /// Forward files dropped onto the engine window into the guest:
-    /// the engine reports the drop (paths + normalized point) to the
-    /// launcher bridge, which stages copies and pastes them into the
-    /// guest frontmost app. Only engines advertising the `host-drop`
-    /// capability receive the report env at start. Off by default.
+    /// Forward files dragged onto the engine window into the guest: the
+    /// engine reports the live host drag (paths on enter, normalized
+    /// position at enter/over/drop) to the launcher bridge, which runs a
+    /// native drag source in the guest at the pointer and answers the drop
+    /// with whether the guest accepted it. Only engines advertising the
+    /// `host-drop` capability receive the endpoint env at start. Off by
+    /// default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drop_to_guest: bool,
     /// Bridge Windows IME (`VK_PACKET`) text into the guest over the

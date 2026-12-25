@@ -64,11 +64,10 @@ pub(crate) fn engine_supports_win32_native_aio(root: &Path, engine_id: &str) -> 
     engine_has_capability(root, engine_id, "win32-native-aio")
 }
 
-/// Whether an engine bundle advertises host-drop reporting in its
-/// manifest: builds carrying the `host-drop` capability POST drop
-/// reports to the launcher bridge when files land on the engine
-/// window (see `REIMS_HOST_DROP_URL` in `actions::ctl`).
-pub(crate) fn engine_supports_host_drop(root: &Path, engine_id: &str) -> bool {
+/// Whether an engine bundle advertises host drag-in in its manifest: builds
+/// carrying the `host-drop` capability report live drag events to the
+/// launcher's host-drag endpoint (see `HOST_DRAG_URL_ENV` in `actions::ctl`).
+pub(crate) fn engine_supports_host_drag(root: &Path, engine_id: &str) -> bool {
     engine_has_capability(root, engine_id, "host-drop")
 }
 

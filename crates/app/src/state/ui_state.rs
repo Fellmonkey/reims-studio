@@ -38,19 +38,11 @@ pub(crate) struct PendingFrontmostPaste {
     pub(crate) published_at: Option<std::time::Instant>,
     /// Whether the Cmd+V press task is already in flight.
     pub(crate) sending: bool,
-    /// Optional absolute-tablet click (device units `0..=32767`) the
-    /// press task performs in the same QMP session right before the
-    /// paste chord: armed by host-drop sends (`in_image` reports) so
-    /// the app under the drop point holds focus when the chord lands.
-    /// `None` for the dashboard sends, which never click.
-    pub(crate) pre_click: Option<(u32, u32)>,
-    /// How this send's files reached the host clipboard: a host
-    /// drop onto the guest window (`drag`) or an explicit
-    /// dashboard/picker send (`copy` — the files are put on the
-    /// clipboard by the studio, like a capture). The capture
-    /// contour stamps it onto the bridge payload when the posted
-    /// fingerprint matches this send's, so the guest overlay can
-    /// tell a dragged batch from a copied one.
+    /// How this send's files reached the host clipboard: an explicit
+    /// dashboard/picker send puts them on the clipboard as `copy`, like a
+    /// capture. The capture contour stamps it onto the bridge payload when
+    /// the posted fingerprint matches this send's, so the guest overlay
+    /// can label the batch.
     pub(crate) method: reims_guest_bridge::ClipboardMethod,
 }
 
@@ -234,24 +226,10 @@ pub(crate) struct BridgeUiState {
     /// double-click window between the click and that answer).
     pub(crate) frontmost_write_pending: bool,
     /// The method the in-flight frontmost write will arm its pending
-    /// with (`drag` for a host drop, `copy` otherwise): stashed here
-    /// because the write's answer message carries no origin, and
-    /// read by the capture contour if it posts before the pending
-    /// is armed (see `method_for_capture`).
+    /// with (`copy`): stashed here because the write's answer message
+    /// carries no origin, and read by the capture contour if it posts
+    /// before the pending is armed (see `method_for_capture`).
     pub(crate) frontmost_write_method: reims_guest_bridge::ClipboardMethod,
-    /// One host-drop-events drain (`GET /host-drop-events`) is in
-    /// flight; the tick polls only while this is clear.
-    pub(crate) host_drop_pending: bool,
-    /// Engine drop reports drained from the bridge but not yet staged:
-    /// staged and sent strictly one at a time (the frontmost-send slot
-    /// holds one send), in arrival order.
-    pub(crate) host_drop_queue: std::collections::VecDeque<reims_guest_bridge::DropEvent>,
-    /// A host-drop staging copy is running on a worker (its answer
-    /// arrives as `Message::HostDropStaged`).
-    pub(crate) host_drop_staging: bool,
-    /// Monotonic host-drop staging counter: names each staged drop's
-    /// directory under `share/.host-drop/<id>/`.
-    pub(crate) host_drop_counter: u64,
     /// The custom-forward form's host port, as typed.
     pub(crate) forward_draft_host: String,
     /// The custom-forward form's guest port, as typed.

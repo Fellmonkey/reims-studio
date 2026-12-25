@@ -324,10 +324,18 @@ fn qmp_socket_made_on_windows_is_outside_the_vm_dir() {
     use super::qmp_socket_made;
     let dir = std::env::temp_dir().join("reims-studio-qmp-win-test");
     let made = qmp_socket_made(&dir, "macos-tahoe");
-    assert!(
-        made.starts_with(std::env::temp_dir().join("reims-ctl")),
-        "{made:?}"
-    );
+    let temp_runtime = std::env::temp_dir().join("reims-ctl");
+    let local_runtime = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("reims-ctl").join("run"));
+    let ascii = |path: &std::path::Path| path.as_os_str().as_encoded_bytes().is_ascii();
+    let expected = match &local_runtime {
+        Some(local) if !(ascii(&temp_runtime) && !ascii(local)) => local.clone(),
+        _ => temp_runtime,
+    };
+    assert!(made.starts_with(&expected), "{made:?}");
+    assert!(!made.starts_with(&dir), "{made:?} is outside the VM dir");
     let name = made.file_name().expect("socket name").to_string_lossy();
     assert_eq!(name.len(), "0123456789abcdef.qmp".len(), "{name}");
     assert!(name.ends_with(".qmp"), "{name}");
@@ -1663,16 +1671,24 @@ fn legacy_aspect_lock_env_is_only_for_pre_shape_tools() {
     assert!(!legacy_aspect_lock_env(&safe, false));
 }
 
-/// The host-drop env goes out only when a capable engine meets an
+/// The live host-drag env goes out only when a capable engine meets an
 /// opted-in VM: either half alone never sets it.
 #[test]
-fn host_drop_env_requires_capability_and_toggle() {
-    use super::host_drop_env_enabled;
+fn drag_in_env_requires_capability_and_toggle() {
+    use super::drag_in_env_enabled;
 
-    assert!(host_drop_env_enabled(true, true));
-    assert!(!host_drop_env_enabled(true, false));
-    assert!(!host_drop_env_enabled(false, true));
-    assert!(!host_drop_env_enabled(false, false));
+    assert!(drag_in_env_enabled(true, true));
+    assert!(!drag_in_env_enabled(true, false));
+    assert!(!drag_in_env_enabled(false, true));
+    assert!(!drag_in_env_enabled(false, false));
+}
+
+/// The drag-out exchange's environment name is the engine window's own:
+/// the old REIMS_DRAG_OUT_DIR is no longer read, so every guest drag went
+/// unclaimed until the launcher set the window variable.
+#[test]
+fn drag_out_env_names_the_engine_window_variable() {
+    assert_eq!(super::DRAG_OUT_DIR_ENV, "REIMS_VGPU_WINDOW_DRAG_OUT_DIR");
 }
 
 #[test]

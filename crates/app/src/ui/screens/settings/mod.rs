@@ -196,21 +196,21 @@ fn toggle_row_with_note_enabled<'a>(
     ._boxed()
 }
 
-/// Whether the active engine bundle advertises host-drop reporting:
-/// the toggle stays visible but disabled (with the unsupported note)
-/// on engines that cannot report drops. Read from the bundle manifest
-/// at render, like the suspend capability read at boot.
-fn host_drop_supported(studio: &Studio) -> bool {
+/// Whether the active engine bundle advertises host drag-in: the toggle
+/// stays visible but disabled (with the unsupported note) on engines that
+/// cannot run live host drags. Read from the bundle manifest at render, like
+/// the suspend capability read at boot.
+fn drag_in_supported(studio: &Studio) -> bool {
     studio.engine_id().is_some_and(|engine_id| {
         crate::ui::engine_cache::has_capability(&studio.portable_root, engine_id, "host-drop")
     })
 }
 
-/// The host-drop row's note: the plain explanation plus, on an engine
+/// The drag-in row's note: the plain explanation plus, on an engine
 /// without the capability, the unsupported sentence.
-fn host_drop_note(studio: &Studio) -> String {
+fn drag_in_note(studio: &Studio) -> String {
     let mut note = studio.locale.tr("cfg-display-host-drop-note");
-    if !host_drop_supported(studio) {
+    if !drag_in_supported(studio) {
         note.push(' ');
         note.push_str(&studio.locale.tr("cfg-display-host-drop-unsupported"));
     }

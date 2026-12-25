@@ -714,7 +714,7 @@ fn frontmost_send_presses_cmd_v_once_after_publication() {
     );
     let _ = update(
         &mut studio,
-        Message::FrontmostClipboardWritten(Ok((vec![file], String::from("a.txt:5"), None))),
+        Message::FrontmostClipboardWritten(Ok((vec![file], String::from("a.txt:5")))),
     );
     assert!(!studio.bridge.frontmost_write_pending);
     fn pending(studio: &Studio) -> &crate::state::PendingFrontmostPaste {
@@ -795,7 +795,6 @@ fn frontmost_send_times_out_when_the_capture_never_publishes() {
         Message::FrontmostClipboardWritten(Ok((
             vec![std::path::PathBuf::from("incoming/a.txt")],
             String::from("a.txt:5"),
-            None,
         ))),
     );
     assert!(studio.bridge.frontmost_paste.is_some());

@@ -60,21 +60,6 @@ pub(crate) fn test_studio() -> (tempfile::TempDir, Studio) {
     (directory, studio)
 }
 
-/// A launched, agent-proven studio whose form policy lets files
-/// travel host-to-guest (the host-drop handler tests' fixture).
-pub(crate) fn host_drop_ready_studio(root: &Path) -> Studio {
-    use reims_core::prelude::ClipboardPolicy;
-
-    let mut studio = boot_with_root(root);
-    studio.vm.launched = true;
-    studio.bridge.agent_active = true;
-    studio.form.clipboard = ClipboardPolicy {
-        sync_files: true,
-        ..ClipboardPolicy::default()
-    };
-    studio
-}
-
 /// A dummy suspended-VM record for `studio`, with one attached disk media.
 pub(crate) fn suspended_info(studio: &Studio) -> crate::suspend::SuspendInfo {
     crate::suspend::SuspendInfo {

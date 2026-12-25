@@ -210,7 +210,6 @@ mod tests {
             started_at: std::time::Instant::now(),
             published_at: None,
             sending: false,
-            pre_click: None,
             method: reims_guest_bridge::ClipboardMethod::Copy,
         });
         assert!(bridge_deadline_pending(&studio));

@@ -536,8 +536,11 @@ fn parse_meta_body(body: &[u8]) -> Result<ClipboardMetaWire, ExchangeError> {
 /// registration calls: the `id=` line (the requested payload id for
 /// wire compatibility; the bridge assigns the real id) followed by
 /// one `name=` line per portal file, in order.
-fn from_files_body(id: u64, names: &[String]) -> String {
+fn from_files_body(id: u64, names: &[String], drag: bool) -> String {
     let mut body = format!("id={id}\n");
+    if drag {
+        body.push_str("method=drag\n");
+    }
     for name in names {
         body.push_str(&format!("name={name}\n"));
     }
@@ -722,6 +725,39 @@ impl BridgeClient {
         let total = Duration::from_secs(wait_secs).saturating_add(Duration::from_secs(5));
         self.request_timed("GET", &path, b"", &[], FAST_CONNECT_TIMEOUT, total)
             .await
+    }
+
+    /// One drag-in command longpoll (`GET /drag-in/poll?wait=`): `204`
+    /// is no command, `200` carries one JSON command body.
+    pub async fn longpoll_drag_in(&self, wait_secs: u64) -> Result<Option<Vec<u8>>, ExchangeError> {
+        let path = format!("/drag-in/poll?wait={wait_secs}");
+        let total = Duration::from_secs(wait_secs).saturating_add(Duration::from_secs(5));
+        let response = self
+            .request_timed("GET", &path, b"", &[], FAST_CONNECT_TIMEOUT, total)
+            .await?;
+        match response.status {
+            204 => Ok(None),
+            200 => Ok(Some(response.body)),
+            _ => {
+                response.ensure_success()?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Reports one drag-source state event (`POST /drag-in/event`).
+    pub async fn post_drag_in_event(&self, body: &[u8]) -> Result<(), ExchangeError> {
+        let response = self
+            .request_timed(
+                "POST",
+                "/drag-in/event",
+                body,
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()
     }
 
     /// Maps one longpoll HTTP answer to a [`MetaResponse`]. `503`
@@ -991,13 +1027,14 @@ impl BridgeClient {
         &self,
         names: &[String],
         requested_id: u64,
+        drag: bool,
     ) -> Result<u64, ExchangeError> {
         if names.is_empty() {
             return Err(ExchangeError::BadResponse(String::from(
                 "no files to register",
             )));
         }
-        let body = from_files_body(requested_id, names);
+        let body = from_files_body(requested_id, names, drag);
         let response = self
             .request_retrying(
                 "POST",
@@ -1272,12 +1309,27 @@ impl BridgeClient {
         path: &str,
         body: &[u8],
         max_time: Duration,
+        on_progress: impl FnMut(u64) -> bool,
+    ) -> Result<TransferOutcome, ExchangeError> {
+        self.post_bytes_streaming_with_headers(path, body, max_time, &[], on_progress)
+            .await
+    }
+
+    /// [`Self::post_bytes_streaming`] with extra request headers (the
+    /// drag manifest's batch id rides [`PORTAL_UPLOAD_ID_HEADER`] so the
+    /// bridge writes it into the same portal staging dir as the files).
+    pub async fn post_bytes_streaming_with_headers(
+        &self,
+        path: &str,
+        body: &[u8],
+        max_time: Duration,
+        extra_headers: &[(&str, &str)],
         mut on_progress: impl FnMut(u64) -> bool,
     ) -> Result<TransferOutcome, ExchangeError> {
         let started = Instant::now();
         let mut stream = Self::connect_stream(&self.authority).await?;
         let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        let request = self.request_head("POST", path, body_len, &[]);
+        let request = self.request_head("POST", path, body_len, extra_headers);
         stream.write_all(request.as_bytes()).await?;
         if on_progress(0) {
             return Ok(TransferOutcome::Cancelled { bytes: 0 });
@@ -1707,9 +1759,13 @@ mod tests {
     #[test]
     fn from_files_body_carries_the_id_and_name_lines() {
         assert_eq!(
-            from_files_body(7, &[String::from("a.txt"), String::from("b c.bin")]),
+            from_files_body(7, &[String::from("a.txt"), String::from("b c.bin")], false),
             "id=7\nname=a.txt\nname=b c.bin\n"
         );
-        assert_eq!(from_files_body(1, &[]), "id=1\n");
+        assert_eq!(from_files_body(1, &[], false), "id=1\n");
+        assert_eq!(
+            from_files_body(2, &[String::from("a.txt")], true),
+            "id=2\nmethod=drag\nname=a.txt\n"
+        );
     }
 }
