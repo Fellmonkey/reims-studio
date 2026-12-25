@@ -298,7 +298,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           # Miri ships as a nightly component; rust-toolchain.toml pins
           # stable, so the toolchain is chosen explicitly here. The date is
@@ -345,7 +345,7 @@ jobs:
         with:
           gates: "false"
 
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           # The action pin fixes the tool version too (see the action README).
           tool: cargo-mutants
@@ -374,7 +374,7 @@ jobs:
           gates: "false"
           install-tools: "true"
 
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-llvm-cov
 
