@@ -44,7 +44,7 @@ ksni = { version = "0.3", features = ["blocking"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
-muda = { version = "0.22", default-features = false }
+muda = { version = "0.22.3", default-features = false }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 # `reims-ctl` gives QEMU a Unix-domain socket on Windows too; std has no
 # AF_UNIX stream there, so use the same shim zbus already links into this app.
@@ -55,11 +55,11 @@ proptest.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 reims-testkit = { version = "0.6.3", path = "../testkit" }
-# Aligned with the resvg/usvg 0.48 chain that iced_vello_cpu already links
-# (`default-features = false` like iced: the logo SVG has no text, raster
-# images or fonts). The render_logo example is the only user.
-resvg = { version = "0.48.1", default-features = false }
-usvg = { version = "0.48.1", default-features = false }
+# Logo rasterizer for the render_logo dev example (`default-features = false`:
+# the logo SVG has no text, raster images or fonts). This is independent of
+# iced_vello_cpu's 0.48 chain, which serves the UI's own SVG widgets.
+resvg = { version = "0.51.0", default-features = false }
+usvg = { version = "0.51.0", default-features = false }
 
 [[bench]]
 name = "monitor_advice"

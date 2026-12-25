@@ -13,25 +13,25 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "io-util", "macros", "rt", "time", "process", "sync", "fs"] }
-sysinfo = "0.40.4"
+tokio = { version = "1.55.0", features = ["net", "io-util", "macros", "rt", "time", "process", "sync", "fs"] }
+sysinfo = "0.40.5"
 regex = "1.13.2"
 proptest = "1.12.0"
 criterion = "0.8"
 tempfile = "3.27.0"
-rand = "0.10.0"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+rand = "0.10.5"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 fluent-bundle = "0.16.0"
-unic-langid = "0.9"
+unic-langid = "0.9.6"
 sys-locale = "0.3.2"
 # Base versions only: each crate keeps its own feature set (image codecs,
 # Windows API areas) on top of these additive features.
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 image = { version = "0.25", default-features = false }
 windows-sys = "0.101.0"
 # Shared with crates/platform (Linux-only X11) and crates/clip-tool: same
 # pinned version everywhere so the bundled helper reuses the tree's x11rb.
-x11rb = "0.14"
+x11rb = "0.13.2"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

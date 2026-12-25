@@ -244,6 +244,13 @@ pub(crate) enum TrayItem {
 /// A tray interaction, translated to an existing `Message` by
 /// [`message_for_tray_event`] before it reaches `update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", test)),
+    expect(
+        dead_code,
+        reason = "the fallback backend never constructs tray events; variants stay unconditional for the shared model"
+    )
+)]
 pub(crate) enum TrayEvent {
     /// Open/focus the window (menu item, icon click or double-click).
     Open,

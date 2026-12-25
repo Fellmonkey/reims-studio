@@ -42,6 +42,13 @@ fn user_id() -> u32 {
 
 /// Parses a loginuid value; unreadable or unparseable text is uid 0.
 #[cfg(not(windows))]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(
+        dead_code,
+        reason = "only Linux reads the loginuid; the shared parser stays testable on every Unix host"
+    )
+)]
 pub(super) fn parse_user_id(raw: Option<&str>) -> u32 {
     raw.and_then(|raw| raw.trim().parse::<u32>().ok())
         .unwrap_or(0)

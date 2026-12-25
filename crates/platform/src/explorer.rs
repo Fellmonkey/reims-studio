@@ -344,7 +344,7 @@ mod windows_impl {
                 // current address (a BSTR the smart type releases).
                 let url = unsafe { browser.LocationURL() }
                     .ok()
-                    .map(|url| url.to_string());
+                    .map(|url| url.display().to_string());
                 // Every tab of a frame reports the frame handle. With tabs,
                 // only the entry hosting the active tab may win; without a
                 // tab child the entry is the frame's only view.

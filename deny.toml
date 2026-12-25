@@ -9,6 +9,41 @@ yanked = "deny"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Known transitive duplicates that cannot be unified without changing an
+# upstream pin or the workspace's direct versions. New duplicates still warn.
+skip = [
+  # iced / winit / tray stack and its Linux/Android targets.
+  { crate = "dpi@0.1.1", reason = "pinned by the iced winit git fork; muda links dpi 0.1.2" },
+  { crate = "foldhash@0.1.5", reason = "hashbrown 0.15 in the arboard/petgraph chain; indexmap uses 0.2" },
+  { crate = "getrandom@0.3.4", reason = "rand_core 0.9 in the image/rav1e chain; workspace rand uses 0.4" },
+  { crate = "hashbrown@0.15.5", reason = "arboard/petgraph chain; other iced dependencies use 0.17" },
+  { crate = "jni-sys@0.3.1", reason = "android-activity/ndk 0.9 target dependency" },
+  { crate = "libloading@0.8.9", reason = "ash and wayland-sys link 0.8; other iced dependencies link 0.9" },
+  { crate = "miniz_oxide@0.8.9", reason = "png and exr link 0.8; flate2 links 0.9" },
+  { crate = "pastey@0.1.1", reason = "proc-macro dependency in the iced/winit chain; newer crates use 0.2" },
+  { crate = "r-efi@5.3.0", reason = "getrandom 0.3 target dependency; getrandom 0.4 uses 7" },
+  { crate = "rand@0.9.5", reason = "proptest/image chain; workspace rand is 0.10" },
+  { crate = "rand_core@0.9.5", reason = "follows rand 0.9 in the proptest/image chain" },
+  { crate = "redox_syscall@0.5.18", reason = "older iced/arboard target dependency; newer crates use 0.9" },
+  { crate = "syn@2.0.119", reason = "proc-macro crates split across syn 2 and syn 3" },
+  { crate = "thiserror@1.0.69", reason = "transitive crates still on thiserror 1; workspace uses 2" },
+  { crate = "thiserror-impl@1.0.69", reason = "follows thiserror 1" },
+  # windows 0.62 chain (sysinfo and iced's mundy) alongside the workspace's
+  # direct windows 0.101 (reims-platform).
+  { crate = "windows@0.62.2", reason = "sysinfo 0.40 and iced's mundy pin the 0.62 chain" },
+  { crate = "windows-collections@0.3.2", reason = "follows windows 0.62" },
+  { crate = "windows-core@0.62.2", reason = "follows windows 0.62" },
+  { crate = "windows-future@0.3.2", reason = "follows windows 0.62" },
+  { crate = "windows-implement@0.60.2", reason = "follows windows 0.62" },
+  { crate = "windows-interface@0.59.3", reason = "follows windows 0.62" },
+  { crate = "windows-link@0.2.1", reason = "follows the windows 0.62 and windows-sys 0.61 chains" },
+  { crate = "windows-numerics@0.3.1", reason = "follows windows 0.62" },
+  { crate = "windows-result@0.4.1", reason = "follows windows 0.62" },
+  { crate = "windows-strings@0.5.1", reason = "follows windows 0.62" },
+  { crate = "windows-sys@0.52.0", reason = "old build/target dependencies; workspace uses 0.101" },
+  { crate = "windows-sys@0.61.2", reason = "tray-icon, rfd, tokio and iced dependencies; workspace uses 0.101" },
+  { crate = "windows-threading@0.2.1", reason = "follows windows 0.62" },
+]
 
 [licenses]
 # CDLA-Permissive-2.0 covers the Mozilla root certificate data in webpki-roots.
@@ -25,12 +60,11 @@ unknown-registry = "deny"
 unknown-git = "deny"
 # iced HEAD and the shadcn-iced port fork are git deps until iced 0.15
 # ships (see crates/app/Cargo.toml); the rest are iced's own git forks in
-# the graph (cosmic-text, cryoglyph, winit).
+# the graph (cosmic-text, winit).
 required-git-spec = "rev"
 allow-git = [
   "https://github.com/iced-rs/iced",
   "https://github.com/Fellmonkey/shadcn-iced",
   "https://github.com/hecrj/cosmic-text.git",
-  "https://github.com/iced-rs/cryoglyph.git",
   "https://github.com/iced-rs/winit.git",
 ]
