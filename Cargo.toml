@@ -31,7 +31,7 @@ image = { version = "0.25", default-features = false }
 windows-sys = "0.101.0"
 # Shared with crates/platform (Linux-only X11) and crates/clip-tool: same
 # pinned version everywhere so the bundled helper reuses the tree's x11rb.
-x11rb = "0.13.2"
+x11rb = "0.14.0"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
