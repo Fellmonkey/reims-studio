@@ -4,11 +4,12 @@
 //! path) because `rc.exe` misbehaves with spaces.
 //!
 //! Also stages the prebuilt x86_64 macOS guest binaries (`guest-agent`,
-//! `wingeom`, `overlayd`) from `assets-prebuilt/` (gitignored) into
-//! `OUT_DIR` for the `include_bytes!` constants in `vm.rs`. The release
-//! pipeline downloads the macOS build artifacts there before building the
-//! launcher; a missing asset (plain dev build) stages an empty placeholder
-//! so compilation succeeds, and `prepare_guest_agent` then fails with a
+//! `wingeom`, `overlayd`) from the committed baseline in `assets-prebuilt/`
+//! into `OUT_DIR` for the `include_bytes!` constants in `vm.rs`. Release
+//! builds overwrite that baseline with freshly built, signed macOS artifacts
+//! before compiling the launcher, so every shipped bundle carries them by
+//! default; a checkout with the directory removed stages an empty placeholder
+//! so compilation still succeeds, and `prepare_guest_agent` then fails with a
 //! clear "not bundled" error instead of installing silently.
 //!
 //! Finally stamps the `guest-agent` crate's own version into the launcher
@@ -41,8 +42,9 @@ const GUEST_BINS: [&str; 3] = ["guest-agent", "wingeom", "overlayd"];
 /// supported dev-build state surfaced by the launcher at prepare time.
 fn stage_guest_binaries(root: &str, out: &str) {
     let assets = format!("{root}/assets-prebuilt");
-    // Create the (gitignored) dir when absent so the directory watch below
-    // exists in a fresh checkout and a later-dropped binary reruns us.
+    // Create the dir when absent so the directory watch below exists in a
+    // checkout without the committed baseline and a later-dropped binary
+    // reruns us.
     if std::fs::create_dir_all(&assets).is_err() {
         println!("cargo:warning=cannot create {assets}");
     }

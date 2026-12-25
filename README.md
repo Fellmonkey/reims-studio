@@ -213,9 +213,11 @@ and marks the build as managed by Nix so the in-app updater tells you to update
 through Nix instead of overwriting the store.
 
 The prebuilt macOS guest helpers (clipboard agent, window-geometry helper and
-overlay panel) are embedded in official release bundles. The flake built from
-source leaves them out by default; override `guestAssets` with a directory
-containing `guest-agent`, `wingeom` and `overlayd` to embed them:
+overlay panel) are embedded by default from the committed baseline in
+`crates/app/assets-prebuilt/`, so the Nix package ships the same guest tools
+as the official release bundles. Official releases refresh those binaries from
+the macOS build jobs before compiling the launcher. To substitute a replacement
+set (`guest-agent`, `wingeom`, `overlayd`), override `guestAssets`:
 
 ```nix
 programs.reims-studio.package =

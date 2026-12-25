@@ -1,11 +1,10 @@
 # Source build of the Reims Studio launcher for NixOS and other Nix systems.
 #
-# guestAssets is an optional directory containing the prebuilt x86_64 macOS
-# guest binaries (guest-agent, wingeom, overlayd) that the release pipeline
-# embeds into the launcher. Without it the build still produces a working
-# launcher and VM engine manager, but the macOS guest tools (clipboard,
-# shared-folder agent, overlay) are not bundled and the launcher refuses to
-# prepare them with a clear error. Override it in your configuration:
+# The prebuilt x86_64 macOS guest binaries (guest-agent, wingeom, overlayd)
+# are committed under crates/app/assets-prebuilt/ and embedded by default, so
+# the package ships the macOS guest tools just like the release bundles.
+# guestAssets is an optional override directory containing a replacement set
+# of those three binaries:
 #
 #   reims-studio.override { guestAssets = ./guest-assets; }
 #

@@ -49,10 +49,10 @@ supplies the X11/Wayland libraries and `libxkbcommon-x11` through
 `LD_LIBRARY_PATH`, appends `/run/opengl-driver/lib` for NixOS Vulkan drivers,
 defaults `REIMS_PORTABLE_DIR` to `$XDG_DATA_HOME/reims-studio`, and sets
 `REIMS_PACKAGE_MANAGER=nix` so the in-app updater refuses to overwrite the
-store and names Nix as the update path. The source build embeds the macOS
-guest helpers only when `guestAssets` (a directory with `guest-agent`,
-`wingeom` and `overlayd`) is passed to `.override`; official release bundles
-(AppImage and tarball) embed them.
+store and names Nix as the update path. Source checkouts commit the prebuilt
+macOS guest helpers under `crates/app/assets-prebuilt/`, so the default source
+and Nix builds embed them like the official bundles; `guestAssets` (a directory
+with `guest-agent`, `wingeom` and `overlayd`) can override that baseline.
 
 `signatures.json` is a `reims-core` contract format: the launcher embeds its six-entry catalog in the diagnostics analyzer, and `crates/core/tests/fixtures/signatures.json` is a three-entry format sample. A catalog published with engine releases is not shipped yet.
 
