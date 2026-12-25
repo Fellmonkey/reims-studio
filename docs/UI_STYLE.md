@@ -91,8 +91,8 @@ it in the same pull request.
   `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`,
   `engine_update`, `tray`, `autoinstall`, `data_migrate`) under a small set of
   shell-level fields — screens read the group they render, not loose flags.
-  Newer surfaces follow the same rule: the Configure step's network-mode
-  tabs, raw-disk picker, autoinstall toggle/SLA and provision fields render
+  Newer surfaces follow the same rule: the Configure step's storage-folder
+  field, network-mode tabs, raw-disk picker, autoinstall toggle/SLA and provision fields render
   from `form`; the dashboard's bridge/TAP traffic line and guest-DNS badges
   (with copyable apply/disable commands) render from the network report;
   the unattended-install panel is a view over `autoinstall` (worker

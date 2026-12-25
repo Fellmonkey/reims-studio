@@ -806,7 +806,8 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
                             --graphics reims|svga-safe --disk-controller nvme|ahci --audio|--no-audio
                             --macos-version latest|NAME|26|26.4|26.4.1|25G83
                             --installer-kind online|offline --installer <path> --skip-installer
-                            --forward-ssh|--forward-smb|--forward-screen-sharing --gpu VID:DID --start)
+                            --storage-dir <path> --forward-ssh|--forward-smb|--forward-screen-sharing
+                            --gpu VID:DID --start)
   vm import NAME --disk P import an existing disk image as a new VM (sizing flags like create, no --disk-size)
   vm set                  update settings in vm.toml (--cpus/--memory/--resolution/--displays/--graphics/
                             --disk-controller/--audio|--no-audio; --vm picks the VM; applies at next start)

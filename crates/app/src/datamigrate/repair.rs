@@ -1,7 +1,8 @@
-//! Path repair for the generated files that store absolute paths:
-//! `reims-ctl` registration `vm.toml` files and sealed suspend
-//! metadata. The launcher's own configs never store absolute paths
-//! and are never rewritten here.
+//! Path repair for the files that store absolute paths: `reims-ctl`
+//! registration `vm.toml` files, sealed suspend metadata, and the
+//! optional per-VM `storage_dir` in the launcher's own `vm.toml` when it
+//! points inside the old data folder. An external storage folder stays
+//! external and is left unchanged.
 //!
 //! Two entry points: the migration repair, which knows both roots
 //! ([`repair_ctl_vm_toml`], [`repair_suspend_json`]), and
@@ -21,6 +22,8 @@ use crate::suspend::{META_FILE, SuspendExpectation, SuspendInfo};
 pub(crate) struct RepairReport {
     /// Registration files rewritten, as display paths.
     pub repaired_ctl: Vec<String>,
+    /// Launcher VM contracts whose `storage_dir` was rewritten.
+    pub repaired_vm: Vec<String>,
     /// Suspend metadata files rewritten, as display paths.
     pub repaired_suspend: Vec<String>,
     /// Stored paths that no file under the root matches.
@@ -295,15 +298,15 @@ pub(crate) fn repair_ctl_vm_toml(
 /// the `old_root` prefix to `new_root` and recomputes `config_hash`
 /// with the same fingerprint formula sealing uses
 /// (`suspend/format.rs`): the eight semantic fields plus the joined
-/// media list, SHA-256 of the `|`-joined string.
+/// media list, SHA-256 of the `|`-joined string. Media outside
+/// `old_root` (a VM's external storage disk or installer) stay
+/// untouched: the root move does not change those paths.
 ///
 /// Returns whether the file changed.
 ///
 /// # Errors
 ///
-/// Returns an error when the record cannot be read or parsed, or when
-/// any medium sits outside `old_root` — a half-rewritten media list
-/// would seal a snapshot that no longer matches its files.
+/// Returns an error when the record cannot be read or parsed.
 pub(crate) fn repair_suspend_json(
     path: &Path,
     old_root: &Path,
@@ -313,7 +316,7 @@ pub(crate) fn repair_suspend_json(
         std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let mut info: SuspendInfo = serde_json::from_slice(&raw)
         .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-    let rewritten = rewrite_media(&info.media, old_root, new_root)?;
+    let rewritten = rewrite_media(&info.media, old_root, new_root);
     let new_hash = compute_config_hash(&info, &rewritten);
     if rewritten == info.media && new_hash == info.config_hash {
         return Ok(false);
@@ -344,13 +347,9 @@ fn compute_config_hash(info: &SuspendInfo, media: &[String]) -> String {
     crate::suspend::seal_config_hash(&expected, media)
 }
 
-/// Rewrites every medium under `old_root` to `new_root`; any medium
-/// outside it is an error naming that medium.
-fn rewrite_media(
-    media: &[String],
-    old_root: &Path,
-    new_root: &Path,
-) -> Result<Vec<String>, String> {
+/// Rewrites every medium under `old_root` to `new_root`; a medium
+/// outside `old_root` stays exactly as stored.
+fn rewrite_media(media: &[String], old_root: &Path, new_root: &Path) -> Vec<String> {
     let normalized_old = reims_platform::paths::normalize_existing_ancestor(old_root);
     let old_norm = normalize_separators(&old_root.display().to_string());
     let old_trimmed = old_norm.trim_end_matches('/');
@@ -372,15 +371,180 @@ fn rewrite_media(
         } else {
             (normalized.clone(), old_trimmed.to_owned())
         };
-        let Some(rest) = cmp_value.strip_prefix(&cmp_old) else {
-            return Err(format!("suspend media outside the old root: {entry}"));
-        };
-        if !(rest.is_empty() || rest.starts_with('/')) {
-            return Err(format!("suspend media outside the old root: {entry}"));
+        if let Some(rest) = cmp_value.strip_prefix(&cmp_old)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            rewritten.push(format!("{new_trimmed}{rest}"));
+            continue;
         }
-        rewritten.push(format!("{new_trimmed}{rest}"));
+        // External media (per-VM storage outside the moved root) stays
+        // valid after the move: keep the stored spelling verbatim.
+        rewritten.push(entry.clone());
     }
-    Ok(rewritten)
+    rewritten
+}
+
+/// Rewrites the optional `storage_dir` in a launcher `vms/<name>/vm.toml`
+/// when it points under `old_root`, preserving the rest of the file's
+/// formatting where possible. An external storage folder is left alone.
+///
+/// Returns whether the file changed.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, parsed, or written.
+pub(crate) fn repair_vm_storage_dir(
+    path: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<bool, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let value: toml::Value = toml::from_str(&text)
+        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    let Some(storage) = value.get("storage_dir").and_then(toml::Value::as_str) else {
+        return Ok(false);
+    };
+    if !path_inside_root(storage, old_root) {
+        return Ok(false);
+    }
+    let normalized_old = reims_platform::paths::normalize_existing_ancestor(old_root);
+    let normalized_storage = reims_platform::paths::normalize_existing_ancestor(Path::new(storage));
+    let replacement = match path_rest_after_prefix(&normalized_storage, &normalized_old) {
+        Some(rest) => joined_slashed(&new_root.join(rest)),
+        None => rewrite_path_prefix(storage, old_root, new_root),
+    };
+    if replacement == storage {
+        return Ok(false);
+    }
+    let updated = rewrite_storage_dir_text(path, &text, value, &replacement)?;
+    crate::fsutil::write_atomic(path, updated.as_bytes())
+        .map_err(|error| format!("cannot rewrite {}: {error}", path.display()))?;
+    Ok(true)
+}
+
+/// Replaces the `storage_dir` value in `text` (from parsed `value`) with
+/// `replacement`, keeping the original line formatting when the key has a
+/// dedicated line and re-serializing only as a fallback.
+fn rewrite_storage_dir_text(
+    path: &Path,
+    text: &str,
+    mut value: toml::Value,
+    replacement: &str,
+) -> Result<String, String> {
+    let line = format!("storage_dir = {}", toml_string_literal(replacement));
+    if let Some(updated) = replace_toml_key_line(text, "storage_dir", &line) {
+        return Ok(updated);
+    }
+    let Some(table) = value.as_table_mut() else {
+        return Err(format!("{} is not a TOML table", path.display()));
+    };
+    table.insert(
+        "storage_dir".to_owned(),
+        toml::Value::String(replacement.to_owned()),
+    );
+    toml::to_string(&value).map_err(|error| format!("cannot encode {}: {error}", path.display()))
+}
+
+/// Boot-time leg for a launcher `vms/<name>/vm.toml`: when its absolute
+/// `storage_dir` no longer exists but a folder with the same suffix exists
+/// under the current root (a manually moved portable folder), rewrite it
+/// to the inferred path. A still-existing external folder is left alone.
+/// With `dry`, reports the would-be change without writing.
+fn repair_vm_storage_at(path: &Path, root: &Path, dry: bool) -> Result<bool, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let value: toml::Value = toml::from_str(&text)
+        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    let Some(storage) = value.get("storage_dir").and_then(toml::Value::as_str) else {
+        return Ok(false);
+    };
+    if path_inside_root(storage, root) || Path::new(storage).is_dir() {
+        return Ok(false);
+    }
+    let Some(candidate) = inferred_candidate(storage, root) else {
+        return Ok(false);
+    };
+    let replacement = normalize_separators(&candidate.display().to_string());
+    if replacement == storage {
+        return Ok(false);
+    }
+    if dry {
+        return Ok(true);
+    }
+    let updated = rewrite_storage_dir_text(path, &text, value, &replacement)?;
+    crate::fsutil::write_atomic(path, updated.as_bytes())
+        .map_err(|error| format!("cannot rewrite {}: {error}", path.display()))?;
+    Ok(true)
+}
+
+/// Every `vms/<name>/vm.toml` under `root`, sorted.
+fn vm_config_tomls(root: &Path) -> Vec<PathBuf> {
+    let vms_root = root.join("vms");
+    let Ok(entries) = std::fs::read_dir(&vms_root) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join("vm.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// A basic TOML string literal for `value`, escaping backslashes, quotes
+/// and control characters.
+fn toml_string_literal(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Replaces the single top-level `key = ...` line with `replacement`,
+/// keeping the file's line endings and other lines byte-for-byte.
+fn replace_toml_key_line(text: &str, key: &str, replacement: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, ending) = match line.strip_suffix('\n') {
+            Some(body) => (
+                body.strip_suffix('\r').unwrap_or(body),
+                if body.ends_with('\r') { "\r\n" } else { "\n" },
+            ),
+            None => (line, ""),
+        };
+        let trimmed = body.trim_start();
+        let leading = &body[..body.len() - trimmed.len()];
+        let is_key = !changed
+            && trimmed
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if is_key {
+            out.push_str(leading);
+            out.push_str(replacement);
+            out.push_str(ending);
+            changed = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    changed.then_some(out)
 }
 
 /// Applies `rewrite` to the lines of a registration that can hold an
@@ -460,20 +624,28 @@ pub(crate) fn repair_paths_at(root: &Path) -> Result<RepairReport, MigrationErro
         )));
     }
     let mut report = RepairReport::default();
+    let external = external_storage_bases(root);
     for dir in vm_ctl_dirs(root) {
         let registration = dir.join("vm.toml");
         if registration.is_file()
-            && let Ok(changed) = repair_ctl_at(&registration, root, &mut report.warnings, false)
+            && let Ok(changed) =
+                repair_ctl_at(&registration, root, &external, &mut report.warnings, false)
             && changed
         {
             report.repaired_ctl.push(registration.display().to_string());
         }
         let suspend = dir.join(META_FILE);
         if suspend.is_file()
-            && let Ok(changed) = repair_suspend_at(&suspend, root, &mut report.warnings, false)
+            && let Ok(changed) =
+                repair_suspend_at(&suspend, root, &external, &mut report.warnings, false)
             && changed
         {
             report.repaired_suspend.push(suspend.display().to_string());
+        }
+    }
+    for vm_toml in vm_config_tomls(root) {
+        if repair_vm_storage_at(&vm_toml, root, false) == Ok(true) {
+            report.repaired_vm.push(vm_toml.display().to_string());
         }
     }
     Ok(report)
@@ -491,18 +663,62 @@ pub(crate) fn stale_paths_at(root: &Path) -> Vec<PathBuf> {
     }
     let mut stale = Vec::new();
     let mut sink: Vec<String> = Vec::new();
+    let external = external_storage_bases(root);
     for dir in vm_ctl_dirs(root) {
         let registration = dir.join("vm.toml");
-        if registration.is_file() && repair_ctl_at(&registration, root, &mut sink, true) == Ok(true)
+        if registration.is_file()
+            && repair_ctl_at(&registration, root, &external, &mut sink, true) == Ok(true)
         {
             stale.push(registration);
         }
         let suspend = dir.join(META_FILE);
-        if suspend.is_file() && repair_suspend_at(&suspend, root, &mut sink, true) == Ok(true) {
+        if suspend.is_file()
+            && repair_suspend_at(&suspend, root, &external, &mut sink, true) == Ok(true)
+        {
             stale.push(suspend);
         }
     }
+    for vm_toml in vm_config_tomls(root) {
+        if repair_vm_storage_at(&vm_toml, root, true) == Ok(true) {
+            stale.push(vm_toml);
+        }
+    }
     stale
+}
+
+/// Custom storage bases configured outside `root`: stored paths under
+/// them are valid external locations and must not be treated as stale
+/// root-relative paths or warned about.
+fn external_storage_bases(root: &Path) -> Vec<PathBuf> {
+    let vms_root = root.join("vms");
+    let Ok(entries) = std::fs::read_dir(&vms_root) else {
+        return Vec::new();
+    };
+    let mut bases = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(config) = reims_core::prelude::load_toml::<reims_core::prelude::VmConfig>(
+            &entry.path().join("vm.toml"),
+        ) else {
+            continue;
+        };
+        let Some(base) = config
+            .storage_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+        else {
+            continue;
+        };
+        if !path_inside_root(base, root) {
+            bases.push(PathBuf::from(base));
+        }
+    }
+    bases
+}
+
+/// Whether `value` sits under any of `bases`.
+fn under_any_base(value: &str, bases: &[PathBuf]) -> bool {
+    bases.iter().any(|base| path_inside_root(value, base))
 }
 
 /// Every `reims-ctl/vms/<name>` folder under `root`, sorted.
@@ -583,6 +799,7 @@ fn quoted_values(line: &str) -> Vec<String> {
 fn repair_ctl_at(
     path: &Path,
     root: &Path,
+    external: &[PathBuf],
     warnings: &mut Vec<String>,
     dry: bool,
 ) -> Result<bool, String> {
@@ -592,7 +809,10 @@ fn repair_ctl_at(
     let mut rewrite = |line: &str| {
         let mut updated = line.to_owned();
         for value in quoted_values(line) {
-            if !looks_absolute(&value) || path_inside_root(&value, root) {
+            if !looks_absolute(&value)
+                || path_inside_root(&value, root)
+                || under_any_base(&value, external)
+            {
                 continue;
             }
             match inferred_candidate(&value, root) {
@@ -600,6 +820,7 @@ fn repair_ctl_at(
                     let replacement = normalize_separators(&candidate.display().to_string());
                     updated = updated.replacen(&value, &replacement, 1);
                 }
+                None if Path::new(&value).is_file() => {}
                 None => warnings.push(format!(
                     "{}: path {value} has no file under {}; left unchanged",
                     path.display(),
@@ -622,6 +843,7 @@ fn repair_ctl_at(
 fn repair_suspend_at(
     path: &Path,
     root: &Path,
+    external: &[PathBuf],
     warnings: &mut Vec<String>,
     dry: bool,
 ) -> Result<bool, String> {
@@ -640,13 +862,14 @@ fn repair_suspend_at(
     let mut rewritten = info.media.clone();
     let mut missing: Vec<String> = Vec::new();
     for (slot, medium) in info.media.iter().enumerate() {
-        if path_inside_root(medium, root) {
+        if path_inside_root(medium, root) || under_any_base(medium, external) {
             continue;
         }
         match inferred_candidate(medium, root) {
             Some(candidate) => {
                 rewritten[slot] = normalize_separators(&candidate.display().to_string());
             }
+            None if Path::new(medium).is_file() => {}
             None => missing.push(medium.clone()),
         }
     }

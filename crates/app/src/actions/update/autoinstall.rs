@@ -47,9 +47,10 @@ pub(super) fn spawn_autoinstall_worker(studio: &mut Studio) -> Result<(), &'stat
     let root = studio.portable_root.clone();
     let name = studio.vm.name.clone();
     let vm_dir = root.join("vms").join(&name);
-    let disk = studio.vm_config.as_ref().map_or_else(
+    let saved = crate::load_vm_config(&root, &name).or_else(|| studio.vm_config.clone());
+    let disk = saved.as_ref().map_or_else(
         || vm_dir.join("disk.qcow2"),
-        |saved| crate::disk::vm_disk_path(&root, &name, saved),
+        |config| crate::disk::vm_disk_path(&root, &name, config),
     );
     let handle =
         crate::autoinstall::worker::spawn_worker(crate::autoinstall::worker::WorkerParams {

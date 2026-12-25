@@ -276,6 +276,7 @@ fn every_message() -> Vec<Message> {
         },
         Message::Edit(Field::Ram, String::from("8192")),
         Message::PickInstallerImage,
+        Message::PickStorageDir,
         Message::ToggleSshForward(true),
         Message::ToggleSmbForward(false),
         Message::ToggleScreenSharingForward(true),
@@ -600,6 +601,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::VmTuningDone(_) => Domain::Telemetry,
         Message::Edit(_, _)
         | Message::PickInstallerImage
+        | Message::PickStorageDir
         | Message::SaveSettings
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)

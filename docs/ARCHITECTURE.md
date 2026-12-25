@@ -79,6 +79,9 @@ ReimsStudio/
 └── vms/<name>/
     ├── vm.toml, smbios.toml
     ├── disk.qcow2, OpenCore.qcow2, OVMF_VARS.fd
+    │       (disk.qcow2 and installer.img follow an optional custom
+    │        `storage_dir` instead: <storage_dir>/<name>/ and
+    │        <storage_dir>/installers/ for downloads)
     ├── OVMF_CODE.fd (optional local copy)
     ├── autoinstall.json            unattended-install checkpoint (when autoinstall ran)
     ├── .reims-studio-provision.img offline first-boot provisioning image (REIMSPROV)
@@ -200,5 +203,5 @@ Doctor probes the kernel release on Linux and blocks kernels older than 7.2: bef
   measurable work.
 - A portable folder survives moves between hosts and filesystems except `FAT32`.
 - A snapshot rolls the disk back only; OVMF variables and VM configuration are not part of it.
-- Two disk shapes carry path caveats a plain move cannot heal by itself: a **raw-passthrough** VM stores an absolute host device path (`\\.\PhysicalDrive0`, `/dev/sdb`, …) in `vm.toml`, which names a device on the *old* host — moving the folder does not (and cannot) re-point it; pick the device again after a move. A **clone's** backing reference, by contrast, is a relative `../<source>/disk.qcow2` path, so a clone and its source survive a folder move together (the source must not be rewritten while a clone backs onto it).
+- Two disk shapes carry path caveats a plain move cannot heal by itself: a **raw-passthrough** VM stores an absolute host device path (`\\.\PhysicalDrive0`, `/dev/sdb`, …) in `vm.toml`, which names a device on the *old* host - moving the folder does not (and cannot) re-point it; pick the device again after a move. A per-VM **custom `storage_dir`** is absolute too: when it sits inside the data folder, `data migrate` copies that folder and rewrites `storage_dir`; when it sits outside, the files stay external and every stored path remains valid. A **clone's** backing reference names the source disk (relative legacy spellings and stale root paths are healed at start; the source must not be rewritten while a clone backs onto it).
 - Generated absolute paths (reims-ctl registrations, sealed suspend metadata) are not part of the move guarantee either: they are repaired in place by the boot auto-repair (`repair_paths_at`) and by `data migrate`, which copies the whole folder to a new location behind preflight gates (space, filesystem, running/suspended VMs), verifies the copy, rewrites the stored paths at the new prefix, and removes its `.reims-migration-incomplete` marker only at the commit point — a folder still carrying the marker never finished migrating.

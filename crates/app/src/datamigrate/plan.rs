@@ -20,10 +20,15 @@
 //!   script live there, tied to the old binary's exit) and, with
 //!   `skip_cache`, only `cache/*.tar.zst` at the top of `cache/`.
 //!
-//! Root directories outside the whitelist are not copied.
+//! Root directories outside the whitelist are not copied, except the
+//! per-VM storage folders named by `storage_dir` in `vms/*/vm.toml` when
+//! they sit inside the root. A custom storage folder outside the root
+//! stays where it is and is not part of the copy.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use reims_core::prelude::{VmConfig, load_toml};
 
 use super::{MARKER_FILE, MigrateOptions, MigrationError};
 
@@ -134,6 +139,30 @@ pub(crate) fn build_plan(
         result?;
     }
 
+    // Per-VM custom storage folders inside the root are not in the fixed
+    // whitelist; collect the VM's storage folder and its shared installer
+    // cache so the VM's large files move with the root.
+    for rel in custom_storage_rel_dirs(src_root) {
+        let dir_path = src_root.join(&rel);
+        let canonical =
+            super::canonical_clean(&dir_path).map_err(|source| MigrationError::CopyFailed {
+                path: dir_path.clone(),
+                source,
+            })?;
+        ancestors.push(canonical);
+        let result = collect_dir(
+            &dir_path,
+            &rel,
+            src_root,
+            dst_root,
+            opts,
+            &mut ancestors,
+            &mut plan,
+        );
+        ancestors.pop();
+        result?;
+    }
+
     // The Linux sidecar directory staged by the updater; kept with the
     // root payload rather than the data dirs.
     let icons = src_root.join("icons");
@@ -196,6 +225,70 @@ pub(crate) fn build_plan(
         .iter()
         .any(|file| file.size > FAT32_MAX_FILE_BYTES);
     Ok(plan)
+}
+
+/// Relative paths of per-VM custom storage folders (and their shared
+/// installer cache) that live inside `src_root` and are not already
+/// covered by [`DATA_DIRS`] or `icons/`. Topmost roots win when one
+/// configured folder is nested inside another.
+pub(crate) fn custom_storage_rel_dirs(src_root: &Path) -> Vec<PathBuf> {
+    let vms_root = src_root.join("vms");
+    let Ok(entries) = std::fs::read_dir(&vms_root) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(config) = load_toml::<VmConfig>(&entry.path().join("vm.toml")) else {
+            continue;
+        };
+        let Some(base) = config
+            .storage_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+        else {
+            continue;
+        };
+        let base_path = Path::new(base);
+        if !base_path.is_absolute() {
+            continue;
+        }
+        for candidate in [base_path.join(&config.name), base_path.join("installers")] {
+            let Ok(meta) = candidate.symlink_metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(canonical) = super::canonical_clean(&candidate) else {
+                continue;
+            };
+            let Ok(rel) = canonical.strip_prefix(src_root) else {
+                continue;
+            };
+            let Some(first) = rel.components().next() else {
+                continue;
+            };
+            let first = first.as_os_str().to_string_lossy();
+            if DATA_DIRS.contains(&first.as_ref()) || first == "icons" {
+                continue;
+            }
+            roots.push(rel.to_path_buf());
+        }
+    }
+    roots.sort_by_key(|path| path.components().count());
+    let mut topmost: Vec<PathBuf> = Vec::new();
+    for rel in roots {
+        if topmost.iter().any(|kept| rel.starts_with(kept)) {
+            continue;
+        }
+        topmost.push(rel);
+    }
+    topmost.sort();
+    topmost
 }
 
 /// Whether a root file name is ephemeral and never migrates: the

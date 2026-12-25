@@ -365,6 +365,7 @@ fn domain(message: &Message) -> Domain {
         | Message::VmTuningDone(_) => Domain::Telemetry,
         Message::Edit(_, _)
         | Message::PickInstallerImage
+        | Message::PickStorageDir
         | Message::SaveSettings
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)

@@ -43,15 +43,19 @@ fn snapshot_paths_with(
     let img = resolve_tool(root, &engine_id, Tool::QemuImg);
     // A raw-passthrough VM has no qcow2 image: snapshot, compact and
     // resize all refuse here, centrally, before any tool runs.
-    if let Some(config) = crate::load_vm_config(root, name)
+    let config = crate::load_vm_config(root, name);
+    if let Some(config) = &config
         && let Err(error) = crate::disk::ensure_image_disk(
-            &config,
+            config,
             "raw host disks do not support snapshot, compact or resize operations",
         )
     {
         return Err(error);
     }
-    let disk = vm_dir(root, name).join("disk.qcow2");
+    let disk = config.as_ref().map_or_else(
+        || vm_dir(root, name).join("disk.qcow2"),
+        |config| crate::vm_paths::disk_path(root, name, config),
+    );
     Ok((img, disk))
 }
 
@@ -186,7 +190,14 @@ fn snapshot_op_outcome_inner(
         Ok(paths) => paths,
         Err(error) => return CmdOutcome::fail(error),
     };
-    match crate::snapshot::run_snapshot_op(&img, &disk, op, &tag, crate::i18n::Locale::ENGLISH) {
+    match crate::snapshot::run_snapshot_op_in(
+        root,
+        &img,
+        &disk,
+        op,
+        &tag,
+        crate::i18n::Locale::ENGLISH,
+    ) {
         Ok(message) => CmdOutcome::ok(json!({ "snapshot": tag, "op": op.verb() }), message),
         Err(error) => CmdOutcome::fail(format!("{error}")),
     }
@@ -279,7 +290,7 @@ fn resize_outcome_for(
     if let Err(error) = crate::disk::parse_resize_target(info.virtual_bytes, spec, &english) {
         return CmdOutcome::usage(error);
     }
-    match crate::disk::resize_disk(&img, &disk, spec, crate::i18n::Locale::ENGLISH) {
+    match crate::disk::resize_disk_in(root, &img, &disk, spec, crate::i18n::Locale::ENGLISH) {
         Ok(result) => {
             const GIB: u64 = 1024 * 1024 * 1024;
             if result.new_virtual_bytes % GIB == 0 {
@@ -342,7 +353,8 @@ pub(super) fn compact_outcome_with_l2(
         Err(error) => return CmdOutcome::fail(error),
     };
     let progress = Arc::new(AtomicU64::new(0));
-    match crate::disk::compact_disk_with_l2(
+    match crate::disk::compact_disk_with_l2_in(
+        root,
         &img,
         &disk,
         &progress,

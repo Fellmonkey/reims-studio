@@ -341,11 +341,15 @@ pub(super) fn form_state(
             )
         },
     );
+    let seed_storage_dir = vm_config
+        .and_then(|config| config.storage_dir.clone())
+        .unwrap_or_default();
     let form = VmFormState {
         macos_version: String::from("tahoe"),
         ram: seed_ram,
         vcpus: seed_vcpus,
         disk_size_gib: String::from("128"),
+        storage_dir_draft: seed_storage_dir,
         resolution: seed_resolution,
         bridge_port: settings.bridge_port.to_string(),
         qmp_port: settings.qmp_port.to_string(),

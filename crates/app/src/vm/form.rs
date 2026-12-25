@@ -64,6 +64,8 @@ pub(crate) struct VmForm<'a> {
     pub(crate) disk_kind: DiskKind,
     /// The raw device path, when `disk_kind` is [`DiskKind::Raw`].
     pub(crate) raw_disk_path: Option<String>,
+    /// Optional absolute base folder for the VM's large files.
+    pub(crate) storage_dir: Option<String>,
     /// Locale for the validation sentences this parse can fail with.
     pub(crate) locale: crate::i18n::Locale,
 }
@@ -209,6 +211,7 @@ impl VmForm<'_> {
         config.disk_cache = self.disk_cache;
         config.disk_kind = self.disk_kind;
         config.raw_disk_path = self.raw_disk_path.clone();
+        config.storage_dir = self.storage_dir.clone();
         // An imported existing disk is the system disk: nothing is
         // attached as an installer, so the registration must not drag a
         // `--installer` path that does not exist.
@@ -251,7 +254,9 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         studio.form.forward_screen_sharing,
     );
     let (disk_kind, raw_disk_path) = studio_disk_kind(studio);
-    VmForm {
+    let storage_dir = studio.form.storage_dir_draft.trim();
+    let storage_dir = (!storage_dir.is_empty()).then(|| storage_dir.to_owned());
+    let config = VmForm {
         name: &studio.vm.name,
         ram: &studio.form.ram,
         vcpus: &studio.form.vcpus,
@@ -278,7 +283,14 @@ pub(crate) fn vm_config(studio: &Studio) -> AppResult<VmConfig> {
         disk_cache: studio.form.disk_cache,
         disk_kind,
         raw_disk_path,
+        storage_dir,
         locale: studio.locale.active,
     }
-    .config()
+    .config()?;
+    if let Some(error) =
+        crate::vm_paths::storage_location_error(&studio.portable_root, &studio.vm.name, &config)
+    {
+        return Err(AppError::Invalid(error));
+    }
+    Ok(config)
 }

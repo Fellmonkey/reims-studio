@@ -56,6 +56,7 @@ Crash signatures are decoded in the launcher from the embedded catalog (`Signatu
 | No sound, or Safari / YouTube reports an error | Two sound devices must be present and audio must not be muted in the guest |
 | Host CPU at 1000–1600% idle | CPU topology must use `threads=1` |
 | Slow disk on Windows | Add the VM folder to Defender exclusions; avoid `FAT32`, compact `exFAT` images periodically |
+| Primary disk fills up during setup or after creating a VM | Choose a **Storage folder** on the Configure step (or `--storage-dir` on `vm create`/`vm import`) to put that VM's disk, installer image and installer downloads on another drive; use **Settings → Data folder location** to move the portable folder (engines, caches, settings and default-storage VMs) |
 | Launcher UI freezes while reading logs | The UI is software-rendered (`vello-cpu`); use the single deduplicated text block |
 | Files dropped into the host `share/` do not appear in the guest `~/ReimsShare` | The guest agent syncs over HTTP when the kernel WebDAV mount is unavailable headlessly; give it a few seconds, then check the `sync_downloaded`/`sync_uploaded` counters in the bridge network report. A file edited on both sides counts as a conflict and the host copy wins on download (the guest edit is overwritten; watch `sync_conflicts`) |
 | Clipboard files/images do not sync (text is fine) | Typed clipboard needs files/images enabled in the clipboard policy (`[clipboard]` in vm.toml); host→guest files land in `~/ReimsClipboard-<id>/` in the guest (not `~/Downloads`, which TCC blocks for the launchd agent). The bridge network report's `typed_files_*`/`typed_image_*` counters show whether applies succeeded. In the guest, the Reims overlay panel (when present) shows the same counters plus the reject reason per clipboard event (`policy-files-off`, `too-large`, `bad-name`, …); guest file names keep their original spelling in the panel event |
@@ -170,7 +171,7 @@ If a wipe cannot finish — typically QEMU still holds `.reims-studio-provision.
 
 ## Clone backing-parent refusals
 
-While a clone exists, its source disk is a **backing parent**: starting/resuming, deleting, compacting, resizing or snapshot-restoring the source refuses with "`<disk>` is the backing disk for cloned VM(s) …; stop, delete or re-clone those VMs before modifying or deleting the source disk". Creating a snapshot on the source stays allowed. Deleting (or `vm delete`-ing) the clone releases the source; cloning itself refuses a running, suspended, installer-attached or non-qcow2 source. The clone's backing reference is the relative `../<source>/disk.qcow2`, so clone + source survive moving the portable folder together.
+While a clone exists, its source disk is a **backing parent**: starting/resuming, deleting, compacting, resizing or snapshot-restoring the source refuses with "`<disk>` is the backing disk for cloned VM(s) …; stop, delete or re-clone those VMs before modifying or deleting the source disk". Creating a snapshot on the source stays allowed. Deleting (or `vm delete`-ing) the clone releases the source; cloning itself refuses a running, suspended, installer-attached or non-qcow2 source. A clone follows the source's storage folder (`<storage_dir>/<clone>/` when configured), so clone + source survive moving the portable folder together.
 
 ## Data folder moved, or migration marker left behind
 
@@ -179,7 +180,7 @@ Moving the portable folder by hand leaves generated absolute paths (reims-ctl re
 - **Boot auto-repair:** the next launch rewrites exactly the stale stored paths in place (`data-paths-stale` Doctor finding names the count while they are stale).
 - **`data migrate`:** `reims-studio --cli data migrate <DST> [--check] [--skip-cache] [--delete-old] [--repair-only]` copies the whole folder behind preflight gates (space, filesystem, running/suspended VMs), verifies, and repairs paths at the destination. `--repair-only` runs just the repair against the current folder. Progress goes to stderr; Ctrl+C leaves DST carrying `.reims-migration-incomplete`, and re-running into the same DST resumes (matching files are skipped). A folder still carrying the marker never finished migrating (`data-migrate-incomplete` finding) — resume into it or remove it if it is not your live data.
 
-`vm.toml` settings themselves store no absolute paths and copy verbatim — except a raw-passthrough VM's device path, which names a host device and must be re-picked after a move.
+`vm.toml` settings are location-invariant and copy verbatim, except two absolute values: a raw-passthrough VM's device path (names a host device and must be re-picked after a move) and a per-VM `storage_dir` (rewritten when it points inside the moved data folder; a storage folder outside the data folder is not copied and keeps its absolute path, so its files stay where they are). A suspended VM whose external storage medium stays on another drive keeps that media path unchanged in `suspend.json`.
 
 ## Raw disk list is empty on Linux
 

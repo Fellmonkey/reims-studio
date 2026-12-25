@@ -137,6 +137,46 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ._boxed(),
         );
     }
+    // A raw passthrough has no launcher-owned disk or installer image to
+    // place, so the storage row stays hidden there.
+    let raw_passthrough = existing_disk && studio.form.raw_disk_passthrough;
+    if !raw_passthrough {
+        let storage_path = crate::vm_paths::storage_dir_from_draft(
+            &studio.portable_root,
+            &studio.vm.name,
+            &studio.form.storage_dir_draft,
+        );
+        system_fields.push(
+            column![
+                row![
+                    container(field(
+                        rtl,
+                        tr.tr("cfg-storage-label"),
+                        &studio.form.storage_dir_draft,
+                        tr.tr("cfg-storage-placeholder"),
+                        |value| Message::Edit(Field::StorageDir, value),
+                    ))
+                    .width(Length::Fill),
+                    t::secondary(tr.tr("cfg-storage-browse"), Message::PickStorageDir),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                ._boxed(),
+                t::muted(
+                    theme,
+                    tr.tr_args(
+                        "cfg-storage-note",
+                        &crate::i18n::make_args([(
+                            "path",
+                            crate::i18n::owned_arg(storage_path.display().to_string()),
+                        )]),
+                    ),
+                ),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed(),
+        );
+    }
     let system = section(
         theme,
         rtl,

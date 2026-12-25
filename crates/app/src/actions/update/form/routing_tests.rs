@@ -28,6 +28,7 @@ fn messages_handled_directly_or_elsewhere_are_not_routed() {
     for message in [
         Message::Edit(Field::Ram, String::from("1024")),
         Message::PickInstallerImage,
+        Message::PickStorageDir,
         Message::Tick,
     ] {
         assert_eq!(group(&message), None, "{message:?}");

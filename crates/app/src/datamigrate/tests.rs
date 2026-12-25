@@ -14,11 +14,11 @@ use super::plan::{FsVerdict, classify_fs, long_path_warning};
 use super::repair::{repair_paths_at, rewrite_path_prefix};
 use super::{MARKER_FILE, MigrateOptions, MigrationError, MigrationProbes};
 
-const VM: &str = "vm1";
+pub(super) const VM: &str = "vm1";
 const ENGINE: &str = reims_testkit::ENGINE_ID;
 
 /// Runs a migration with injected liveness/free-space probes.
-fn run(
+pub(super) fn run(
     src: &Path,
     dst: &Path,
     opts: &MigrateOptions,
@@ -42,7 +42,7 @@ fn run(
 }
 
 /// Writes `contents` at `path`, creating parent folders.
-fn write_file(path: &Path, contents: impl AsRef<[u8]>) {
+pub(super) fn write_file(path: &Path, contents: impl AsRef<[u8]>) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("fixture dir");
     }
@@ -65,7 +65,7 @@ fn ctl_vm_toml(src: &Path) -> String {
 /// A fake but complete portable root under `base/srcdata`. Returns the
 /// root and the relative paths of every file created, in creation
 /// order, for byte-for-byte assertions.
-fn fake_root(base: &Path) -> (PathBuf, Vec<PathBuf>) {
+pub(super) fn fake_root(base: &Path) -> (PathBuf, Vec<PathBuf>) {
     let src = base.join("srcdata");
     let mut files: Vec<PathBuf> = Vec::new();
     let mut put = |rel: &str, contents: &[u8]| {
@@ -144,7 +144,7 @@ fn assert_copied(src: &Path, dst: &Path, files: &[PathBuf]) {
 /// The sealing fingerprint over `media` for the suspend fixtures,
 /// recomputed with the production formula (eight semantic fields,
 /// `|`-joined).
-fn expected_hash(vm: &str, media: &[String]) -> String {
+pub(super) fn expected_hash(vm: &str, media: &[String]) -> String {
     let fingerprint = format!(
         "{vm}|8192|4|1920x1080|Reims|Nvme|{ENGINE}|def456|{}",
         media.join(",")
@@ -174,7 +174,7 @@ fn suspend_info(vm: &str, media: Vec<String>, vmstate_size: u64) -> crate::suspe
 
 /// Seals a suspend pair for `VM` under `src` (state bytes + metadata
 /// naming `media`).
-fn add_suspended(src: &Path, media: Vec<String>) {
+pub(super) fn add_suspended(src: &Path, media: Vec<String>) {
     let ctl_dir = crate::actions::ctl::ctl_vm_dir(src, VM);
     let state = b"vmstate-bytes";
     write_file(&ctl_dir.join(crate::suspend::STATE_FILE), state);
@@ -184,7 +184,7 @@ fn add_suspended(src: &Path, media: Vec<String>) {
 }
 
 /// Slash-spelled display path, the way stored media strings read.
-fn slash(path: &Path) -> String {
+pub(super) fn slash(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 

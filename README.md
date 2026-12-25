@@ -271,7 +271,11 @@ the required runtime files automatically. Interrupted downloads can resume.
 Select a macOS version and download its installer directly from Apple.
 
 The setup wizard recommends CPU, memory and disk settings based on your
-host hardware. You can adjust them before creating the VM.
+host hardware. You can adjust them before creating the VM. **Storage folder**
+on the same step lets each VM keep its large files (system disk, installer
+image and installer downloads) on another drive; leave it empty to keep them
+in the portable data folder. Existing installer images are picked on the
+installer-source row.
 
 ### 5. Boot your VM
 
@@ -636,6 +640,7 @@ Otherwise, supported commands execute directly in the CLI process.
 
 ```bash
 reims-studio --cli vm create my-vm --cpus 4 --memory 8G --start
+reims-studio --cli vm create my-vm --cpus 4 --memory 8G --storage-dir /fast/reims-vms
 ```
 
 #### Manage an existing VM
@@ -658,7 +663,7 @@ reims-studio --cli diagnostics export
 **Virtual machines**
 
 ```bash
-reims-studio --cli vm import my-vm --disk ~/old.qcow2
+reims-studio --cli vm import my-vm --disk ~/old.qcow2 --storage-dir /fast/reims-vms
 reims-studio --cli vm clone
 reims-studio --cli vm autoinstall status
 reims-studio --cli host raw-disks
@@ -865,9 +870,14 @@ network devices.
 
 Yes. Reims Studio supports portable data directories.
 
-A fast external SSD is recommended for virtual machine disks.
-Make sure the destination filesystem supports the required file sizes
-and permissions.
+A fast external SSD is recommended for virtual machine disks. Choose a
+per-VM **Storage folder** on the Configure step or pass `--storage-dir` to
+`vm create`/`vm import`; the VM's contract stays in the portable folder while
+its disk, installer image and installer downloads live under the chosen
+folder. The portable folder itself still holds engines, caches, settings and
+any default-storage VMs, and can be moved under **Settings → Data folder
+location**. Make sure the destination filesystem supports the required file
+sizes and permissions.
 
 </details>
 

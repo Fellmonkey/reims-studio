@@ -295,7 +295,35 @@ pub(crate) fn pending_resize_for_virtual(disk: &Path, virtual_bytes: u64) -> Opt
 /// `qemu-img` failure. A verification mismatch after a successful resize
 /// command is reported as an error and the marker stays `prepared` (the
 /// host size may already have grown; the next listing promotes it).
+#[cfg(test)]
 pub(crate) fn resize_disk(
+    img: &Path,
+    disk: &Path,
+    spec: &str,
+    locale: crate::i18n::Locale,
+) -> AppResult<ResizeResult> {
+    resize_disk_with_root(None, img, disk, spec, locale)
+}
+
+/// [`resize_disk`] against an explicitly known portable root, so the
+/// clone-backing guard scans the real root even when the disk lives in a
+/// custom storage folder.
+///
+/// # Errors
+///
+/// See [`resize_disk`].
+pub(crate) fn resize_disk_in(
+    root: &Path,
+    img: &Path,
+    disk: &Path,
+    spec: &str,
+    locale: crate::i18n::Locale,
+) -> AppResult<ResizeResult> {
+    resize_disk_with_root(Some(root), img, disk, spec, locale)
+}
+
+fn resize_disk_with_root(
+    root: Option<&Path>,
     img: &Path,
     disk: &Path,
     spec: &str,
@@ -313,7 +341,10 @@ pub(crate) fn resize_disk(
     ensure_resizable(&before, target_bytes, &tr).map_err(AppError::Invalid)?;
     // A backing disk with clone overlays on it must not grow underneath
     // them: the clones would keep the old virtual size and diverge.
-    if let Some(root) = root_from_disk_path(disk) {
+    if let Some(root) = root
+        .map(Path::to_path_buf)
+        .or_else(|| root_from_disk_path(disk))
+    {
         crate::vm_clone::ensure_not_backing_parent(&root, disk, img).map_err(AppError::Invalid)?;
     }
 

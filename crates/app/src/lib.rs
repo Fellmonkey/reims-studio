@@ -61,6 +61,7 @@ mod vm;
 mod vm_clone;
 mod vm_delete;
 mod vm_inventory;
+mod vm_paths;
 
 pub use crate::ui::toast::{Kind, Toast};
 pub use macos_version::{
@@ -138,6 +139,8 @@ pub(crate) use vm_delete::{VmDeleteError, VmDeleteOutcome, delete_vm_sync};
 mod flow_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod vm_storage_tests;
 
 #[cfg(test)]
 mod provision_tests;

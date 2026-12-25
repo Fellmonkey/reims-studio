@@ -300,6 +300,8 @@ pub(crate) enum Message {
     InstallerKind(InstallerKind),
     /// Open a native file picker for a custom installer image.
     PickInstallerImage,
+    /// Open a native folder picker for the per-VM storage folder.
+    PickStorageDir,
     /// Result of the automatic installer preparation.
     InstallerPrepared(Result<(), String>),
     /// Result of importing an existing disk into the fresh VM: the

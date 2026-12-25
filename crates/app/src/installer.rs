@@ -262,11 +262,13 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
     studio.installer.progress_total = 0;
     let done_counter = studio.installer.done.clone();
     let total_counter = studio.installer.total.clone();
+    let root = studio.portable_root.clone();
+    let vm_name = studio.vm.name.clone();
     let engine_id = studio.engine_id().map(str::to_owned);
     let (util, img) = match engine_id {
         Some(id) => (
-            Some(tool(&studio.portable_root, &id, Tool::ReimsUtil)),
-            Some(tool(&studio.portable_root, &id, Tool::QemuImg)),
+            Some(tool(&root, &id, Tool::ReimsUtil)),
+            Some(tool(&root, &id, Tool::QemuImg)),
         ),
         None => (None, None),
     };
@@ -274,8 +276,17 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
     let full_version = studio.form.macos_version.clone();
     let kind = studio.installer.kind;
     let custom = studio.installer.source.clone();
-    let installers = studio.portable_root.join("installers");
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
+    let config = crate::read_vm_config(&root, &vm_name)
+        .ok()
+        .or_else(|| crate::vm::vm_config(studio).ok());
+    let installers = config.as_ref().map_or_else(
+        || root.join("installers"),
+        |config| crate::vm_paths::installers_dir(&root, &vm_name, config),
+    );
+    let installer_dir = config.as_ref().map_or_else(
+        || reims_engine_mgr::vm_dir(&root, &vm_name),
+        |config| crate::vm_paths::storage_dir(&root, &vm_name, config),
+    );
     let locale = studio.locale.active;
     Task::perform(
         async move {
@@ -291,8 +302,9 @@ pub(crate) fn prepare_installer_task(studio: &mut Studio) -> Task<Message> {
                     version: &version,
                     full_version: &full_version,
                     custom: &custom,
+                    portable_root: &root,
                     installers: &installers,
-                    vm_dir: &vm_dir,
+                    installer_dir: &installer_dir,
                     done: &done_counter,
                     total: &total_counter,
                     tr: &tr,
@@ -317,8 +329,12 @@ pub(crate) struct InstallerJob<'a> {
     pub(crate) version: &'a str,
     pub(crate) full_version: &'a str,
     pub(crate) custom: &'a str,
+    /// Portable root for the bundled tool's HOME/cache environment.
+    pub(crate) portable_root: &'a Path,
     pub(crate) installers: &'a Path,
-    pub(crate) vm_dir: &'a Path,
+    /// Folder holding `installer.img`: the VM's storage folder (default or
+    /// custom), not necessarily its contract folder.
+    pub(crate) installer_dir: &'a Path,
     pub(crate) done: &'a AtomicU64,
     pub(crate) total: &'a AtomicU64,
     /// Translator for the job's authored error sentences (built from the
@@ -511,8 +527,9 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
         version,
         full_version,
         custom,
+        portable_root,
         installers,
-        vm_dir,
+        installer_dir,
         done,
         total,
         tr,
@@ -526,13 +543,14 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
             )])),
         )
     };
-    let dst = vm_dir.join("installer.img");
+    let dst = installer_dir.join("installer.img");
     if dst.is_file() && std::fs::metadata(&dst).is_ok_and(|meta| meta.len() > 0) {
         return Ok(());
     }
     if !util.is_file() {
         return Err(tr.format("inst-no-binary"));
     }
+    std::fs::create_dir_all(installer_dir).map_err(|error| error.to_string())?;
     let source = if kind == InstallerKind::Custom {
         let path = PathBuf::from(custom);
         if !path.is_file() {
@@ -552,7 +570,7 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
             version
         };
         let mut command = Command::new(util);
-        host_setup::set_portable_env(&mut command, installers.parent().unwrap_or(installers));
+        host_setup::set_portable_env(&mut command, portable_root);
         command
             .arg("--json")
             .args([subcommand, requested])
@@ -563,7 +581,7 @@ pub(crate) fn prepare_installer_sync(job: InstallerJob<'_>) -> Result<(), String
     if !source.is_file() {
         return Err(not_found(&source));
     }
-    let part = vm_dir.join("installer.img.part");
+    let part = installer_dir.join("installer.img.part");
     if is_udif_dmg(&source)? {
         let result =
             convert_dmg_to_raw(img, &source, &part, BUNDLED_TOOL_TIMEOUT).map_err(|error| {

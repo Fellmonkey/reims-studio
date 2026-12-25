@@ -50,24 +50,16 @@ pub(crate) fn is_raw_device_path(path: &Path) -> bool {
 }
 
 /// The system-disk path a VM boots from: its launcher-owned
-/// `disk.qcow2`, or — for a raw-passthrough VM — the stored host device
-/// path verbatim (the folder may move; the device does not).
+/// `disk.qcow2` (in the VM folder or the configured storage folder), or
+/// the stored host device path verbatim for a raw-passthrough VM (the
+/// folder may move; the device does not).
 #[must_use]
 pub(crate) fn vm_disk_path(
     root: &Path,
     name: &str,
     config: &reims_core::prelude::VmConfig,
 ) -> PathBuf {
-    if config.disk_kind == reims_core::prelude::DiskKind::Raw
-        && let Some(device) = config
-            .raw_disk_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|device| !device.is_empty())
-    {
-        return PathBuf::from(device);
-    }
-    root.join("vms").join(name).join("disk.qcow2")
+    crate::vm_paths::disk_path(root, name, config)
 }
 
 /// Refuses qcow2 image operations (snapshot, compaction, resize) on a

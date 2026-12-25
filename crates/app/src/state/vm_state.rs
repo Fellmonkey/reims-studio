@@ -20,6 +20,9 @@ pub(crate) struct VmFormState {
     pub(crate) ram: String,
     pub(crate) vcpus: String,
     pub(crate) disk_size_gib: String,
+    /// Per-VM storage folder typed or picked in Configure; empty uses
+    /// the default inside the portable root.
+    pub(crate) storage_dir_draft: String,
     pub(crate) resolution: String,
     pub(crate) bridge_port: String,
     pub(crate) qmp_port: String,

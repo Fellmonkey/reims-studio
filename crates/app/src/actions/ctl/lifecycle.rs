@@ -322,7 +322,10 @@ impl CtlClient {
     /// Returns [`AppError::Ctl`] when the healed-to backing disk does
     /// not exist or the rebase itself fails.
     fn heal_clone_backing(&self, name: &str) -> AppResult<()> {
-        let disk = self.root.join("vms").join(name).join("disk.qcow2");
+        let disk = crate::load_vm_config(&self.root, name).map_or_else(
+            || self.root.join("vms").join(name).join("disk.qcow2"),
+            |config| crate::vm_paths::disk_path(&self.root, name, &config),
+        );
         if !disk.is_file() {
             return Ok(());
         }

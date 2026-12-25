@@ -334,14 +334,32 @@ pub(crate) fn ensure_compactable(
 ///
 /// # Errors
 ///
-/// See [`compact_disk_with_l2`].
+/// See [`compact_disk_with_l2_in`].
+#[cfg(test)]
 pub(crate) fn compact_disk(
     img: &Path,
     disk: &Path,
     progress: &AtomicU64,
     locale: crate::i18n::Locale,
 ) -> AppResult<CompactResult> {
-    compact_disk_with_l2(img, disk, progress, false, locale)
+    compact_disk_with_l2_root(None, img, disk, progress, false, locale)
+}
+
+/// Compacts with every source image option preserved, against an
+/// explicitly known portable root, so the clone-backing guard scans the
+/// real root even when the disk lives in a custom storage folder.
+///
+/// # Errors
+///
+/// See [`compact_disk_with_l2_in`].
+pub(crate) fn compact_disk_in(
+    root: &Path,
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    locale: crate::i18n::Locale,
+) -> AppResult<CompactResult> {
+    compact_disk_with_l2_root(Some(root), img, disk, progress, false, locale)
 }
 
 /// Rewrites `disk` without its freed clusters and steps the original aside
@@ -356,7 +374,22 @@ pub(crate) fn compact_disk(
 ///
 /// Returns the refusal reason, or the `qemu-img` failure. A failed swap rolls
 /// the backup rename back, so the original disk is never left missing.
-pub(crate) fn compact_disk_with_l2(
+///
+/// [`compact_disk_with_l2_in`] passes the portable root explicitly so the
+/// clone-backing guard scans the real root even for custom storage.
+pub(crate) fn compact_disk_with_l2_in(
+    root: &Path,
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    enable_extended_l2: bool,
+    locale: crate::i18n::Locale,
+) -> AppResult<CompactResult> {
+    compact_disk_with_l2_root(Some(root), img, disk, progress, enable_extended_l2, locale)
+}
+
+fn compact_disk_with_l2_root(
+    root: Option<&Path>,
     img: &Path,
     disk: &Path,
     progress: &AtomicU64,
@@ -381,7 +414,10 @@ pub(crate) fn compact_disk_with_l2(
     ensure_compactable(&before, free, &tr).map_err(AppError::Invalid)?;
     // Compaction rewrites the image in place; a disk that clone overlays
     // still back must stay byte-identical for them.
-    if let Some(root) = root_from_disk_path(disk) {
+    if let Some(root) = root
+        .map(Path::to_path_buf)
+        .or_else(|| root_from_disk_path(disk))
+    {
         crate::vm_clone::ensure_not_backing_parent(&root, disk, img).map_err(AppError::Invalid)?;
     }
 

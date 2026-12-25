@@ -890,8 +890,12 @@ fn set_requires_reregister(
 }
 
 pub(super) fn installer_set_outcome(root: &Path, name: &str, attached: bool) -> CmdOutcome {
-    let vm_dir = vm_dir(root, name);
-    if attached && !vm_dir.join("installer.img").is_file() {
+    let config = crate::load_vm_config(root, name);
+    let installer = config.as_ref().map_or_else(
+        || vm_dir(root, name).join("installer.img"),
+        |config| crate::vm_paths::installer_path(root, name, config),
+    );
+    if attached && !installer.is_file() {
         return CmdOutcome::fail("no installer image prepared (installer.img missing)");
     }
     // Locked read-modify-write: a concurrent settings save must not lose

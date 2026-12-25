@@ -25,18 +25,22 @@ mod compact;
 mod import;
 mod resize;
 
+#[cfg(test)]
+pub(crate) use compact::compact_disk;
 pub(crate) use compact::{
-    CompactResult, compact_disk, compact_disk_with_l2, create_overlay, ensure_cloneable,
+    CompactResult, compact_disk_in, compact_disk_with_l2_in, create_overlay, ensure_cloneable,
     recover_interrupted_compact, root_from_disk_path,
 };
 pub(crate) use import::{
     ensure_image_disk, ensure_raw_device_accessible, import_disk, import_disk_with_l2,
     is_raw_device_path,
 };
+#[cfg(test)]
+pub(crate) use resize::resize_disk;
 pub(crate) use resize::{
     GUEST_APFS_EXPAND_COMMAND, GUEST_APFS_EXPAND_COMMAND_RECOVERY, PendingResize,
     RESIZE_STATE_HOST_DONE, ResizeResult, clear_pending_resize, parse_resize_target,
-    pending_resize_for_virtual, read_pending_resize, resize_disk,
+    pending_resize_for_virtual, read_pending_resize, resize_disk_in,
 };
 
 /// The VM's system-disk path, recovering an interrupted compaction swap

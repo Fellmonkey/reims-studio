@@ -35,6 +35,7 @@ pub(super) fn build_create_job(
     disk_import: Option<PathBuf>,
     engine_id: &str,
     guest_tools: bool,
+    storage_dir: Option<String>,
 ) -> crate::VmCreateJob {
     crate::VmCreateJob {
         root: root.to_path_buf(),
@@ -71,6 +72,7 @@ pub(super) fn build_create_job(
         disk_cache: reims_core::contracts::DiskCache::Default,
         disk_kind: reims_core::contracts::DiskKind::Image,
         raw_disk_path: None,
+        storage_dir,
         engine_id: engine_id.to_owned(),
         locale: crate::i18n::Locale::ENGLISH,
     }
@@ -162,6 +164,7 @@ fn prepare_installer(
     engine_id: &str,
     plan: &InstallerPlan,
     macos_version: &str,
+    config: &VmConfig,
 ) -> Result<(), String> {
     let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
     let util = tool(root, engine_id, Tool::ReimsUtil);
@@ -178,8 +181,8 @@ fn prepare_installer(
         InstallerPlan::Custom(_) => crate::InstallerKind::Custom,
         InstallerPlan::Skip => crate::InstallerKind::Online,
     };
-    let installers = root.join("installers");
-    let vm_dir = root.join("vms").join(name);
+    let installers = crate::vm_paths::installers_dir(root, name, config);
+    let installer_dir = crate::vm_paths::storage_dir(root, name, config);
     crate::installer::prepare_installer_sync(crate::installer::InstallerJob {
         util: &util,
         img: &img,
@@ -187,8 +190,9 @@ fn prepare_installer(
         version: &crate::installer::installer_version(macos_version),
         full_version: macos_version,
         custom: &custom,
+        portable_root: root,
         installers: &installers,
-        vm_dir: &vm_dir,
+        installer_dir: &installer_dir,
         done: &done,
         total: &total,
         tr: &tr,
@@ -267,21 +271,25 @@ where
         None,
         &preflight.engine_id,
         parsed.guest_tools,
+        parsed.storage_dir.clone(),
     );
-    if let Err(error) = create(&job) {
-        // `create_vm` writes the skeleton (`vm.toml`, token) before the
-        // provisioning steps that can fail; it stays behind for
-        // inspection instead of being deleted.
-        return stage_failure(
-            &name,
-            "create",
-            vm_dir.join("vm.toml").is_file(),
-            false,
-            false,
-            error.to_string(),
-            json!({}),
-        );
-    }
+    let created_config = match create(&job) {
+        Ok(config) => config,
+        Err(error) => {
+            // `create_vm` writes the skeleton (`vm.toml`, token) before the
+            // provisioning steps that can fail; it stays behind for
+            // inspection instead of being deleted.
+            return stage_failure(
+                &name,
+                "create",
+                vm_dir.join("vm.toml").is_file(),
+                false,
+                false,
+                error.to_string(),
+                json!({}),
+            );
+        }
+    };
     let mut warnings: Vec<String> = warning.into_iter().collect();
     if let Err(error) = crate::apply_host_settings_sync(root, &name) {
         warnings.push(format!("host settings were not applied: {error}"));
@@ -300,6 +308,7 @@ where
             &preflight.engine_id,
             &parsed.installer_plan,
             &macos_version,
+            &created_config,
         ) {
             Ok(()) => {
                 if let Err(error) = crate::vm::apply_vm_update(root, &name, |config| {
@@ -368,6 +377,9 @@ where
         "started": started,
         "engine_id": preflight.engine_id,
         "vm_dir": vm_dir.to_string_lossy().into_owned(),
+        "storage_dir": crate::vm_paths::storage_dir(root, &name, &created_config)
+            .to_string_lossy()
+            .into_owned(),
     });
     if let (Value::Object(base), Value::Object(extra)) = (&mut data, sizing_json(&sizing)) {
         base.extend(extra);
@@ -506,28 +518,33 @@ where
         Some(disk_src.clone()),
         &preflight.engine_id,
         parsed.guest_tools,
+        parsed.storage_dir.clone(),
     );
-    if let Err(error) = create(&job) {
-        return stage_failure(
-            &name,
-            "create",
-            vm_dir.join("vm.toml").is_file(),
-            false,
-            false,
-            error.to_string(),
-            json!({}),
-        );
-    }
+    let created_config = match create(&job) {
+        Ok(config) => config,
+        Err(error) => {
+            return stage_failure(
+                &name,
+                "create",
+                vm_dir.join("vm.toml").is_file(),
+                false,
+                false,
+                error.to_string(),
+                json!({}),
+            );
+        }
+    };
     // Best effort, as in creation: the host scan-policy write must not
     // fail an otherwise usable import.
     let _ = crate::apply_host_settings_sync(root, &name);
     let img = (tools.resolve_tool)(root, &preflight.engine_id, Tool::QemuImg);
     let progress = Arc::new(AtomicU64::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
+    let storage_dir = crate::vm_paths::storage_dir(root, &name, &created_config);
     let imported = crate::disk::import_disk(
         &img,
         &disk_src,
-        &vm_dir,
+        &storage_dir,
         &progress,
         &cancel,
         crate::i18n::Locale::ENGLISH,
@@ -597,6 +614,7 @@ where
         "started": started,
         "engine_id": preflight.engine_id,
         "vm_dir": vm_dir.to_string_lossy().into_owned(),
+        "storage_dir": storage_dir.to_string_lossy().into_owned(),
         "disk_source": disk_src.to_string_lossy().into_owned(),
         "disk_path": dst.to_string_lossy().into_owned(),
     });

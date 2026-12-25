@@ -163,6 +163,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Returns the tool's stderr when `qemu-img` rejects the operation, for
 /// example because the image is locked by a running VM, or when it does not
 /// answer within [`SNAPSHOT_TIMEOUT`].
+#[cfg(test)]
 pub(crate) fn run_snapshot_op(
     img: &Path,
     disk: &Path,
@@ -170,12 +171,43 @@ pub(crate) fn run_snapshot_op(
     tag: &str,
     locale: crate::i18n::Locale,
 ) -> AppResult<String> {
-    run_snapshot_op_with_timeout(img, disk, op, tag, locale, SNAPSHOT_TIMEOUT)
+    run_snapshot_op_inner(None, img, disk, op, tag, locale, SNAPSHOT_TIMEOUT)
+}
+
+/// [`run_snapshot_op`] against an explicitly known portable root, so the
+/// clone-backing guard scans the real root even when the disk lives in a
+/// custom storage folder.
+///
+/// # Errors
+///
+/// Same failures as [`run_snapshot_op`].
+pub(crate) fn run_snapshot_op_in(
+    root: &Path,
+    img: &Path,
+    disk: &Path,
+    op: SnapshotOp,
+    tag: &str,
+    locale: crate::i18n::Locale,
+) -> AppResult<String> {
+    run_snapshot_op_inner(Some(root), img, disk, op, tag, locale, SNAPSHOT_TIMEOUT)
 }
 
 /// [`run_snapshot_op`] under an explicit deadline (a parameter so tests can
 /// prove the deadline path without waiting the production budget).
+#[cfg(test)]
 fn run_snapshot_op_with_timeout(
+    img: &Path,
+    disk: &Path,
+    op: SnapshotOp,
+    tag: &str,
+    locale: crate::i18n::Locale,
+    timeout: Duration,
+) -> AppResult<String> {
+    run_snapshot_op_inner(None, img, disk, op, tag, locale, timeout)
+}
+
+fn run_snapshot_op_inner(
+    root: Option<&Path>,
     img: &Path,
     disk: &Path,
     op: SnapshotOp,
@@ -198,7 +230,9 @@ fn run_snapshot_op_with_timeout(
     // overlays must not roll back underneath them. Create/delete only add
     // or drop internal restore points and stay allowed.
     if op == SnapshotOp::Restore
-        && let Some(root) = crate::disk::root_from_disk_path(disk)
+        && let Some(root) = root
+            .map(Path::to_path_buf)
+            .or_else(|| crate::disk::root_from_disk_path(disk))
     {
         crate::vm_clone::ensure_not_backing_parent(&root, disk, img).map_err(AppError::Invalid)?;
     }

@@ -455,17 +455,7 @@ pub(crate) fn scan_with(
             continue;
         }
         let vm_dir = vms_root.join(&name);
-        let images = ImagesMeta {
-            system_disk: image_file(&vm_dir, "disk.qcow2"),
-            installer: image_file(&vm_dir, "installer.img"),
-            boot: image_file(&vm_dir, "OpenCore.qcow2"),
-            firmware_code: image_file(&vm_dir, "OVMF_CODE.fd"),
-            firmware_vars: image_file(&vm_dir, "OVMF_VARS.fd"),
-        };
         let config_path = vm_dir.join("vm.toml");
-        if !config_path.is_file() && images.system_disk.is_none() {
-            continue;
-        }
         let config = if config_path.is_file() {
             match load_toml::<VmConfig>(&config_path) {
                 Ok(config) => VmConfigLoad::Ok(Box::new(config)),
@@ -474,6 +464,22 @@ pub(crate) fn scan_with(
         } else {
             VmConfigLoad::Missing
         };
+        // System disk and installer image follow a valid custom storage
+        // folder; boot and firmware files always stay in the VM folder.
+        let storage = config.config().map_or_else(
+            || vm_dir.clone(),
+            |parsed| crate::vm_paths::storage_dir(root, &name, parsed),
+        );
+        let images = ImagesMeta {
+            system_disk: image_file(&storage, "disk.qcow2"),
+            installer: image_file(&storage, "installer.img"),
+            boot: image_file(&vm_dir, "OpenCore.qcow2"),
+            firmware_code: image_file(&vm_dir, "OVMF_CODE.fd"),
+            firmware_vars: image_file(&vm_dir, "OVMF_VARS.fd"),
+        };
+        if !config_path.is_file() && images.system_disk.is_none() {
+            continue;
+        }
         let config_name_mismatch = config.config().is_some_and(|parsed| parsed.name != name);
         let engine = engine_binding(root, &vm_dir, catalog_ids);
         let is_active = name == active_name;
@@ -670,7 +676,10 @@ pub(crate) fn load_disk_info(
         return Err(String::from("engine bundle not installed"));
     };
     let img = reims_engine_mgr::tool(root, engine_id, reims_engine_mgr::Tool::QemuImg);
-    let disk = root.join(&entry.dir_rel).join("disk.qcow2");
+    let disk = entry.usable_config().map_or_else(
+        || root.join(&entry.dir_rel).join("disk.qcow2"),
+        |config| crate::vm_paths::disk_path(root, &entry.name, config),
+    );
     let tr = crate::i18n::Translator::new(locale);
     crate::qimg::info(&img, &disk, &tr).map_err(|error| error.to_string())
 }
