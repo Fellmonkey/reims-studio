@@ -67,14 +67,22 @@ this list):
   `name=<upload name>` / `size=<bytes>` pairs, while a drag carrying folders
   (or renamed paths) also writes `extended=1`, `item=<top-level item>`,
   `dir=<relative folder path>` and a `path=<relative file path>` after each
-  file's size. The guest agent expands folders recursively (empty folders
-  included, links skipped), uploads their files flat to the portal and keeps
-  the logical tree in that manifest. The launcher's watcher recreates the
-  folders and placeholder files inside the exchange, publishes a
-  generation-stamped `request` (`gen=<n>`, then one absolute staged path per
-  top-level item) and copies each portal file over its placeholder as it
-  lands, then writes `ready` (`gen=<n>`) once all files are whole. It accepts
-  at most 64 top-level items, 1024 files and 2048 folders, 16 GiB together.
+  file's size. The logical values are percent-encoded per `/` component so
+  any original macOS name (spaces, punctuation, hidden files, Unicode)
+  survives; upload names are portal filenames, synthetic when needed so a
+  `.DS_Store` or reserved host name never stalls the upload. The guest agent
+  expands folders recursively (empty folders included, links skipped),
+  uploads their files flat to the portal and keeps the logical tree in that
+  manifest. The launcher's watcher decodes the tree, maps each component to
+  a name the host filesystem can store (only characters Windows refuses and
+  edge spaces are replaced; Unicode and internal spaces stay; collisions get
+  ` copy` names) and recreates the folders and placeholder files inside the
+  exchange,
+  publishes a generation-stamped `request` (`gen=<n>`, then one absolute
+  staged path per top-level item) and copies each portal file over its
+  placeholder as it lands, then writes `ready` (`gen=<n>`) once all files
+  are whole. It accepts at most 64 top-level items, 1024 files and 2048
+  folders, 16 GiB together.
   A direct hand-off without a manifest writes `request` and `ready` together
   after its downloads finish. The engine leaves a request alone until `ready`
   matches and takes it only while the left button is held with the guest's

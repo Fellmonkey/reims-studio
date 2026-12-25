@@ -378,7 +378,7 @@ mod tests {
         std::fs::create_dir_all(&portal).expect("portal dir");
         std::fs::write(portal.join("u1"), b"one").expect("portal file");
         std::fs::write(portal.join("u2"), b"two").expect("portal file");
-        let text = "id=9\nextended=1\nitem=Folder\ndir=Folder\ndir=Folder/empty\nname=u1\nsize=3\npath=Folder/a.txt\nname=u2\nsize=3\npath=Folder/sub/b.txt\n";
+        let text = "id=9\nextended=1\nitem=Folder\ndir=Folder\ndir=Folder/empty\ndir=Folder/sub\nname=u1\nsize=3\npath=Folder/a.txt\nname=u2\nsize=3\npath=Folder/sub/b.txt\n";
         let manifest = drag_out_manifest::parse(text).expect("extended manifest");
         let worker_root = root.clone();
         let worker_portal = portal.clone();
@@ -418,5 +418,57 @@ mod tests {
             !item.exists(),
             "the staged folder is removed after the outcome"
         );
+    }
+
+    #[test]
+    fn drag_ingress_stages_hidden_and_unicode_names_under_host_safe_paths() {
+        let _guard = super::super::drag_out::DRAG_OUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        let portal = root.join("share/.portal-uploads/10");
+        std::fs::create_dir_all(&portal).expect("portal dir");
+        std::fs::write(portal.join("drag-upload-0"), b"meta").expect("portal file");
+        std::fs::write(portal.join("drag-upload-1"), b"nested").expect("portal file");
+        std::fs::write(portal.join("drag-upload-2"), b"top").expect("portal file");
+        let text = "id=10\nextended=1\nitem=Untitled%20Folder\nitem=a%3Ab.txt\ndir=Untitled%20Folder\ndir=Untitled%20Folder/Sub%20Dir\nname=drag-upload-0\nsize=4\npath=Untitled%20Folder/.DS_Store\nname=drag-upload-1\nsize=6\npath=Untitled%20Folder/Sub%20Dir/%D1%84%3Ay.txt\nname=drag-upload-2\nsize=3\npath=a%3Ab.txt\n";
+        let manifest = drag_out_manifest::parse(text).expect("extended manifest");
+        let worker_root = root.clone();
+        let worker_portal = portal.clone();
+        let worker =
+            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
+        let exchange = root.join("drag-out");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exchange.join("ready").is_file() {
+            assert!(Instant::now() < deadline, "watcher did not mark ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let request = std::fs::read_to_string(exchange.join("request")).expect("request");
+        let ready = std::fs::read_to_string(exchange.join("ready")).expect("ready");
+        let mut lines = request.lines();
+        let generation = lines.next().expect("generation line");
+        assert_eq!(ready, format!("{generation}\n"));
+        let folder = PathBuf::from(lines.next().expect("folder path"));
+        let top = PathBuf::from(lines.next().expect("top file path"));
+        assert!(lines.next().is_none(), "two top items: {request}");
+        assert_eq!(
+            folder.file_name(),
+            Some(std::ffi::OsStr::new("Untitled Folder"))
+        );
+        assert_eq!(top.file_name(), Some(std::ffi::OsStr::new("a_b.txt")));
+        assert_eq!(
+            std::fs::read(folder.join(".DS_Store")).expect(".DS_Store"),
+            b"meta"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("Sub Dir").join("ф_y.txt")).expect("unicode mapped"),
+            b"nested"
+        );
+        assert_eq!(std::fs::read(&top).expect("top"), b"top");
+        let tmp = exchange.join("result.test");
+        std::fs::write(&tmp, format!("{generation}\ndropped\n")).expect("result tmp");
+        std::fs::rename(tmp, exchange.join("result")).expect("result rename");
+        worker.join().expect("drag worker joins");
     }
 }

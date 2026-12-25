@@ -360,3 +360,5 @@ local/359	The launcher set the retired REIMS_DRAG_OUT_DIR, so the engine never s
 local/360	The drag-ingress watcher staged files outside the engine's drag-out directory and could mark a superseded generation ready	drag_ingress_stages_inside_the_engine_exchange_directory
 local/361	The direct guest-drag hand-off staged files outside the engine's drag-out directory and never wrote ready	guest_drag_payload_is_staged_inside_the_engine_exchange_directory
 local/362	Drag-out carried only flat files, so dragging a folder out of the guest did nothing	drag_ingress_rebuilds_a_folder_tree_and_requests_its_top_item
+local/363	A folder drag-out stalled on .DS_Store because the portal refuses leading-dot upload names	hidden_files_and_spaced_folders_render_encoded_tree
+local/364	Drag-out refused macOS names outside the clipboard policy instead of carrying and mapping them	percent_encoded_paths_and_host_mapping_carry_any_name
