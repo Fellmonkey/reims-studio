@@ -356,3 +356,6 @@ local/355	The daemon could be steered by a manifest planted in the guest-writabl
 local/356	The tools-only Recovery payload created an account instead of only installing the daemon	tools_only_payload_installs_the_daemon_without_an_account
 local/357	guest_tools defaulted false (or was serialized at true), breaking existing VMs and the zero-touch default	vm_config_guest_tools_defaults_true_and_round_trips
 local/358	The CLI ignored --no-guest-tools, so headless-created VMs could not opt out	no_guest_tools_flag_turns_the_vm_switch_off
+local/359	The launcher set the retired REIMS_DRAG_OUT_DIR, so the engine never saw the drag-out exchange	drag_out_env_names_the_engine_window_variable
+local/360	The drag-ingress watcher staged files outside the engine's drag-out directory and could mark a superseded generation ready	drag_ingress_stages_inside_the_engine_exchange_directory
+local/361	The direct guest-drag hand-off staged files outside the engine's drag-out directory and never wrote ready	guest_drag_payload_is_staged_inside_the_engine_exchange_directory

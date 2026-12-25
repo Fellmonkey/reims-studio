@@ -1,6 +1,6 @@
 use super::{
-    ClipboardWrite, FilesDelivery, GuestTypedClipboard, HostClipboard, HostTypedCapture,
-    absolutize_paths, capture_files_with_cap, cleanup_clipboard_guest_at_start,
+    ClipboardWrite, DRAG_OUT_TEST_LOCK, FilesDelivery, GuestTypedClipboard, HostClipboard,
+    HostTypedCapture, absolutize_paths, capture_files_with_cap, cleanup_clipboard_guest_at_start,
     cleanup_stale_payload_dirs, expected_files_fingerprint, guest_typed_clipboard,
     method_for_capture, post_typed_clipboard, typed_payload_json,
 };
@@ -492,6 +492,97 @@ async fn poll_guest(
     host: Arc<FakeHostClipboard>,
 ) -> GuestTypedClipboard {
     poll_guest_with_fingerprint(root, port, since, host, "").await
+}
+
+/// A direct guest-drag hand-off (no manifest watcher, e.g. an older agent)
+/// stages its files inside the engine's drag-out directory and marks them
+/// ready for the engine at once.
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "serializes the two drag-out tests that share the process-wide generation counter while this async bridge test runs"
+)]
+async fn guest_drag_payload_is_staged_inside_the_engine_exchange_directory() {
+    let _guard = DRAG_OUT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (port, server) = spawn_bridge(directory.path()).await;
+    tokio::task::spawn_blocking(move || {
+        let capture = HostTypedCapture::Files {
+            sequence: 1,
+            entries: vec![(String::from("notes.txt"), b"hello".to_vec())],
+        };
+        post_typed_clipboard(
+            port,
+            BRIDGE_TOKEN,
+            &capture,
+            ClipboardMethod::Drag,
+            0,
+            crate::i18n::Locale::ENGLISH,
+        )
+    })
+    .await
+    .expect("post task")
+    .expect("drag post");
+    let meta: reims_guest_bridge::ClipboardMeta =
+        serde_json::from_str(&bridge_get(port, "/clipboard.json").await).expect("meta json");
+    let host = Arc::new(FakeHostClipboard::new(true, true));
+    let outcome = poll_guest(directory.path(), port, 0, host).await;
+    let GuestTypedClipboard::Files {
+        id: polled,
+        dir,
+        delivery,
+    } = outcome
+    else {
+        panic!("a drag files payload must come back as files: {outcome:?}");
+    };
+    assert_eq!(polled, meta.id);
+    let FilesDelivery::Drag { files } = delivery else {
+        panic!("a drag payload must keep its drag delivery");
+    };
+    let exchange = directory.path().join("drag-out");
+    assert!(
+        dir.starts_with(&exchange),
+        "staged dir {} is outside {}",
+        dir.display(),
+        exchange.display()
+    );
+    assert_eq!(files.len(), 1);
+    assert!(
+        files[0].starts_with(&exchange),
+        "staged file {} is outside {}",
+        files[0].display(),
+        exchange.display()
+    );
+    assert_eq!(std::fs::read(&files[0]).expect("staged bytes"), b"hello");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !exchange.join("ready").is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the drag hand-off did not write ready"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let request = std::fs::read_to_string(exchange.join("request")).expect("request");
+    let ready = std::fs::read_to_string(exchange.join("ready")).expect("ready");
+    let generation = request.lines().next().expect("generation line");
+    assert!(generation.starts_with("gen="), "{request}");
+    assert_eq!(ready, format!("{generation}\n"));
+    let expected_path = files[0].display().to_string();
+    assert_eq!(request.lines().nth(1), Some(expected_path.as_str()));
+    let tmp = exchange.join("result.test");
+    std::fs::write(&tmp, format!("{generation}\ndropped\n")).expect("result tmp");
+    std::fs::rename(tmp, exchange.join("result")).expect("result rename");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while dir.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the staged drag payload was not cleaned up"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    server.abort();
 }
 
 /// The files apply outcome table over the host's (supported, applied)

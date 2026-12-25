@@ -880,6 +880,10 @@ pub(super) static DRAG_OUT_FILES: std::sync::Mutex<()> = std::sync::Mutex::new((
 pub(super) static DRAG_OUT_CURRENT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Serializes drag-out tests that share the process-wide generation counter.
+#[cfg(test)]
+pub(super) static DRAG_OUT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The `gen=<n>` a generation-stamped exchange file starts with.
 pub(super) fn exchange_generation(text: &str) -> Option<u64> {
     text.lines()
@@ -914,6 +918,29 @@ pub(super) fn publish_drag_out_request(exchange: &Path, generation: u64, files: 
     let _ = std::fs::remove_file(&request);
     let _ = std::fs::rename(&tmp, &request);
     let _ = std::fs::remove_file(&tmp);
+}
+
+/// Writes the launcher's `ready` for `generation` atomically. The caller holds
+/// `DRAG_OUT_FILES` (or is the generation's own hand-off before anyone can
+/// supersede it).
+fn write_drag_out_ready(exchange: &Path, generation: u64) {
+    let tmp = exchange.join(format!("ready.tmp-{generation}"));
+    if std::fs::write(&tmp, format!("gen={generation}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, exchange.join("ready"));
+    }
+}
+
+/// Marks the newest drag's staged files as whole: only the current generation
+/// may stamp `ready`, so a slow upload that a newer drag superseded cannot
+/// overwrite the newer generation's readiness.
+pub(super) fn mark_drag_out_ready(exchange: &Path, generation: u64) {
+    let _publish = DRAG_OUT_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if DRAG_OUT_CURRENT.load(std::sync::atomic::Ordering::Acquire) != generation {
+        return;
+    }
+    write_drag_out_ready(exchange, generation);
 }
 
 /// Takes the engine's `result` when it is for `generation`: renames the file aside first, so a
@@ -1027,7 +1054,16 @@ pub(crate) fn guest_typed_clipboard(
             {
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
-            let dir = root.join("clipboard-guest").join(id.to_string());
+            let is_drag = meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag);
+            let exchange = root.join("drag-out");
+            // The engine only hands out files that lie inside its drag-out
+            // directory, so a guest drag stages straight inside the exchange
+            // rather than under clipboard-guest/.
+            let dir = if is_drag {
+                exchange.join(format!("payload-{id}"))
+            } else {
+                root.join("clipboard-guest").join(id.to_string())
+            };
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             let mut paths: Vec<PathBuf> = Vec::new();
             for entry in files {
@@ -1066,18 +1102,19 @@ pub(crate) fn guest_typed_clipboard(
             // the engine never takes it or the drag ends without a drop: a
             // guest drag that stayed inside the guest is not a copy to the
             // host, and a cancelled host drag is a cancel.
-            if meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag) && !paths.is_empty() {
+            if is_drag && !paths.is_empty() {
                 let absolute_paths = absolutize_paths(
                     &paths,
                     &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 );
-                let exchange = root.join("drag-out");
                 let staged = dir.clone();
                 let files = absolute_paths.clone();
                 // The hand-off runs on its own thread with no UI to report
                 // to: a line per step in a log beside the staging root is
                 // the only trace of how it ended.
-                let log_path = staged.parent().unwrap_or(&staged).join("drag-out.log");
+                let log_dir = root.join("clipboard-guest");
+                let _ = std::fs::create_dir_all(&log_dir);
+                let log_path = log_dir.join("drag-out.log");
                 std::thread::Builder::new()
                     .name(String::from("reims-studio.drag-out"))
                     .spawn(move || {
@@ -1103,10 +1140,14 @@ pub(crate) fn guest_typed_clipboard(
                                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                                 + 1;
                             publish_drag_out_request(&exchange, generation, &files);
+                            // The bytes are already whole here: stamp `ready`
+                            // under the same lock so the engine can take the
+                            // request at once.
+                            write_drag_out_ready(&exchange, generation);
                             generation
                         };
                         log(&format!(
-                            "gen={generation} request written for {} file(s)",
+                            "gen={generation} request and ready written for {} file(s)",
                             files.len()
                         ));
                         let started = std::time::Instant::now();
@@ -1176,7 +1217,9 @@ pub(crate) fn guest_typed_clipboard(
                         log(&format!("gen={generation} staging removed"));
                     })
                     .map_err(|error| error.to_string())?;
-                cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
+                if !is_drag {
+                    cleanup_stale_payload_dirs(dir.parent().unwrap_or(&dir), id);
+                }
                 return Ok(GuestTypedClipboard::Files {
                     id,
                     dir,

@@ -30,7 +30,7 @@ reims-vgpu + metal2vulkan. Детали: [ARCHITECTURE.md](ARCHITECTURE.md),
 ### 4. Движки (engine bundles)
 - Готовые CI-сборки с GitHub Releases: каналы `master` / `development` / `patched`, отдельный ARM-канал (`engines-arm-*`) для ARM64 beta.
 - Загрузка с докачкой, проверка SHA-256, распаковка `.tar.zst`, установка и обновление.
-- `manifest.json` как контракт: ABI, возможности (`host-drop`, `vm-suspend`, `win32-native-aio`), поддерживаемый диапазон macOS; отсутствующие флаги QEMU определяются пробой `--help`.
+- `manifest.json` как контракт: ABI, возможности (`host-drop` — живой нативный drag-in с OLE drop target в окне движка, `vm-suspend`, `win32-native-aio`), поддерживаемый диапазон macOS; отсутствующие флаги QEMU определяются пробой `--help`.
 - _код: `crates/engine-mgr/`, `crates/app/src/catalog.rs`, `installer.rs`_
 
 ### 5. Виртуальные машины
@@ -66,8 +66,8 @@ reims-vgpu + metal2vulkan. Детали: [ARCHITECTURE.md](ARCHITECTURE.md),
 
 ### 9. Гость: общий буфер и файлы
 - Guest bridge — HTTP-портал с токеном: буфер обмена (текст/файлы/PNG, политики на VM, эхо-защита), файловый портал, WebDAV-шара `~/ReimsShare` (+ доп. папки `/davf/<id>`).
-- Guest agent (Rust, встраивается в лаунчер): синхронизация pasteboard через AppKit, watchdog монтирования, панель `overlayd` с журналом переносов, отчёт об активном окне, ввод текста, DNS-прокси.
-- Host-drop: файлы, брошенные на окно VM, копируются в шару и вставляются в гостя.
+- Guest agent (Rust, встраивается в лаунчер): синхронизация pasteboard через AppKit, watchdog монтирования, панель `overlayd` с журналом переносов и настоящим `NSDraggingSession` для drag-in, отчёт об активном окне, ввод текста, DNS-прокси.
+- Drag & drop: файлы, перетащенные на окно VM, принимаются живым OLE drop target движка и открываются нативным drag-сеансом в госте; обратный drag из гостя уходит через OLE-drag движка из папки `<portable>/drag-out` (`REIMS_VGPU_WINDOW_DRAG_OUT_DIR`). Обе живые drag-части окна движка пока только для Windows-хоста; координатор, мост и агент от ОС хоста не зависят.
 - _код: `crates/guest-bridge/`, `crates/guest-agent/`, `crates/app/src/bridge/`, `guest-agent/*.swift`_
 
 ### 10. Обновления
@@ -102,7 +102,7 @@ reims-vgpu + metal2vulkan. Детали: [ARCHITECTURE.md](ARCHITECTURE.md),
 | `crates/platform` | Хостовые адаптеры: QEMU-команда, буфер обмена, окна гостя, хоткеи, IME, мониторы, метрики, preflight, DNS, raw-диски, TAP |
 | `crates/core` | Контракты на диске (`manifest`, `index`, `settings`, `vm.toml`, сигнатуры), ошибки, лог-буфер, утилиты |
 | `crates/engine-mgr` | Выбор релиза движка, SHA-256, распаковка `.tar.zst`, пути портативной сборки, OVMF |
-| `crates/guest-bridge` | HTTP-портал гостя: буфер обмена, WebDAV-шара, DNS, host-drop, файлы |
+| `crates/guest-bridge` | HTTP-портал гостя: буфер обмена, WebDAV-шара, DNS, host-drag/drag-in relay, файлы |
 | `crates/guest-agent` | Агент внутри macOS: pasteboard, синхронизация, staged paste, монтирование шары, overlayd, DNS-прокси |
 | `crates/packetbridge` | User-space Ethernet-мост между QEMU и физическим uplink (Npcap/TAP на Windows, TAP на Linux) |
 | `crates/clip-tool` | X11/Wayland-помощник буфера обмена для Linux |

@@ -72,11 +72,14 @@ strict:
   answer `403 Forbidden` (`guest tools disabled`) and no payload is
   served; nothing already installed in the guest is uninstalled. The
   switch is `guest_tools` in `vm.toml`, on by default.
-- `POST /host-drop` and `GET /host-drop-events` authorize with the host
-  drop token only, never the guest bridge token. The drain route returns
-  host file paths and consumes the queue the host tick needs, so it is
-  host-only. Without a configured drop token both answer
-  `503 Service Unavailable`.
+- `POST /host-drag` authorizes with the per-VM host-drag token
+  (`host-drag.token`) only, never the guest bridge token: it accepts the live
+  enter/over/leave/drop events from the engine's OLE drop target and answers a
+  drop with the guest's effect. Without a configured drag token or drag-in
+  relay it answers `503 Service Unavailable`. The guest's `GET /drag-in/poll`
+  (the agent's longpoll for drag-in commands) and `POST /drag-in/event` (the
+  agent's ready/started/ended/failed reports) stay behind the bridge bearer
+  token and answer `503` when the relay is disabled.
 - `GET /health` and `GET /reims-install` stay public. The first is a
   liveness probe; the second is the Recovery-phase script and carries no
   secrets.

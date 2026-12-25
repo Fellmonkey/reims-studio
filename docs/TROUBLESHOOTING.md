@@ -114,8 +114,9 @@ The guest bridge answers these itself; they are request-shape errors, not VM fai
 | `400 Bad Request`, body `transfer-encoding not supported` | The request carried a `Transfer-Encoding` header (a chunked client, or a proxy that re-framed the body) | Send the body with `Content-Length`. Every transfer coding is refused, even next to a `Content-Length` |
 | `400 Bad Request`, body `unsafe path` | A WebDAV path segment ends in a dot or a space after percent-decoding (`/dav/name.`, `/dav/name%20`, `/davf/<id>/dir./file`) | Rename the file or folder without the trailing dot or space. Windows would open the plain name, so the bridge refuses the alias on every host |
 | `401 Unauthorized` on `/bootstrap` | The request has no `?secret=` or a wrong one | Use the bootstrap command the launcher shows (guest tools or setup); it carries the install secret. The headless CLI bridge sets an unprinted secret, so this route is closed there |
-| `401 Unauthorized` on `/host-drop` or `/host-drop-events` | The request presented the guest bridge token, or none | These routes take the host drop token only. The guest must never call the drain route |
-| `503 Service Unavailable` on `/host-drop` or `/host-drop-events` | This bridge has no host drop token configured (the headless CLI bridge configures none) | Start the VM from the GUI launcher, which always configures one |
+| `401 Unauthorized` on `POST /host-drag` | The request presented the guest bridge token, a stale token, or none | The route takes the VM's host-drag token only (`vms/<name>/host-drag.token`); the engine gets the same value at start, so restart the VM if the file changed |
+| `503 Service Unavailable` on `POST /host-drag` | The bridge has no host-drag token or no drag-in relay configured | Start the VM from the GUI launcher, which configures both on its in-process bridge |
+| `503 Service Unavailable` on `/drag-in/poll` or `/drag-in/event` | The bridge has no drag-in relay configured | Start the VM from the GUI launcher; the headless/standalone bridge leaves drag-in disabled |
 
 `GET /health` and `GET /reims-install` stay public: the first is a liveness probe, the second is the Recovery-phase script and carries no secrets.
 

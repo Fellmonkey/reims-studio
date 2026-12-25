@@ -283,8 +283,11 @@ impl CtlClient {
         }
         // Drag-out: the engine's window owns the pointer a guest drag has to
         // leave through, so it starts the host's own drag from the staged
-        // files the launcher leaves here (see `DRAG_OUT_DIR_ENV`). Set for
-        // every engine: one that does not know the switch ignores it.
+        // files the launcher leaves under this directory (see
+        // `DRAG_OUT_DIR_ENV` and `bridge::drag_ingress`). The engine refuses
+        // paths outside this directory and ignores the variable when it is
+        // not absolute. Set for every engine: one that does not know the
+        // switch ignores it.
         command.env(DRAG_OUT_DIR_ENV, self.root.join("drag-out"));
         let attempt = AttemptSnapshot::capture(self, name);
         let output = match Self::bounded_output_typed(&mut command, timeout) {

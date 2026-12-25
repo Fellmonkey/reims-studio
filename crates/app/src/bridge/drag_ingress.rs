@@ -1,17 +1,18 @@
 //! Early drag-out ingress: a guest drag announces its files before their bytes.
 //!
 //! A drag of a large file takes seconds to stream from the guest to the
-//! bridge's portal staging directory. The host drag must already be in
-//! progress when the person brings the pointer to the window's edge, so
-//! the guest agent first uploads a small `reims-drag-manifest.txt` into
-//! `.portal-uploads/<batch>/` with every dragged file's name and size, then
-//! streams the files themselves. This watcher sees the manifest on the host
-//! share, creates placeholder files in a staging dir and publishes the
-//! window's drag request at once; meanwhile it waits for each portal file to
-//! land, copies it over its placeholder and finally stamps `ready` with the
-//! request generation. The engine may start its OLE drag before the bytes
-//! are complete and, on a drop that arrives first, waits for `ready` before
-//! letting the target take the files.
+//! bridge's portal staging directory. The engine reads a request only once
+//! its files are complete, so the guest agent first uploads a small
+//! `reims-drag-manifest.txt` into `.portal-uploads/<batch>/` with every
+//! dragged file's name and size, then streams the files themselves. This
+//! watcher sees the manifest on the host share, creates placeholder files
+//! inside the engine's exchange directory and publishes the window's drag
+//! request at once; meanwhile it waits for each portal file to land, copies
+//! it over its placeholder and finally stamps `ready` with the request
+//! generation. The engine leaves a waiting request alone until `ready` and
+//! takes it only while the guest's drag is held at the window's edge (see
+//! `crates/reims-vgpu-window/src/drag_out.rs`); every staged path must lie
+//! inside the exchange directory, or the engine refuses the request whole.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::clipboard_sync::{
-    DRAG_OUT_CURRENT, DRAG_OUT_FILES, exchange_generation, publish_drag_out_request,
-    take_drag_out_result,
+    DRAG_OUT_CURRENT, DRAG_OUT_FILES, exchange_generation, mark_drag_out_ready,
+    publish_drag_out_request, take_drag_out_result,
 };
 
 /// The guest drag's manifest file in its portal staging dir; the agent
@@ -57,13 +58,30 @@ pub(crate) fn start(root: PathBuf) {
     for name in ["request", "taken", "result", "ready"] {
         let _ = std::fs::remove_file(exchange.join(name));
     }
-    // Placeholder staging dirs from an earlier launcher run cannot be in
-    // use now; drop them with the rest of that session's leftovers.
-    if let Ok(entries) = std::fs::read_dir(root.join("clipboard-guest")) {
+    // Staging dirs from an earlier launcher run cannot be in use now; drop
+    // them from the exchange and from the old clipboard-guest location, with
+    // the rest of that session's leftovers. Only real directories inside the
+    // exchange are removed, never a link or an arbitrary file.
+    for (parent, prefixes) in [
+        (exchange.as_path(), &["drag-", "payload-"][..]),
+        (root.join("clipboard-guest").as_path(), &["drag-"][..]),
+    ] {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("drag-") {
-                let _ = std::fs::remove_dir_all(entry.path());
+            if !prefixes
+                .iter()
+                .any(|prefix| name.to_string_lossy().starts_with(prefix))
+            {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+            {
+                let _ = std::fs::remove_dir_all(path);
             }
         }
     }
@@ -77,7 +95,9 @@ pub(crate) fn start(root: PathBuf) {
 
 fn log_line(root: &Path, line: &str) {
     use std::io::Write as _;
-    let path = root.join("clipboard-guest").join("drag-out.log");
+    let log_dir = root.join("clipboard-guest");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let path = log_dir.join("drag-out.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -175,7 +195,10 @@ fn parse_manifest(text: &str) -> Option<Manifest> {
 fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
     let batch = manifest.batch;
     let log = |line: &str| log_line(root, &format!("batch={batch} {line}"));
-    let staged = root.join("clipboard-guest").join(format!("drag-{batch}"));
+    let exchange = root.join("drag-out");
+    // The engine refuses every request path outside its exchange directory,
+    // so the staged files live under drag-out/ itself.
+    let staged = exchange.join(format!("drag-{batch}"));
     if std::fs::create_dir_all(&staged).is_err() {
         log("cannot create its staging dir");
         return;
@@ -190,8 +213,6 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
         }
         paths.push(path);
     }
-    let exchange = root.join("drag-out");
-    let _ = std::fs::create_dir_all(&exchange);
     let generation = {
         let _publish = DRAG_OUT_FILES
             .lock()
@@ -247,10 +268,7 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
     }
     // The portal bytes are all copied; the batch dir need not outlive them.
     let _ = std::fs::remove_dir_all(portal_dir);
-    let ready_tmp = exchange.join(format!("ready.tmp-{}", std::process::id()));
-    if std::fs::write(&ready_tmp, format!("gen={generation}\n")).is_ok() {
-        let _ = std::fs::rename(&ready_tmp, exchange.join("ready"));
-    }
+    mark_drag_out_ready(&exchange, generation);
     log(&format!("gen={generation} ready"));
     wait_for_outcome(root, &exchange, generation, &staged);
 }
@@ -347,6 +365,57 @@ mod tests {
                 "name=b.txt\nsize=1\n".repeat(MANIFEST_FILES_MAX)
             ))
             .is_none()
+        );
+    }
+
+    #[test]
+    fn drag_ingress_stages_inside_the_engine_exchange_directory() {
+        let _guard = super::super::clipboard_sync::DRAG_OUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        let portal = root.join("share/.portal-uploads/7");
+        std::fs::create_dir_all(&portal).expect("portal dir");
+        std::fs::write(portal.join("notes.txt"), b"hello").expect("portal file");
+        let manifest = parse_manifest("id=7\nname=notes.txt\nsize=5\n").expect("manifest");
+        let worker_root = root.clone();
+        let worker_portal = portal.clone();
+        let worker =
+            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
+        let exchange = root.join("drag-out");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exchange.join("ready").is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher did not mark the drag ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let request = std::fs::read_to_string(exchange.join("request")).expect("request");
+        let ready = std::fs::read_to_string(exchange.join("ready")).expect("ready");
+        let mut lines = request.lines();
+        let generation = lines.next().expect("generation line");
+        assert!(generation.starts_with("gen="), "{request}");
+        assert_eq!(ready, format!("{generation}\n"));
+        let path = PathBuf::from(lines.next().expect("staged path"));
+        assert!(lines.next().is_none(), "{request}");
+        assert!(
+            path.starts_with(&exchange),
+            "staged path {} is outside {}",
+            path.display(),
+            exchange.display()
+        );
+        assert_eq!(std::fs::read(&path).expect("staged file"), b"hello");
+        assert!(!portal.exists(), "the portal batch is removed once staged");
+        let result = format!("{generation}\ndropped\n");
+        let tmp = exchange.join("result.test");
+        std::fs::write(&tmp, result).expect("result tmp");
+        std::fs::rename(tmp, exchange.join("result")).expect("result rename");
+        worker.join().expect("drag worker joins");
+        assert!(
+            !path.exists(),
+            "the staged file is removed after the outcome"
         );
     }
 }

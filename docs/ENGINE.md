@@ -45,26 +45,38 @@ this list):
 | `development` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` | — (not emitted) |
 | `patched` | `host-drop` | `host-drop` | — (not emitted) |
 
-- `host-drop` is the drop-report handler in the engine window: a capable
-  bundle can receive `REIMS_HOST_DROP_URL`/`REIMS_HOST_DROP_TOKEN` at
-  start and POST files dropped onto its window to a bridge. Every build on
-  both platforms ships that handler, so every channel advertises it; the
-  launcher sets the report env at start when the VM's `drop_to_guest` toggle
-  is on, and the bridge stages and pastes the dropped files into the guest.
+- `host-drop` is the launcher-facing capability name for live host drag-in: the
+  engine's Windows window owns an OLE drop target that reports enter (with the
+  dragged host paths), over, leave and drop as JSON events to
+  `REIMS_VGPU_WINDOW_HOST_DRAG_URL` with `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN` as
+  the bearer token (the persistent per-VM `vms/<name>/host-drag.token`). The
+  bridge's `POST /host-drag` route takes those events and the drop answer names
+  the effect (`copy`/`none`). The launcher sets the env when the VM's
+  `drop_to_guest` toggle is on; the bridge relays the drag to the guest agent,
+  which opens a native macOS `NSDraggingSession` via `overlayd` and reports when
+  its panel is ready and the drag has started, so the launcher presses the
+  panel's reported centre and only then drives the pointer with QMP. A drag the
+  guest does not accept is answered `none` and its staged files are cleaned up.
+  Older engines used the same capability name for the removed paste/click drop
+  reports; the launcher no longer has that path.
 - Drag-out is the same window in the other direction: the launcher sets
-  `REIMS_DRAG_OUT_DIR` at every start and, when a guest drag starts (the
-  guest agent watches the drag pasteboard at 10 ms), stages its files
-  there and writes a generation-stamped `request` (a `gen=` line, then
-  one path a line). The engine's window polls for it every UI-loop pass
-  (waking its SDL wait as soon as one lands) and, while the guest's drag
-  has a button held at the image's edge, takes it: the window records
-  the generation in `taken` and runs the host's own OLE drag so the
-  pointer leaves the window and the drop lands where the mouse is. At
-  the drag's end it writes `result` (`dropped`/`cancelled`) for that
-  generation and lifts the guest's buttons so the guest's drag ends with
-  it. A drag that never reaches the edge, is superseded by a newer drag
-  or ends without a drop leaves the files where they were: nothing is
-  copied to a host folder behind the person's back.
+  `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` to `<portable>/drag-out` at every start
+  (the engine reads it on Windows, and requires every staged path to lie inside
+  that directory). A guest drag uploads a `reims-drag-manifest.txt` into its
+  portal staging dir first; the launcher's watcher creates placeholders inside
+  the exchange and writes a generation-stamped `request` (`gen=<n>`, then one
+  absolute path a line), copies each portal file over its placeholder as it
+  lands, and writes `ready` (`gen=<n>`) once all files are whole. A direct
+  hand-off without a manifest writes `request` and `ready` together after its
+  downloads finish. The engine leaves a request alone until `ready` matches and
+  takes it only while the left button is held with the guest's drag at an edge:
+  it writes `taken`, runs the host's own OLE drag (files marked as from the
+  internet) so the pointer leaves the window and the drop lands where the mouse
+  is, then writes `result` (`dropped`/`cancelled`) and lifts the guest's
+  buttons. A request that waits as the button goes down or up is answered
+  `cancelled`, and a drag that never reaches the edge or is superseded leaves the
+  files where they were: nothing is copied to a host folder behind the person's
+  back. The old `REIMS_DRAG_OUT_DIR` name is no longer read.
 - `vm-suspend` is advertised only where the device-snapshot support
   actually ships — the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel

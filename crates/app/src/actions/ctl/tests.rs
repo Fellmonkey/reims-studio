@@ -1683,6 +1683,14 @@ fn drag_in_env_requires_capability_and_toggle() {
     assert!(!drag_in_env_enabled(false, false));
 }
 
+/// The drag-out exchange's environment name is the engine window's own:
+/// the old REIMS_DRAG_OUT_DIR is no longer read, so every guest drag went
+/// unclaimed until the launcher set the window variable.
+#[test]
+fn drag_out_env_names_the_engine_window_variable() {
+    assert_eq!(super::DRAG_OUT_DIR_ENV, "REIMS_VGPU_WINDOW_DRAG_OUT_DIR");
+}
+
 #[test]
 fn vm_launch_log_rotates_before_overwrite() {
     let directory = tempfile::tempdir().expect("temp dir");

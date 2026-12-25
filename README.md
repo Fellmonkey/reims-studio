@@ -280,7 +280,7 @@ macOS does not have to feel disconnected from your host desktop.
 | Image clipboard | Transfer PNG images between desktops |
 | Shared folders | Access host files through `~/ReimsShare` |
 | Additional shares | Mount extra folders through WebDAV |
-| Drag & drop | Drop files onto supported VM windows |
+| Drag & drop | Drag files onto supported VM windows and out of the guest to the host |
 | Transfer journal | View file transfer activity inside macOS |
 | Guest input | Send text, keyboard and mouse events |
 | Mount supervision | Automatically supervise the guest share mount |
