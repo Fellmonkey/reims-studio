@@ -8,6 +8,7 @@ A Reims Studio release publishes a launcher, engine bundles and a JSON engine in
 |---|---|
 | `reims-studio-windows-x64.exe` | Windows x64 launcher, MSVC, UTF-8 and `longPathAware`, `asInvoker`, published as an executable file |
 | `reims-studio-linux-x64.tar.gz` | Linux x64 launcher with the executable bit preserved, the bundled `reims-clip-tool` helper beside the launcher, the layer `.so` and its JSON, the `reims-studio.desktop` desktop entry, branded icons under `icons/`, and `LICENSE`/`NOTICE` |
+| `reims-studio-linux-x64.AppImage` | Linux x64 AppImage built from the same release leg: launcher and `reims-clip-tool` under `usr/bin`, the layer pair, desktop entry and icons, `LICENSE`/`NOTICE`, and a bundled `libxkbcommon-x11` stack under `usr/lib/reims-studio/lib`; `AppRun` sets `LD_LIBRARY_PATH` and defaults `REIMS_PORTABLE_DIR` to `$XDG_DATA_HOME/reims-studio` |
 | `reims-studio-windows-arm64-beta.exe` | Windows ARM64 **beta** launcher (same packaging as the x64 exe); published only when its non-blocking beta leg succeeds, untested on real hardware, no support claim |
 | `reims-studio-linux-arm64-beta.tar.gz` | Linux ARM64 **beta** launcher with the x64 tarball layout; same beta caveats as the Windows ARM64 asset |
 | `SHA256SUMS` | Checksums of the launcher files the release actually carries (x64 always; the ARM64 beta legs only when they succeeded), merged by the single publish job (the only checksum asset; the autoupdater verifies against it) |
@@ -18,14 +19,40 @@ A Reims Studio release publishes a launcher, engine bundles and a JSON engine in
 
 The GPU-selection layer (`VkLayer_reims_gpu_select`) is not a loose release
 asset: the launcher points `VK_ADD_LAYER_PATH` at the engine bundle's `bin/`,
-which carries its own copy, and the Linux tarball also packs the layer
-inside the archive.
+which carries its own copy, and the Linux tarball and AppImage also pack the
+layer inside the bundle.
 
 Every launcher asset carries build provenance attested by
 `actions/attest-build-provenance`; verify one with
 `gh attestation verify <file> -R Fellmonkey/reims-studio`. `LICENSE` and
-`NOTICE` travel inside the Linux tarball; the Windows launcher is a single
-`.exe` asset.
+`NOTICE` travel inside the Linux tarball and AppImage; the Windows launcher is
+a single `.exe` asset. The release report requires the x64 Linux leg to ship
+both the tarball and the AppImage and checks both against the merged
+`SHA256SUMS`; `scripts/build_appimage.sh` builds the AppImage with pinned
+`appimagetool` and type2 runtime downloads verified by SHA-256.
+
+### Linux packaging, AppImage and NixOS
+
+A process started from an AppImage is detected through the runtime's `APPIMAGE`
+variable: autostart entries point at the `.AppImage` file (never the ephemeral
+`/tmp/.mount_*` copy), and the launcher update picks the `.AppImage` release
+asset and replaces the file in place through the same wait-move-relaunch
+helper the portable tarball uses. A release that does not carry the `.AppImage`
+asset offers no update to an AppImage build instead of downloading the tarball.
+
+The repository is also a Nix flake (`flake.nix`, `nix/package.nix`,
+`nix/module.nix`): `packages.<system>.reims-studio` builds the launcher from
+source for x86-64 and ARM64 Linux; `apps.default` runs it; `overlays.default`
+exposes `pkgs.reims-studio`; `nixosModules.default` adds
+`programs.reims-studio.enable` (and an optional `package`). The wrapper
+supplies the X11/Wayland libraries and `libxkbcommon-x11` through
+`LD_LIBRARY_PATH`, appends `/run/opengl-driver/lib` for NixOS Vulkan drivers,
+defaults `REIMS_PORTABLE_DIR` to `$XDG_DATA_HOME/reims-studio`, and sets
+`REIMS_PACKAGE_MANAGER=nix` so the in-app updater refuses to overwrite the
+store and names Nix as the update path. The source build embeds the macOS
+guest helpers only when `guestAssets` (a directory with `guest-agent`,
+`wingeom` and `overlayd`) is passed to `.override`; official release bundles
+(AppImage and tarball) embed them.
 
 `signatures.json` is a `reims-core` contract format: the launcher embeds its six-entry catalog in the diagnostics analyzer, and `crates/core/tests/fixtures/signatures.json` is a three-entry format sample. A catalog published with engine releases is not shipped yet.
 
@@ -43,6 +70,9 @@ opt-in through Settings → Appearance or `update check --channel <channel>`).
   prerelease, so a prerelease cannot reach stable users.
 - Versions compare with SemVer precedence (`0.7.0-alpha.1 < 0.7.0-alpha.2 <
   0.7.0`); build metadata is ignored.
+- The platform asset is `reims-studio-linux-x64.AppImage` when the running
+  process was started from an AppImage on x86-64 Linux; every other build uses
+  the portable asset names.
 
 Two channel axes exist and are independent:
 

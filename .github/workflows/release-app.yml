@@ -163,6 +163,12 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      # AppImage tooling for the x64 Linux leg. Both downloads are pinned
+      # release assets verified against these SHA-256 digests before use.
+      APPIMAGETOOL_VERSION: "1.9.1"
+      APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+      APPIMAGE_RUNTIME_URL: "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+      APPIMAGE_RUNTIME_SHA256: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -227,14 +233,14 @@ jobs:
           suffix="${{ matrix.suffix }}"
           case "$suffix" in windows-*) binary="$binary.exe" ;; esac
           cp "$binary" "dist/reims-studio-$suffix"
-          # The release page carries exactly one launcher file per leg
-          # plus SHA256SUMS; the guest binaries travel inside the launcher
-          # exe (embedded at build time from assets-prebuilt/), so they are
-          # not release assets of their own. Everything else is internal to
-          # the Linux
-          # tarball (layer, license texts) or travels inside the engine
-          # bundle (the GPU-selection layer, which the launcher loads from
-          # the engine's bin/), so no loose side files are staged here.
+          # The Linux leg carries its launcher in either the tarball or (on
+          # x64) the AppImage plus SHA256SUMS; the guest binaries travel inside
+          # the launcher (embedded at build time from assets-prebuilt/), so
+          # they are not release assets of their own. Everything else is
+          # internal to the Linux tarball/AppImage (layer, license texts) or
+          # travels inside the engine bundle (the GPU-selection layer, which
+          # the launcher loads from the engine's bin/), so no loose side files
+          # are staged here.
           case "$suffix" in
             windows-*)
               # Windows publishes the launcher as an executable file, not a bare
@@ -251,9 +257,33 @@ jobs:
               ;;
           esac
 
+      # AppImage tooling for the x64 Linux leg. libxkbcommon-x11-0 supplies
+      # the library scripts/build_appimage.sh bundles into the AppDir for
+      # desktops (and NixOS) without it; appimagetool requires `file`.
+      - name: Install AppImage tooling
+        if: matrix.suffix == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 file
+          mkdir -p "$RUNNER_TEMP/appimage"
+          curl -fsSL -o "$RUNNER_TEMP/appimage/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          curl -fsSL -o "$RUNNER_TEMP/appimage/runtime-x86_64" \
+            "${APPIMAGE_RUNTIME_URL}"
+          printf '%s  %s\n' "${APPIMAGETOOL_SHA256}" "$RUNNER_TEMP/appimage/appimagetool" \
+            | sha256sum --check --strict
+          printf '%s  %s\n' "${APPIMAGE_RUNTIME_SHA256}" "$RUNNER_TEMP/appimage/runtime-x86_64" \
+            | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/appimage/appimagetool"
+
       # The Linux launcher ships as a tar.gz so the executable bit survives the
       # download; a bare binary loses it. The archive also carries the desktop
-      # entry and icons so Linux desktops show the brand in app menus.
+      # entry and icons so Linux desktops show the brand in app menus. The
+      # x86_64 leg additionally publishes an AppImage (built from the same
+      # loose artifacts before this step removes them) for desktops without the
+      # FHS library layout.
       - name: Package the Linux build
         if: startsWith(matrix.suffix, 'linux-')
         shell: bash
@@ -271,9 +301,17 @@ jobs:
           cp crates/app/assets/reims-studio.svg "$staging/icons/reims-studio.svg"
           tar -czf "dist/reims-studio-${{ matrix.suffix }}.tar.gz" -C "$staging" .
           rm -rf "$staging"
-          # The archive is the deliverable; the loose files stay only for checksums.
+          if [ "${{ matrix.suffix }}" = "linux-x64" ]; then
+            APPIMAGETOOL="$RUNNER_TEMP/appimage/appimagetool" \
+            APPIMAGE_RUNTIME="$RUNNER_TEMP/appimage/runtime-x86_64" \
+              bash scripts/build_appimage.sh dist "${{ matrix.suffix }}" \
+              "dist/reims-studio-${{ matrix.suffix }}.AppImage"
+          fi
+          # The archives are the deliverables; the loose files stay only for checksums.
           find dist -maxdepth 1 -type f \
-            ! -name "reims-studio-${{ matrix.suffix }}.tar.gz" ! -name 'SHA256SUMS-*' -delete
+            ! -name "reims-studio-${{ matrix.suffix }}.tar.gz" \
+            ! -name "reims-studio-${{ matrix.suffix }}.AppImage" \
+            ! -name 'SHA256SUMS-*' -delete
 
       # Same smoke on every leg: Windows runs the loose .exe, Linux runs the
       # binary extracted from the shipped tar.gz, so the archive itself (not
@@ -295,6 +333,16 @@ jobs:
             --launcher "$smoke_dir/reims-studio-${{ matrix.suffix }}" \
             --root "$RUNNER_TEMP/reims-release-e2e" \
             --wait 0
+          if [ -f "dist/reims-studio-${{ matrix.suffix }}.AppImage" ]; then
+            appimage_dir="$(mktemp -d)"
+            cp "dist/reims-studio-${{ matrix.suffix }}.AppImage" "$appimage_dir/App.AppImage"
+            chmod +x "$appimage_dir/App.AppImage"
+            (cd "$appimage_dir" && ./App.AppImage --appimage-extract >/dev/null)
+            python scripts/e2e_harness.py \
+              --launcher "$appimage_dir/squashfs-root/AppRun" \
+              --root "$RUNNER_TEMP/reims-release-e2e-appimage" \
+              --wait 0
+          fi
 
       - name: Smoke test the built launcher
         id: smoke-windows

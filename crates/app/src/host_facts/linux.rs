@@ -191,22 +191,42 @@ fn xkbcommon_x11_present_in(dirs: &[&Path]) -> bool {
         .any(|dir| dir.join(XKBCOMMON_X11_SONAME).is_file())
 }
 
+/// Fixed FHS library dirs searched after `LD_LIBRARY_PATH`: Debian/Ubuntu
+/// keep the xkbcommon libraries under `lib/<triplet>/`, Fedora/RHEL use
+/// `lib64` and Arch the merged `/usr/lib`.
+const FHS_XKBCOMMON_DIRS: [&str; 7] = [
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/x86_64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/lib",
+];
+
+/// Candidate dirs for [`linux_xkbcommon_x11_present`]: the FHS dirs plus every
+/// non-empty `LD_LIBRARY_PATH` entry. The dynamic loader searches
+/// `LD_LIBRARY_PATH` before the cache, so the bundled AppImage runtime and the
+/// NixOS wrapper (which point it at a store/bundle lib dir) resolve
+/// `libxkbcommon-x11.so.0` there even though no `/usr/lib` file exists.
+fn xkbcommon_x11_search_dirs(ld_library_path: Option<&std::ffi::OsStr>) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = FHS_XKBCOMMON_DIRS
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    if let Some(value) = ld_library_path {
+        dirs.extend(std::env::split_paths(value).filter(|entry| !entry.as_os_str().is_empty()));
+    }
+    dirs
+}
+
 /// Whether `libxkbcommon-x11.so.0` is installed where the dynamic loader
-/// finds it. File existence over the multiarch library dirs, the same
-/// style as the Vulkan loader probe (`host_facts::vulkan`): Debian/Ubuntu
-/// put the library in `lib/<triplet>/`, which dlopen finds but a bare
-/// `/usr/lib` check misses; Fedora/RHEL use `lib64`, Arch the merged
-/// `/usr/lib`.
+/// finds it, including dirs from `LD_LIBRARY_PATH` (AppImage bundle, NixOS
+/// wrapper).
 pub(super) fn linux_xkbcommon_x11_present() -> bool {
-    xkbcommon_x11_present_in(&[
-        Path::new("/usr/lib/x86_64-linux-gnu"),
-        Path::new("/usr/lib/aarch64-linux-gnu"),
-        Path::new("/lib/x86_64-linux-gnu"),
-        Path::new("/lib/aarch64-linux-gnu"),
-        Path::new("/usr/lib64"),
-        Path::new("/usr/lib"),
-        Path::new("/lib"),
-    ])
+    let dirs = xkbcommon_x11_search_dirs(std::env::var_os("LD_LIBRARY_PATH").as_deref());
+    let refs: Vec<&Path> = dirs.iter().map(std::path::PathBuf::as_path).collect();
+    xkbcommon_x11_present_in(&refs)
 }
 
 /// Reads the current desktop resolution on Linux.
@@ -493,5 +513,22 @@ screen #0:
         let dir_only = tempfile::tempdir().expect("dir-only dir");
         std::fs::create_dir(dir_only.path().join(XKBCOMMON_X11_SONAME)).expect("soname dir");
         assert!(!xkbcommon_x11_present_in(&[dir_only.path()]));
+    }
+
+    #[test]
+    fn xkbcommon_x11_probe_finds_a_bundled_library_via_ld_library_path() {
+        use crate::host_facts::linux::{
+            XKBCOMMON_X11_SONAME, xkbcommon_x11_present_in, xkbcommon_x11_search_dirs,
+        };
+
+        let bundled = tempfile::tempdir().expect("bundle dir");
+        std::fs::write(bundled.path().join(XKBCOMMON_X11_SONAME), b"").expect("bundled lib");
+        let joined = std::env::join_paths([bundled.path()]).expect("join path");
+        let dirs = xkbcommon_x11_search_dirs(Some(joined.as_os_str()));
+        let refs: Vec<&std::path::Path> = dirs.iter().map(std::path::PathBuf::as_path).collect();
+        assert!(xkbcommon_x11_present_in(&refs));
+        // Empty entries from a stray trailing separator are ignored.
+        let empty_entries = xkbcommon_x11_search_dirs(Some(std::ffi::OsStr::new("")));
+        assert_eq!(empty_entries.len(), super::FHS_XKBCOMMON_DIRS.len());
     }
 }

@@ -113,11 +113,13 @@ Download the latest portable build for your platform.
 | Platform | Download | Package size |
 |---|---|---:|
 | Windows 10 / 11 · x64 | [**reims-studio-windows-x64.exe**](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-x64.exe) | ~17 MB |
-| Linux · x86-64 | [**reims-studio-linux-x64.tar.gz**](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.tar.gz) | ~10 MB |
+| Linux · x86-64 (AppImage) | [**reims-studio-linux-x64.AppImage**](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.AppImage) | ~11 MB |
+| Linux · x86-64 (tar.gz) | [**reims-studio-linux-x64.tar.gz**](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-x64.tar.gz) | ~10 MB |
 
 [All releases](https://github.com/Fellmonkey/reims-studio/releases) ·
 [Changelog](CHANGELOG.md) ·
-[ARM64 beta](#arm64-beta)
+[ARM64 beta](#arm64-beta) ·
+[NixOS / Nix flake](#nixos--nix-flake)
 
 > **Note:** These downloads contain the launcher, not a macOS installation.
 > Engine bundles and the macOS installer are downloaded separately during setup.
@@ -146,18 +148,80 @@ No installation is required.
 
 **Linux**
 
-Extract the archive and run the launcher:
+Download the AppImage and run it:
+
+```bash
+chmod +x reims-studio-linux-x64.AppImage
+./reims-studio-linux-x64.AppImage
+```
+
+The AppImage bundles `libxkbcommon-x11` and the clipboard helper, and keeps
+its portable data in `$XDG_DATA_HOME/reims-studio` (default
+`~/.local/share/reims-studio`). Set `REIMS_PORTABLE_DIR` to keep it elsewhere.
+
+Or extract the tar.gz archive and run the launcher inside it:
 
 ```bash
 tar -xzf reims-studio-linux-x64.tar.gz
-chmod +x reims-studio
-./reims-studio
+chmod +x reims-studio-linux-x64 reims-clip-tool
+./reims-studio-linux-x64
 ```
 
-On Debian or Ubuntu, install the following dependency if it is missing:
+On Debian or Ubuntu, the tar.gz bundle needs one system library if it is
+missing (the AppImage already carries it):
 
 ```bash
 sudo apt install libxkbcommon-x11-0
+```
+
+NixOS users can install the launcher through the [Nix flake](#nixos--nix-flake).
+
+### NixOS / Nix flake
+
+The repository is a flake. Run the launcher directly:
+
+```bash
+nix run github:Fellmonkey/reims-studio
+```
+
+Or add it as a flake input and enable the NixOS module:
+
+```nix
+# flake.nix
+inputs.reims-studio.url = "github:Fellmonkey/reims-studio";
+```
+
+```nix
+# configuration.nix
+{ inputs, ... }:
+{
+  imports = [ inputs.reims-studio.nixosModules.default ];
+  programs.reims-studio.enable = true;
+}
+```
+
+Without the module, add
+`inputs.reims-studio.packages.${pkgs.stdenv.hostPlatform.system}.default` to
+`environment.systemPackages`, or apply `inputs.reims-studio.overlays.default`
+and install `pkgs.reims-studio`.
+
+The flake builds the launcher from source for x86-64 and ARM64 Linux. Its
+wrapper provides the X11/Wayland libraries (including `libxkbcommon-x11`)
+through `LD_LIBRARY_PATH`, keeps portable data in `$XDG_DATA_HOME/reims-studio`
+(default `~/.local/share/reims-studio`, override with `REIMS_PORTABLE_DIR`),
+and marks the build as managed by Nix so the in-app updater tells you to update
+through Nix instead of overwriting the store.
+
+The prebuilt macOS guest helpers (clipboard agent, window-geometry helper and
+overlay panel) are embedded in official release bundles. The flake built from
+source leaves them out by default; override `guestAssets` with a directory
+containing `guest-agent`, `wingeom` and `overlayd` to embed them:
+
+```nix
+programs.reims-studio.package =
+  inputs.reims-studio.packages.${pkgs.stdenv.hostPlatform.system}.reims-studio.override {
+    guestAssets = ./guest-assets;
+  };
 ```
 
 ### 2. Check your host
@@ -463,7 +527,8 @@ approval.
 - x86-64 Linux with glibc 2.35 or newer
 - Ubuntu 22.04 or a compatible distribution
 - KVM access
-- `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`)
+- `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`) for the tar.gz
+  bundle; the AppImage bundles it and the Nix flake wrapper provides it
 - Vulkan 1.3 graphics driver for guest GPU acceleration
 
 Optional wired bridge networking requires:
@@ -834,6 +899,8 @@ Review and comply with the applicable Apple software license agreement.
 |---|---|
 | [Documentation index](docs/README.md) | Guides and technical references |
 | [Architecture](docs/ARCHITECTURE.md) | Application design and runtime architecture |
+| [Delivered result](docs/RESULT.md) | Release artifacts, guarantees and acceptance criteria |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Doctor findings, AppImage and NixOS notes |
 | [Engine bundles](docs/ENGINE.md) | Engine channels, manifests and compatibility |
 | [Networking](docs/BRIDGE.md) | Bridge configuration and platform requirements |
 | [MCP](docs/MCP.md) | Agent integration and tool reference |

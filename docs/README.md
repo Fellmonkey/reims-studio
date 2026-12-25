@@ -33,6 +33,7 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | Quality gates and CI (Linux and Windows) | `.github/actions/rust-gates`, `.github/workflows/ci.yml`, CONTRIBUTING.md |
 | Nightly ignored tests | `.github/workflows/nightly.yml` |
 | Release artifacts, checksums, provenance | RESULT.md; `.github/workflows/release-app.yml` |
+| Linux packaging (AppImage, Nix flake) | README.md; RESULT.md; ARCHITECTURE.md; `scripts/build_appimage.sh`; `flake.nix` |
 | Launcher release channels (stable/alpha/dev) | RESULT.md; `crates/app/src/update_check` |
 | Platform parity (OS/arch divergence, pure-function budget) | `platform-parity.toml`; `crates/testkit/src/parity.rs` |
 | ARM64 beta (launcher assets, ARM engine channel, autoupdate mapping) | ENGINE.md, "ARM channel (beta)"; ARCHITECTURE.md, "Host requirements"; README.md |

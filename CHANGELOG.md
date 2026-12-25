@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Linux x64 AppImage release asset (`reims-studio-linux-x64.AppImage`): bundles `libxkbcommon-x11` and the clipboard helper, keeps portable data in `$XDG_DATA_HOME/reims-studio` unless `REIMS_PORTABLE_DIR` is set, points autostart at the AppImage file, and updates itself by replacing the `.AppImage` asset; `release-app.yml` builds it with pinned `appimagetool` and runtime downloads, smoke-tests the extracted `AppRun`, and the release report requires it beside the tarball.
+- Nix flake (`flake.nix`, `nix/package.nix`, `nix/module.nix`): source-built `reims-studio` packages for x86-64 and ARM64 Linux, `nix run` app, overlay and NixOS module (`programs.reims-studio.enable`); the wrapper supplies the X11/Wayland libraries including `libxkbcommon-x11` through `LD_LIBRARY_PATH`, appends `/run/opengl-driver/lib`, defaults `REIMS_PORTABLE_DIR` to `$XDG_DATA_HOME/reims-studio`, and marks the build as managed by Nix so the in-app updater refuses to write into the store; optional `guestAssets` embeds the prebuilt macOS guest helpers.
+- The Linux `libxkbcommon-x11` probe also searches dirs on `LD_LIBRARY_PATH`, so AppImage and Nix wrapper builds pass the startup check without an FHS `/usr/lib`.
+
 ### Fixed
 
 - Copying files in the guest engages a real destination: a folder delivery moves the files into the frontmost Explorer folder and deliberately leaves the OS clipboard untouched - the landed file is the delivery, so the next manual paste cannot produce a second, colliding copy.

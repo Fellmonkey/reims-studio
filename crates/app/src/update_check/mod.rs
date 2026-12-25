@@ -21,6 +21,13 @@ pub(crate) use fetch::{download_update, fetch_candidate};
 pub(crate) use install::{cache_update_dir, prepare_install};
 pub(crate) use pure::{UpdateChannel, is_dismissed, ring_fraction, ring_percent, should_check};
 
+/// Whether the process was started from an AppImage: the AppImage runtime
+/// exports the absolute `.AppImage` file path in `APPIMAGE`, and the mounted
+/// executable under `/tmp/.mount_*` is a temporary read-only copy.
+pub(crate) fn running_as_appimage() -> bool {
+    cfg!(target_os = "linux") && crate::fsutil::appimage_path().is_some()
+}
+
 /// Endpoint returning the newest published release, checksums included.
 pub(crate) const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Fellmonkey/reims-studio/releases/latest";
@@ -137,9 +144,10 @@ mod tests {
         windows_install_script,
     };
     use super::pure::{
-        MAX_RELEASE_BYTES, asset_name_for_host, candidate_from_release, checksum_name_for_os,
-        compare_versions, ema_speed_bps, is_dismissed, is_newer, parse_checksum,
-        parse_latest_release, parse_version, ring_fraction, ring_percent, should_check,
+        MAX_RELEASE_BYTES, asset_name_for_host, asset_name_for_host_format, candidate_from_release,
+        candidate_from_release_with, checksum_name_for_os, compare_versions, ema_speed_bps,
+        is_dismissed, is_newer, parse_checksum, parse_latest_release, parse_latest_release_with,
+        parse_version, ring_fraction, ring_percent, should_check,
     };
     use reims_core::prelude::{HostArch, HostOs};
 
@@ -171,6 +179,11 @@ mod tests {
                     "name": "reims-studio-linux-x64.tar.gz",
                     "browser_download_url": "https://example.invalid/reims-studio-linux-x64.tar.gz",
                     "size": 43
+                },
+                {
+                    "name": "reims-studio-linux-x64.AppImage",
+                    "browser_download_url": "https://example.invalid/reims-studio-linux-x64.AppImage",
+                    "size": 46
                 },
                 {
                     "name": "reims-studio-windows-arm64-beta.exe",
@@ -266,6 +279,24 @@ mod tests {
         // line from it by asset name (see parse_checksum tests).
         assert_eq!(checksum_name_for_os(HostOs::Windows), "SHA256SUMS");
         assert_eq!(checksum_name_for_os(HostOs::Linux), "SHA256SUMS");
+        // An AppImage build updates the `.AppImage` asset on x86_64 Linux and
+        // has no AppImage asset anywhere else.
+        assert_eq!(
+            asset_name_for_host_format(HostOs::Linux, HostArch::X86_64, true),
+            Some("reims-studio-linux-x64.AppImage")
+        );
+        assert_eq!(
+            asset_name_for_host_format(HostOs::Linux, HostArch::X86_64, false),
+            Some("reims-studio-linux-x64.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for_host_format(HostOs::Windows, HostArch::X86_64, true),
+            None
+        );
+        assert_eq!(
+            asset_name_for_host_format(HostOs::Linux, HostArch::Aarch64, true),
+            None
+        );
         // An OS name with no HostOs spelling stays quiet at the
         // string boundary (`parse_latest_release` converts it).
         assert!(
@@ -356,6 +387,46 @@ mod tests {
                 "0.1.1"
             )
             .is_none()
+        );
+
+        let appimage = candidate_from_release_with(
+            &release("v0.2.0"),
+            HostOs::Linux,
+            HostArch::X86_64,
+            "0.1.1",
+            true,
+        )
+        .expect("AppImage candidate");
+        assert_eq!(appimage.asset_name, "reims-studio-linux-x64.AppImage");
+        assert_eq!(appimage.asset_size, 46);
+        assert_eq!(
+            parse_latest_release_with(
+                &release("v0.2.0").to_string(),
+                "linux",
+                "x86_64",
+                "0.1.1",
+                true,
+            )
+            .expect("valid body")
+            .expect("candidate")
+            .asset_name,
+            "reims-studio-linux-x64.AppImage"
+        );
+        let mut no_appimage = release("v0.2.0");
+        no_appimage["assets"]
+            .as_array_mut()
+            .expect("assets")
+            .retain(|asset| asset["name"] != "reims-studio-linux-x64.AppImage");
+        assert!(
+            candidate_from_release_with(
+                &no_appimage,
+                HostOs::Linux,
+                HostArch::X86_64,
+                "0.1.1",
+                true
+            )
+            .is_none(),
+            "an AppImage build never falls back to the tarball updater"
         );
     }
 

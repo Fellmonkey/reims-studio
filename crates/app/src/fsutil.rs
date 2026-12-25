@@ -158,6 +158,29 @@ pub(crate) fn is_portable_root(dir: &Path) -> bool {
     dir.join("settings.toml").is_file() || dir.join("engines").is_dir() || dir.join("vms").is_dir()
 }
 
+/// Absolute path of the running AppImage when launched through the AppImage
+/// runtime (`APPIMAGE`), else `None`. An empty value is ignored. The mounted
+/// executable itself lives under `/tmp/.mount_*` and changes on every launch,
+/// so anything that must survive a restart (autostart entries, self-update
+/// targets) has to use this path instead of `current_exe`.
+pub(crate) fn appimage_path() -> Option<PathBuf> {
+    appimage_path_from(std::env::var_os("APPIMAGE").as_deref())
+}
+
+/// Pure form of [`appimage_path`] over one environment value.
+fn appimage_path_from(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// The executable path external integrations should launch: the AppImage
+/// file when running from one, else the current executable.
+pub(crate) fn launch_target() -> std::io::Result<PathBuf> {
+    match appimage_path() {
+        Some(appimage) => Ok(appimage),
+        None => std::env::current_exe(),
+    }
+}
+
 /// The portable root, resolved in order: `$REIMS_PORTABLE_DIR` when set (see
 /// [`crate::constants::PORTABLE_DIR_ENV`], kept verbatim even when relative),
 /// else the executable's directory when it [`is_portable_root`], else the
@@ -196,8 +219,8 @@ fn portable_root_from(
 #[cfg(test)]
 mod tests {
     use crate::fsutil::{
-        FileLock, canonical_or_self, is_portable_root, portable_root_from, sibling_path,
-        stage_bytes, write_atomic, xdg_runtime_dir,
+        FileLock, appimage_path_from, canonical_or_self, is_portable_root, portable_root_from,
+        sibling_path, stage_bytes, write_atomic, xdg_runtime_dir,
     };
     use std::path::Path;
 
@@ -368,5 +391,15 @@ mod tests {
             cwd.path()
         );
         assert_eq!(portable_root_from(None, None, cwd.path()), cwd.path());
+    }
+
+    #[test]
+    fn appimage_path_ignores_empty_values_and_keeps_the_file_path() {
+        assert_eq!(appimage_path_from(None), None);
+        assert_eq!(appimage_path_from(Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(
+            appimage_path_from(Some(std::ffi::OsStr::new("/home/u/Reims.AppImage"))),
+            Some(std::path::PathBuf::from("/home/u/Reims.AppImage"))
+        );
     }
 }

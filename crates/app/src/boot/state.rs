@@ -174,7 +174,7 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     // entry for the current executable once per launch (idempotent)
     // so moving the portable folder cannot strand a stale shortcut.
     let autostart_heal_task = if studio.tray.autostart_app {
-        match std::env::current_exe() {
+        match crate::fsutil::launch_target() {
             Ok(exe) => {
                 let workdir = studio.portable_root.clone();
                 tray::autostart_apply_task(true, exe, workdir)
