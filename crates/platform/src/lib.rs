@@ -85,29 +85,10 @@ pub use clipboard::{
     bundled_clip_tool_resolved, clipboard_sequence, read_clipboard_files, read_clipboard_image_png,
     write_clipboard_files, write_clipboard_png,
 };
-#[cfg(windows)]
 mod drag_out;
-#[cfg(windows)]
-pub use drag_out::{DragOutcome, drag_files};
-/// No host drag source off Windows yet: the files stay where the caller staged them.
-#[cfg(not(windows))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DragOutcome {
-    /// A target took the files.
-    Dropped,
-    /// The drag ended without a drop.
-    Cancelled,
-    /// No drag ran at all: the caller should hand the files over some other way.
-    Unheld,
-}
-/// No host drag source off Windows yet: the files stay where the caller staged them.
-#[cfg(not(windows))]
-pub fn drag_files(paths: &[std::path::PathBuf]) -> DragOutcome {
-    let _ = paths;
-    DragOutcome::Unheld
-}
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};
 pub use dns::{host_dns_servers, ordered_dns_servers, parse_resolv_conf, probe_host_dns_servers};
+pub use drag_out::{DragOutcome, drag_files};
 pub use explorer::{
     FrontmostExplorer, desktop_folder, frontmost_explorer, frontmost_explorer_folder,
 };

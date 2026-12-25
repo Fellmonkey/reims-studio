@@ -1,9 +1,10 @@
 use super::{
-    ClipboardWrite, DRAG_OUT_TEST_LOCK, FilesDelivery, GuestTypedClipboard, HostClipboard,
-    HostTypedCapture, absolutize_paths, capture_files_with_cap, cleanup_clipboard_guest_at_start,
+    ClipboardWrite, FilesDelivery, GuestTypedClipboard, HostClipboard, HostTypedCapture,
+    absolutize_paths, capture_files_with_cap, cleanup_clipboard_guest_at_start,
     cleanup_stale_payload_dirs, expected_files_fingerprint, guest_typed_clipboard,
     method_for_capture, post_typed_clipboard, typed_payload_json,
 };
+use crate::bridge::drag_out::DRAG_OUT_TEST_LOCK;
 use reims_core::prelude::ClipboardPolicy;
 use reims_guest_bridge::ClipboardMethod;
 use std::path::{Path, PathBuf};

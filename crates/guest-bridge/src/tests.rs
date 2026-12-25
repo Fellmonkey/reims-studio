@@ -5,6 +5,7 @@
 
 mod clipboard;
 mod dav;
+mod drag;
 mod fixture;
 mod http_units;
 mod limits;

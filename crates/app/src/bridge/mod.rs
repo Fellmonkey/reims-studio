@@ -4,6 +4,7 @@ mod clipboard_sync;
 mod dns;
 mod drag_in;
 mod drag_ingress;
+mod drag_out;
 mod drop_files;
 mod file_delivery;
 mod headless;
@@ -194,7 +195,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     drag_ingress::start(studio.portable_root.clone());
     let drag_in_relay = reims_guest_bridge::DragInRelay::new();
     if let Err(error) = drag_in::start(&studio.portable_root, &studio.vm.name, &drag_in_relay) {
-        eprintln!("{error}");
+        studio.push_log(error);
     }
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))

@@ -82,6 +82,10 @@ fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
     let socket = crate::actions::ctl::qmp_socket_path(root, vm);
     let staging = share.join(".drag-in");
     let _ = std::fs::remove_dir_all(&staging);
+    let log_path = root.join("clipboard-guest").join("drag-in.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let mut active: Option<Active> = None;
     let mut next_id = 0_u64;
     loop {
@@ -95,6 +99,7 @@ fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
                 handle_engine(
                     &share,
                     &socket,
+                    &log_path,
                     &relay,
                     &mut active,
                     &mut next_id,
@@ -103,7 +108,7 @@ fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
                 );
             }
             Ok(Message::Guest(event)) => {
-                handle_guest(&relay, &socket, &mut active, event);
+                handle_guest(&relay, &socket, &log_path, &mut active, event);
             }
             Err(RecvTimeoutError::Timeout) => {
                 expire(&relay, &socket, &mut active);
@@ -113,9 +118,26 @@ fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
     }
 }
 
+/// Appends one drag-in coordinator line to the launcher's drag-in log.
+fn log_line(path: &Path, line: &str) {
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the coordinator's live session state and its side-effect seams travel together"
+)]
 fn handle_engine(
     share: &Path,
     socket: &Path,
+    log_path: &Path,
     relay: &DragInRelay,
     active: &mut Option<Active>,
     next_id: &mut u64,
@@ -147,7 +169,10 @@ fn handle_engine(
                     });
                 }
                 Err(error) => {
-                    eprintln!("drag-in: could not stage host files: {error}");
+                    log_line(
+                        log_path,
+                        &format!("drag-in: could not stage host files: {error}"),
+                    );
                     if let Some(reply) = reply {
                         let _ = reply.send(DragEffect::None);
                     }
@@ -162,7 +187,7 @@ fn handle_engine(
                     && session.confirmed
                     && let Err(error) = move_pointer(socket, session.position)
                 {
-                    eprintln!("drag-in: pointer move failed: {error}");
+                    log_line(log_path, &format!("drag-in: pointer move failed: {error}"));
                 }
             }
         }
@@ -189,7 +214,10 @@ fn handle_engine(
                 && session.confirmed
                 && let Err(error) = move_and_release(socket, session.position)
             {
-                eprintln!("drag-in: drop pointer release failed: {error}");
+                log_line(
+                    log_path,
+                    &format!("drag-in: drop pointer release failed: {error}"),
+                );
                 if let Some(reply) = session.drop_reply.take() {
                     let _ = reply.send(DragEffect::None);
                 }
@@ -204,6 +232,7 @@ fn handle_engine(
 fn handle_guest(
     relay: &DragInRelay,
     socket: &Path,
+    log_path: &Path,
     active: &mut Option<Active>,
     event: DragInGuestEvent,
 ) {
@@ -232,7 +261,10 @@ fn handle_guest(
                     session.pressed_at = Some(Instant::now());
                 }
                 Err(error) => {
-                    eprintln!("drag-in: starting guest drag failed: {error}");
+                    log_line(
+                        log_path,
+                        &format!("drag-in: starting guest drag failed: {error}"),
+                    );
                     if let Some(old) = active.take() {
                         abort_session(relay, socket, old);
                     }
@@ -254,7 +286,10 @@ fn handle_guest(
                 move_pointer(socket, target)
             };
             if let Err(error) = result {
-                eprintln!("drag-in: moving the native guest drag failed: {error}");
+                log_line(
+                    log_path,
+                    &format!("drag-in: moving the native guest drag failed: {error}"),
+                );
                 if let Some(old) = active.take() {
                     abort_session(relay, socket, old);
                 }
@@ -294,7 +329,10 @@ fn handle_guest(
             }
         }
         DragInGuestEvent::Failed { id, reason } => {
-            eprintln!("drag-in: guest source failed ({id}): {reason}");
+            log_line(
+                log_path,
+                &format!("drag-in: guest source failed ({id}): {reason}"),
+            );
             if active.as_ref().is_some_and(|session| session.id == id)
                 && let Some(old) = active.take()
             {

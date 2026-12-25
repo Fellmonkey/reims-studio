@@ -9,11 +9,6 @@
 
 use super::*;
 
-/// The manifest a guest drag uploads before its files: the launcher's
-/// drag-ingress watcher finds it in the portal staging directory and
-/// starts the host drag while the files' bytes are still streaming.
-pub(super) const DRAG_MANIFEST_NAME: &str = "reims-drag-manifest.txt";
-
 /// Persists one marker file and reports (never hides) a failure: a lost
 /// marker makes the next tick repeat the work it was meant to suppress
 /// (re-apply or re-upload the same clipboard item), so the error must
@@ -215,35 +210,11 @@ impl Agent {
         // of the drag ending before a large file finishes uploading.
         let mut drag_via_watcher = false;
         if drag {
-            let mut manifest = format!("id={guest_counter_next}\n");
-            for entry in &uploads {
-                manifest.push_str(&format!(
-                    "name={}\nsize={}\n",
-                    entry.upload_name, entry.size
-                ));
-            }
-            let upload_id_text = guest_counter_next.to_string();
-            let portal_path = format!("/files/{}", percent_encode_segment(DRAG_MANIFEST_NAME));
-            let client = self.client.clone();
-            let outcome = client
-                .post_bytes_streaming_with_headers(
-                    &portal_path,
-                    manifest.as_bytes(),
-                    GUEST_UPLOAD_SMALL_MAX_TIME,
-                    &[(PORTAL_UPLOAD_ID_HEADER, upload_id_text.as_str())],
-                    |_sent| false,
-                )
-                .await;
-            if matches!(outcome, Ok(TransferOutcome::Completed { .. })) {
-                drag_via_watcher = true;
-                // The batch id is spent now: a failed upload retries
-                // under the next one instead of reusing a staging dir
-                // whose manifest already went out.
-                write_marker(
-                    self.state_path("clipboard-guest-counter"),
-                    guest_counter_next.to_string(),
-                );
-            }
+            let files: Vec<(String, u64)> = uploads
+                .iter()
+                .map(|entry| (entry.upload_name.clone(), entry.size))
+                .collect();
+            drag_via_watcher = self.upload_drag_manifest(guest_counter_next, &files).await;
         }
         self.overlay_note_event_full(
             "g2h",

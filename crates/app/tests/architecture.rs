@@ -347,6 +347,11 @@ fn process_spawning_stays_in_known_modules() {
         // per-user agent). It is the one door for that daemon; everything
         // else in the crate goes through the seams.
         "crates/guest-agent/src/tools_daemon/host.rs",
+        // The manual agent entry point owns the one `launchctl bootout` that
+        // stops a stale LaunchAgent copy before taking the instance lock, so
+        // two agents never race over mount and drag state. Everything else
+        // in the agent goes through the supervisor's seams.
+        "crates/guest-agent/src/bin/guest-agent.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
@@ -419,9 +424,11 @@ fn console_printing_stays_at_the_cli_surface() {
         // sync-state rename (share.rs) or a lost marker write (typed.rs)
         // is reported to stderr instead of being discarded, and stderr is
         // the launchd log surface. `println!` there remains forbidden by
-        // protocol: stdout is not the daemon's log surface.
+        // protocol: stdout is not the daemon's log surface. The drag
+        // watcher's failure to start (macos.rs) is the same daemon log.
         "crates/guest-agent/src/agent/share.rs",
         "crates/guest-agent/src/agent/typed.rs",
+        "crates/guest-agent/src/macos.rs",
         // reims-clip-tool is a headless CLI binary by design: its
         // stdout/stderr IS the xclip-compatible interface.
         "crates/clip-tool/src/main.rs",

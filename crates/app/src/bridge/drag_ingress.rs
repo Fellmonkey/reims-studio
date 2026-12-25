@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::clipboard_sync::{
+use super::drag_out::{
     DRAG_OUT_CURRENT, DRAG_OUT_FILES, exchange_generation, mark_drag_out_ready,
     publish_drag_out_request, take_drag_out_result,
 };
@@ -85,11 +85,15 @@ pub(crate) fn start(root: PathBuf) {
             }
         }
     }
+    let error_root = root.clone();
     let spawned = std::thread::Builder::new()
         .name(String::from("reims-studio.drag-ingress"))
         .spawn(move || scan(root));
     if let Err(error) = spawned {
-        eprintln!("drag-ingress watcher did not start: {error}");
+        log_line(
+            &error_root,
+            &format!("drag-ingress watcher did not start: {error}"),
+        );
     }
 }
 
@@ -370,7 +374,7 @@ mod tests {
 
     #[test]
     fn drag_ingress_stages_inside_the_engine_exchange_directory() {
-        let _guard = super::super::clipboard_sync::DRAG_OUT_TEST_LOCK
+        let _guard = super::super::drag_out::DRAG_OUT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::tempdir().expect("temp dir");
