@@ -43,6 +43,8 @@ skip = [
   { crate = "windows-sys@0.52.0", reason = "old build/target dependencies; workspace uses 0.101" },
   { crate = "windows-sys@0.61.2", reason = "tray-icon, rfd, tokio and iced dependencies; workspace uses 0.101" },
   { crate = "windows-threading@0.2.1", reason = "follows windows 0.62" },
+  { crate = "x11rb@0.13.2", reason = "pinned by iced/arboard/winit; the workspace helper and platform use 0.14.0" },
+  { crate = "x11rb-protocol@0.13.2", reason = "follows x11rb 0.13.2 in the iced/arboard/winit chain" },
 ]
 
 [licenses]
