@@ -152,8 +152,19 @@ impl DragInCommand {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
 pub enum DragInGuestEvent {
-    /// The drag source is on screen and waits for the pointer's press.
+    /// The drag source is on screen and waits for the pointer's press; `x`
+    /// and `y` are the panel centre it actually placed, normalized to the
+    /// guest display (top-left origin).
     Ready {
+        /// The drag's id.
+        id: u64,
+        /// Horizontal panel centre over the guest display, 0..1.
+        x: f64,
+        /// Vertical panel centre over the guest display, 0..1 (down).
+        y: f64,
+    },
+    /// The source received the pointer press and its native drag began.
+    Started {
         /// The drag's id.
         id: u64,
     },
@@ -180,10 +191,25 @@ impl DragInGuestEvent {
     #[must_use]
     pub fn id(&self) -> u64 {
         match self {
-            DragInGuestEvent::Ready { id }
+            DragInGuestEvent::Ready { id, .. }
+            | DragInGuestEvent::Started { id }
             | DragInGuestEvent::Ended { id, .. }
             | DragInGuestEvent::Failed { id, .. } => *id,
         }
+    }
+
+    /// Validates what serde cannot: a nonzero id and, on a ready report, a
+    /// finite unit panel centre.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let unit = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
+        self.id() > 0
+            && match self {
+                DragInGuestEvent::Ready { x, y, .. } => unit(*x) && unit(*y),
+                DragInGuestEvent::Started { .. }
+                | DragInGuestEvent::Ended { .. }
+                | DragInGuestEvent::Failed { .. } => true,
+            }
     }
 }
 

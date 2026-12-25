@@ -1674,13 +1674,13 @@ fn legacy_aspect_lock_env_is_only_for_pre_shape_tools() {
 /// The live host-drag env goes out only when a capable engine meets an
 /// opted-in VM: either half alone never sets it.
 #[test]
-fn host_drop_env_requires_capability_and_toggle() {
-    use super::host_drop_env_enabled;
+fn drag_in_env_requires_capability_and_toggle() {
+    use super::drag_in_env_enabled;
 
-    assert!(host_drop_env_enabled(true, true));
-    assert!(!host_drop_env_enabled(true, false));
-    assert!(!host_drop_env_enabled(false, true));
-    assert!(!host_drop_env_enabled(false, false));
+    assert!(drag_in_env_enabled(true, true));
+    assert!(!drag_in_env_enabled(true, false));
+    assert!(!drag_in_env_enabled(false, true));
+    assert!(!drag_in_env_enabled(false, false));
 }
 
 #[test]

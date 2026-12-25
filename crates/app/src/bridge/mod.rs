@@ -50,21 +50,21 @@ use iced::Task;
 
 /// File name of the persistent host-drag token inside a VM's launcher
 /// folder (`vms/<name>/`), beside `bridge.token`.
-pub(crate) const HOST_DROP_TOKEN_FILE: &str = "host-drop.token";
+pub(crate) const HOST_DRAG_TOKEN_FILE: &str = "host-drag.token";
 
-/// Path of a VM's host-drag token file: `host-drop.token` in the
+/// Path of a VM's host-drag token file: `host-drag.token` in the
 /// launcher VM folder — the same folder that holds `bridge.token`,
 /// NOT the `reims-ctl/vms/<name>` copy (see `bridge_credentials` in
 /// `actions::update::bridge` for why the distinction matters).
-pub(crate) fn host_drop_token_file(vm_dir: &std::path::Path) -> std::path::PathBuf {
-    vm_dir.join(HOST_DROP_TOKEN_FILE)
+pub(crate) fn host_drag_token_file(vm_dir: &std::path::Path) -> std::path::PathBuf {
+    vm_dir.join(HOST_DRAG_TOKEN_FILE)
 }
 
 /// The file content as a token, when it is one: exactly 64 hex
 /// characters after trimming (surrounding whitespace and hex case are
 /// normalized away). Anything else — empty, truncated, garbage — is
 /// not a token and the caller regenerates it.
-fn valid_host_drop_token(text: &str) -> Option<String> {
+fn valid_host_drag_token(text: &str) -> Option<String> {
     let token = text.trim();
     (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| token.to_ascii_lowercase())
@@ -72,7 +72,7 @@ fn valid_host_drop_token(text: &str) -> Option<String> {
 
 /// A fresh host-drag token: 32 random bytes as 64 lowercase hex
 /// characters.
-fn generate_host_drop_token() -> String {
+fn generate_host_drag_token() -> String {
     let bytes: [u8; 32] = rand::random();
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -82,7 +82,7 @@ fn generate_host_drop_token() -> String {
 }
 
 /// The persistent host-drag token for the VM in `vm_dir`: load-or-create
-/// from [`host_drop_token_file`], so the value survives a GUI restart
+/// from [`host_drag_token_file`], so the value survives a GUI restart
 /// and an engine started by an earlier launcher process keeps matching
 /// the bridge instead of being answered 401 forever. A missing, empty,
 /// or garbage file is regenerated exactly once and rewritten
@@ -101,21 +101,21 @@ fn generate_host_drop_token() -> String {
 /// (the bridge and the start env each call separately, so they agree
 /// only when the file could be written — an unwritable VM folder has
 /// bigger problems than host drag-in).
-pub(crate) fn host_drop_token(vm_dir: &std::path::Path) -> String {
-    let path = host_drop_token_file(vm_dir);
+pub(crate) fn host_drag_token(vm_dir: &std::path::Path) -> String {
+    let path = host_drag_token_file(vm_dir);
     if let Ok(text) = std::fs::read_to_string(&path)
-        && let Some(token) = valid_host_drop_token(&text)
+        && let Some(token) = valid_host_drag_token(&text)
     {
         return token;
     }
-    let token = generate_host_drop_token();
+    let token = generate_host_drag_token();
     let _ = std::fs::create_dir_all(vm_dir);
     let _ = crate::fsutil::write_atomic_private(&path, token.as_bytes());
     // The file wins over the value just minted: a concurrent launcher
     // or CLI process may have published its own token between our read
     // and our write, and every caller must converge on what is on disk.
     if let Ok(text) = std::fs::read_to_string(&path)
-        && let Some(existing) = valid_host_drop_token(&text)
+        && let Some(existing) = valid_host_drag_token(&text)
     {
         return existing;
     }
@@ -221,7 +221,7 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // whether the engine is told the URL at all is the start-time env gate
     // in `actions::ctl` (capability + `drop_to_guest`), so an untold engine
     // simply never posts.
-    .with_drop_token(Some(host_drop_token(&vm_dir)))
+    .with_drag_token(Some(host_drag_token(&vm_dir)))
     .with_drag_in(Some(drag_in_relay))
     .with_install_secret(Some(install_secret(token.trim())));
     // The UI renders the bootstrap command from this pair: it is stamped
@@ -439,7 +439,7 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
 }
 
 #[cfg(test)]
-mod host_drop_tests;
+mod drag_token_tests;
 #[cfg(test)]
 mod tests;
 

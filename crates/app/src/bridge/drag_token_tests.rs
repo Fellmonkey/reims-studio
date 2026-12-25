@@ -3,7 +3,7 @@
 
 /// Asserts the token shape both bridge config and start env rely
 /// on: 32 random bytes rendered as 64 lowercase hex characters.
-fn assert_host_drop_token_shape(token: &str) {
+fn assert_host_drag_token_shape(token: &str) {
     assert_eq!(token.len(), 64, "32 bytes as hex: {token}");
     assert!(
         token
@@ -14,8 +14,8 @@ fn assert_host_drop_token_shape(token: &str) {
 }
 
 #[test]
-fn host_drop_token_reuses_the_persisted_file_across_loads() {
-    use super::{HOST_DROP_TOKEN_FILE, host_drop_token};
+fn host_drag_token_reuses_the_persisted_file_across_loads() {
+    use super::{HOST_DRAG_TOKEN_FILE, host_drag_token};
 
     let directory = tempfile::tempdir().expect("temp dir");
     let vm_dir = directory.path().join("vms").join("testvm");
@@ -25,30 +25,30 @@ fn host_drop_token_reuses_the_persisted_file_across_loads() {
     // independent loads — the restarted bridge and the start env —
     // must hand back exactly it, never a fresh secret.
     let persisted = "0123456789abcdef".repeat(4);
-    std::fs::write(vm_dir.join(HOST_DROP_TOKEN_FILE), format!("{persisted}\n"))
+    std::fs::write(vm_dir.join(HOST_DRAG_TOKEN_FILE), format!("{persisted}\n"))
         .expect("seed token file");
 
-    assert_eq!(host_drop_token(&vm_dir), persisted);
-    assert_eq!(host_drop_token(&vm_dir), persisted);
+    assert_eq!(host_drag_token(&vm_dir), persisted);
+    assert_eq!(host_drag_token(&vm_dir), persisted);
     // A valid file is read-only for this mechanism: never rewritten.
     assert_eq!(
-        std::fs::read_to_string(vm_dir.join(HOST_DROP_TOKEN_FILE)).expect("read back"),
+        std::fs::read_to_string(vm_dir.join(HOST_DRAG_TOKEN_FILE)).expect("read back"),
         format!("{persisted}\n")
     );
 }
 
 #[test]
-fn host_drop_token_creates_a_missing_file_once_and_reuses_it() {
-    use super::{HOST_DROP_TOKEN_FILE, host_drop_token};
+fn host_drag_token_creates_a_missing_file_once_and_reuses_it() {
+    use super::{HOST_DRAG_TOKEN_FILE, host_drag_token};
 
     let directory = tempfile::tempdir().expect("temp dir");
     // The VM folder itself does not exist yet (first bridge start
     // or first engine start for this VM): load-or-create makes it.
     let vm_dir = directory.path().join("vms").join("testvm");
 
-    let first = host_drop_token(&vm_dir);
-    assert_host_drop_token_shape(&first);
-    let path = vm_dir.join(HOST_DROP_TOKEN_FILE);
+    let first = host_drag_token(&vm_dir);
+    assert_host_drag_token_shape(&first);
+    let path = vm_dir.join(HOST_DRAG_TOKEN_FILE);
     assert_eq!(
         std::fs::read_to_string(&path).expect("token file created"),
         first,
@@ -58,7 +58,7 @@ fn host_drop_token_creates_a_missing_file_once_and_reuses_it() {
     crate::test_support::assert_owner_only(&path);
     // The next load (a restarted GUI, or the other handshake half)
     // reuses the file instead of minting again.
-    assert_eq!(host_drop_token(&vm_dir), first);
+    assert_eq!(host_drag_token(&vm_dir), first);
     assert_eq!(
         std::fs::read_to_string(&path).expect("token file"),
         first,
@@ -67,8 +67,8 @@ fn host_drop_token_creates_a_missing_file_once_and_reuses_it() {
 }
 
 #[test]
-fn host_drop_token_regenerates_an_empty_or_garbage_file() {
-    use super::{HOST_DROP_TOKEN_FILE, host_drop_token};
+fn host_drag_token_regenerates_an_empty_or_garbage_file() {
+    use super::{HOST_DRAG_TOKEN_FILE, host_drag_token};
 
     // Empty, whitespace-only, truncated, and outright garbage all
     // count as "no usable token": each is replaced by a fresh valid
@@ -77,11 +77,11 @@ fn host_drop_token_regenerates_an_empty_or_garbage_file() {
         let directory = tempfile::tempdir().expect("temp dir");
         let vm_dir = directory.path().join("vms").join(format!("testvm{index}"));
         std::fs::create_dir_all(&vm_dir).expect("vm dir");
-        let path = vm_dir.join(HOST_DROP_TOKEN_FILE);
+        let path = vm_dir.join(HOST_DRAG_TOKEN_FILE);
         std::fs::write(&path, garbage).expect("seed corrupt token file");
 
-        let regenerated = host_drop_token(&vm_dir);
-        assert_host_drop_token_shape(&regenerated);
+        let regenerated = host_drag_token(&vm_dir);
+        assert_host_drag_token_shape(&regenerated);
         assert_ne!(
             regenerated,
             garbage.trim(),
@@ -93,7 +93,7 @@ fn host_drop_token_regenerates_an_empty_or_garbage_file() {
             "the regenerated token is persisted"
         );
         assert_eq!(
-            host_drop_token(&vm_dir),
+            host_drag_token(&vm_dir),
             regenerated,
             "and reused from then on"
         );

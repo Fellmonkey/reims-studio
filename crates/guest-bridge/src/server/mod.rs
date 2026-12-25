@@ -382,7 +382,7 @@ fn build_state(config: BridgeConfig) -> State {
     }
     State {
         token: config.token,
-        drop_token: config.drop_token,
+        drag_token: config.drag_token,
         drag_in: config.drag_in,
         install_secret: config.install_secret,
         share_dir: config.share_dir,

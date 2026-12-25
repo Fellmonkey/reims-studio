@@ -1285,6 +1285,14 @@ final class DragInController: NSObject, NSDraggingSource {
     var pendingAt: Date?
     var activeID: UInt64?
     var files: [URL] = []
+    struct WaitingStart {
+        let id: UInt64
+        let x: Double
+        let y: Double
+        let paths: [String]
+        let since: Date
+    }
+    var waiting: WaitingStart?
 
     func start() {
         timer = Timer.scheduledTimer(timeInterval: 0.01, target: self, selector: #selector(poll), userInfo: nil, repeats: true)
@@ -1311,31 +1319,57 @@ final class DragInController: NSObject, NSDraggingSource {
             finish()
             emit("failed \(pending) no-press")
         }
+        if let wait = waiting {
+            if wait.paths.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
+                waiting = nil
+                beginPanel(id: wait.id, x: wait.x, y: wait.y, paths: wait.paths)
+                return
+            }
+            if Date().timeIntervalSince(wait.since) > 0.8 {
+                waiting = nil
+                emit("failed \(wait.id) missing-file")
+                return
+            }
+        }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: commandPath)) else { return }
         try? FileManager.default.removeItem(atPath: commandPath)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let op = object["op"] as? String,
               let id = uint64(object["id"]) else { return }
         if op == "cancel" {
+            if let wait = waiting, wait.id == id {
+                waiting = nil
+                emit("ended \(id) 0")
+                return
+            }
             if pendingID == id && activeID == nil {
                 finish()
                 emit("ended \(id) 0")
             }
             return
         }
-        guard op == "start", pendingID == nil,
+        guard op == "start", pendingID == nil, waiting == nil,
               let x = object["x"] as? NSNumber,
               let y = object["y"] as? NSNumber,
               let paths = object["files"] as? [String], !paths.isEmpty else { return }
-        let urls = paths.map { URL(fileURLWithPath: $0) }
-        guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
-            emit("failed \(id) missing-file")
+        let xd = x.doubleValue
+        let yd = y.doubleValue
+        if !paths.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
+            waiting = WaitingStart(id: id, x: xd, y: yd, paths: paths, since: Date())
             return
         }
+        beginPanel(id: id, x: xd, y: yd, paths: paths)
+    }
+
+    func beginPanel(id: UInt64, x: Double, y: Double, paths: [String]) {
+        let urls = paths.map { URL(fileURLWithPath: $0) }
         let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1216, height: 728)
-        let px = frame.minX + CGFloat(truncating: x) * frame.width
-        let py = frame.minY + (1.0 - CGFloat(truncating: y)) * frame.height
-        let rect = NSRect(x: px - side / 2, y: py - side / 2, width: side, height: side)
+        let half = side / 2
+        let rawX = frame.minX + CGFloat(x) * frame.width
+        let rawY = frame.minY + CGFloat(1.0 - y) * frame.height
+        let px = min(max(rawX, frame.minX + half), frame.maxX - half)
+        let py = min(max(rawY, frame.minY + half), frame.maxY - half)
+        let rect = NSRect(x: px - half, y: py - half, width: side, height: side)
         let panel = DragInPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .popUpMenu
         panel.isOpaque = false
@@ -1348,17 +1382,21 @@ final class DragInController: NSObject, NSDraggingSource {
         view.dragID = id
         panel.contentView = view
         panel.orderFrontRegardless()
+        panel.displayIfNeeded()
         sourceWindow = panel
         pendingID = id
         pendingAt = Date()
         files = urls
-        emit("ready \(id)")
+        let nx = Double((px - frame.minX) / frame.width)
+        let ny = Double(1.0 - (py - frame.minY) / frame.height)
+        emit("ready \(id) \(nx) \(ny)")
     }
 
     func beginDrag(id: UInt64, event: NSEvent, view: NSView) {
         guard pendingID == id, !files.isEmpty else { return }
         activeID = id
         pendingAt = nil
+        emit("started \(id)")
         let items: [NSDraggingItem] = files.enumerated().map { index, url in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
             let icon = NSWorkspace.shared.icon(forFile: url.path)

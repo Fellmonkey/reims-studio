@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 /// How long the guest's native drag source has to come on screen before the
 /// session is abandoned.
 const READY_WAIT: Duration = Duration::from_millis(2500);
+/// How long after pressing the panel the guest has to confirm that its native
+/// drag began; a press that misses the panel is released before then.
+const CONFIRM_WAIT: Duration = Duration::from_millis(2500);
 /// How long a dropped guest drag has to end before the engine is answered
 /// with no effect.
 const DROP_WAIT: Duration = Duration::from_secs(6);
@@ -39,9 +42,16 @@ struct Active {
     id: u64,
     staged_dir: PathBuf,
     ready_at: Instant,
+    /// The host pointer's latest place over the guest image.
     position: (f64, f64),
     in_image: bool,
+    /// The pointer button has been pressed at the guest panel.
     started: bool,
+    /// The guest confirmed that the panel received the press and its native
+    /// drag began. Pointer motion and the release are held until then, so a
+    /// missed press cannot drag whatever app is under the pointer.
+    confirmed: bool,
+    pressed_at: Option<Instant>,
     dropped_at: Option<Instant>,
     drop_reply: Option<tokio::sync::oneshot::Sender<DragEffect>>,
 }
@@ -115,7 +125,7 @@ fn handle_engine(
     match event.phase {
         HostDragPhase::Enter => {
             if let Some(old) = active.take() {
-                abort_session(relay, socket, old, false);
+                abort_session(relay, socket, old);
             }
             *next_id = next_id.saturating_add(1);
             let id = *next_id;
@@ -130,6 +140,8 @@ fn handle_engine(
                         position: (x, y),
                         in_image: event.in_image,
                         started: false,
+                        confirmed: false,
+                        pressed_at: None,
                         dropped_at: None,
                         drop_reply: None,
                     });
@@ -146,18 +158,25 @@ fn handle_engine(
             if let Some(session) = active.as_mut() {
                 session.position = (event.norm_x, event.norm_y);
                 session.in_image = event.in_image;
-                if session.started {
-                    let _ = move_pointer(socket, session.position);
+                if session.started
+                    && session.confirmed
+                    && let Err(error) = move_pointer(socket, session.position)
+                {
+                    eprintln!("drag-in: pointer move failed: {error}");
                 }
             }
         }
         HostDragPhase::Leave => {
             if let Some(session) = active.take() {
-                abort_session(relay, socket, session, false);
+                abort_session(relay, socket, session);
             }
         }
         HostDragPhase::Drop => {
             let Some(session) = active.as_mut() else {
+                // No guest source is under the pointer: make sure no button
+                // from an earlier missed press stays held, and refuse the drop.
+                let _ = send_button(socket, false);
+                crate::qmp::invalidate_qmp_session();
                 if let Some(reply) = reply {
                     let _ = reply.send(DragEffect::None);
                 }
@@ -167,14 +186,15 @@ fn handle_engine(
             session.dropped_at = Some(Instant::now());
             session.drop_reply = reply;
             if session.started
-                && let Err(error) = send_button(socket, false)
+                && session.confirmed
+                && let Err(error) = move_and_release(socket, session.position)
             {
                 eprintln!("drag-in: drop pointer release failed: {error}");
                 if let Some(reply) = session.drop_reply.take() {
                     let _ = reply.send(DragEffect::None);
                 }
                 if let Some(old) = active.take() {
-                    abort_session(relay, socket, old, true);
+                    abort_session(relay, socket, old);
                 }
             }
         }
@@ -188,7 +208,7 @@ fn handle_guest(
     event: DragInGuestEvent,
 ) {
     match event {
-        DragInGuestEvent::Ready { id } => {
+        DragInGuestEvent::Ready { id, x, y } => {
             let Some(session) = active.as_mut() else {
                 return;
             };
@@ -196,27 +216,47 @@ fn handle_guest(
                 return;
             }
             if !session.in_image {
-                finish_without_guest(relay, active, DragEffect::None);
+                if let Some(old) = active.take() {
+                    finish_without_guest(relay, socket, old, DragEffect::None);
+                }
                 return;
             }
-            match start_drag(socket, session.position) {
+            // Press at the panel's own centre (reported by the guest), not at
+            // the host pointer's latest place: the panel is where the guest
+            // placed it when the drag started, and the host pointer may have
+            // moved since. Only the confirmation of a native drag lets the
+            // pointer follow the host.
+            match start_drag(socket, (x, y)) {
                 Ok(()) => {
                     session.started = true;
-                    session.ready_at = Instant::now();
-                    if session.dropped_at.is_some()
-                        && let Err(error) = send_button(socket, false)
-                    {
-                        eprintln!("drag-in: quick drop pointer release failed: {error}");
-                        if let Some(old) = active.take() {
-                            abort_session(relay, socket, old, true);
-                        }
-                    }
+                    session.pressed_at = Some(Instant::now());
                 }
                 Err(error) => {
                     eprintln!("drag-in: starting guest drag failed: {error}");
                     if let Some(old) = active.take() {
-                        abort_session(relay, socket, old, true);
+                        abort_session(relay, socket, old);
                     }
+                }
+            }
+        }
+        DragInGuestEvent::Started { id } => {
+            let Some(session) = active.as_mut() else {
+                return;
+            };
+            if session.id != id || !session.started || session.confirmed {
+                return;
+            }
+            session.confirmed = true;
+            let target = session.position;
+            let result = if session.dropped_at.is_some() {
+                move_and_release(socket, target)
+            } else {
+                move_pointer(socket, target)
+            };
+            if let Err(error) = result {
+                eprintln!("drag-in: moving the native guest drag failed: {error}");
+                if let Some(old) = active.take() {
+                    abort_session(relay, socket, old);
                 }
             }
         }
@@ -226,6 +266,12 @@ fn handle_guest(
             };
             if session.id != id {
                 return;
+            }
+            // A native drag that ended before the host dropped leaves the
+            // button up (or releases one that was pressed and then ended);
+            // never let it stay held in the guest.
+            if session.started {
+                let _ = send_button(socket, false);
             }
             let effect = if accepted {
                 DragEffect::Copy
@@ -249,9 +295,10 @@ fn handle_guest(
         }
         DragInGuestEvent::Failed { id, reason } => {
             eprintln!("drag-in: guest source failed ({id}): {reason}");
-            crate::qmp::invalidate_qmp_session();
-            if active.as_ref().is_some_and(|session| session.id == id) {
-                finish_without_guest(relay, active, DragEffect::None);
+            if active.as_ref().is_some_and(|session| session.id == id)
+                && let Some(old) = active.take()
+            {
+                finish_without_guest(relay, socket, old, DragEffect::None);
             }
         }
     }
@@ -261,39 +308,43 @@ fn expire(relay: &DragInRelay, socket: &Path, active: &mut Option<Active>) {
     let Some(session) = active.as_mut() else {
         return;
     };
-    if !session.started && session.ready_at.elapsed() > READY_WAIT {
-        if let Some(old) = active.take() {
-            abort_session(relay, socket, old, true);
-        }
-        return;
-    }
-    if session
+    let ready_expired = !session.started && session.ready_at.elapsed() > READY_WAIT;
+    let confirm_expired = session.started
+        && !session.confirmed
+        && session
+            .pressed_at
+            .is_some_and(|at| at.elapsed() > CONFIRM_WAIT);
+    let drop_expired = session
         .dropped_at
-        .is_some_and(|at| at.elapsed() > DROP_WAIT)
+        .is_some_and(|at| at.elapsed() > DROP_WAIT);
+    if (ready_expired || confirm_expired || drop_expired)
         && let Some(old) = active.take()
     {
-        abort_session(relay, socket, old, true);
+        abort_session(relay, socket, old);
     }
 }
 
-fn finish_without_guest(relay: &DragInRelay, active: &mut Option<Active>, effect: DragEffect) {
-    if let Some(mut session) = active.take() {
-        relay.send_command(DragInCommand::Cancel { id: session.id });
-        if let Some(reply) = session.drop_reply.take() {
-            let _ = reply.send(effect);
-        }
-        schedule_cleanup(session.staged_dir, CANCELLED_CLEANUP_DELAY);
-    }
-}
-
-fn abort_session(relay: &DragInRelay, socket: &Path, mut session: Active, cancel_in_guest: bool) {
-    if session.started && cancel_in_guest {
+fn finish_without_guest(
+    relay: &DragInRelay,
+    socket: &Path,
+    mut session: Active,
+    effect: DragEffect,
+) {
+    relay.send_command(DragInCommand::Cancel { id: session.id });
+    if session.started {
         cancel_pointer(socket);
-    } else {
-        relay.send_command(DragInCommand::Cancel { id: session.id });
-        if session.started {
-            cancel_pointer(socket);
-        }
+    }
+    if let Some(reply) = session.drop_reply.take() {
+        let _ = reply.send(effect);
+    }
+    crate::qmp::invalidate_qmp_session();
+    schedule_cleanup(session.staged_dir, CANCELLED_CLEANUP_DELAY);
+}
+
+fn abort_session(relay: &DragInRelay, socket: &Path, mut session: Active) {
+    relay.send_command(DragInCommand::Cancel { id: session.id });
+    if session.started {
+        cancel_pointer(socket);
     }
     if let Some(reply) = session.drop_reply.take() {
         let _ = reply.send(DragEffect::None);
@@ -473,7 +524,7 @@ fn qmp_commands(socket: &Path, commands: &[Value]) -> Result<(), String> {
     crate::qmp::with_qmp_session(&key, |reader| {
         for (index, command) in commands.iter().enumerate() {
             if index > 0 {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(20));
             }
             crate::qmp::send(reader, command)?;
             let reply = crate::qmp::read_reply(reader)?;
@@ -495,6 +546,13 @@ fn send_button(socket: &Path, down: bool) -> Result<(), String> {
 
 fn start_drag(socket: &Path, position: (f64, f64)) -> Result<(), String> {
     qmp_commands(socket, &[pointer_move(position), pointer_button(true)])
+}
+
+/// Moves the guest pointer to `position` and releases the left button in one
+/// QMP session, so the drop lands where the host dropped rather than at an
+/// earlier pointer place.
+fn move_and_release(socket: &Path, position: (f64, f64)) -> Result<(), String> {
+    qmp_commands(socket, &[pointer_move(position), pointer_button(false)])
 }
 
 fn cancel_pointer(socket: &Path) {

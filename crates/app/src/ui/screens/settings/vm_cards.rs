@@ -16,8 +16,8 @@ use reims_core::prelude::{DiskBus, DiskCache, DiskKind, GraphicsMode};
 
 use super::vm_editors;
 use super::{
-    disk_cache_windows_warning, fullscreen_hotkey_note, fullscreen_hotkey_supported,
-    host_drop_note, host_drop_supported, ime_bridge_note, ime_bridge_supported, toggle_row,
+    disk_cache_windows_warning, drag_in_note, drag_in_supported, fullscreen_hotkey_note,
+    fullscreen_hotkey_supported, ime_bridge_note, ime_bridge_supported, toggle_row,
     toggle_row_with_note, toggle_row_with_note_enabled, win32_native_aio_supported,
 };
 
@@ -131,9 +131,9 @@ pub(crate) fn display_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 theme,
                 "cfg-display-host-drop",
                 studio.form.drop_to_guest,
-                host_drop_supported(studio),
+                drag_in_supported(studio),
                 Message::ToggleDropToGuest,
-                host_drop_note(studio),
+                drag_in_note(studio),
             ),
             t::divider(),
             toggle_row_with_note_enabled(

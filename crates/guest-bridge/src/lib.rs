@@ -244,7 +244,7 @@ pub struct BridgeConfig {
     /// separate secret from the guest bridge token — the guest must
     /// never learn it. `None` (the default, or an empty value) disables the
     /// route with `503`; a present-but-unmatched credential answers `401`.
-    pub drop_token: Option<String>,
+    pub drag_token: Option<String>,
     /// Live drag-in relay: engine drag events go to its handler and guest
     /// drag reports come back through it. `None` disables the live drag routes.
     pub drag_in: Option<DragInRelay>,
@@ -307,7 +307,7 @@ impl std::fmt::Debug for BridgeConfig {
             .debug_struct("BridgeConfig")
             .field("port", &self.port)
             .field("token", &self.token)
-            .field("drop_token", &self.drop_token)
+            .field("drag_token", &self.drag_token)
             .field("drag_in", &self.drag_in)
             .field("install_secret", &self.install_secret)
             .field("share_dir", &self.share_dir)
@@ -367,7 +367,7 @@ impl BridgeConfig {
         Self {
             port,
             token: token.into(),
-            drop_token: None,
+            drag_token: None,
             drag_in: None,
             install_secret: None,
             folders: vec![SharedFolderMount {
@@ -547,12 +547,12 @@ impl BridgeConfig {
     }
 
     /// Installs the `POST /host-drag` bearer token (see
-    /// [`BridgeConfig::drop_token`]). `Some("")` is treated as no token
+    /// [`BridgeConfig::drag_token`]). `Some("")` is treated as no token
     /// by the route handler comparison — callers pass a generated
     /// secret, never an empty string.
     #[must_use]
-    pub fn with_drop_token(mut self, drop_token: Option<String>) -> Self {
-        self.drop_token = drop_token;
+    pub fn with_drag_token(mut self, drag_token: Option<String>) -> Self {
+        self.drag_token = drag_token;
         self
     }
 
@@ -579,7 +579,7 @@ impl PartialEq for BridgeConfig {
     fn eq(&self, other: &Self) -> bool {
         self.port == other.port
             && self.token == other.token
-            && self.drop_token == other.drop_token
+            && self.drag_token == other.drag_token
             && match (&self.drag_in, &other.drag_in) {
                 (None, None) => true,
                 (Some(left), Some(right)) => left.ptr_eq(right),
@@ -787,7 +787,7 @@ pub(crate) struct DavLock {
 struct State {
     token: String,
     /// `POST /host-drag` credential; `None` or empty disables the route (`503`).
-    drop_token: Option<String>,
+    drag_token: Option<String>,
     /// Live host-drag / guest drag-in relay; `None` disables its routes.
     drag_in: Option<DragInRelay>,
     /// `?secret=` required by `GET /bootstrap`; `None` keeps it public.

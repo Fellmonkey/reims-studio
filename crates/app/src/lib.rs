@@ -85,7 +85,7 @@ pub(crate) use bridge::{
     current_clipboard_policy, current_dns_config, dns_test_task, frontmost_clipboard_write_task,
     frontmost_paste_press_task, guest_agent_state, guest_clipboard_stats_task, guest_dns_state,
     guest_network_task, guest_paste_pending_task, guest_paste_send_task,
-    guest_typed_clipboard_task, host_drop_token, host_typed_capture_task, method_for_capture,
+    guest_typed_clipboard_task, host_drag_token, host_typed_capture_task, method_for_capture,
     post_clipboard, reset_bridge_session, start_bridge, stop_bridge, typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
@@ -122,7 +122,7 @@ pub(crate) use vm::kexts_in_order;
 pub(crate) use vm::{
     VmRestartError, VmRestartJob, VmRestartOutcome, VmResumeJob, VmStartJob, adopted_vm_started_at,
     adopted_vm_started_at_with, apply_host_settings_sync, count_windowed_vms, create_vm,
-    engine_ready, engine_supports_host_drop, engine_supports_suspend, load_vm_config, provision_vm,
+    engine_ready, engine_supports_host_drag, engine_supports_suspend, load_vm_config, provision_vm,
     read_vm_config, render_command, restart_vm_sync, resume_vm_sync, set_vm_audio,
     set_vm_autoinstall, set_vm_clipboard_policy, set_vm_disk_bus, set_vm_disk_cache,
     set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings, set_vm_dns_config,

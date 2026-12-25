@@ -57,7 +57,8 @@ enum OverlayCommand {
 /// One parsed `overlayd` event line.
 #[derive(Debug, Clone, PartialEq)]
 enum OverlayEvent {
-    Ready(u64),
+    Ready { id: u64, x: f64, y: f64 },
+    Started(u64),
     Ended { id: u64, accepted: bool },
     Failed { id: u64, reason: String },
 }
@@ -179,7 +180,12 @@ fn parse_event(line: &str) -> Option<OverlayEvent> {
         return None;
     }
     match kind {
-        "ready" => Some(OverlayEvent::Ready(id)),
+        "ready" => {
+            let x: f64 = parts.next()?.parse().ok()?;
+            let y: f64 = parts.next()?.parse().ok()?;
+            (x.is_finite() && y.is_finite()).then_some(OverlayEvent::Ready { id, x, y })
+        }
+        "started" => Some(OverlayEvent::Started(id)),
         "ended" => {
             let accepted = match parts.next()? {
                 "0" => false,
@@ -198,7 +204,10 @@ fn parse_event(line: &str) -> Option<OverlayEvent> {
 
 fn event_json(event: &OverlayEvent) -> String {
     let value = match event {
-        OverlayEvent::Ready(id) => serde_json::json!({ "event": "ready", "id": id }),
+        OverlayEvent::Ready { id, x, y } => {
+            serde_json::json!({ "event": "ready", "id": id, "x": x, "y": y })
+        }
+        OverlayEvent::Started(id) => serde_json::json!({ "event": "started", "id": id }),
         OverlayEvent::Ended { id, accepted } => {
             serde_json::json!({ "event": "ended", "id": id, "accepted": accepted })
         }
@@ -259,7 +268,15 @@ mod tests {
 
     #[test]
     fn overlay_event_lines_parse_and_serialize() {
-        assert_eq!(parse_event("ready 4"), Some(OverlayEvent::Ready(4)));
+        assert_eq!(
+            parse_event("ready 4 0.25 0.75"),
+            Some(OverlayEvent::Ready {
+                id: 4,
+                x: 0.25,
+                y: 0.75
+            })
+        );
+        assert_eq!(parse_event("started 4"), Some(OverlayEvent::Started(4)));
         assert_eq!(
             parse_event("ended 4 1"),
             Some(OverlayEvent::Ended {
@@ -281,7 +298,9 @@ mod tests {
                 reason: String::from("no-mount")
             })
         );
-        assert_eq!(parse_event("ready 0"), None);
+        assert_eq!(parse_event("ready 0 0.1 0.2"), None);
+        assert_eq!(parse_event("ready 4"), None);
+        assert_eq!(parse_event("ready 4 NaN 0.2"), None);
         assert_eq!(parse_event("bogus 4 1"), None);
         assert_eq!(
             event_json(&OverlayEvent::Ended {

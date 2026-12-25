@@ -316,7 +316,7 @@ async fn handle_host_drag(
     body: &[u8],
     header: &str,
 ) -> Result<(), BridgeError> {
-    let Some(token) = drop_token(state) else {
+    let Some(token) = drag_token(state) else {
         return respond(
             stream,
             "503 Service Unavailable",
@@ -432,8 +432,8 @@ async fn handle_drag_in_event(
     let Ok(event) = serde_json::from_slice::<DragInGuestEvent>(body) else {
         return respond(stream, "400 Bad Request", "text/plain", b"bad json").await;
     };
-    if event.id() == 0 {
-        return respond(stream, "400 Bad Request", "text/plain", b"invalid id").await;
+    if !event.is_valid() {
+        return respond(stream, "400 Bad Request", "text/plain", b"invalid event").await;
     }
     relay.handle_guest_event(event);
     respond(stream, "204 No Content", "text/plain", b"").await
@@ -442,9 +442,9 @@ async fn handle_drag_in_event(
 /// The configured host-drag token, `None` when the route is off. An
 /// empty token is "off": `authorized` never accepts an empty expected
 /// credential (Basic `Og==` decodes to an empty user and password).
-fn drop_token(state: &State) -> Option<&str> {
+fn drag_token(state: &State) -> Option<&str> {
     state
-        .drop_token
+        .drag_token
         .as_deref()
         .filter(|token| !token.is_empty())
 }

@@ -36,7 +36,7 @@ pub(crate) fn legacy_aspect_lock_env(config: &VmConfig, shape_supported: bool) -
 /// URL of the launcher bridge's `POST /host-drag` route (a window with a real
 /// OS drop target reports live drag enter/over/leave/drop events there with
 /// the dragged host paths and normalized position) and the persistent per-VM
-/// token that route requires (see `crate::bridge::host_drop_token`; the guest
+/// token that route requires (see `crate::bridge::host_drag_token`; the guest
 /// never learns it).
 pub(crate) const HOST_DRAG_URL_ENV: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_URL";
 pub(crate) const HOST_DRAG_TOKEN_ENV: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN";
@@ -50,14 +50,13 @@ pub(crate) const HOST_DRAG_TOKEN_ENV: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN"
 pub(crate) const DRAG_OUT_DIR_ENV: &str = "REIMS_DRAG_OUT_DIR";
 
 /// Whether a start should hand the engine the live host-drag env: the
-/// bundle advertises the `host-drop` capability AND the VM's
-/// `drop_to_guest` toggle is on. The env is set even when no GUI
-/// bridge will receive the reports (a CLI in-process start): the
-/// engine then gets a connection refusal on a drag and warns in its
-/// own log, which is preferable to the toggle silently doing nothing
-/// in the GUI case.
+/// bundle advertises the `host-drop` (host drag-in) capability AND the VM's
+/// `drop_to_guest` toggle is on. The env is set even when no GUI bridge
+/// will receive the events (a CLI in-process start): the engine then gets a
+/// connection refusal on a drag and warns in its own log, which is
+/// preferable to the toggle silently doing nothing in the GUI case.
 /// (resume goes through the same `start`, so it inherits this.)
-pub(crate) fn host_drop_env_enabled(capability: bool, drop_to_guest: bool) -> bool {
+pub(crate) fn drag_in_env_enabled(capability: bool, drop_to_guest: bool) -> bool {
     capability && drop_to_guest
 }
 
