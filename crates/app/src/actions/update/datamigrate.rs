@@ -23,6 +23,20 @@ use crate::ui::theme::Notice;
 /// Routes the data-folder messages.
 pub(super) fn on_datamigrate(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
+        Message::OpenDataFolder => {
+            studio.form.modal = Some(crate::Modal::DataFolder);
+            Task::none()
+        }
+        Message::CloseDataFolder => {
+            // Keep the dialog open while the copy runs: closing it would
+            // let the wizard continue writing into the old folder mid-move.
+            if !studio.data_migrate.running
+                && matches!(studio.form.modal, Some(crate::Modal::DataFolder))
+            {
+                studio.form.modal = None;
+            }
+            Task::none()
+        }
         Message::PickDataDest => pick_data_dest(studio),
         Message::DataDestEdited(text) => {
             studio.data_migrate.dest_text = text;
@@ -306,5 +320,88 @@ mod tests {
             Message::DataDestEdited(String::from("D:/Reims")),
         );
         assert_eq!(studio.data_migrate.dest_text, "D:/Reims");
+    }
+
+    #[test]
+    fn data_folder_dialog_opens_and_closes_except_while_moving() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        let _task = on_datamigrate(&mut studio, Message::OpenDataFolder);
+        assert!(matches!(studio.form.modal, Some(crate::Modal::DataFolder)));
+        let _task = on_datamigrate(&mut studio, Message::CloseDataFolder);
+        assert!(studio.form.modal.is_none());
+
+        // While a copy runs the dialog stays open so the wizard cannot
+        // continue writing into the old folder mid-move.
+        let _task = on_datamigrate(&mut studio, Message::OpenDataFolder);
+        studio.data_migrate.running = true;
+        let _task = on_datamigrate(&mut studio, Message::CloseDataFolder);
+        assert!(matches!(studio.form.modal, Some(crate::Modal::DataFolder)));
+    }
+
+    #[test]
+    fn a_finished_move_reports_the_destination_and_clears_the_error() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        studio.data_migrate.running = true;
+        studio.data_migrate.error = Some(String::from("old error"));
+        let report = crate::datamigrate::MigrationReport {
+            copied_files: 3,
+            copied_bytes: 42,
+            ..crate::datamigrate::MigrationReport::default()
+        };
+        let _task = super::finish_data_migration(
+            &mut studio,
+            std::path::Path::new("D:/ReimsData"),
+            false,
+            Ok(report.clone()),
+        );
+        assert!(!studio.data_migrate.running);
+        assert_eq!(studio.data_migrate.report, Some(report));
+        assert_eq!(
+            studio.data_migrate.done_dst.as_deref(),
+            Some(std::path::Path::new("D:/ReimsData"))
+        );
+        assert_eq!(studio.data_migrate.error, None);
+        assert!(
+            studio.status.text.contains("D:/ReimsData"),
+            "{}",
+            studio.status.text
+        );
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_move_stores_the_error_and_no_report() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        studio.data_migrate.running = true;
+        let _task = super::finish_data_migration(
+            &mut studio,
+            std::path::Path::new("D:/ReimsData"),
+            true,
+            Err(crate::datamigrate::MigrationError::Cancelled.to_string()),
+        );
+        assert!(!studio.data_migrate.running);
+        assert!(studio.data_migrate.report.is_none());
+        assert!(studio.data_migrate.done_dst.is_none());
+        assert!(studio.data_migrate.error.is_some());
+        assert!(
+            studio.status.text.to_ascii_lowercase().contains("cancel"),
+            "{}",
+            studio.status.text
+        );
+
+        studio.data_migrate.error = None;
+        studio.data_migrate.running = true;
+        let _task = super::finish_data_migration(
+            &mut studio,
+            std::path::Path::new("D:/ReimsData"),
+            false,
+            Err(String::from("disk full")),
+        );
+        assert!(!studio.data_migrate.running);
+        assert_eq!(studio.data_migrate.error.as_deref(), Some("disk full"));
+        assert!(
+            studio.status.text.contains("disk full"),
+            "{}",
+            studio.status.text
+        );
     }
 }

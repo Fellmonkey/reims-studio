@@ -111,6 +111,20 @@ fn vm_folder_count(studio: &Studio) -> usize {
 /// `data migrate --check` reports sizes on demand.
 pub(super) fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let tr = &studio.locale;
+    t::card_headed(
+        tr.rtl(),
+        tr.tr("set-data-eyebrow"),
+        tr.tr("set-data-title"),
+        tr.tr("set-data-meta"),
+        data_folder_body(studio, theme),
+    )
+}
+
+/// Body controls shared by the Settings card and the setup wizard's data
+/// folder dialog: current root, VM folder count, destination field,
+/// move/browse controls, progress, delete-old confirmation and done panel.
+pub(crate) fn data_folder_body<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
     let state = &studio.data_migrate;
     let running = state.running;
     let copied = state.copied.load(std::sync::atomic::Ordering::Relaxed);
@@ -191,75 +205,69 @@ pub(super) fn data_folder_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'
             .as_ref()
             .map(|error| t::muted(theme, error.clone())),
     };
-    t::card_headed(
-        tr.rtl(),
-        tr.tr("set-data-eyebrow"),
-        tr.tr("set-data-title"),
-        tr.tr("set-data-meta"),
-        column![
-            t::body(
-                theme,
-                tr.tr_args(
-                    "set-data-current",
-                    &crate::i18n::make_args([(
-                        "path",
-                        crate::i18n::owned_arg(studio.portable_root.display().to_string()),
-                    )]),
-                ),
+    column![
+        t::body(
+            theme,
+            tr.tr_args(
+                "set-data-current",
+                &crate::i18n::make_args([(
+                    "path",
+                    crate::i18n::owned_arg(studio.portable_root.display().to_string()),
+                )]),
             ),
-            t::muted(
-                theme,
-                tr.tr_args(
-                    "set-data-vms",
-                    &crate::i18n::make_args([(
-                        "count",
-                        crate::i18n::num_arg(
-                            u64::try_from(vm_folder_count(studio)).unwrap_or(u64::MAX),
-                        ),
-                    )]),
-                ),
+        ),
+        t::muted(
+            theme,
+            tr.tr_args(
+                "set-data-vms",
+                &crate::i18n::make_args([(
+                    "count",
+                    crate::i18n::num_arg(
+                        u64::try_from(vm_folder_count(studio)).unwrap_or(u64::MAX),
+                    ),
+                )]),
             ),
-            t::muted(theme, tr.tr("set-data-note")),
-            t::divider(),
-            field(
-                tr.rtl(),
-                tr.tr("set-data-dest-label"),
-                &state.dest_text,
-                tr.tr("set-data-dest-placeholder"),
-                Message::DataDestEdited,
+        ),
+        t::muted(theme, tr.tr("set-data-note")),
+        t::divider(),
+        field(
+            tr.rtl(),
+            tr.tr("set-data-dest-label"),
+            &state.dest_text,
+            tr.tr("set-data-dest-placeholder"),
+            Message::DataDestEdited,
+        ),
+        row![
+            t::primary_enabled(
+                tr.tr("set-data-move"),
+                (!running).then_some(Message::StartDataMigration),
             ),
-            row![
-                t::primary_enabled(
-                    tr.tr("set-data-move"),
-                    (!running).then_some(Message::StartDataMigration),
-                ),
-                t::secondary_enabled(
-                    tr.tr("set-data-browse"),
-                    (!running).then_some(Message::PickDataDest),
-                ),
-            ]
-            .spacing(tokens::GAP_SM)
-            .wrap(),
-            format::maybe(progress_row),
-            toggle_row_with_note_enabled(
-                studio,
-                theme,
-                "set-data-delete-old",
-                state.delete_old,
-                !running,
-                |on| {
-                    if on {
-                        Message::AskDeleteOldData
-                    } else {
-                        Message::ToggleDeleteOldData(false)
-                    }
-                },
-                tr.tr("set-data-delete-old-note"),
+            t::secondary_enabled(
+                tr.tr("set-data-browse"),
+                (!running).then_some(Message::PickDataDest),
             ),
-            format::maybe(confirm_row),
-            format::maybe(done_panel),
         ]
-        .spacing(tokens::GAP_MD)
-        ._boxed(),
-    )
+        .spacing(tokens::GAP_SM)
+        .wrap(),
+        format::maybe(progress_row),
+        toggle_row_with_note_enabled(
+            studio,
+            theme,
+            "set-data-delete-old",
+            state.delete_old,
+            !running,
+            |on| {
+                if on {
+                    Message::AskDeleteOldData
+                } else {
+                    Message::ToggleDeleteOldData(false)
+                }
+            },
+            tr.tr("set-data-delete-old-note"),
+        ),
+        format::maybe(confirm_row),
+        format::maybe(done_panel),
+    ]
+    .spacing(tokens::GAP_MD)
+    ._boxed()
 }

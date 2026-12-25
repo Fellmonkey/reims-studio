@@ -61,6 +61,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         Some(Modal::FixHelp { help }) => fix_help(page, studio, theme, help),
         Some(Modal::LargeLogCopy) => large_log_copy(page, studio, theme),
         Some(Modal::DiagnosticsExport) => screens::diagnostics_dialog::view(page, studio, theme),
+        Some(Modal::DataFolder) => data_folder_modal(page, studio, theme),
     };
     let modal = update_card_overlay(modal, studio, theme);
     let modal = github_star::overlay(modal, studio, theme);
@@ -172,6 +173,24 @@ fn fix_help<'a>(
     )
 }
 
+/// The data-folder relocation dialog opened from the setup wizard: the same
+/// body as the Settings card, framed as a modal so the wizard step survives.
+fn data_folder_modal<'a>(page: Ui<'a>, studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    let tr = &studio.locale;
+    widgets::modal(
+        studio.locale.rtl(),
+        page,
+        tr.tr("set-data-title"),
+        tr.tr("set-data-meta"),
+        screens::settings::data_folder_body(studio, theme),
+        vec![theme::secondary(
+            tr.tr("help-close"),
+            Message::CloseDataFolder,
+        )],
+        Message::CloseDataFolder,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::i18n::Locale;
@@ -189,6 +208,19 @@ mod tests {
             .toasts
             .busy(NoticeText::key("act-checking-title"), None);
         studio.locale.pin(Locale::RUSSIAN);
+        let _ = super::view(&studio);
+    }
+
+    #[test]
+    fn data_folder_modal_builds_on_every_setup_step_and_settings() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        studio.locale.pin(Locale::ENGLISH);
+        studio.form.modal = Some(crate::Modal::DataFolder);
+        for step in crate::SetupStep::ALL {
+            studio.stage = crate::Stage::Setup(step);
+            let _ = super::view(&studio);
+        }
+        studio.stage = crate::Stage::Settings;
         let _ = super::view(&studio);
     }
 }

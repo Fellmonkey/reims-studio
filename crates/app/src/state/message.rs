@@ -765,6 +765,12 @@ pub(crate) enum Message {
     TrayScreenshot,
     /// Result of a tray screenshot capture-and-copy run.
     TrayScreenshotFinished(Result<(), String>),
+    /// Open the data-folder relocation dialog (the setup wizard's Data
+    /// folder action, so the portable root can be moved before setup
+    /// downloads engines or creates VM disks).
+    OpenDataFolder,
+    /// Close the data-folder relocation dialog without cancelling a move.
+    CloseDataFolder,
     /// Pick the data-folder migration destination with a native
     /// folder dialog (the Settings card's Browse button).
     PickDataDest,

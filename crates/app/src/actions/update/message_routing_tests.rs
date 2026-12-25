@@ -401,6 +401,8 @@ fn every_message() -> Vec<Message> {
         },
         Message::TrayScreenshot,
         Message::TrayScreenshotFinished(Ok(())),
+        Message::OpenDataFolder,
+        Message::CloseDataFolder,
         Message::PickDataDest,
         Message::DataDestEdited(String::from("D:/Reims")),
         Message::ToggleDeleteOldData(true),
@@ -685,7 +687,9 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ToggleVmSettings(_)
         | Message::VmImagesLoaded { .. }
         | Message::ToggleVmOverflow(_) => Domain::Vms,
-        Message::PickDataDest
+        Message::OpenDataFolder
+        | Message::CloseDataFolder
+        | Message::PickDataDest
         | Message::DataDestEdited(_)
         | Message::ToggleDeleteOldData(_)
         | Message::AskDeleteOldData

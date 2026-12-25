@@ -115,6 +115,10 @@ pub(crate) enum Modal {
     /// attach the archive; the payload lives in
     /// `LogUiState::diagnostics_dialog`.
     DiagnosticsExport,
+    /// The data-folder relocation dialog (current root, destination field,
+    /// move/browse controls and progress); opened from the setup wizard's
+    /// Data folder action, reusing the Settings card body.
+    DataFolder,
 }
 
 /// The engine release currently selected in the catalog, if any.

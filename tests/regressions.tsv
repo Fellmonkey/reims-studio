@@ -367,3 +367,5 @@ local/366	An AppImage build offered the tarball update asset and autostart point
 local/367	The in-app updater tried to overwrite a package-manager-managed (Nix) build; it now refuses and names the manager	package_manager_builds_refuse_the_in_app_updater
 local/368	A Linux release could ship without the AppImage while still passing the release report; the report now requires the x64 AppImage beside the tarball	missing_appimage_asset_fails
 local/369	A Linux ARM64 beta leg could arrive without its AppImage in the release report; the optional leg is now dropped with a warning like a leg missing its main asset	arm_beta_leg_without_appimage_is_dropped_with_a_warning
+local/370	The first-run setup wizard exposed no data-folder control, so a nearly full primary disk could not be redirected before engines or VM disks were created; the footer now opens the relocation dialog on every step	setup_footer_exposes_data_folder_on_every_step
+local/371	Closing the data-folder dialog during a running move let the setup wizard continue writing into the old folder; closing is now refused while the copy runs	data_folder_dialog_opens_and_closes_except_while_moving

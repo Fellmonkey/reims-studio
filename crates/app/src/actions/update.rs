@@ -427,7 +427,9 @@ fn domain(message: &Message) -> Domain {
         | Message::ForwardDraftUdp(_)
         | Message::ForwardDraftAll(_)
         | Message::AddForward => Domain::Form,
-        Message::PickDataDest
+        Message::OpenDataFolder
+        | Message::CloseDataFolder
+        | Message::PickDataDest
         | Message::DataDestEdited(_)
         | Message::ToggleDeleteOldData(_)
         | Message::AskDeleteOldData

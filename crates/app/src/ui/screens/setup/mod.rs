@@ -39,6 +39,40 @@ pub(crate) fn forward_label(
     tr.format(key)
 }
 
+/// One footer control in the setup wizard's reading order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupAction {
+    /// Leave the wizard directly when VMs already exist.
+    Skip,
+    /// Go back one step.
+    Back,
+    /// Open the data-folder relocation dialog on any step.
+    DataFolder,
+    /// Jump to Settings from the final install step.
+    Settings,
+    /// Continue to the next step or finish setup.
+    Primary,
+}
+
+/// The wizard footer's controls for `step`. Data folder is available on every
+/// step so the portable root can be moved before engines or VMs are written;
+/// existing VMs keep the skip door, and Settings stays on the install step.
+fn setup_actions(step: SetupStep, has_existing_vms: bool) -> Vec<SetupAction> {
+    let mut actions = Vec::new();
+    if has_existing_vms {
+        actions.push(SetupAction::Skip);
+    }
+    if step.previous().is_some() {
+        actions.push(SetupAction::Back);
+    }
+    actions.push(SetupAction::DataFolder);
+    actions.push(SetupAction::Primary);
+    if step == SetupStep::Install {
+        actions.push(SetupAction::Settings);
+    }
+    actions
+}
+
 /// Renders the current setup step.
 pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a> {
     let rtl = studio.locale.rtl();
@@ -70,37 +104,31 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme, step: SetupStep) -> Ui<'a>
     let body = container(body).width(Length::Fill).height(Length::Fill);
 
     let (allowed, reason) = can_continue(studio, step);
-    let mut controls: Vec<Ui<'a>> = Vec::new();
-    // Existing VMs mean setup already happened once: never trap the
-    // user in the wizard (e.g. a missing setup_done.flag) — offer the
-    // direct door to the dashboard on every step.
-    if studio.has_existing_vms {
-        controls.push(t::secondary(
-            studio.locale.tr("action-skip-setup"),
-            Message::ExitSetup,
-        ));
-    }
-    if step.previous().is_some() {
-        controls.push(t::secondary(
-            studio.locale.tr("action-back"),
-            Message::SetupBack,
-        ));
-    }
-    if step == SetupStep::Install {
-        controls.push(t::primary_enabled(
-            studio.locale.tr("action-open-dashboard"),
-            allowed.then_some(Message::FinishSetup),
-        ));
-        controls.push(t::secondary(
-            studio.locale.tr("page-settings"),
-            Message::Stage(Page::Settings),
-        ));
-    } else {
-        controls.push(t::primary_enabled(
-            forward_label(step, studio.form.vm_created, &studio.locale.translator),
-            allowed.then_some(Message::SetupNext),
-        ));
-    }
+    let mut controls: Vec<Ui<'a>> = setup_actions(step, studio.has_existing_vms)
+        .into_iter()
+        .map(|action| match action {
+            SetupAction::Skip => {
+                t::secondary(studio.locale.tr("action-skip-setup"), Message::ExitSetup)
+            }
+            SetupAction::Back => t::secondary(studio.locale.tr("action-back"), Message::SetupBack),
+            SetupAction::DataFolder => t::secondary(
+                studio.locale.tr("set-data-eyebrow"),
+                Message::OpenDataFolder,
+            ),
+            SetupAction::Settings => t::secondary(
+                studio.locale.tr("page-settings"),
+                Message::Stage(Page::Settings),
+            ),
+            SetupAction::Primary if step == SetupStep::Install => t::primary_enabled(
+                studio.locale.tr("action-open-dashboard"),
+                allowed.then_some(Message::FinishSetup),
+            ),
+            SetupAction::Primary => t::primary_enabled(
+                forward_label(step, studio.form.vm_created, &studio.locale.translator),
+                allowed.then_some(Message::SetupNext),
+            ),
+        })
+        .collect();
     if rtl {
         controls.reverse();
     }
@@ -221,6 +249,35 @@ mod tests {
     use crate::SetupStep;
     use crate::i18n::{Locale, Translator};
     use crate::ui::screens::setup::forward_label;
+
+    #[test]
+    fn setup_footer_exposes_data_folder_on_every_step() {
+        use super::{SetupAction, setup_actions};
+
+        for step in SetupStep::ALL {
+            let actions = setup_actions(step, false);
+            assert!(
+                actions.contains(&SetupAction::DataFolder),
+                "data folder control missing on {step:?}: {actions:?}"
+            );
+            assert!(actions.contains(&SetupAction::Primary), "{step:?}");
+            assert_eq!(
+                actions.contains(&SetupAction::Back),
+                step.previous().is_some(),
+                "back control on {step:?}"
+            );
+            assert!(
+                !actions.contains(&SetupAction::Skip),
+                "no skip without existing VMs on {step:?}"
+            );
+            assert_eq!(
+                actions.contains(&SetupAction::Settings),
+                step == SetupStep::Install,
+                "settings stays on the install step only ({step:?})"
+            );
+        }
+        assert!(setup_actions(SetupStep::Welcome, true).contains(&SetupAction::Skip));
+    }
 
     #[test]
     fn forward_labels_follow_the_step_table() {

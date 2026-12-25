@@ -438,6 +438,11 @@ Generated paths can be repaired automatically during startup. For a
 controlled migration, use `data migrate` to copy the data directory and
 rewrite generated paths.
 
+If the default data folder sits on a drive without enough free space, use the
+**Data folder** action in the setup wizard footer on any step (or Settings →
+Data folder location after setup) to move the portable folder to another drive
+before engines or VM disks are created.
+
 Use the matching launcher and engine for the destination platform.
 Suspended VM state may not be portable across different hardware.
 

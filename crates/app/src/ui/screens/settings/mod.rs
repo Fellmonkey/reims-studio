@@ -37,6 +37,7 @@ mod vm_editors;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use data_folder::data_folder_body;
 pub(crate) use keymap::keymap_card;
 pub(crate) use vm_cards::{clipboard_card, display_card, vm_card};
 
