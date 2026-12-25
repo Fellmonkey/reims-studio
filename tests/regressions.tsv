@@ -367,3 +367,5 @@ local/366	An AppImage build offered the tarball update asset and autostart point
 local/367	The in-app updater tried to overwrite a package-manager-managed (Nix) build; it now refuses and names the manager	package_manager_builds_refuse_the_in_app_updater
 local/368	A Linux release could ship without the AppImage while still passing the release report; the report now requires the x64 AppImage beside the tarball	missing_appimage_asset_fails
 local/369	A Linux ARM64 beta leg could arrive without its AppImage in the release report; the optional leg is now dropped with a warning like a leg missing its main asset	arm_beta_leg_without_appimage_is_dropped_with_a_warning
+local/370	The Linux USB Doctor probe required every USB hub node to be openable even though the upstream udev rule excludes hubs, warning on hosts with only regular devices accessible	usb_hub_nodes_are_skipped_but_regular_devices_must_be_openable
+local/371	The Vulkan loader probe ignored a loader supplied on LD_LIBRARY_PATH, so Nix wrapper packages without an FHS or opengl-driver loader were reported missing	vulkan_loader_probe_finds_a_loader_via_ld_library_path

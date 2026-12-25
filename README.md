@@ -206,11 +206,36 @@ Without the module, add
 and install `pkgs.reims-studio`.
 
 The flake builds the launcher from source for x86-64 and ARM64 Linux. Its
-wrapper provides the X11/Wayland libraries (including `libxkbcommon-x11`)
-through `LD_LIBRARY_PATH`, keeps portable data in `$XDG_DATA_HOME/reims-studio`
-(default `~/.local/share/reims-studio`, override with `REIMS_PORTABLE_DIR`),
-and marks the build as managed by Nix so the in-app updater tells you to update
-through Nix instead of overwriting the store.
+wrapper provides the X11/Wayland libraries (including `libxkbcommon-x11`) and
+the Vulkan loader through `LD_LIBRARY_PATH`, keeps portable data in
+`$XDG_DATA_HOME/reims-studio` (default `~/.local/share/reims-studio`, override
+with `REIMS_PORTABLE_DIR`), ships `reims-clip-tool` beside the launcher for
+clipboard sync, and marks the build as managed by Nix so the in-app updater
+tells you to update through Nix instead of overwriting the store.
+
+The NixOS module also configures the Linux host prerequisites Doctor checks
+through `programs.reims-studio.hostTuning` (all enabled by default, each fix
+individually toggleable):
+
+- `vulkan` — adds `vulkan-loader` to `hardware.graphics.extraPackages` and
+  enables `hardware.graphics`.
+- `kvmIgnoreMsrs` — persists `options kvm ignore_msrs=Y` in modprobe config.
+- `maxMapCount` - sets `vm.max_map_count` to 4194304. Doctor only warns about a
+  low value on NVIDIA hosts, but raising it is safe on any Vulkan GPU.
+- `udevRules` — installs the USB passthrough and raw-disk rules at
+  `/etc/udev/rules.d/70-reims-ctl-usb.rules` and `71-reims-ctl-disk.rules`,
+  where Doctor looks for them.
+
+The USB passthrough rule intentionally excludes hubs; Doctor's USB usability
+probe skips hub nodes (`bDeviceClass` 09) to match it. The rules grant access to
+the active session and the `kvm`/`disk` groups; add your user to those groups
+(`users.users.<name>.extraGroups = [ "kvm" "disk" ];`) for `/dev/kvm` and
+non-session raw-disk access.
+
+Reboot after the first rebuild so the `kvm` module parameter takes effect. Set
+`programs.reims-studio.hostTuning.enable = false` (or toggle individual
+options) to manage them yourself; `vm.max_map_count` is only a default, so an
+explicit `boot.kernel.sysctl."vm.max_map_count"` value wins.
 
 The prebuilt macOS guest helpers (clipboard agent, window-geometry helper and
 overlay panel) are embedded by default from the committed baseline in

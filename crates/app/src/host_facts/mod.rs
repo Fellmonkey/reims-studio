@@ -6,6 +6,7 @@
 //! On Windows all WMI queries are issued in one PowerShell process: starting
 //! PowerShell nine times made a Doctor run take fourteen seconds.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use reims_core::prelude::{CpuVendor, HostOs};
@@ -566,23 +567,80 @@ struct Sound {
     input: Option<bool>,
 }
 
-fn usb_devices_usable() -> bool {
-    let Ok(entries) = std::fs::read_dir("/dev/bus/usb") else {
+/// Device nodes under `dev_root` that belong to USB hubs
+/// (`bDeviceClass == "09"`): the passthrough udev rule intentionally
+/// excludes hubs, so the Doctor must not require them to be openable.
+fn usb_hub_nodes(sysfs_root: &Path, dev_root: &Path) -> BTreeSet<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(sysfs_root) else {
+        return BTreeSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let class = std::fs::read_to_string(path.join("bDeviceClass")).ok()?;
+            if class.trim() != "09" {
+                return None;
+            }
+            let bus = std::fs::read_to_string(path.join("busnum"))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()?;
+            let device = std::fs::read_to_string(path.join("devnum"))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()?;
+            Some(
+                dev_root
+                    .join(format!("{bus:03}"))
+                    .join(format!("{device:03}")),
+            )
+        })
+        .collect()
+}
+
+/// Whether every non-hub USB device node under `dev_root` is openable and the
+/// upstream udev rule is installed when any such device exists. Pure over the
+/// root paths and openability predicate so the hub-skip logic is testable
+/// without a real `/dev/bus/usb`.
+fn usb_devices_usable_in(
+    dev_root: &Path,
+    sysfs_root: &Path,
+    device_openable: impl Fn(&Path) -> bool,
+    rule_present: bool,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dev_root) else {
         return true;
     };
+    let hubs = usb_hub_nodes(sysfs_root, dev_root);
     let mut any = false;
     for bus in entries.flatten() {
         let Ok(devices) = std::fs::read_dir(bus.path()) else {
             continue;
         };
         for device in devices.flatten() {
+            let path = device.path();
+            if hubs.contains(&path) {
+                continue;
+            }
             any = true;
-            if !openable(&device.path().to_string_lossy()) {
+            if !device_openable(&path) {
                 return false;
             }
         }
     }
-    !any || udev_rule_present()
+    !any || rule_present
+}
+
+fn usb_devices_usable() -> bool {
+    usb_devices_usable_in(
+        Path::new("/dev/bus/usb"),
+        Path::new("/sys/bus/usb/devices"),
+        |path| openable(&path.to_string_lossy()),
+        udev_rule_present(),
+    )
 }
 
 /// Bounded probe runner: a wedged tool degrades to "unknown" after
@@ -726,6 +784,54 @@ mod tests {
         assert_eq!(fact.status, "Up");
         assert_eq!(fact.speed, "1 Gbps");
         assert!(!fact.wireless && !fact.loopback && !fact.is_bridge);
+    }
+
+    #[test]
+    fn usb_hub_nodes_are_skipped_but_regular_devices_must_be_openable() {
+        use super::usb_devices_usable_in;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let sysfs_root = directory.path().join("sys");
+        let dev_root = directory.path().join("dev");
+        for (name, class, bus, dev) in [("usb1", "09", 1_u32, 1_u32), ("1-1", "00", 1, 2)] {
+            let entry = sysfs_root.join(name);
+            std::fs::create_dir_all(&entry).expect("sysfs entry");
+            std::fs::write(entry.join("bDeviceClass"), class).expect("class");
+            std::fs::write(entry.join("busnum"), bus.to_string()).expect("busnum");
+            std::fs::write(entry.join("devnum"), dev.to_string()).expect("devnum");
+            let node_dir = dev_root.join(format!("{bus:03}"));
+            std::fs::create_dir_all(&node_dir).expect("usb bus");
+            std::fs::write(node_dir.join(format!("{dev:03}")), b"").expect("usb node");
+        }
+        let regular = dev_root.join("001/002");
+        assert!(
+            usb_devices_usable_in(
+                &dev_root,
+                &sysfs_root,
+                |path| path == regular.as_path(),
+                true
+            ),
+            "hub nodes stay skipped even when only the regular device is openable"
+        );
+        assert!(
+            !usb_devices_usable_in(
+                &dev_root,
+                &sysfs_root,
+                |path| path != regular.as_path(),
+                true
+            ),
+            "an unopenable regular device fails the probe"
+        );
+        assert!(
+            !usb_devices_usable_in(&dev_root, &sysfs_root, |_| true, false),
+            "a missing udev rule still fails when devices exist"
+        );
+        assert!(usb_devices_usable_in(
+            &dev_root,
+            &sysfs_root,
+            |_| true,
+            true
+        ));
     }
 
     #[test]

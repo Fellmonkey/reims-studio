@@ -22,7 +22,13 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Added
 
+- NixOS module `programs.reims-studio.hostTuning` (all fixes enabled by default, each individually toggleable): enables `hardware.graphics` and adds `vulkan-loader` for the Doctor Vulkan check, persists `options kvm ignore_msrs=Y`, sets `vm.max_map_count` (as a default so an explicit sysctl wins), and installs the USB/raw-disk udev rules at the paths Doctor checks.
+- Nix package installs `reims-clip-tool` beside the launcher in `libexec/` (with a `bin/` symlink) so clipboard sync finds the bundled helper, and adds `vulkan-loader` to the wrapper `LD_LIBRARY_PATH`; the Vulkan loader probe now searches `LD_LIBRARY_PATH` like the xkbcommon probe.
 - Linux ARM64 beta AppImage release asset (`reims-studio-linux-arm64-beta.AppImage`): the linux-arm64-beta leg builds an aarch64 AppImage with the aarch64 `appimagetool` and type2 runtime (both pinned and SHA-256-verified), bundles the aarch64 `libxkbcommon-x11` closure, is smoke-tested by extracting `AppRun`, and updates in place like the x64 AppImage; the release report requires it when the ARM64 beta leg ships, and ARM64 AppImage builds select it as their update asset.
+
+### Fixed
+
+- Linux Doctor USB usability probe skips USB hub nodes (`bDeviceClass` 09), matching the upstream passthrough udev rule that excludes hubs, instead of warning about root hubs the user cannot open.
 
 ## [0.6.4] - 2026-12-25
 
