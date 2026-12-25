@@ -110,6 +110,7 @@ pub(super) fn update_check_outcome(channel: crate::update_check::UpdateChannel) 
         std::env::consts::OS,
         std::env::consts::ARCH,
         env!("CARGO_PKG_VERSION"),
+        crate::update_check::running_as_appimage(),
     ) {
         Ok(Some(candidate)) => CmdOutcome::ok(
             json!({

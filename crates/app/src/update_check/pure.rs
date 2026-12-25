@@ -235,6 +235,26 @@ pub(crate) fn asset_name_for_host(os: HostOs, arch: HostArch) -> Option<&'static
     })
 }
 
+/// Asset file name for the package format the running launcher uses.
+///
+/// A process started from an AppImage updates the AppImage file itself, so it
+/// needs the `.AppImage` asset (published for x86_64 Linux only); every other
+/// format, and every host without an AppImage asset, keeps the portable
+/// archive names.
+pub(crate) fn asset_name_for_host_format(
+    os: HostOs,
+    arch: HostArch,
+    appimage: bool,
+) -> Option<&'static str> {
+    if appimage {
+        return match (os, arch) {
+            (HostOs::Linux, HostArch::X86_64) => Some("reims-studio-linux-x64.AppImage"),
+            _ => None,
+        };
+    }
+    asset_name_for_host(os, arch)
+}
+
 /// Checksum asset file name published for a host OS.
 /// Releases ship one merged `SHA256SUMS` for every platform (it has been
 /// published alongside the per-leg files since v0.1.0, and the per-leg files
@@ -251,11 +271,24 @@ pub(crate) fn checksum_name_for_os(_os: HostOs) -> &'static str {
 /// for this host. A release without a checksum asset still yields a
 /// candidate (with `checksum_url: None`): the download then fails fast with
 /// a clear error instead of streaming an unverifiable binary.
+#[cfg(test)]
 pub(crate) fn candidate_from_release(
     release: &serde_json::Value,
     os: HostOs,
     arch: HostArch,
     current_version: &str,
+) -> Option<UpdateCandidate> {
+    candidate_from_release_with(release, os, arch, current_version, false)
+}
+
+/// Builds an update candidate for the requested package format (`appimage`
+/// picks the `.AppImage` asset when the host has one).
+pub(crate) fn candidate_from_release_with(
+    release: &serde_json::Value,
+    os: HostOs,
+    arch: HostArch,
+    current_version: &str,
+    appimage: bool,
 ) -> Option<UpdateCandidate> {
     let tag = release.get("tag_name")?.as_str()?.trim();
     if !is_newer(tag, current_version) {
@@ -266,7 +299,7 @@ pub(crate) fn candidate_from_release(
         .or_else(|| tag.strip_prefix('V'))
         .unwrap_or(tag)
         .to_owned();
-    let asset_name = asset_name_for_host(os, arch)?;
+    let asset_name = asset_name_for_host_format(os, arch, appimage)?;
     let assets = release.get("assets")?.as_array()?;
     let find = |name: &str| {
         assets
@@ -303,11 +336,24 @@ pub(crate) fn candidate_from_release(
 ///
 /// Returns a size or JSON error; a merely unparseable/older release is
 /// `Ok(None)` and stays quiet.
+#[cfg(test)]
 pub(crate) fn parse_latest_release(
     raw: &str,
     os: &str,
     arch: &str,
     current_version: &str,
+) -> Result<Option<UpdateCandidate>, String> {
+    parse_latest_release_with(raw, os, arch, current_version, false)
+}
+
+/// Parses the latest-release JSON body into an update candidate for the
+/// requested package format.
+pub(crate) fn parse_latest_release_with(
+    raw: &str,
+    os: &str,
+    arch: &str,
+    current_version: &str,
+    appimage: bool,
 ) -> Result<Option<UpdateCandidate>, String> {
     if raw.len() > MAX_RELEASE_BYTES {
         return Err(String::from("release metadata is too large"));
@@ -324,7 +370,13 @@ pub(crate) fn parse_latest_release(
     let Ok(arch) = arch.parse::<HostArch>() else {
         return Ok(None);
     };
-    Ok(candidate_from_release(&value, os, arch, current_version))
+    Ok(candidate_from_release_with(
+        &value,
+        os,
+        arch,
+        current_version,
+        appimage,
+    ))
 }
 
 /// Picks the newest release the channel serves from a `releases` list JSON.
@@ -333,12 +385,26 @@ pub(crate) fn parse_latest_release(
 /// prerelease, `alpha` only `-alpha…`, `dev` only `-dev…`) are skipped, as
 /// are releases without an asset for this host or not newer than
 /// `current_version` (all handled by [`candidate_from_release`]).
+#[cfg(test)]
 pub(crate) fn candidate_from_releases(
     releases: &serde_json::Value,
     channel: UpdateChannel,
     os: HostOs,
     arch: HostArch,
     current_version: &str,
+) -> Option<UpdateCandidate> {
+    candidate_from_releases_with(releases, channel, os, arch, current_version, false)
+}
+
+/// Picks the newest release the channel serves for the requested package
+/// format (see `candidate_from_release_with`).
+pub(crate) fn candidate_from_releases_with(
+    releases: &serde_json::Value,
+    channel: UpdateChannel,
+    os: HostOs,
+    arch: HostArch,
+    current_version: &str,
+    appimage: bool,
 ) -> Option<UpdateCandidate> {
     let releases = releases.as_array()?;
     let mut best: Option<(Version, UpdateCandidate)> = None;
@@ -352,7 +418,9 @@ pub(crate) fn candidate_from_releases(
         if !channel.accepts(tag) {
             continue;
         }
-        let Some(candidate) = candidate_from_release(release, os, arch, current_version) else {
+        let Some(candidate) =
+            candidate_from_release_with(release, os, arch, current_version, appimage)
+        else {
             continue;
         };
         let Some(version) = parse_version(tag) else {
@@ -372,12 +440,26 @@ pub(crate) fn candidate_from_releases(
 ///
 /// Returns a size or JSON error; an empty list or an older release is
 /// `Ok(None)` and stays quiet.
+#[cfg(test)]
 pub(crate) fn parse_releases(
     raw: &str,
     channel: UpdateChannel,
     os: &str,
     arch: &str,
     current_version: &str,
+) -> Result<Option<UpdateCandidate>, String> {
+    parse_releases_with(raw, channel, os, arch, current_version, false)
+}
+
+/// Parses a GitHub `releases` list body into the newest channel candidate for
+/// the requested package format.
+pub(crate) fn parse_releases_with(
+    raw: &str,
+    channel: UpdateChannel,
+    os: &str,
+    arch: &str,
+    current_version: &str,
+    appimage: bool,
 ) -> Result<Option<UpdateCandidate>, String> {
     if raw.len() > MAX_RELEASE_BYTES {
         return Err(String::from("release metadata is too large"));
@@ -390,12 +472,13 @@ pub(crate) fn parse_releases(
     let Ok(arch) = arch.parse::<HostArch>() else {
         return Ok(None);
     };
-    Ok(candidate_from_releases(
+    Ok(candidate_from_releases_with(
         &value,
         channel,
         os,
         arch,
         current_version,
+        appimage,
     ))
 }
 

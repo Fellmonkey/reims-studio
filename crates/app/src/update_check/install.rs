@@ -108,6 +108,19 @@ pub(crate) fn find_update_binary(dir: &Path) -> Option<PathBuf> {
     exact.or(prefixed)
 }
 
+/// Refusal message for a build owned by an external package manager (Nix):
+/// overwriting the store path cannot work, and the package manager is the
+/// update path. `None` for an unset/empty value.
+pub(super) fn package_manager_error(manager: Option<&std::ffi::OsStr>) -> Option<String> {
+    let manager = manager?.to_str()?.trim();
+    (!manager.is_empty()).then(|| {
+        format!(
+            "this Reims Studio build is managed by {manager}; update it through {manager} \
+             instead of the in-app updater"
+        )
+    })
+}
+
 /// Stages the downloaded update and spawns the detached install helper.
 ///
 /// Returns the helper script path. The caller quits right after this
@@ -117,6 +130,11 @@ pub(crate) fn find_update_binary(dir: &Path) -> Option<PathBuf> {
 ///
 /// Returns a staging, extraction, script or spawn failure.
 pub(crate) fn prepare_install(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(error) =
+        package_manager_error(std::env::var_os(crate::constants::PACKAGE_MANAGER_ENV).as_deref())
+    {
+        return Err(error);
+    }
     match std::env::consts::OS {
         "windows" => prepare_install_windows(downloaded, cache_dir),
         "linux" => prepare_install_linux(downloaded, cache_dir),
@@ -288,19 +306,60 @@ fn stage_linux_update(
     Ok((staged, script))
 }
 
-/// Linux staging: stage the update and spawn the shell helper detached.
+/// Linux staging for an AppImage build: the verified download is the new
+/// `.AppImage` itself, copied to `<appimage>.new` and swapped in by the same
+/// detached helper the portable install uses (it waits for exit, moves the
+/// file over the AppImage and relaunches it).
 #[cfg(target_os = "linux")]
-fn prepare_install_linux(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
-    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let (_staged, script) = stage_linux_update(downloaded, cache_dir, &current_exe)?;
+fn stage_linux_appimage_update(
+    downloaded: &Path,
+    cache_dir: &Path,
+    appimage: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let staged = staged_path(appimage);
+    if let Some(parent) = staged.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::copy(downloaded, &staged).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+        .map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
+    let script = cache_dir.join("reims-studio-update.sh");
+    std::fs::write(
+        &script,
+        linux_install_script(std::process::id(), &staged, appimage),
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .map_err(|error| error.to_string())?;
+    Ok((staged, script))
+}
+
+/// Spawns the detached Linux install helper and returns the script path.
+#[cfg(target_os = "linux")]
+fn spawn_linux_helper(script: &Path) -> Result<PathBuf, String> {
     Command::new("sh")
-        .arg(&script)
+        .arg(script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|error| format!("cannot start the update helper: {error}"))?;
-    Ok(script)
+    Ok(script.to_path_buf())
+}
+
+/// Linux staging: stage the update and spawn the shell helper detached.
+#[cfg(target_os = "linux")]
+fn prepare_install_linux(downloaded: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(appimage) = crate::fsutil::appimage_path() {
+        let (_staged, script) = stage_linux_appimage_update(downloaded, cache_dir, &appimage)?;
+        return spawn_linux_helper(&script);
+    }
+    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let (_staged, script) = stage_linux_update(downloaded, cache_dir, &current_exe)?;
+    spawn_linux_helper(&script)
 }
 
 /// Non-Linux fallback for the Linux helper (unreachable via `OS` match).
@@ -429,5 +488,60 @@ mod tests {
         );
         assert!(text.contains("mv -f --"), "{text}");
         assert!(text.contains("reims-studio.new"), "{text}");
+    }
+
+    /// The AppImage updater copies the verified `.AppImage` download to
+    /// `<appimage>.new` and hands the same wait-move-relaunch helper the
+    /// AppImage file path (never the ephemeral `/tmp/.mount_*` binary).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_appimage_update_stages_the_appimage_and_targets_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let downloaded = root.join("download.AppImage");
+        std::fs::write(&downloaded, b"new appimage bytes").expect("downloaded");
+        let appimage = root.join("apps").join("reims-studio-linux-x64.AppImage");
+        std::fs::create_dir_all(appimage.parent().expect("parent")).expect("apps dir");
+        std::fs::write(&appimage, b"old appimage bytes").expect("old appimage");
+        let cache = root.join("cache");
+
+        let (staged, script) = super::stage_linux_appimage_update(&downloaded, &cache, &appimage)
+            .expect("staged AppImage update");
+        assert_eq!(
+            staged,
+            root.join("apps")
+                .join("reims-studio-linux-x64.AppImage.new")
+        );
+        assert_eq!(
+            std::fs::read(&staged).expect("staged bytes"),
+            b"new appimage bytes"
+        );
+        let mode = std::fs::metadata(&staged)
+            .expect("staged meta")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "staged AppImage is executable");
+        assert_eq!(script, cache.join("reims-studio-update.sh"));
+        let text = std::fs::read_to_string(&script).expect("script text");
+        assert_eq!(
+            text,
+            super::linux_install_script(std::process::id(), &staged, &appimage)
+        );
+        assert!(text.contains("reims-studio-linux-x64.AppImage"), "{text}");
+    }
+
+    #[test]
+    fn package_manager_builds_refuse_the_in_app_updater() {
+        assert_eq!(super::package_manager_error(None), None);
+        assert_eq!(
+            super::package_manager_error(Some(std::ffi::OsStr::new("  "))),
+            None
+        );
+        let error = super::package_manager_error(Some(std::ffi::OsStr::new("nix")))
+            .expect("managed build is refused");
+        assert!(error.contains("managed by nix"), "{error}");
+        assert!(error.contains("update it through nix"), "{error}");
     }
 }

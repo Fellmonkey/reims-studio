@@ -161,7 +161,7 @@ pub(super) fn on_set_autostart_app(studio: &mut Studio, enabled: bool) -> Task<M
         studio.status = Notice::key_error("act-tray-not-saved", error);
         return Task::none();
     }
-    match std::env::current_exe() {
+    match crate::fsutil::launch_target() {
         Ok(exe) => crate::tray::autostart_apply_task(enabled, exe, studio.portable_root.clone()),
         Err(error) => {
             studio.tray.autostart_app = !enabled;

@@ -992,6 +992,11 @@ const OS_SCOPED_TESTS: &[OsScopedGuard] = &[
         active_on: &[Os::Linux, Os::Macos],
         legs: &["ubuntu-22.04"],
     },
+    OsScopedGuard {
+        test: "linux_appimage_update_stages_the_appimage_and_targets_the_file",
+        active_on: &[Os::Linux],
+        legs: &["ubuntu-22.04"],
+    },
 ];
 
 /// A mapped test whose `cfg` limits it to some architectures.

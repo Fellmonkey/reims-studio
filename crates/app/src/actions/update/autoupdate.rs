@@ -21,6 +21,7 @@ pub(super) fn update_check_task(channel: UpdateChannel) -> Task<Message> {
                     std::env::consts::OS,
                     std::env::consts::ARCH,
                     env!("CARGO_PKG_VERSION"),
+                    update_check::running_as_appimage(),
                 )
             })
             .await

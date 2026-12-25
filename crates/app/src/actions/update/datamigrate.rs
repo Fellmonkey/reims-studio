@@ -208,7 +208,12 @@ fn finish_data_migration(
             studio.data_migrate.report = Some(report);
             studio.data_migrate.done_dst = Some(dst.clone());
             studio.data_migrate.error = None;
+            // A portable install carries the launcher beside the data, so the
+            // autostart entry has to follow it into `dst`. An AppImage (or a
+            // managed package) lives outside the data folder: its launch path
+            // did not move, so there is nothing to rewrite.
             if studio.tray.autostart_app
+                && crate::fsutil::appimage_path().is_none()
                 && let Ok(exe) = std::env::current_exe()
                 && let Some(name) = exe.file_name()
             {

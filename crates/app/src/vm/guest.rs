@@ -63,12 +63,13 @@ pub(crate) const GUEST_AGENT_PLIST: &str =
     include_str!("../../../../guest-agent/reims-clip-agent.plist");
 
 /// Prebuilt x86_64 macOS guest binaries, embedded into the launcher at
-/// build time from `crates/app/assets-prebuilt/` (staged by `build.rs`;
-/// the release pipeline downloads the macOS build artifacts there before
-/// building the launcher, so the launcher `.exe` checksum covers them).
-/// An empty slice means this build was compiled without the staged
-/// artifacts (a plain dev build): `prepare_guest_agent` then refuses with
-/// a clear error instead of serving nothing.
+/// build time from `crates/app/assets-prebuilt/` (staged by `build.rs`).
+/// The committed baseline ships them in source and Nix builds by default;
+/// the release pipeline overwrites it with freshly built, signed artifacts
+/// there before building the launcher, so the launcher binary checksum
+/// covers everything. An empty slice means this build was compiled without
+/// the baseline or fetched artifacts: `prepare_guest_agent` then refuses
+/// with a clear error instead of serving nothing.
 pub(crate) const GUEST_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest-agent"));
 pub(crate) const GUEST_WINGEOM_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wingeom"));
 pub(crate) const GUEST_OVERLAYD_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlayd"));
@@ -587,8 +588,8 @@ mod tests {
 
     /// The prebuilt agent embedded from `assets-prebuilt/` must report the
     /// version this launcher expects: a stale artifact made the Guest tools
-    /// panel badge an outdated agent right after a REIMSPROV install. A
-    /// plain dev build (empty embed) has nothing to check.
+    /// panel badge an outdated agent right after a REIMSPROV install. A build
+    /// without the baseline (empty embed) has nothing to check.
     #[test]
     fn embedded_guest_agent_reports_the_expected_version() {
         if GUEST_AGENT_BIN.is_empty() {

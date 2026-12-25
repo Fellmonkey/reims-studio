@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::pure::{
-    MAX_RELEASE_BYTES, ema_speed_bps, parse_checksum, parse_latest_release, parse_releases,
+    MAX_RELEASE_BYTES, ema_speed_bps, parse_checksum, parse_latest_release_with,
+    parse_releases_with,
 };
 use super::{LATEST_RELEASE_URL, RELEASES_URL, UpdateCandidate, UpdateChannel};
 use crate::error::{AppError, AppResult};
@@ -72,9 +73,12 @@ fn stable_candidate(
     os: &str,
     arch: &str,
     current_version: &str,
+    appimage: bool,
 ) -> Result<Option<UpdateCandidate>, String> {
-    Ok(parse_latest_release(raw, os, arch, current_version)?
-        .filter(|candidate| UpdateChannel::Stable.accepts(&candidate.version)))
+    Ok(
+        parse_latest_release_with(raw, os, arch, current_version, appimage)?
+            .filter(|candidate| UpdateChannel::Stable.accepts(&candidate.version)),
+    )
 }
 
 /// Fetches the newest release the channel serves and returns its candidate
@@ -90,13 +94,14 @@ pub(crate) fn fetch_candidate(
     os: &str,
     arch: &str,
     current_version: &str,
+    appimage: bool,
 ) -> Result<Option<UpdateCandidate>, String> {
     if channel == UpdateChannel::Stable {
         let raw = fetch_text(LATEST_RELEASE_URL, MAX_RELEASE_BYTES)?;
-        return stable_candidate(&raw, os, arch, current_version);
+        return stable_candidate(&raw, os, arch, current_version, appimage);
     }
     let raw = fetch_text(RELEASES_URL, MAX_RELEASE_BYTES)?;
-    parse_releases(&raw, channel, os, arch, current_version)
+    parse_releases_with(&raw, channel, os, arch, current_version, appimage)
 }
 
 /// Copies a response body into `file` via the shared
@@ -293,14 +298,14 @@ mod tests {
             "the parser alone accepts a prerelease tag"
         );
         assert_eq!(
-            stable_candidate(&prerelease, "windows", "x86_64", "0.6.0"),
+            stable_candidate(&prerelease, "windows", "x86_64", "0.6.0", false),
             Ok(None),
             "stable filters it out"
         );
 
         let stable = release("v0.7.0");
         assert_eq!(
-            stable_candidate(&stable, "windows", "x86_64", "0.6.0")
+            stable_candidate(&stable, "windows", "x86_64", "0.6.0", false)
                 .expect("valid body")
                 .map(|candidate| candidate.version),
             Some(String::from("0.7.0"))

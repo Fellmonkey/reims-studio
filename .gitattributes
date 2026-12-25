@@ -6,6 +6,8 @@ guest-agent/*.plist text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
 *.applescript text eol=lf
+# Prebuilt macOS guest helpers: Mach-O binaries, never line-normalized.
+crates/app/assets-prebuilt/* binary
 # Fluent translation bundles are localization data, not source code: keep them
 # out of GitHub's language statistics.
 *.ftl linguist-detectable=false

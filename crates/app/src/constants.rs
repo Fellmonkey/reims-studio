@@ -10,6 +10,11 @@ use std::time::Duration;
 /// Environment variable that relocates the portable folder.
 pub(crate) const PORTABLE_DIR_ENV: &str = "REIMS_PORTABLE_DIR";
 
+/// Environment variable naming the package manager that owns this build
+/// (set by the Nix wrapper). The in-app updater refuses to overwrite such a
+/// build and points at the package manager instead.
+pub(crate) const PACKAGE_MANAGER_ENV: &str = "REIMS_PACKAGE_MANAGER";
+
 /// Environment variable announcing the bundled `reims-util` to `reims-ctl`.
 pub(crate) const CTL_UTIL_ENV: &str = "REIMS_CTL_UTIL";
 
