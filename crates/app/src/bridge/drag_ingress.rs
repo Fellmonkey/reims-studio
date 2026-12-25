@@ -23,28 +23,14 @@ use super::drag_out::{
     DRAG_OUT_CURRENT, DRAG_OUT_FILES, exchange_generation, mark_drag_out_ready,
     publish_drag_out_request, take_drag_out_result,
 };
+use super::drag_out_manifest::{self, Manifest};
 
 /// The guest drag's manifest file in its portal staging dir; the agent
 /// writes the same literal (`agent::typed::DRAG_MANIFEST_NAME`).
 const MANIFEST_NAME: &str = "reims-drag-manifest.txt";
 
-/// The most files one manifest may carry (matches the engine's drag cap).
-const MANIFEST_FILES_MAX: usize = 64;
-
 /// How long a portal upload may take before its placeholder drag gives up.
 const UPLOAD_WAIT: Duration = Duration::from_secs(180);
-
-/// One file named by the manifest.
-struct ManifestFile {
-    name: String,
-    size: u64,
-}
-
-/// The drag a manifest announces.
-struct Manifest {
-    batch: u64,
-    files: Vec<ManifestFile>,
-}
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -125,7 +111,7 @@ fn scan(root: PathBuf) {
                 let Ok(text) = std::fs::read_to_string(&manifest_path) else {
                     continue;
                 };
-                let Some(manifest) = parse_manifest(&text) else {
+                let Some(manifest) = drag_out_manifest::parse(&text) else {
                     // Half-written manifest: look again on the next pass.
                     continue;
                 };
@@ -150,50 +136,11 @@ fn scan(root: PathBuf) {
     }
 }
 
-/// Parses the manifest body: `id=<batch>`, then `name=<safe name>` and
-/// `size=<bytes>` pairs. Refuses anything malformed or unsafe.
-fn parse_manifest(text: &str) -> Option<Manifest> {
-    let mut batch: Option<u64> = None;
-    let mut files: Vec<ManifestFile> = Vec::new();
-    let mut current: Option<(String, Option<u64>)> = None;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if let Some(value) = line.strip_prefix("id=") {
-            if batch.is_some() {
-                return None;
-            }
-            let id = value.parse().ok()?;
-            if id == 0 {
-                return None;
-            }
-            batch = Some(id);
-        } else if let Some(value) = line.strip_prefix("name=") {
-            if let Some((name, size)) = current.take() {
-                files.push(ManifestFile { name, size: size? });
-            }
-            if !reims_guest_bridge::is_valid_clipboard_name(value) {
-                return None;
-            }
-            current = Some((value.to_string(), None));
-        } else {
-            let value = line.strip_prefix("size=")?;
-            let size = value.parse().ok()?;
-            let (_, slot) = current.as_mut()?;
-            if slot.is_some() {
-                return None;
-            }
-            *slot = Some(size);
-        }
-    }
-    if let Some((name, size)) = current.take() {
-        files.push(ManifestFile { name, size: size? });
-    }
-    if files.is_empty() || files.len() > MANIFEST_FILES_MAX {
-        return None;
-    }
-    Some(Manifest {
-        batch: batch?,
-        files,
-    })
+/// Joins a validated `/`-separated manifest path under `root`.
+fn staged_path(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
 }
 
 fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
@@ -207,9 +154,25 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
         log("cannot create its staging dir");
         return;
     }
+    // Create the folders first (empty folders too), then every file's
+    // placeholder in its logical place: flat legacy drags land at the root.
+    for dir in &manifest.dirs {
+        if std::fs::create_dir_all(staged_path(&staged, dir)).is_err() {
+            log("cannot create a staged folder");
+            let _ = std::fs::remove_dir_all(&staged);
+            return;
+        }
+    }
     let mut paths: Vec<PathBuf> = Vec::with_capacity(manifest.files.len());
     for file in &manifest.files {
-        let path = staged.join(&file.name);
+        let path = staged_path(&staged, &file.logical);
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            log("cannot create a staged file's folder");
+            let _ = std::fs::remove_dir_all(&staged);
+            return;
+        }
         if std::fs::write(&path, b"").is_err() {
             log("cannot create a staging placeholder");
             let _ = std::fs::remove_dir_all(&staged);
@@ -217,28 +180,34 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
         }
         paths.push(path);
     }
+    let items: Vec<PathBuf> = manifest
+        .items
+        .iter()
+        .map(|item| staged_path(&staged, item))
+        .collect();
     let generation = {
         let _publish = DRAG_OUT_FILES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generation = DRAG_OUT_CURRENT.fetch_add(1, Ordering::AcqRel) + 1;
-        publish_drag_out_request(&exchange, generation, &paths);
+        publish_drag_out_request(&exchange, generation, &items);
         generation
     };
     log(&format!(
-        "gen={generation} early request written for {} file(s)",
+        "gen={generation} early request written for {} item(s), {} file(s)",
+        items.len(),
         paths.len()
     ));
     let deadline = Instant::now() + UPLOAD_WAIT;
     for (index, file) in manifest.files.iter().enumerate() {
-        let portal_file = portal_dir.join(&file.name);
+        let portal_file = portal_dir.join(&file.upload_name);
         loop {
             match std::fs::metadata(&portal_file) {
-                Ok(meta) if meta.len() == file.size => break,
+                Ok(meta) if meta.is_file() && meta.len() == file.size => break,
                 Ok(meta) if meta.len() > file.size => {
                     log(&format!(
                         "gen={generation} portal file {} is larger than announced",
-                        file.name
+                        file.upload_name
                     ));
                     withdraw_request(&exchange, generation);
                     let _ = std::fs::remove_dir_all(&staged);
@@ -249,7 +218,7 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
             if Instant::now() >= deadline {
                 log(&format!(
                     "gen={generation} upload of {} timed out",
-                    file.name
+                    file.upload_name
                 ));
                 withdraw_request(&exchange, generation);
                 let _ = std::fs::remove_dir_all(&staged);
@@ -259,12 +228,15 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
         }
         // Write beside the placeholder then replace it outright: the
         // path the engine handed its CF_HDROP keeps existing throughout.
-        let tmp = staged.join(format!(".{}.part", file.name));
+        let tmp = staged.join(format!(".part-{index}"));
         if std::fs::copy(&portal_file, &tmp).is_err()
             || std::fs::rename(&tmp, &paths[index]).is_err()
         {
             let _ = std::fs::remove_file(&tmp);
-            log(&format!("gen={generation} could not stage {}", file.name));
+            log(&format!(
+                "gen={generation} could not stage {}",
+                file.logical
+            ));
             withdraw_request(&exchange, generation);
             let _ = std::fs::remove_dir_all(&staged);
             return;
@@ -344,35 +316,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_manifest_round_trips_names_and_sizes() {
-        let text = "id=7\nname=a.txt\nsize=3\nname=b.mp4\nsize=13515053\n";
-        let manifest = parse_manifest(text).expect("manifest parses");
-        assert_eq!(manifest.batch, 7);
-        assert_eq!(manifest.files.len(), 2);
-        assert_eq!(manifest.files[0].name, "a.txt");
-        assert_eq!(manifest.files[0].size, 3);
-        assert_eq!(manifest.files[1].name, "b.mp4");
-        assert_eq!(manifest.files[1].size, 13515053);
-    }
-
-    #[test]
-    fn a_manifest_refuses_bad_shapes_and_unsafe_names() {
-        assert!(parse_manifest("").is_none());
-        assert!(parse_manifest("id=0\nname=a.txt\nsize=1\n").is_none());
-        assert!(parse_manifest("id=1\nname=a.txt\n").is_none());
-        assert!(parse_manifest("id=1\nsize=1\n").is_none());
-        assert!(parse_manifest("id=1\nname=../evil\nsize=1\n").is_none());
-        assert!(parse_manifest("id=1\nname=a.txt\nsize=x\n").is_none());
-        assert!(
-            parse_manifest(&format!(
-                "id=1\nname=a.txt\nsize=1\n{}",
-                "name=b.txt\nsize=1\n".repeat(MANIFEST_FILES_MAX)
-            ))
-            .is_none()
-        );
-    }
-
-    #[test]
     fn drag_ingress_stages_inside_the_engine_exchange_directory() {
         let _guard = super::super::drag_out::DRAG_OUT_TEST_LOCK
             .lock()
@@ -382,7 +325,8 @@ mod tests {
         let portal = root.join("share/.portal-uploads/7");
         std::fs::create_dir_all(&portal).expect("portal dir");
         std::fs::write(portal.join("notes.txt"), b"hello").expect("portal file");
-        let manifest = parse_manifest("id=7\nname=notes.txt\nsize=5\n").expect("manifest");
+        let manifest =
+            drag_out_manifest::parse("id=7\nname=notes.txt\nsize=5\n").expect("manifest");
         let worker_root = root.clone();
         let worker_portal = portal.clone();
         let worker =
@@ -421,5 +365,110 @@ mod tests {
             !path.exists(),
             "the staged file is removed after the outcome"
         );
+    }
+
+    #[test]
+    fn drag_ingress_rebuilds_a_folder_tree_and_requests_its_top_item() {
+        let _guard = super::super::drag_out::DRAG_OUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        let portal = root.join("share/.portal-uploads/9");
+        std::fs::create_dir_all(&portal).expect("portal dir");
+        std::fs::write(portal.join("u1"), b"one").expect("portal file");
+        std::fs::write(portal.join("u2"), b"two").expect("portal file");
+        let text = "id=9\nextended=1\nitem=Folder\ndir=Folder\ndir=Folder/empty\ndir=Folder/sub\nname=u1\nsize=3\npath=Folder/a.txt\nname=u2\nsize=3\npath=Folder/sub/b.txt\n";
+        let manifest = drag_out_manifest::parse(text).expect("extended manifest");
+        let worker_root = root.clone();
+        let worker_portal = portal.clone();
+        let worker =
+            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
+        let exchange = root.join("drag-out");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exchange.join("ready").is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher did not mark the folder drag ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let request = std::fs::read_to_string(exchange.join("request")).expect("request");
+        let ready = std::fs::read_to_string(exchange.join("ready")).expect("ready");
+        let mut lines = request.lines();
+        let generation = lines.next().expect("generation line");
+        assert_eq!(ready, format!("{generation}\n"));
+        let item = PathBuf::from(lines.next().expect("item path"));
+        assert!(lines.next().is_none(), "one top-level folder: {request}");
+        assert_eq!(item.file_name(), Some(std::ffi::OsStr::new("Folder")));
+        assert!(item.is_dir(), "the requested item is the staged folder");
+        assert!(item.starts_with(&exchange));
+        assert!(item.join("empty").is_dir());
+        assert_eq!(std::fs::read(item.join("a.txt")).expect("a.txt"), b"one");
+        assert_eq!(
+            std::fs::read(item.join("sub/b.txt")).expect("sub/b.txt"),
+            b"two"
+        );
+        assert!(!portal.exists(), "the portal batch is removed once staged");
+        let tmp = exchange.join("result.test");
+        std::fs::write(&tmp, format!("{generation}\ndropped\n")).expect("result tmp");
+        std::fs::rename(tmp, exchange.join("result")).expect("result rename");
+        worker.join().expect("drag worker joins");
+        assert!(
+            !item.exists(),
+            "the staged folder is removed after the outcome"
+        );
+    }
+
+    #[test]
+    fn drag_ingress_stages_hidden_and_unicode_names_under_host_safe_paths() {
+        let _guard = super::super::drag_out::DRAG_OUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().to_path_buf();
+        let portal = root.join("share/.portal-uploads/10");
+        std::fs::create_dir_all(&portal).expect("portal dir");
+        std::fs::write(portal.join("drag-upload-0"), b"meta").expect("portal file");
+        std::fs::write(portal.join("drag-upload-1"), b"nested").expect("portal file");
+        std::fs::write(portal.join("drag-upload-2"), b"top").expect("portal file");
+        let text = "id=10\nextended=1\nitem=Untitled%20Folder\nitem=a%3Ab.txt\ndir=Untitled%20Folder\ndir=Untitled%20Folder/Sub%20Dir\nname=drag-upload-0\nsize=4\npath=Untitled%20Folder/.DS_Store\nname=drag-upload-1\nsize=6\npath=Untitled%20Folder/Sub%20Dir/%D1%84%3Ay.txt\nname=drag-upload-2\nsize=3\npath=a%3Ab.txt\n";
+        let manifest = drag_out_manifest::parse(text).expect("extended manifest");
+        let worker_root = root.clone();
+        let worker_portal = portal.clone();
+        let worker =
+            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
+        let exchange = root.join("drag-out");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exchange.join("ready").is_file() {
+            assert!(Instant::now() < deadline, "watcher did not mark ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let request = std::fs::read_to_string(exchange.join("request")).expect("request");
+        let ready = std::fs::read_to_string(exchange.join("ready")).expect("ready");
+        let mut lines = request.lines();
+        let generation = lines.next().expect("generation line");
+        assert_eq!(ready, format!("{generation}\n"));
+        let folder = PathBuf::from(lines.next().expect("folder path"));
+        let top = PathBuf::from(lines.next().expect("top file path"));
+        assert!(lines.next().is_none(), "two top items: {request}");
+        assert_eq!(
+            folder.file_name(),
+            Some(std::ffi::OsStr::new("Untitled Folder"))
+        );
+        assert_eq!(top.file_name(), Some(std::ffi::OsStr::new("a_b.txt")));
+        assert_eq!(
+            std::fs::read(folder.join(".DS_Store")).expect(".DS_Store"),
+            b"meta"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("Sub Dir").join("ф_y.txt")).expect("unicode mapped"),
+            b"nested"
+        );
+        assert_eq!(std::fs::read(&top).expect("top"), b"top");
+        let tmp = exchange.join("result.test");
+        std::fs::write(&tmp, format!("{generation}\ndropped\n")).expect("result tmp");
+        std::fs::rename(tmp, exchange.join("result")).expect("result rename");
+        worker.join().expect("drag worker joins");
     }
 }

@@ -9,19 +9,15 @@ use super::*;
 pub(super) const DRAG_MANIFEST_NAME: &str = "reims-drag-manifest.txt";
 
 impl Agent {
-    /// Uploads a drag's manifest before its files: the launcher's watcher
-    /// stages placeholders from it at once and marks the engine request
-    /// ready once the bytes land. A failed upload returns false so the drag
-    /// falls back to the normal file-payload path.
+    /// Uploads a drag's manifest text before its files: the launcher's watcher
+    /// stages placeholders from it at once and marks the engine request ready
+    /// once the bytes land. A failed upload returns false so a flat drag can
+    /// fall back to the normal file-payload path.
     pub(super) async fn upload_drag_manifest(
         &mut self,
+        manifest: &str,
         guest_counter_next: u64,
-        uploads: &[(String, u64)],
     ) -> bool {
-        let mut manifest = format!("id={guest_counter_next}\n");
-        for (name, size) in uploads {
-            manifest.push_str(&format!("name={name}\nsize={size}\n"));
-        }
         let upload_id_text = guest_counter_next.to_string();
         let portal_path = format!("/files/{}", percent_encode_segment(DRAG_MANIFEST_NAME));
         let client = self.client.clone();
