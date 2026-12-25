@@ -78,6 +78,13 @@ mod platform;
 pub(crate) enum TrayInit {
     /// A tray host was confirmed (Linux) or the icon was created: the
     /// tray icon is running.
+    #[cfg_attr(
+        not(any(windows, target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "the fallback backend never reports Ready; the variant stays unconditional for the shared match"
+        )
+    )]
     Ready,
     /// Produced by the Linux backend only: the probe answered that no
     /// `StatusNotifierWatcher` has an owner, so no tray service was
@@ -254,6 +261,13 @@ static TRAY_EVENT_SINK: Mutex<Option<mpsc::UnboundedSender<TrayEvent>>> = Mutex:
 
 /// Delivers a platform tray interaction to the UI subscription without
 /// blocking (a no-op until the subscription stream is running).
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    expect(
+        dead_code,
+        reason = "the fallback backend has no listener thread to deliver tray events to"
+    )
+)]
 pub(crate) fn emit_tray_event(event: TrayEvent) {
     let sink = TRAY_EVENT_SINK.lock().ok().and_then(|sink| sink.clone());
     if let Some(sink) = sink {

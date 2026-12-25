@@ -16,6 +16,13 @@ pub(crate) fn cache_update_dir(root: &Path) -> PathBuf {
 }
 
 /// Path the downloaded binary is staged at, next to `current_exe`.
+#[cfg_attr(
+    not(any(windows, target_os = "linux", test)),
+    expect(
+        dead_code,
+        reason = "only the Windows and Linux update paths stage a binary"
+    )
+)]
 pub(crate) fn staged_path(current_exe: &Path) -> PathBuf {
     let mut staged = current_exe.as_os_str().to_owned();
     staged.push(".new");

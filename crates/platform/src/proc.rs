@@ -449,6 +449,13 @@ fn run_bounded_inner(
 /// Compiled off Windows in production and everywhere under `test`, so
 /// the stdin/stderr contract is exercised by tests on both hosts.
 #[cfg(any(not(windows), test))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", test)),
+    expect(
+        dead_code,
+        reason = "only the Linux probes and tests read captured stdout/stdin; other Unix hosts only check the status"
+    )
+)]
 pub(crate) struct ToolRun {
     /// Process exit status.
     pub(crate) status: std::process::ExitStatus,

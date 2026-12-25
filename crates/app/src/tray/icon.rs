@@ -1,5 +1,7 @@
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::OnceLock;
 
+#[cfg(any(windows, target_os = "linux"))]
 use super::model::TrayVmStatus;
 
 /// Pixel size of the rendered tray icon (square).
