@@ -570,6 +570,7 @@ Experimental launcher builds are available:
 | Platform | Download |
 |---|---|
 | Windows ARM64 | [reims-studio-windows-arm64-beta.exe](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-windows-arm64-beta.exe) |
+| Linux ARM64 | [reims-studio-linux-arm64-beta.AppImage](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-arm64-beta.AppImage) |
 | Linux ARM64 | [reims-studio-linux-arm64-beta.tar.gz](https://github.com/Fellmonkey/reims-studio/releases/latest/download/reims-studio-linux-arm64-beta.tar.gz) |
 
 **Linux ARM64:** ARM engine bundles are available through a separate

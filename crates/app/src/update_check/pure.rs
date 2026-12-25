@@ -238,9 +238,9 @@ pub(crate) fn asset_name_for_host(os: HostOs, arch: HostArch) -> Option<&'static
 /// Asset file name for the package format the running launcher uses.
 ///
 /// A process started from an AppImage updates the AppImage file itself, so it
-/// needs the `.AppImage` asset (published for x86_64 Linux only); every other
-/// format, and every host without an AppImage asset, keeps the portable
-/// archive names.
+/// needs the `.AppImage` asset for its host architecture (both Linux x86_64
+/// and ARM64 beta legs publish one); every other format, and every host
+/// without an AppImage asset, keeps the portable archive names.
 pub(crate) fn asset_name_for_host_format(
     os: HostOs,
     arch: HostArch,
@@ -249,6 +249,7 @@ pub(crate) fn asset_name_for_host_format(
     if appimage {
         return match (os, arch) {
             (HostOs::Linux, HostArch::X86_64) => Some("reims-studio-linux-x64.AppImage"),
+            (HostOs::Linux, HostArch::Aarch64) => Some("reims-studio-linux-arm64-beta.AppImage"),
             _ => None,
         };
     }

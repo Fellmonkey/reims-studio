@@ -163,12 +163,15 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      # AppImage tooling for the x64 Linux leg. Both downloads are pinned
-      # release assets verified against these SHA-256 digests before use.
+      # AppImage tooling for the Linux legs. Both downloads are pinned release
+      # assets verified against these SHA-256 digests before use; the leg picks
+      # the x86_64 or aarch64 tooling from its suffix.
       APPIMAGETOOL_VERSION: "1.9.1"
-      APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
-      APPIMAGE_RUNTIME_URL: "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
-      APPIMAGE_RUNTIME_SHA256: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+      APPIMAGETOOL_SHA256_X64: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+      APPIMAGETOOL_SHA256_ARM64: "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+      APPIMAGE_RUNTIME_BASE_URL: "https://github.com/AppImage/type2-runtime/releases/download/20251108"
+      APPIMAGE_RUNTIME_SHA256_X64: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+      APPIMAGE_RUNTIME_SHA256_ARM64: "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -233,10 +236,10 @@ jobs:
           suffix="${{ matrix.suffix }}"
           case "$suffix" in windows-*) binary="$binary.exe" ;; esac
           cp "$binary" "dist/reims-studio-$suffix"
-          # The Linux leg carries its launcher in either the tarball or (on
-          # x64) the AppImage plus SHA256SUMS; the guest binaries travel inside
-          # the launcher (embedded at build time from assets-prebuilt/), so
-          # they are not release assets of their own. Everything else is
+          # Each Linux leg carries its launcher in a tarball plus an AppImage
+          # (for its architecture) and SHA256SUMS; the guest binaries travel
+          # inside the launcher (embedded at build time from assets-prebuilt/),
+          # so they are not release assets of their own. Everything else is
           # internal to the Linux tarball/AppImage (layer, license texts) or
           # travels inside the engine bundle (the GPU-selection layer, which
           # the launcher loads from the engine's bin/), so no loose side files
@@ -257,33 +260,49 @@ jobs:
               ;;
           esac
 
-      # AppImage tooling for the x64 Linux leg. libxkbcommon-x11-0 supplies
-      # the library scripts/build_appimage.sh bundles into the AppDir for
-      # desktops (and NixOS) without it; appimagetool requires `file`.
+      # AppImage tooling for the Linux legs. libxkbcommon-x11-0 supplies the
+      # library scripts/build_appimage.sh bundles into the AppDir for desktops
+      # (and NixOS) without it; appimagetool requires `file`.
       - name: Install AppImage tooling
-        if: matrix.suffix == 'linux-x64'
+        if: startsWith(matrix.suffix, 'linux-')
         shell: bash
         run: |
           set -euo pipefail
+          case "${{ matrix.suffix }}" in
+            linux-x64)
+              appimage_arch=x86_64
+              tool_sha="${APPIMAGETOOL_SHA256_X64}"
+              runtime_sha="${APPIMAGE_RUNTIME_SHA256_X64}"
+              ;;
+            linux-arm64-beta)
+              appimage_arch=aarch64
+              tool_sha="${APPIMAGETOOL_SHA256_ARM64}"
+              runtime_sha="${APPIMAGE_RUNTIME_SHA256_ARM64}"
+              ;;
+            *)
+              echo "::error::unsupported AppImage leg: ${{ matrix.suffix }}"
+              exit 1
+              ;;
+          esac
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 file
           mkdir -p "$RUNNER_TEMP/appimage"
           curl -fsSL -o "$RUNNER_TEMP/appimage/appimagetool" \
-            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
-          curl -fsSL -o "$RUNNER_TEMP/appimage/runtime-x86_64" \
-            "${APPIMAGE_RUNTIME_URL}"
-          printf '%s  %s\n' "${APPIMAGETOOL_SHA256}" "$RUNNER_TEMP/appimage/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${appimage_arch}.AppImage"
+          curl -fsSL -o "$RUNNER_TEMP/appimage/runtime-${appimage_arch}" \
+            "${APPIMAGE_RUNTIME_BASE_URL}/runtime-${appimage_arch}"
+          printf '%s  %s\n' "${tool_sha}" "$RUNNER_TEMP/appimage/appimagetool" \
             | sha256sum --check --strict
-          printf '%s  %s\n' "${APPIMAGE_RUNTIME_SHA256}" "$RUNNER_TEMP/appimage/runtime-x86_64" \
+          printf '%s  %s\n' "${runtime_sha}" "$RUNNER_TEMP/appimage/runtime-${appimage_arch}" \
             | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/appimage/appimagetool"
 
       # The Linux launcher ships as a tar.gz so the executable bit survives the
       # download; a bare binary loses it. The archive also carries the desktop
-      # entry and icons so Linux desktops show the brand in app menus. The
-      # x86_64 leg additionally publishes an AppImage (built from the same
-      # loose artifacts before this step removes them) for desktops without the
-      # FHS library layout.
+      # entry and icons so Linux desktops show the brand in app menus. Every
+      # Linux leg also publishes an AppImage for its architecture (built from
+      # the same loose artifacts before this step removes them) for desktops
+      # without the FHS library layout.
       - name: Package the Linux build
         if: startsWith(matrix.suffix, 'linux-')
         shell: bash
@@ -301,12 +320,11 @@ jobs:
           cp crates/app/assets/reims-studio.svg "$staging/icons/reims-studio.svg"
           tar -czf "dist/reims-studio-${{ matrix.suffix }}.tar.gz" -C "$staging" .
           rm -rf "$staging"
-          if [ "${{ matrix.suffix }}" = "linux-x64" ]; then
-            APPIMAGETOOL="$RUNNER_TEMP/appimage/appimagetool" \
-            APPIMAGE_RUNTIME="$RUNNER_TEMP/appimage/runtime-x86_64" \
-              bash scripts/build_appimage.sh dist "${{ matrix.suffix }}" \
-              "dist/reims-studio-${{ matrix.suffix }}.AppImage"
-          fi
+          appimage_arch="$(case "${{ matrix.suffix }}" in *arm64*) echo aarch64 ;; *) echo x86_64 ;; esac)"
+          APPIMAGETOOL="$RUNNER_TEMP/appimage/appimagetool" \
+          APPIMAGE_RUNTIME="$RUNNER_TEMP/appimage/runtime-${appimage_arch}" \
+            bash scripts/build_appimage.sh dist "${{ matrix.suffix }}" \
+            "dist/reims-studio-${{ matrix.suffix }}.AppImage"
           # The archives are the deliverables; the loose files stay only for checksums.
           find dist -maxdepth 1 -type f \
             ! -name "reims-studio-${{ matrix.suffix }}.tar.gz" \
@@ -333,16 +351,26 @@ jobs:
             --launcher "$smoke_dir/reims-studio-${{ matrix.suffix }}" \
             --root "$RUNNER_TEMP/reims-release-e2e" \
             --wait 0
-          if [ -f "dist/reims-studio-${{ matrix.suffix }}.AppImage" ]; then
-            appimage_dir="$(mktemp -d)"
-            cp "dist/reims-studio-${{ matrix.suffix }}.AppImage" "$appimage_dir/App.AppImage"
-            chmod +x "$appimage_dir/App.AppImage"
-            (cd "$appimage_dir" && ./App.AppImage --appimage-extract >/dev/null)
-            python scripts/e2e_harness.py \
-              --launcher "$appimage_dir/squashfs-root/AppRun" \
-              --root "$RUNNER_TEMP/reims-release-e2e-appimage" \
-              --wait 0
-          fi
+
+      # Every Linux leg ships an AppImage: extract it and run the same harness
+      # against its AppRun. The x86_64 leg must pass; beta legs stay
+      # non-blocking like their tarball smoke above.
+      - name: Smoke test the AppImage (extracted AppRun)
+        if: startsWith(matrix.suffix, 'linux-')
+        continue-on-error: ${{ matrix.beta || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage="dist/reims-studio-${{ matrix.suffix }}.AppImage"
+          test -f "$appimage"
+          appimage_dir="$(mktemp -d)"
+          cp "$appimage" "$appimage_dir/App.AppImage"
+          chmod +x "$appimage_dir/App.AppImage"
+          (cd "$appimage_dir" && ./App.AppImage --appimage-extract >/dev/null)
+          python scripts/e2e_harness.py \
+            --launcher "$appimage_dir/squashfs-root/AppRun" \
+            --root "$RUNNER_TEMP/reims-release-e2e-appimage" \
+            --wait 0
 
       - name: Smoke test the built launcher
         id: smoke-windows

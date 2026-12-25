@@ -21,11 +21,14 @@ use crate::sha256;
 /// report instead of failing the release.
 const REQUIRED_LEG_SUFFIXES: [&str; 2] = ["windows-x64", "linux-x64"];
 
-/// Extra published file a required leg must ship beside its main asset
-/// (`expected_main_asset`): the x64 Linux leg also publishes the AppImage.
+/// Extra published file a leg must ship beside its main asset
+/// (`expected_main_asset`): both Linux legs also publish an AppImage for
+/// their architecture. A beta leg missing its AppImage is dropped like one
+/// missing its main asset.
 fn required_extra_assets(suffix: &str) -> &'static [&'static str] {
     match suffix {
         "linux-x64" => &["reims-studio-linux-x64.AppImage"],
+        "linux-arm64-beta" => &["reims-studio-linux-arm64-beta.AppImage"],
         _ => &[],
     }
 }
@@ -458,10 +461,23 @@ pub fn make_release_report(
             .map_err(|error| Failure::error(error.to_string()))?;
             continue;
         }
+        let mut dropped_optional = false;
         for extra in required_extra_assets(suffix) {
             if !artifacts.iter().any(|artifact| artifact.name == *extra) {
-                return Err(Failure::error(format!("leg {suffix} did not ship {extra}")));
+                if REQUIRED_LEG_SUFFIXES.contains(&suffix.as_str()) {
+                    return Err(Failure::error(format!("leg {suffix} did not ship {extra}")));
+                }
+                // An optional (beta) leg that uploaded a fragment but not its
+                // AppImage is dropped the same way as one missing its main
+                // asset instead of failing the x64 release.
+                writeln!(err, "dropping optional leg {suffix}: {extra} is missing")
+                    .map_err(|error| Failure::error(error.to_string()))?;
+                dropped_optional = true;
+                break;
             }
+        }
+        if dropped_optional {
+            continue;
         }
         merged_legs.push(MergedLeg {
             suffix: suffix.clone(),

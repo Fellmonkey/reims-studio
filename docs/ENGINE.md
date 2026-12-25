@@ -288,11 +288,12 @@ The ARM64 launcher builds are beta assets too: `release-app.yml` gains two
 `continue-on-error` legs (`windows-arm64-beta` on `windows-11-arm`,
 `aarch64-pc-windows-msvc`, and `linux-arm64-beta` on `ubuntu-22.04-arm`,
 `aarch64-unknown-linux-gnu`) that publish
-`reims-studio-windows-arm64-beta.exe` and
-`reims-studio-linux-arm64-beta.tar.gz` when they succeed, never blocking the
+`reims-studio-windows-arm64-beta.exe`,
+`reims-studio-linux-arm64-beta.tar.gz` and
+`reims-studio-linux-arm64-beta.AppImage` when they succeed, never blocking the
 x64 assets; the x64 asset names are unchanged and remain what old launchers
-autoupdate from. The autoupdater maps (OS, architecture) to exactly those
-names, so a release without a beta asset offers ARM users no update - the
+autoupdate from. The autoupdater maps (OS, architecture, package format) to
+those names, so a release without a beta asset offers ARM users no update - the
 safe outcome.
 
 Windows ARM64 has the launcher but no engine: upstream `reims-vgpu` has no
