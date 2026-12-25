@@ -16,6 +16,7 @@
   rustPlatform,
   pkg-config,
   makeWrapper,
+  vulkan-loader,
   libxkbcommon,
   libx11,
   libxcursor,
@@ -41,9 +42,10 @@ let
   releaseDir = "target/${stdenv.hostPlatform.rust.rustcTargetSpec}/release";
 
   # Everything the launcher loads with dlopen at runtime: the X11/Wayland
-  # stack and libxkbcommon-x11. The wrapper exports these through
-  # LD_LIBRARY_PATH so NixOS needs no FHS /usr/lib, and the launcher's
-  # xkbcommon probe picks the library up from there.
+  # stack, libxkbcommon-x11 and the Vulkan loader. The wrapper exports these
+  # through LD_LIBRARY_PATH so NixOS needs no FHS /usr/lib; the xkbcommon
+  # probe searches LD_LIBRARY_PATH and the NixOS module adds vulkan-loader to
+  # /run/opengl-driver/lib for the Vulkan loader probe.
   runtimeLibs = [
     libxkbcommon
     libx11
@@ -54,6 +56,7 @@ let
     libxfixes
     libxcb
     wayland
+    vulkan-loader
   ];
 in
 rustPlatform.buildRustPackage {
@@ -106,7 +109,10 @@ rustPlatform.buildRustPackage {
 
     mkdir -p $out/bin $out/libexec $out/lib/reims-studio
     install -Dm755 ${releaseDir}/reims-studio $out/libexec/reims-studio
-    install -Dm755 ${releaseDir}/reims-clip-tool $out/bin/reims-clip-tool
+    # The launcher resolves reims-clip-tool next to its executable; keep a
+    # PATH symlink for headless use.
+    install -Dm755 ${releaseDir}/reims-clip-tool $out/libexec/reims-clip-tool
+    ln -s ../libexec/reims-clip-tool $out/bin/reims-clip-tool
     install -Dm644 ${releaseDir}/libvk_gpu_select.so \
       $out/lib/reims-studio/VkLayer_reims_gpu_select.so
     install -Dm644 ${src}/crates/vk-gpu-select/VkLayer_reims_gpu_select_linux.json \
