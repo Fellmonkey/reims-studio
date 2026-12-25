@@ -196,6 +196,11 @@ mod tests {
                     "size": 45
                 },
                 {
+                    "name": "reims-studio-linux-arm64-beta.AppImage",
+                    "browser_download_url": "https://example.invalid/reims-studio-linux-arm64-beta.AppImage",
+                    "size": 47
+                },
+                {
                     "name": "SHA256SUMS",
                     "browser_download_url": "https://example.invalid/SHA256SUMS",
                     "size": 200
@@ -295,7 +300,11 @@ mod tests {
         );
         assert_eq!(
             asset_name_for_host_format(HostOs::Linux, HostArch::Aarch64, true),
-            None
+            Some("reims-studio-linux-arm64-beta.AppImage")
+        );
+        assert_eq!(
+            asset_name_for_host_format(HostOs::Linux, HostArch::Aarch64, false),
+            Some("reims-studio-linux-arm64-beta.tar.gz")
         );
         // An OS name with no HostOs spelling stays quiet at the
         // string boundary (`parse_latest_release` converts it).
@@ -399,6 +408,19 @@ mod tests {
         .expect("AppImage candidate");
         assert_eq!(appimage.asset_name, "reims-studio-linux-x64.AppImage");
         assert_eq!(appimage.asset_size, 46);
+        let arm_appimage = candidate_from_release_with(
+            &release("v0.2.0"),
+            HostOs::Linux,
+            HostArch::Aarch64,
+            "0.1.1",
+            true,
+        )
+        .expect("ARM64 AppImage candidate");
+        assert_eq!(
+            arm_appimage.asset_name,
+            "reims-studio-linux-arm64-beta.AppImage"
+        );
+        assert_eq!(arm_appimage.asset_size, 47);
         assert_eq!(
             parse_latest_release_with(
                 &release("v0.2.0").to_string(),

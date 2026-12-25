@@ -371,16 +371,27 @@ fn beta_legs_are_optional_and_merged_when_present() {
     )
     .expect("x64 release");
 
-    for (asset, suffix) in [
-        ("reims-studio-windows-arm64-beta.exe", "windows-arm64-beta"),
-        ("reims-studio-linux-arm64-beta.tar.gz", "linux-arm64-beta"),
+    for (suffix, assets) in [
+        (
+            "windows-arm64-beta",
+            &["reims-studio-windows-arm64-beta.exe"][..],
+        ),
+        (
+            "linux-arm64-beta",
+            &[
+                "reims-studio-linux-arm64-beta.tar.gz",
+                "reims-studio-linux-arm64-beta.AppImage",
+            ][..],
+        ),
     ] {
-        std::fs::write(dist.join(asset), b"beta").expect("beta asset");
-        write_checksums(&dist, &[asset], &format!("SHA256SUMS-{suffix}"));
-        let digest = sha256::file(&dist.join(asset)).expect("hash");
-        let mut merged = std::fs::read_to_string(dist.join("SHA256SUMS")).expect("merged");
-        merged.push_str(&format!("{digest}  {asset}\n"));
-        std::fs::write(dist.join("SHA256SUMS"), merged).expect("merged");
+        for asset in assets {
+            std::fs::write(dist.join(asset), b"beta").expect("beta asset");
+            let digest = sha256::file(&dist.join(asset)).expect("hash");
+            let mut merged = std::fs::read_to_string(dist.join("SHA256SUMS")).expect("merged");
+            merged.push_str(&format!("{digest}  {asset}\n"));
+            std::fs::write(dist.join("SHA256SUMS"), merged).expect("merged");
+        }
+        write_checksums(&dist, assets, &format!("SHA256SUMS-{suffix}"));
         write_fragment(
             &fragments,
             &format!("build-report-{suffix}.json"),
@@ -432,6 +443,48 @@ fn beta_fragment_without_asset_is_dropped_with_a_warning() {
     let warnings = String::from_utf8(warnings).expect("utf8");
     assert!(
         warnings.contains("dropping optional leg windows-arm64-beta"),
+        "{warnings}"
+    );
+    let report = read_report(&temp.path.join("BUILD_REPORT.json"));
+    let suffixes: Vec<&str> = report
+        .get("legs")
+        .and_then(Value::as_array)
+        .expect("legs")
+        .iter()
+        .filter_map(|leg| leg.get("suffix").and_then(Value::as_str))
+        .collect();
+    assert_eq!(suffixes, ["linux-x64", "windows-x64"]);
+}
+
+#[test]
+fn arm_beta_leg_without_appimage_is_dropped_with_a_warning() {
+    let temp = TempDir::new("arm-beta-drop");
+    let dist = dist_fixture(&temp.path);
+    let fragments = fragments_fixture(&temp.path);
+    let asset = "reims-studio-linux-arm64-beta.tar.gz";
+    std::fs::write(dist.join(asset), b"beta archive").expect("beta asset");
+    let digest = sha256::file(&dist.join(asset)).expect("hash");
+    let mut merged = std::fs::read_to_string(dist.join("SHA256SUMS")).expect("merged");
+    merged.push_str(&format!("{digest}  {asset}\n"));
+    std::fs::write(dist.join("SHA256SUMS"), merged).expect("merged");
+    write_checksums(&dist, &[asset], "SHA256SUMS-linux-arm64-beta");
+    write_fragment(
+        &fragments,
+        "build-report-linux-arm64-beta.json",
+        &leg_fragment("linux-arm64-beta"),
+    );
+    let mut warnings = Vec::new();
+    make_release_report(
+        &release_args(&temp.path, &dist, &fragments),
+        &repo_env(),
+        &mut warnings,
+    )
+    .expect("release");
+    let warnings = String::from_utf8(warnings).expect("utf8");
+    assert!(
+        warnings.contains(
+            "dropping optional leg linux-arm64-beta: reims-studio-linux-arm64-beta.AppImage is missing"
+        ),
         "{warnings}"
     );
     let report = read_report(&temp.path.join("BUILD_REPORT.json"));

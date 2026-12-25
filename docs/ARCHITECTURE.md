@@ -173,7 +173,7 @@ change that contradicts it must update the document in the same pull request.
 
 ## Host requirements
 
-The shipped hosts are Windows x64 and Linux x86-64. ARM64 launcher builds are published as a beta (`reims-studio-windows-arm64-beta.exe`, `reims-studio-linux-arm64-beta.tar.gz`), untested on real hardware and with no support claim. Beta does not mean stripped down: on Linux ARM the ARM engine from the separate `engines-arm-<channel>` release runs arm64 macOS VMs through `reims-ctl` (KVM), while Windows ARM64 has only the launcher - upstream `reims-vgpu` has no Windows ARM64 support, so its catalog stays empty.
+The shipped hosts are Windows x64 and Linux x86-64. ARM64 launcher builds are published as a beta (`reims-studio-windows-arm64-beta.exe`, `reims-studio-linux-arm64-beta.tar.gz`, `reims-studio-linux-arm64-beta.AppImage`), untested on real hardware and with no support claim. Beta does not mean stripped down: on Linux ARM the ARM engine from the separate `engines-arm-<channel>` release runs arm64 macOS VMs through `reims-ctl` (KVM), while Windows ARM64 has only the launcher - upstream `reims-vgpu` has no Windows ARM64 support, so its catalog stays empty.
 
 Engine bundles are selected by host OS *and* CPU architecture (`HostArch`; an absent `arch` means x86_64), so an ARM host only accepts `aarch64` bundles from the ARM index and an x64 host only `x86_64`/absent ones from the shared index. On ARM hosts the x86_64 VM start path is refused with an explanation: the platform adapter only renders the x86_64 command (`qemu-system-x86_64`, q35), and arm64 macOS VMs are created and started through `reims-ctl` instead (creation remains Linux-only). See [ENGINE.md](ENGINE.md#arm-channel-beta).
 

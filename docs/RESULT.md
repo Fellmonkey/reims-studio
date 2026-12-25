@@ -11,6 +11,7 @@ A Reims Studio release publishes a launcher, engine bundles and a JSON engine in
 | `reims-studio-linux-x64.AppImage` | Linux x64 AppImage built from the same release leg: launcher and `reims-clip-tool` under `usr/bin`, the layer pair, desktop entry and icons, `LICENSE`/`NOTICE`, and a bundled `libxkbcommon-x11` stack under `usr/lib/reims-studio/lib`; `AppRun` sets `LD_LIBRARY_PATH` and defaults `REIMS_PORTABLE_DIR` to `$XDG_DATA_HOME/reims-studio` |
 | `reims-studio-windows-arm64-beta.exe` | Windows ARM64 **beta** launcher (same packaging as the x64 exe); published only when its non-blocking beta leg succeeds, untested on real hardware, no support claim |
 | `reims-studio-linux-arm64-beta.tar.gz` | Linux ARM64 **beta** launcher with the x64 tarball layout; same beta caveats as the Windows ARM64 asset |
+| `reims-studio-linux-arm64-beta.AppImage` | Linux ARM64 **beta** AppImage with the x64 AppImage layout and the aarch64 `libxkbcommon-x11` stack; published only when its non-blocking beta leg succeeds, same beta caveats |
 | `SHA256SUMS` | Checksums of the launcher files the release actually carries (x64 always; the ARM64 beta legs only when they succeeded), merged by the single publish job (the only checksum asset; the autoupdater verifies against it) |
 | Engine archives | Per OS, channel, architecture and pinned revision (`win64-<channel>-<revision>.tar.zst`, `linux64-...` under `engines-<channel>`; `linux_aarch64-...` under the separate ARM release `engines-arm-<channel>`, beta); SHA256 in the matching `index.json` ([ENGINE.md](ENGINE.md#arm-channel-beta)) |
 | `index.json` | Available engines, checksums, supported macOS range; one per channel and architecture (`engines-<channel>` for x64, `engines-arm-<channel>` for ARM) |
@@ -28,8 +29,11 @@ Every launcher asset carries build provenance attested by
 `NOTICE` travel inside the Linux tarball and AppImage; the Windows launcher is
 a single `.exe` asset. The release report requires the x64 Linux leg to ship
 both the tarball and the AppImage and checks both against the merged
-`SHA256SUMS`; `scripts/build_appimage.sh` builds the AppImage with pinned
-`appimagetool` and type2 runtime downloads verified by SHA-256.
+`SHA256SUMS`; an ARM64 beta leg that arrives must also ship its AppImage
+(missing one drops the optional beta leg with a warning, like a missing main
+asset). `scripts/build_appimage.sh` picks the x86_64 or aarch64 tooling and
+`libxkbcommon-x11` closure from the leg's suffix, with pinned `appimagetool`
+and type2 runtime downloads verified by SHA-256.
 
 ### Linux packaging, AppImage and NixOS
 
@@ -70,9 +74,10 @@ opt-in through Settings → Appearance or `update check --channel <channel>`).
   prerelease, so a prerelease cannot reach stable users.
 - Versions compare with SemVer precedence (`0.7.0-alpha.1 < 0.7.0-alpha.2 <
   0.7.0`); build metadata is ignored.
-- The platform asset is `reims-studio-linux-x64.AppImage` when the running
-  process was started from an AppImage on x86-64 Linux; every other build uses
-  the portable asset names.
+- The platform asset is `reims-studio-linux-x64.AppImage` on x86-64 Linux or
+  `reims-studio-linux-arm64-beta.AppImage` on ARM64 Linux when the running
+  process was started from an AppImage; every other build uses the portable
+  asset names.
 
 Two channel axes exist and are independent:
 

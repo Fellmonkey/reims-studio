@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Linux x86_64 AppImage from one release leg's dist directory.
+# Build the Linux AppImage for one release leg's dist directory.
 #
 # Usage: scripts/build_appimage.sh <dist-dir> <suffix> <output.AppImage>
 #
@@ -7,6 +7,8 @@
 # reims-studio-<suffix>, reims-clip-tool and the Vulkan layer pair. The
 # desktop entry, icons, LICENSE and NOTICE come from the repository. APPIMAGETOOL
 # overrides the appimagetool executable (default: appimagetool on PATH).
+# The AppImage architecture follows <suffix>: linux-x64 -> x86_64,
+# linux-arm64-beta -> aarch64.
 #
 # The AppDir keeps the portable layout inside usr/bin (so the clipboard
 # resolver still finds reims-clip-tool beside the launcher), bundles
@@ -26,6 +28,15 @@ output="$3"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 binary_name="reims-studio-${suffix}"
 appimagetool="${APPIMAGETOOL:-appimagetool}"
+
+case "$suffix" in
+    *arm64*|*aarch64*) appimage_arch="aarch64" ;;
+    *x64*|*x86_64*) appimage_arch="x86_64" ;;
+    *)
+        echo "build_appimage: unsupported Linux suffix: $suffix" >&2
+        exit 1
+        ;;
+esac
 
 for required in \
     "$dist_dir/$binary_name" \
@@ -56,13 +67,15 @@ bundle_xkbcommon() {
     local libdir="$1"
     local source_lib=""
     if command -v ldconfig >/dev/null 2>&1; then
-        source_lib="$(ldconfig -p 2>/dev/null | awk '/libxkbcommon-x11\.so\.0 .*x86-64/ {print $NF; exit}')"
+        source_lib="$(ldconfig -p 2>/dev/null | awk '/libxkbcommon-x11\.so\.0/ {print $NF; exit}')"
     fi
     if [ -z "$source_lib" ]; then
         local candidate
         for candidate in \
             /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 \
             /lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 \
+            /usr/lib/aarch64-linux-gnu/libxkbcommon-x11.so.0 \
+            /lib/aarch64-linux-gnu/libxkbcommon-x11.so.0 \
             /usr/lib64/libxkbcommon-x11.so.0 \
             /usr/lib/libxkbcommon-x11.so.0; do
             if [ -e "$candidate" ]; then
@@ -162,6 +175,6 @@ fi
 
 # appimagetool is itself an AppImage; extraction-and-run avoids requiring FUSE
 # (containers, minimal CI runners). ARCH selects the embedded runtime.
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$appimagetool" "${tool_args[@]}" "$appdir" "$output"
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$appimage_arch" "$appimagetool" "${tool_args[@]}" "$appdir" "$output"
 chmod 755 "$output"
-echo "build_appimage: wrote $output"
+echo "build_appimage: wrote $output ($appimage_arch)"

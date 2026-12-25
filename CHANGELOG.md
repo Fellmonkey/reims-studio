@@ -20,6 +20,10 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Linux ARM64 beta AppImage release asset (`reims-studio-linux-arm64-beta.AppImage`): the linux-arm64-beta leg builds an aarch64 AppImage with the aarch64 `appimagetool` and type2 runtime (both pinned and SHA-256-verified), bundles the aarch64 `libxkbcommon-x11` closure, is smoke-tested by extracting `AppRun`, and updates in place like the x64 AppImage; the release report requires it when the ARM64 beta leg ships, and ARM64 AppImage builds select it as their update asset.
+
 ## [0.6.4] - 2026-12-25
 
 ### Added
