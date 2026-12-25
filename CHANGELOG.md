@@ -20,6 +20,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.4] - 2026-12-25
+
 ### Added
 
 - Linux x64 AppImage release asset (`reims-studio-linux-x64.AppImage`): bundles `libxkbcommon-x11` and the clipboard helper, keeps portable data in `$XDG_DATA_HOME/reims-studio` unless `REIMS_PORTABLE_DIR` is set, points autostart at the AppImage file, and updates itself by replacing the `.AppImage` asset; `release-app.yml` builds it with pinned `appimagetool` and runtime downloads, smoke-tests the extracted `AppRun`, and the release report requires it beside the tarball.
