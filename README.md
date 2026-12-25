@@ -220,17 +220,22 @@ individually toggleable):
 - `vulkan` — adds `vulkan-loader` to `hardware.graphics.extraPackages` and
   enables `hardware.graphics`.
 - `kvmIgnoreMsrs` — persists `options kvm ignore_msrs=Y` in modprobe config.
-- `maxMapCount` — sets `vm.max_map_count` to 4194304.
+- `maxMapCount` - sets `vm.max_map_count` to 4194304. Doctor only warns about a
+  low value on NVIDIA hosts, but raising it is safe on any Vulkan GPU.
 - `udevRules` — installs the USB passthrough and raw-disk rules at
   `/etc/udev/rules.d/70-reims-ctl-usb.rules` and `71-reims-ctl-disk.rules`,
   where Doctor looks for them.
 
 The USB passthrough rule intentionally excludes hubs; Doctor's USB usability
-probe skips hub nodes (`bDeviceClass` 09) to match it.
+probe skips hub nodes (`bDeviceClass` 09) to match it. The rules grant access to
+the active session and the `kvm`/`disk` groups; add your user to those groups
+(`users.users.<name>.extraGroups = [ "kvm" "disk" ];`) for `/dev/kvm` and
+non-session raw-disk access.
 
 Reboot after the first rebuild so the `kvm` module parameter takes effect. Set
 `programs.reims-studio.hostTuning.enable = false` (or toggle individual
-options) to manage them yourself.
+options) to manage them yourself; `vm.max_map_count` is only a default, so an
+explicit `boot.kernel.sysctl."vm.max_map_count"` value wins.
 
 The prebuilt macOS guest helpers (clipboard agent, window-geometry helper and
 overlay panel) are embedded by default from the committed baseline in

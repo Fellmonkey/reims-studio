@@ -3,6 +3,9 @@ self:
 let
   cfg = config.programs.reims-studio;
 
+  # Keep these exact lines in sync with UDEV_RULE in
+  # crates/app/src/host_facts/mod.rs and DISK_UDEV_RULE in
+  # crates/app/src/host_setup/linux.rs: Doctor compares each file line by line.
   usbRule = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
   diskRule = "SUBSYSTEM==\"block\", KERNEL==\"sd*|hd*|nvme*|mmcblk*\", GROUP=\"disk\", MODE=\"0660\", TAG+=\"uaccess\"";
 
@@ -33,7 +36,8 @@ in
         description = ''
           Configure the Linux host prerequisites Reims Studio's Doctor checks.
           Each fix can be toggled separately below; disable this to manage all
-          of them yourself.
+          of them yourself. The defaults are safe to leave on, but they do
+          change system-wide settings (graphics, sysctl, modprobe, udev).
         '';
       };
 
@@ -61,8 +65,12 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Set `vm.max_map_count` to 4194304, the Doctor's target for the
-          default 8 GiB guest on an NVIDIA host.
+          Set `vm.max_map_count` to 4194304 for a default 8 GiB guest.
+          Doctor only warns about a low value on NVIDIA hosts (where larger
+          guests otherwise copy buffers), but raising it is safe on any
+          Vulkan GPU. Defined below normal priority so an explicit
+          `boot.kernel.sysctl."vm.max_map_count"` value wins, while still
+          raising NixOS's own 1048576 default.
         '';
       };
 
@@ -88,12 +96,10 @@ in
       hardware.graphics.extraPackages = [ pkgs.vulkan-loader ];
     })
     (lib.mkIf (cfg.enable && cfg.hostTuning.enable && cfg.hostTuning.kvmIgnoreMsrs) {
-      boot.extraModprobeConfig = ''
-        options kvm ignore_msrs=Y
-      '';
+      boot.extraModprobeConfig = "options kvm ignore_msrs=Y\n";
     })
     (lib.mkIf (cfg.enable && cfg.hostTuning.enable && cfg.hostTuning.maxMapCount) {
-      boot.kernel.sysctl."vm.max_map_count" = 4194304;
+      boot.kernel.sysctl."vm.max_map_count" = lib.mkOverride 500 4194304;
     })
     (lib.mkIf (cfg.enable && cfg.hostTuning.enable && cfg.hostTuning.udevRules) {
       services.udev.packages = [ udevRules ];

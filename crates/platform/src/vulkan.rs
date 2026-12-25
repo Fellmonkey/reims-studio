@@ -10,7 +10,7 @@
     reason = "loads the system Vulkan loader through ash; the instance is created and destroyed inside one probe and no Vulkan pointers escape"
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Result of asking the Vulkan loader itself for physical devices.
@@ -47,27 +47,47 @@ pub struct VulkanInfoProbe {
     pub versions: Vec<(u32, u32, u32)>,
 }
 
-/// Whether the platform Vulkan loader is present where drivers install it.
+/// Fixed FHS loader dirs checked after `LD_LIBRARY_PATH`: Debian/Ubuntu put
+/// the loader in `lib/<triplet>/`, Fedora/RHEL in `lib64`, Arch in `/usr/lib`
+/// and NixOS in the opengl-driver profile instead of `/usr/lib`.
+const FHS_VULKAN_LOADER_DIRS: [&str; 5] = [
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/run/opengl-driver/lib",
+];
+
+/// Candidate dirs for [`vulkan_loader_present`]: the FHS/NixOS dirs plus every
+/// non-empty `LD_LIBRARY_PATH` entry. The dynamic loader searches
+/// `LD_LIBRARY_PATH` before the cache, so the Nix package wrapper (which
+/// points it at nixpkgs `vulkan-loader`) is seen even without an FHS
+/// `libvulkan.so.1` or an opengl-driver profile entry.
+fn vulkan_loader_search_dirs(ld_library_path: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = FHS_VULKAN_LOADER_DIRS.iter().map(PathBuf::from).collect();
+    if let Some(value) = ld_library_path {
+        dirs.extend(std::env::split_paths(value).filter(|entry| !entry.as_os_str().is_empty()));
+    }
+    dirs
+}
+
+/// Whether any `dir` contains the Vulkan loader shared object.
+fn vulkan_loader_present_in(dirs: &[&Path]) -> bool {
+    dirs.iter().any(|dir| dir.join("libvulkan.so.1").is_file())
+}
+
+/// Whether the platform Vulkan loader is present where drivers install it or
+/// on `LD_LIBRARY_PATH`.
 #[must_use]
 pub fn vulkan_loader_present() -> bool {
     if cfg!(windows) {
         Path::new("C:\\Windows\\System32\\vulkan-1.dll").is_file()
     } else {
-        // Multiarch library dirs (Debian/Ubuntu put the loader in
-        // `lib/<triplet>/`, which dlopen finds but a bare `/usr/lib` check
-        // misses): x86_64 and aarch64 variants alongside the generic paths.
-        // NixOS has no FHS /usr/lib; the loader lives in the opengl-driver
-        // profile instead. This list is loader .so.1 files only — the
-        // matching NixOS ICD dir is enumerated in `gpu_probe::icd_files`.
-        [
-            "/usr/lib/libvulkan.so.1",
-            "/usr/lib64/libvulkan.so.1",
-            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
-            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
-            "/run/opengl-driver/lib/libvulkan.so.1",
-        ]
-        .iter()
-        .any(|path| Path::new(path).is_file())
+        // Loader .so.1 files only - the matching NixOS ICD dir is enumerated
+        // in `gpu_probe::icd_files`.
+        let dirs = vulkan_loader_search_dirs(std::env::var_os("LD_LIBRARY_PATH").as_deref());
+        let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        vulkan_loader_present_in(&refs)
     }
 }
 
@@ -257,7 +277,11 @@ pub fn parse_vulkaninfo(output: &str) -> VulkanInfoProbe {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisposeOnDrop, parse_vulkaninfo};
+    use super::{
+        DisposeOnDrop, FHS_VULKAN_LOADER_DIRS, parse_vulkaninfo, vulkan_loader_present_in,
+        vulkan_loader_search_dirs,
+    };
+    use std::path::{Path, PathBuf};
 
     /// The instance guard disposes its resource exactly once: on the normal
     /// path, and (via unwinding) on the error paths a probe can take.
@@ -359,5 +383,43 @@ GPU1:
         assert!(!parse_vulkaninfo("Vulkan instance version: 1.4.0\n").old_loader);
         assert!(parse_vulkaninfo("Vulkan instance version: 1.2.999\n").old_loader);
         assert!(!parse_vulkaninfo("no version here\n").old_loader);
+    }
+
+    #[test]
+    fn vulkan_loader_probe_finds_a_loader_via_ld_library_path() {
+        struct TempDir {
+            path: std::path::PathBuf,
+        }
+        impl TempDir {
+            fn new(name: &str) -> Self {
+                let path = std::env::temp_dir()
+                    .join(format!("reims-platform-{name}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).expect("temp dir");
+                Self { path }
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        let absent = TempDir::new("vulkan-absent");
+        let present = TempDir::new("vulkan-present");
+        assert!(!vulkan_loader_present_in(&[absent.path.as_path()]));
+        std::fs::write(present.path.join("libvulkan.so"), b"").expect("unversioned lib");
+        assert!(
+            !vulkan_loader_present_in(&[present.path.as_path()]),
+            "the Doctor probe needs the .so.1 soname"
+        );
+        std::fs::write(present.path.join("libvulkan.so.1"), b"").expect("loader lib");
+        assert!(vulkan_loader_present_in(&[present.path.as_path()]));
+        let joined = std::env::join_paths([present.path.as_path()]).expect("join path");
+        let dirs = vulkan_loader_search_dirs(Some(joined.as_os_str()));
+        let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        assert!(vulkan_loader_present_in(&refs));
+        let empty = vulkan_loader_search_dirs(Some(std::ffi::OsStr::new("")));
+        assert_eq!(empty.len(), FHS_VULKAN_LOADER_DIRS.len());
     }
 }

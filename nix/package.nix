@@ -43,9 +43,9 @@ let
 
   # Everything the launcher loads with dlopen at runtime: the X11/Wayland
   # stack, libxkbcommon-x11 and the Vulkan loader. The wrapper exports these
-  # through LD_LIBRARY_PATH so NixOS needs no FHS /usr/lib; the xkbcommon
-  # probe searches LD_LIBRARY_PATH and the NixOS module adds vulkan-loader to
-  # /run/opengl-driver/lib for the Vulkan loader probe.
+  # through LD_LIBRARY_PATH so NixOS needs no FHS /usr/lib; both the xkbcommon
+  # and Vulkan loader probes search LD_LIBRARY_PATH, and the NixOS module also
+  # adds vulkan-loader to /run/opengl-driver/lib for other consumers.
   runtimeLibs = [
     libxkbcommon
     libx11

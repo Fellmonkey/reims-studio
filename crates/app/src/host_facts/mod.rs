@@ -6,6 +6,7 @@
 //! On Windows all WMI queries are issued in one PowerShell process: starting
 //! PowerShell nine times made a Doctor run take fourteen seconds.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use reims_core::prelude::{CpuVendor, HostOs};
@@ -569,9 +570,9 @@ struct Sound {
 /// Device nodes under `dev_root` that belong to USB hubs
 /// (`bDeviceClass == "09"`): the passthrough udev rule intentionally
 /// excludes hubs, so the Doctor must not require them to be openable.
-fn usb_hub_nodes(sysfs_root: &Path, dev_root: &Path) -> std::collections::BTreeSet<PathBuf> {
+fn usb_hub_nodes(sysfs_root: &Path, dev_root: &Path) -> BTreeSet<PathBuf> {
     let Ok(entries) = std::fs::read_dir(sysfs_root) else {
-        return std::collections::BTreeSet::new();
+        return BTreeSet::new();
     };
     entries
         .flatten()
@@ -600,6 +601,10 @@ fn usb_hub_nodes(sysfs_root: &Path, dev_root: &Path) -> std::collections::BTreeS
         .collect()
 }
 
+/// Whether every non-hub USB device node under `dev_root` is openable and the
+/// upstream udev rule is installed when any such device exists. Pure over the
+/// root paths and openability predicate so the hub-skip logic is testable
+/// without a real `/dev/bus/usb`.
 fn usb_devices_usable_in(
     dev_root: &Path,
     sysfs_root: &Path,

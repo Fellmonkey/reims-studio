@@ -62,8 +62,10 @@ fixes, all enabled by default: `vulkan` (adds `vulkan-loader` to
 and `udevRules` (installs the USB passthrough and raw-disk rules at
 `70-reims-ctl-usb.rules` and `71-reims-ctl-disk.rules`, the paths Doctor reads).
 Doctor's USB usability probe skips hub nodes (`bDeviceClass` 09) because the
-upstream passthrough rule intentionally excludes hubs. Source checkouts commit
-the prebuilt macOS guest helpers under `crates/app/assets-prebuilt/`, so the
+upstream passthrough rule intentionally excludes hubs, and the Vulkan loader
+probe also accepts a loader from `LD_LIBRARY_PATH` (the Nix package wrapper
+supplies it). Source checkouts commit the prebuilt macOS guest helpers under
+`crates/app/assets-prebuilt/`, so the
 default source
 and Nix builds embed them like the official bundles; `guestAssets` (a directory
 with `guest-agent`, `wingeom` and `overlayd`) can override that baseline.
