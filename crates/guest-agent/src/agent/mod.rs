@@ -1145,6 +1145,11 @@ impl Agent {
         crate::macos::spawn_drag_watcher(Arc::clone(&self.drag_wake));
         #[cfg(target_os = "macos")]
         drag_in::spawn(self.client.clone(), self.config.state_dir().to_path_buf());
+        // A fresh agent clears an earlier process's mount retry stamp and
+        // starts the mount pass at once, so a manual start after a boot-time
+        // attempt without network gets the live WebDAV mount without waiting.
+        share::clear_mount_attempts(self.config.state_dir());
+        self.maybe_start_mount_tick();
         loop {
             if self.shutdown_requested() {
                 break;

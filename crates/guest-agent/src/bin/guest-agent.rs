@@ -28,6 +28,9 @@
 //!   usage error (exit 2).
 
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use reims_guest_agent::dns_proxy::{DnsProxyConfig, run as run_dns_proxy_srv};
 use reims_guest_agent::update::{UpdateOutcome, Updater};
@@ -78,6 +81,80 @@ fn updater_from(config: &AgentConfig) -> Option<Updater> {
     )
 }
 
+/// Whether this process was started by launchd, whose background copy has
+/// no Local Network permission on current macOS; a copy launched from
+/// Terminal inherits the Terminal's permission instead.
+#[cfg(target_os = "macos")]
+fn launched_by_launchd() -> bool {
+    #[expect(
+        unsafe_code,
+        reason = "getppid reads the parent pid without spawning a subprocess"
+    )]
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "getppid has no preconditions and only reads the parent pid"
+    )]
+    unsafe {
+        getppid() == 1
+    }
+}
+
+/// Stops the LaunchAgent copy when a Terminal copy starts: the background
+/// copy cannot reach the bridge on current macOS, and two agents would share
+/// mount and drag-in state.
+#[cfg(target_os = "macos")]
+fn bootout_launchd_agent() {
+    let Ok(output) = std::process::Command::new("id").arg("-u").output() else {
+        return;
+    };
+    let Ok(uid) = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u32>()
+    else {
+        return;
+    };
+    let _ = std::process::Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/studio.reims.clip-agent")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Holds `agent.lock` for the agent's lifetime. A Terminal copy first stops
+/// the LaunchAgent copy (its KeepAlive would otherwise race this lock); if
+/// another agent still holds the lock, this one exits instead of running a
+/// second tick loop, mount supervisor and drag-in worker.
+fn acquire_agent_instance(config: &AgentConfig) -> Option<reims_guest_agent::FileLockGuard> {
+    #[cfg(target_os = "macos")]
+    let from_launchd = launched_by_launchd();
+    #[cfg(not(target_os = "macos"))]
+    let from_launchd = false;
+    #[cfg(target_os = "macos")]
+    if !from_launchd {
+        bootout_launchd_agent();
+    }
+    let _ = std::fs::create_dir_all(config.state_dir());
+    let path = config.state_dir().join("agent.lock");
+    let wait = if from_launchd {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_secs(4)
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(lock) = reims_guest_agent::try_acquire_file_lock(&path) {
+            return Some(lock);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `--agent`: build the loop from the environment and run it until
 /// Ctrl-C. A missing bridge token is a startup failure (exit 1).
 /// Before the loop
@@ -91,6 +168,10 @@ fn run_agent() -> i32 {
             eprintln!("guest-agent: {error}");
             return 1;
         }
+    };
+    let Some(_agent_lock) = acquire_agent_instance(&config) else {
+        eprintln!("guest-agent: another agent is already running");
+        return 0;
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

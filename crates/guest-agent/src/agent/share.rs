@@ -401,6 +401,25 @@ pub fn cksum_signature(input: &str) -> String {
     format!("{} {}", posix_cksum(input.as_bytes()), input.len())
 }
 
+/// Clears persisted mount retry stamps when an agent starts: a fresh
+/// process should try the WebDAV mount on its first mount tick instead of
+/// waiting out the five-minute gate from an earlier process whose bridge was
+/// unreachable.
+pub(super) fn clear_mount_attempts(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("mount-attempt-")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// `mount.attempt` retry gate (the shell 300 s between mount
 /// attempts while the bridge is unreachable).
 const MOUNT_RETRY_SECS: u64 = 300;

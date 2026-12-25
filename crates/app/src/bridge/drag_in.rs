@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 /// How long the guest's native drag source has to come on screen before the
 /// session is abandoned.
-const READY_WAIT: Duration = Duration::from_millis(2500);
+const READY_WAIT: Duration = Duration::from_millis(4000);
 /// How long after pressing the panel the guest has to confirm that its native
 /// drag began; a press that misses the panel is released before then.
 const CONFIRM_WAIT: Duration = Duration::from_millis(2500);

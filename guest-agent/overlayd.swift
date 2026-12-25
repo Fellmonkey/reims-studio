@@ -1325,7 +1325,7 @@ final class DragInController: NSObject, NSDraggingSource {
                 beginPanel(id: wait.id, x: wait.x, y: wait.y, paths: wait.paths)
                 return
             }
-            if Date().timeIntervalSince(wait.since) > 0.8 {
+            if Date().timeIntervalSince(wait.since) > 3.0 {
                 waiting = nil
                 emit("failed \(wait.id) missing-file")
                 return
