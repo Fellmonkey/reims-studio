@@ -537,7 +537,7 @@ mod ports;
 pub(crate) use ports::{
     allocate_bridge_port, bridge_port_agent_warning, bridge_port_file, bridge_port_for,
     bridge_port_in, effective_guest_agent_port, guest_agent_legacy_ports_in, guest_agent_ports_in,
-    parse_conf_legacy_ports, parse_conf_port,
+    parse_conf_legacy_ports, parse_conf_port, persist_bridge_port,
 };
 
 pub(crate) fn save_settings(studio: &Studio) -> AppResult<()> {

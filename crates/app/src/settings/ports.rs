@@ -172,20 +172,23 @@ pub(crate) fn allocate_bridge_port(root: &Path, name: &str) -> u16 {
     base
 }
 
-/// The stable loopback bridge port for `name`. Persists the allocation on
-/// first use (owner-only) so registration, bridge start, CLI and headless
-/// daemon all agree, even when `settings.toml` changes later.
+/// The stable loopback bridge port for `name`. Pure (no filesystem writes):
+/// a preflight call before VM creation must never create `vms/<name>` and
+/// trip the duplicate-VM guard. Once a VM is created, `create_vm` persists
+/// this allocation so registration, bridge start, CLI and headless daemon
+/// all agree even when `settings.toml` changes later.
 pub(crate) fn bridge_port_for(root: &Path, name: &str) -> u16 {
-    if let Some(port) = persisted_bridge_port(root, name) {
-        return port;
-    }
-    let port = allocate_bridge_port(root, name);
+    persisted_bridge_port(root, name).unwrap_or_else(|| allocate_bridge_port(root, name))
+}
+
+/// Persists one VM's allocated bridge port (owner-only). Called by
+/// `create_vm` after `vms/<name>` has been claimed atomically.
+pub(crate) fn persist_bridge_port(root: &Path, name: &str, port: u16) {
     let path = bridge_port_file(root, name);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = crate::fsutil::write_atomic_private(&path, port.to_string().as_bytes());
-    port
 }
 
 /// The `port=` value of a served `guest-tools.conf` (one `key=value`
@@ -423,5 +426,21 @@ mod tests {
         )
         .expect("conf");
         assert_eq!(bridge_port_for(root, "gamma"), 8083);
+    }
+
+    #[test]
+    fn bridge_port_allocation_does_not_create_the_vm_folder() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_settings(root, 8080, 4444);
+        let port = bridge_port_for(root, "new-vm");
+        assert_eq!(port, 8080);
+        assert!(
+            !root.join("vms/new-vm").exists(),
+            "a preflight port lookup must not claim the VM folder before the duplicate-VM guard"
+        );
+        persist_bridge_port(root, "new-vm", port);
+        assert_eq!(bridge_port_for(root, "new-vm"), port);
+        assert!(root.join("vms/new-vm/bridge.port").is_file());
     }
 }

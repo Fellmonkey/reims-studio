@@ -677,6 +677,7 @@ fn clone_vm_sync_impl(
         )
         .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         let clone_port = crate::bridge_port_for(root, &name);
+        crate::settings::persist_bridge_port(root, &name, clone_port);
         // A source without a bridge.token gets a fresh token here; record its
         // last served token (if any) as a previous token so the cloned guest
         // tools can reach the clone's bridge and reconcile to the new token.

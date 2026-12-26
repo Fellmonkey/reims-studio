@@ -412,3 +412,4 @@ local/411	The active-session exit gate discarded a non-active VM's bridge exit, 
 local/412	A shared_folders mount pointing at vms/<other> exposed another VM's bridge.token through DAV	bridge_config_refuses_shared_folder_overlapping_vm_credentials
 local/413	The guest's named-folder list came from one host-wide share/.reims-folders file owned by the active VM	dav_folders_list_comes_from_this_bridges_mounts
 local/414	A guest could overwrite the shared ssh-pubkey.txt or reims-install.sh and inject keys or shell into another VM's bootstrap	guests_cannot_overwrite_or_delete_host_managed_share_files
+local/415	A preflight per-VM bridge-port lookup created vms/<name> before the duplicate-VM guard, making every fresh VM creation fail as an existing VM	bridge_port_allocation_does_not_create_the_vm_folder
