@@ -249,14 +249,7 @@ pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
     let control = handle.control_flags();
     let sink = handle.status_sink();
     write_install_script(&params.root);
-    let network_mode = crate::read_vm_config(&params.root, &params.vm_name)
-        .map(|config| reims_core::prelude::effective_network_config(&config).mode)
-        .unwrap_or_default();
-    let limits = RunnerConfig {
-        bridge_port: crate::bridge_port_in(&params.root),
-        network_mode,
-        ..RunnerConfig::default()
-    };
+    let limits = runner_limits(&params.root, &params.vm_name);
     let key = SessionKey::new(Some(params.qmp_socket.clone()), 0);
     let mut runner = Runner::new(
         Box::new(QemuFrameSource {
@@ -313,9 +306,25 @@ pub(crate) fn qmp_socket_for(root: &Path, vm_name: &str) -> PathBuf {
     crate::actions::ctl::qmp_socket_path(root, vm_name)
 }
 
+/// Runner limits for one VM from the portable root: the bridge port
+/// from `settings.toml` and the effective guest network mode from
+/// `vm.toml` (NAT when absent or unreadable).
+#[must_use]
+fn runner_limits(root: &Path, vm_name: &str) -> RunnerConfig {
+    let network_mode = crate::read_vm_config(root, vm_name)
+        .map(|config| reims_core::prelude::effective_network_config(&config).mode)
+        .unwrap_or_default();
+    RunnerConfig {
+        bridge_port: crate::bridge_port_in(root),
+        network_mode,
+        ..RunnerConfig::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{acquire_worker_guard, to_device_units};
+    use super::{acquire_worker_guard, runner_limits, to_device_units};
+    use reims_core::contracts::{NetworkConfig, NetworkMode, VmConfig};
 
     /// One VM has one driver: the guard is exclusive until its holder
     /// drops it (or its process exits, which the OS handles).
@@ -351,5 +360,55 @@ mod tests {
         assert!(staged.contains("eraseDisk APFS"), "{staged}");
         assert!(staged.contains("startosinstall"), "{staged}");
         assert!(staged.ends_with('\n'), "{staged:?}");
+    }
+
+    #[test]
+    fn runner_limits_resolve_the_vm_effective_network_mode() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let vm_dir = root.join("vms/demo");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let vm_toml = vm_dir.join("vm.toml");
+        let write = |network: Option<NetworkConfig>| {
+            let mut config = VmConfig::new("demo");
+            config.network = network;
+            std::fs::write(&vm_toml, toml::to_string(&config).expect("vm.toml fixture"))
+                .expect("vm.toml");
+        };
+
+        write(None);
+        assert_eq!(
+            runner_limits(root, "demo").network_mode,
+            NetworkMode::Nat,
+            "a VM without a [network] table is NAT"
+        );
+
+        write(Some(NetworkConfig {
+            mode: NetworkMode::Bridge,
+            uplink_guid: Some("fixture-uplink".to_owned()),
+            ..NetworkConfig::nat()
+        }));
+        assert_eq!(
+            runner_limits(root, "demo").network_mode,
+            NetworkMode::Bridge,
+            "bridge VMs fetch through the management NIC's guestfwd host"
+        );
+
+        write(Some(NetworkConfig {
+            mode: NetworkMode::Off,
+            ..NetworkConfig::nat()
+        }));
+        assert_eq!(
+            runner_limits(root, "demo").network_mode,
+            NetworkMode::Off,
+            "off VMs also use the management NIC's guestfwd host"
+        );
+
+        std::fs::remove_file(&vm_toml).expect("remove vm.toml");
+        assert_eq!(
+            runner_limits(root, "demo").network_mode,
+            NetworkMode::Nat,
+            "an unreadable vm.toml falls back to NAT"
+        );
     }
 }

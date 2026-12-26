@@ -17,12 +17,12 @@ pub(super) enum Flow {
 /// host (`10.222.0.2`). One short line with only typer-safe
 /// characters replaces typing the whole multi-line script keystroke
 /// by keystroke — every character is a conflict opportunity removed.
-/// The per-attempt `-m 10` cap matters: the first guestfwd
-/// connection after a QEMU start can hang waiting for a response
-/// that never comes (stale chardev accepted before the bridge
-/// server/portal was reachable in that shape); without a cap the
-/// loop would sit on attempt one forever instead of retrying onto
-/// a fresh connection.
+/// The per-attempt `-m 10` cap matters: the first connection after
+/// a QEMU start can hang waiting for a response that never comes
+/// (a stale `guestfwd` chardev accepted before the bridge portal
+/// was reachable, or SLIRP routing not yet up under NAT); without
+/// a cap the loop would sit on attempt one forever instead of
+/// retrying onto a fresh connection.
 #[must_use]
 pub(crate) fn install_fetch_line(bridge_port: u16, network_mode: NetworkMode) -> String {
     let host = bridge_host(network_mode);
