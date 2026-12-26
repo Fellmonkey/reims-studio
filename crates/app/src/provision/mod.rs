@@ -43,7 +43,9 @@ mod xar;
 // Wiring surface for the VM lifecycle (start sync, delete, CLI): the
 // submodules stay private, these re-exports are the integration seam.
 pub(crate) use args::{merge_provision_args, strip_provision_args};
-pub(crate) use guest_agent::{ProvisionGuestAgent, guest_agent_for_provision};
+pub(crate) use guest_agent::{
+    ProvisionGuestAgent, guest_agent_for_provision, tools_only_for_provision,
+};
 pub(crate) use lifecycle::{
     ProvisionAttachDecision, SecureRemoveOutcome, clear_provision_staged_marker,
     has_provision_staged_marker, has_provision_wipe_pending, provision_attach_decision,
@@ -315,9 +317,78 @@ pub(crate) fn build_provision_image(
         }
     }
     let image_bytes = hfs::build_hfs_plus_image_bytes(PROVISION_VOLUME_NAME, &files)?;
+    publish_provision_image(vm_dir, &image_bytes)
+}
 
+/// Account-free script carried by the tools-only image: autoinstall's
+/// provision detour types `provision-offline.sh` first, so this exits
+/// cleanly instead of failing on a missing file when no account settings
+/// were requested.
+const TOOLS_ONLY_OFFLINE_STUB: &str = "#!/bin/sh\n\
+    # Reims Studio tools-only image: no offline account provisioning was requested.\n\
+    echo 'reims-provision: tools-only image; skipping account provisioning'\n";
+
+/// Builds `<vm_dir>/.reims-studio-provision.img` carrying only the root
+/// guest-tools daemon payload and `provision-tools.sh`, with no account
+/// creation step. An autoinstall VM created without `[provision]` gets
+/// this image so the Recovery detour still installs the root daemon; the
+/// daemon installs the per-user agent after the first login, so shared
+/// folder and clipboard sync work without a manual bootstrap command.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when the payload carries no tools script or
+/// the image cannot be written/published.
+pub(crate) fn build_tools_provision_image(
+    vm_dir: &Path,
+    guest_agent: &ProvisionGuestAgent,
+) -> Result<PathBuf, ProvisionError> {
+    if vm_dir.as_os_str().is_empty() {
+        return Err(ProvisionError::Invalid(String::from(
+            "VM directory is required",
+        )));
+    }
+    let Some(tools_script) = &guest_agent.tools_script else {
+        return Err(ProvisionError::Invalid(String::from(
+            "tools payload has no provision-tools.sh",
+        )));
+    };
+    std::fs::create_dir_all(vm_dir)?;
+
+    let mut files = vec![hfs::HfsPlusFile {
+        name: "provision-offline.sh",
+        mode: 0o100755,
+        data: TOOLS_ONLY_OFFLINE_STUB.as_bytes(),
+    }];
+    for (name, data) in &guest_agent.binaries {
+        files.push(hfs::HfsPlusFile {
+            name,
+            mode: 0o100755,
+            data,
+        });
+    }
+    for file in &guest_agent.files {
+        files.push(hfs::HfsPlusFile {
+            name: file.name,
+            mode: file.mode,
+            data: &file.data,
+        });
+    }
+    files.push(hfs::HfsPlusFile {
+        name: guest_agent::TOOLS_SCRIPT_FILE,
+        mode: 0o100755,
+        data: tools_script.as_bytes(),
+    });
+
+    let image_bytes = hfs::build_hfs_plus_image_bytes(PROVISION_VOLUME_NAME, &files)?;
+    publish_provision_image(vm_dir, &image_bytes)
+}
+
+/// Writes one built GPT+HFS+ provision image atomically and resets the
+/// provision markers (staged set, wipe-pending/ready cleared).
+fn publish_provision_image(vm_dir: &Path, image_bytes: &[u8]) -> Result<PathBuf, ProvisionError> {
     let out_path = provision_image_path(vm_dir);
-    crate::fsutil::write_atomic_private(&out_path, &image_bytes)?;
+    crate::fsutil::write_atomic_private(&out_path, image_bytes)?;
 
     // Marker housekeeping mirrors the Go builder (best-effort: a marker
     // failure must not fail a successfully published image).
@@ -460,6 +531,67 @@ mod tests {
         assert_eq!(ProvisionAppearance::Light.as_str(), "light");
         assert_eq!(ProvisionAppearance::Dark.as_str(), "dark");
         assert_eq!(ProvisionAppearance::default(), ProvisionAppearance::Auto);
+    }
+
+    #[test]
+    fn tools_only_image_carries_the_daemon_payload_without_an_account() {
+        use super::build_tools_provision_image;
+        use super::guest_agent::{ProvisionGuestAgent, ProvisionPayloadFile};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let vm_dir = dir.path().join("vm");
+        let payload = ProvisionGuestAgent {
+            binaries: vec![("gt-tools-guest-agent", b"FIXTURE-AGENT")],
+            files: vec![
+                ProvisionPayloadFile {
+                    name: "gt-tools-guest-tools.conf",
+                    mode: 0o100600,
+                    data: b"token=tok\nenabled=true\n".to_vec(),
+                },
+                ProvisionPayloadFile {
+                    name: "gt-tools-studio.reims.guest-tools.plist",
+                    mode: 0o100644,
+                    data: b"<?xml version=\"1.0\"?><plist/>".to_vec(),
+                },
+            ],
+            tools_script: Some(String::from("#!/bin/sh\necho guest-tools\n")),
+        };
+        let path = build_tools_provision_image(&vm_dir, &payload).expect("build tools image");
+        assert_eq!(path, provision_image_path(&vm_dir));
+        assert!(has_provision_image(&vm_dir));
+        assert!(has_provision_staged_marker(&vm_dir));
+        assert!(!has_provision_wipe_pending(&vm_dir));
+
+        let image = std::fs::read(&path).expect("read image");
+        for name in [
+            "provision-offline.sh",
+            "provision-tools.sh",
+            "gt-tools-guest-agent",
+            "gt-tools-guest-tools.conf",
+            "gt-tools-studio.reims.guest-tools.plist",
+        ] {
+            assert!(
+                find_file_in_hfs_plus_image(&image, name).is_some(),
+                "{name} must be on the volume"
+            );
+        }
+        assert!(
+            find_file_in_hfs_plus_image(&image, "provision.pkg").is_none(),
+            "a tools-only image carries no account provisioning package"
+        );
+        let (offset, size) =
+            find_file_in_hfs_plus_image(&image, "provision-offline.sh").expect("offline stub");
+        let stub = std::str::from_utf8(&image[offset..offset + size]).expect("stub utf8");
+        for account_step in ["dscl", "createhomedir", "sysadminctl", "passwd", "dslocal"] {
+            assert!(
+                !stub.contains(account_step),
+                "the tools-only offline stub must create no account ({account_step}): {stub}"
+            );
+        }
+        let (offset, size) =
+            find_file_in_hfs_plus_image(&image, "provision-tools.sh").expect("tools script");
+        let tools = std::str::from_utf8(&image[offset..offset + size]).expect("tools utf8");
+        assert!(tools.contains("guest-tools"), "{tools}");
     }
 
     #[test]
