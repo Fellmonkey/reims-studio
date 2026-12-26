@@ -96,11 +96,24 @@ fn plan_registration_uses_custom_storage_paths() {
         Some(expected_opencore.as_str()),
         "{argv:?}"
     );
+    let default_disk = root
+        .join("vms")
+        .join("vm1")
+        .join("disk.qcow2")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let default_installer = root
+        .join("vms")
+        .join("vm1")
+        .join("installer.img")
+        .to_string_lossy()
+        .replace('\\', "/");
     assert!(
-        !argv
-            .iter()
-            .any(|arg| arg.replace('\\', "/").contains("/vms/vm1/disk.qcow2")),
-        "default disk path must not appear: {argv:?}"
+        !argv.iter().any(|arg| {
+            let normalized = arg.replace('\\', "/");
+            normalized == default_disk || normalized == default_installer
+        }),
+        "default storage paths must not appear: {argv:?}"
     );
     let _ = ctl_vm_dir(root, "vm1");
 }
