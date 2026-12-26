@@ -15,6 +15,11 @@ pub(crate) const PORTABLE_DIR_ENV: &str = "REIMS_PORTABLE_DIR";
 /// build and points at the package manager instead.
 pub(crate) const PACKAGE_MANAGER_ENV: &str = "REIMS_PACKAGE_MANAGER";
 
+/// Environment variable a wrapper sets to the path launch-at-login entries
+/// should launch. The Nix FHS wrapper runs the store launcher inside
+/// bubblewrap, so `current_exe` there is the inner binary, not the wrapper.
+pub(crate) const LAUNCH_TARGET_ENV: &str = "REIMS_LAUNCH_TARGET";
+
 /// Environment variable announcing the bundled `reims-util` to `reims-ctl`.
 pub(crate) const CTL_UTIL_ENV: &str = "REIMS_CTL_UTIL";
 

@@ -376,3 +376,4 @@ local/375	Storage migration skipped the running, suspended, raw-passthrough and 
 local/376	Cancelling a storage move left a partial destination image behind instead of cleaning it up and keeping the original files	cancel_mid_copy_removes_the_partial_destination
 local/377	WebDAV mounted read-only on macOS because OPTIONS/PROPFIND advertised only DAV class 1; responses now name classes 1 and 2	options_and_propfind_advertise_dav_class_2_for_macos_read_write_mounts
 local/378	QMP screendump could reply before the reims-vgpu display read wrote the PPM, so shots failed with no screen dump; capture now waits for the complete file	waits_for_a_screendump_file_that_lands_after_the_qmp_reply
+local/379	The Nix FHS wrapper's launch-at-login entry pointed at the inner store binary, bypassing the FHS environment so engines failed after autostart; the wrapper now supplies its path for launch-at-login	launch_target_prefers_the_appimage_then_a_wrapper_path

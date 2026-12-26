@@ -258,6 +258,20 @@ buildFHSEnv {
     cp -r ${reims-studio-unwrapped}/share/. $out/share/
     cp -r ${reims-studio-unwrapped}/lib/. $out/lib/
     ln -s ${reims-studio-unwrapped}/libexec/reims-clip-tool $out/bin/reims-clip-tool
+
+    # buildFHSEnv installs bin/reims-studio as a symlink straight to the
+    # bubblewrap script. Replace it with a tiny wrapper that exports the
+    # launcher path for launch-at-login entries: inside the FHS environment
+    # current_exe() is the inner store binary, so without this the autostart
+    # entry would bypass the FHS environment and the engine would fail again.
+    fhs_wrapper="$(readlink "$out/bin/reims-studio")"
+    rm "$out/bin/reims-studio"
+    cat > "$out/bin/reims-studio" <<EOF
+#!${stdenv.shell}
+export REIMS_LAUNCH_TARGET="$out/bin/reims-studio"
+exec "$fhs_wrapper" "\$@"
+EOF
+    chmod +x "$out/bin/reims-studio"
   '';
 
   meta = {

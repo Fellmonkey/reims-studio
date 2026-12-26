@@ -173,12 +173,28 @@ fn appimage_path_from(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 }
 
 /// The executable path external integrations should launch: the AppImage
-/// file when running from one, else the current executable.
+/// file when running from one, else the wrapper path supplied through
+/// [`crate::constants::LAUNCH_TARGET_ENV`] (the Nix FHS wrapper), else the
+/// current executable.
 pub(crate) fn launch_target() -> std::io::Result<PathBuf> {
-    match appimage_path() {
-        Some(appimage) => Ok(appimage),
-        None => std::env::current_exe(),
+    let wrapper = std::env::var_os(crate::constants::LAUNCH_TARGET_ENV);
+    launch_target_from(appimage_path(), wrapper.as_deref(), std::env::current_exe)
+}
+
+/// Resolution order of [`launch_target`], with the wrapper override as one
+/// environment value; an empty override is ignored.
+fn launch_target_from(
+    appimage: Option<PathBuf>,
+    wrapper: Option<&std::ffi::OsStr>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    if let Some(appimage) = appimage {
+        return Ok(appimage);
     }
+    if let Some(wrapper) = wrapper.filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(wrapper));
+    }
+    current_exe()
 }
 
 /// The portable root, resolved in order: `$REIMS_PORTABLE_DIR` when set (see
@@ -219,10 +235,10 @@ fn portable_root_from(
 #[cfg(test)]
 mod tests {
     use crate::fsutil::{
-        FileLock, appimage_path_from, canonical_or_self, is_portable_root, portable_root_from,
-        sibling_path, stage_bytes, write_atomic, xdg_runtime_dir,
+        FileLock, appimage_path_from, canonical_or_self, is_portable_root, launch_target_from,
+        portable_root_from, sibling_path, stage_bytes, write_atomic, xdg_runtime_dir,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn a_file_lock_excludes_a_second_holder_until_dropped() {
@@ -400,6 +416,35 @@ mod tests {
         assert_eq!(
             appimage_path_from(Some(std::ffi::OsStr::new("/home/u/Reims.AppImage"))),
             Some(std::path::PathBuf::from("/home/u/Reims.AppImage"))
+        );
+    }
+
+    #[test]
+    fn launch_target_prefers_the_appimage_then_a_wrapper_path() {
+        let fallback = || Ok(PathBuf::from("/proc/self/exe"));
+        let appimage = PathBuf::from("/home/u/Reims.AppImage");
+        let wrapper = std::ffi::OsStr::new("/nix/store/demo-reims-studio/bin/reims-studio");
+        // An AppImage still wins over a wrapper override.
+        assert_eq!(
+            launch_target_from(Some(appimage.clone()), Some(wrapper), fallback)
+                .expect("appimage wins"),
+            appimage
+        );
+        // The Nix FHS wrapper points autostart at itself instead of the
+        // inner store binary that current_exe() reports.
+        assert_eq!(
+            launch_target_from(None, Some(wrapper), fallback).expect("wrapper wins"),
+            PathBuf::from(wrapper)
+        );
+        // Empty overrides are ignored and the current executable is used.
+        assert_eq!(
+            launch_target_from(None, Some(std::ffi::OsStr::new("")), fallback)
+                .expect("empty override falls back"),
+            PathBuf::from("/proc/self/exe")
+        );
+        assert_eq!(
+            launch_target_from(None, None, fallback).expect("no override falls back"),
+            PathBuf::from("/proc/self/exe")
         );
     }
 }

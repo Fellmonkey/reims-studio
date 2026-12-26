@@ -213,9 +213,17 @@ X11/Wayland stack (including `libxkbcommon-x11`) and the Vulkan loader, while
 host GPU drivers and Vulkan ICDs come from `/run/opengl-driver`. The wrapper
 keeps portable data in `$XDG_DATA_HOME/reims-studio` (default
 `~/.local/share/reims-studio`, override with `REIMS_PORTABLE_DIR`), ships
-`reims-clip-tool` beside the launcher for clipboard sync, and marks the build
+`reims-clip-tool` beside the launcher for clipboard sync, marks the build
 as managed by Nix so the in-app updater tells you to update through Nix instead
-of overwriting the store.
+of overwriting the store, and points launch-at-login entries back at the
+wrapper so the engine still runs inside the FHS environment after login.
+
+The FHS wrapper runs the launcher inside an unprivileged bubblewrap user
+namespace, so setuid helpers such as `pkexec` and `sudo` do not work inside
+it: Doctor's in-app **Apply** buttons and automatic bridge-mode TAP setup
+cannot change the host. Apply the supported privileged prerequisites through
+`programs.reims-studio.hostTuning`, `users.users.<name>.extraGroups`, or the
+manual commands Doctor prints; NAT and off networking work without elevation.
 
 The NixOS module also configures the Linux host prerequisites Doctor checks
 through `programs.reims-studio.hostTuning` (all enabled by default, each fix
