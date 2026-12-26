@@ -28,6 +28,7 @@ use crate::vm_inventory::{ActiveHint, VmEntry, VmStatus, load_disk_info, scan_wi
 use crate::{InstallerKind, Message, Studio};
 
 mod gates;
+mod storage_move;
 
 use gates::*;
 
@@ -177,6 +178,18 @@ pub(super) fn on_vms(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.vms.clone = None;
             Task::none()
         }
+        Message::VmListAskMoveStorage(name) => storage_move::on_ask(studio, name),
+        Message::VmStorageMoveDraft(draft) => storage_move::on_draft(studio, draft),
+        Message::VmStorageMoveUseDefault => storage_move::on_use_default(studio),
+        Message::VmStorageMoveBrowse => storage_move::on_browse(studio),
+        Message::VmStorageMoveStart => storage_move::on_start(studio),
+        Message::VmStorageMoveCancel => storage_move::on_cancel(studio),
+        Message::VmStorageMoveClose => storage_move::on_close(studio),
+        Message::VmStorageMoveFinished {
+            name,
+            cancelled,
+            result,
+        } => storage_move::on_finished(studio, name, cancelled, result),
         Message::VmListDeleted { name, result } => on_deleted(studio, name, result),
         Message::VmListSnapshotOp { name, op, tag } => on_snapshot_op(studio, name, op, tag),
         Message::VmListAskSnapshotConfirm { name, op, tag } => {
@@ -269,6 +282,12 @@ fn on_vms_scanned(studio: &mut Studio, result: Result<Vec<VmEntry>, String>) -> 
         .is_some_and(|confirm| !present.contains(&confirm.vm_name))
     {
         studio.vms.snapshot_confirm = None;
+    }
+    if let Some(state) = &studio.vms.storage_move
+        && !state.running
+        && !present.contains(&state.vm_name)
+    {
+        studio.vms.storage_move = None;
     }
     if studio
         .vms
@@ -546,7 +565,8 @@ fn on_op_finished(
                 | VmOpKind::SnapshotRestore
                 | VmOpKind::SnapshotDelete
                 | VmOpKind::Clone
-                | VmOpKind::Delete => summary,
+                | VmOpKind::Delete
+                | VmOpKind::MoveStorage => summary,
             };
             studio.status = Notice::success(text.clone());
             studio.push_log(text);

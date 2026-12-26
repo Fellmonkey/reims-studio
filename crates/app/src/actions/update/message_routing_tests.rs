@@ -240,6 +240,18 @@ fn every_message() -> Vec<Message> {
         Message::VmListCloneDraft(String::from("other-clone")),
         Message::VmListConfirmClone,
         Message::VmListCancelClone,
+        Message::VmListAskMoveStorage(String::from("other")),
+        Message::VmStorageMoveDraft(String::from("D:/VMs")),
+        Message::VmStorageMoveUseDefault,
+        Message::VmStorageMoveBrowse,
+        Message::VmStorageMoveStart,
+        Message::VmStorageMoveCancel,
+        Message::VmStorageMoveClose,
+        Message::VmStorageMoveFinished {
+            name: String::from("other"),
+            cancelled: false,
+            result: Err(String::from("x")),
+        },
         Message::VmListDeleted {
             name: String::from("other"),
             result: Err(String::from("x")),
@@ -678,6 +690,14 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::VmListCloneDraft(_)
         | Message::VmListConfirmClone
         | Message::VmListCancelClone
+        | Message::VmListAskMoveStorage(_)
+        | Message::VmStorageMoveDraft(_)
+        | Message::VmStorageMoveUseDefault
+        | Message::VmStorageMoveBrowse
+        | Message::VmStorageMoveStart
+        | Message::VmStorageMoveCancel
+        | Message::VmStorageMoveClose
+        | Message::VmStorageMoveFinished { .. }
         | Message::VmListDeleted { .. }
         | Message::VmListSnapshotOp { .. }
         | Message::VmListAskSnapshotConfirm { .. }

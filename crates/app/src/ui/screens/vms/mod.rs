@@ -25,6 +25,8 @@ use crate::ui::theme as t;
 use crate::ui::{tokens, widgets};
 use crate::vm_inventory::{EngineBinding, VmEntry, VmStatus, VmWarning};
 
+mod storage_move;
+
 /// Which actions one card can offer right now; pure over the scanned entry
 /// plus its busy flag, so the whole matrix is unit-testable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +271,9 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         rtl,
         column(items).spacing(tokens::GAP_LG).width(Length::Fill),
     );
+    if studio.vms.storage_move.is_some() {
+        return storage_move::modal(studio, theme, base);
+    }
     if let Some(name) = &studio.vms.confirm_delete {
         return shadcn_iced::alert_dialog::alert_dialog(base, true)
             .title(tr.tr("dash-delete-vm-title"))
@@ -607,6 +612,12 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
         tr.tr("vms-open-folder"),
         Message::OpenPath(entry.canonical_path.to_string_lossy().into_owned()),
     );
+    let move_enabled = !studio.vms.busy.contains_key(&entry.name)
+        && crate::vm_storage_move::move_block_reason(studio, entry).is_none();
+    let move_storage: Ui<'a> = t::secondary_enabled(
+        tr.tr("vms-storage-move-action"),
+        move_enabled.then(|| Message::VmListAskMoveStorage(entry.name.clone())),
+    );
     let rows: Vec<Ui<'a>> = if entry.is_active {
         let enabled = dashboard::actions(studio);
         vec![
@@ -624,6 +635,7 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
                     .clone
                     .then_some(Message::VmListAskClone(entry.name.clone())),
             ),
+            move_storage,
             open_folder,
             t::divider(),
             t::hint(
@@ -653,6 +665,7 @@ fn overflow_menu<'a>(studio: &'a Studio, entry: &'a VmEntry, actions: VmCardActi
                     .clone
                     .then_some(Message::VmListAskClone(entry.name.clone())),
             ),
+            move_storage,
             open_folder,
             t::divider(),
             t::destructive_enabled(

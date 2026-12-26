@@ -330,6 +330,14 @@ fn domain(message: &Message) -> Domain {
         | Message::VmListCloneDraft(_)
         | Message::VmListConfirmClone
         | Message::VmListCancelClone
+        | Message::VmListAskMoveStorage(_)
+        | Message::VmStorageMoveDraft(_)
+        | Message::VmStorageMoveUseDefault
+        | Message::VmStorageMoveBrowse
+        | Message::VmStorageMoveStart
+        | Message::VmStorageMoveCancel
+        | Message::VmStorageMoveClose
+        | Message::VmStorageMoveFinished { .. }
         | Message::VmListDeleted { .. }
         | Message::VmListSnapshotOp { .. }
         | Message::VmListAskSnapshotConfirm { .. }

@@ -275,7 +275,10 @@ host hardware. You can adjust them before creating the VM. **Storage folder**
 on the same step lets each VM keep its large files (system disk, installer
 image and installer downloads) on another drive; leave it empty to keep them
 in the portable data folder. Existing installer images are picked on the
-installer-source row.
+installer-source row. Existing VMs can be relocated later from **Machines →
+More actions → Move storage…** (or **Change storage folder…** in the active
+VM's settings card); the move copies the disk and installer with progress,
+verifies them, updates the VM contract and removes the old copies.
 
 ### 5. Boot your VM
 
@@ -874,10 +877,12 @@ A fast external SSD is recommended for virtual machine disks. Choose a
 per-VM **Storage folder** on the Configure step or pass `--storage-dir` to
 `vm create`/`vm import`; the VM's contract stays in the portable folder while
 its disk, installer image and installer downloads live under the chosen
-folder. The portable folder itself still holds engines, caches, settings and
-any default-storage VMs, and can be moved under **Settings → Data folder
-location**. Make sure the destination filesystem supports the required file
-sizes and permissions.
+folder. Existing VMs can be moved between folders from **Machines → Move
+storage…**; configuration, firmware, OpenCore and tokens stay in the portable
+folder while disk and installer follow the chosen folder. The portable folder
+itself still holds engines, caches, settings and any default-storage VMs, and
+can be moved under **Settings → Data folder location**. Make sure the
+destination filesystem supports the required file sizes and permissions.
 
 </details>
 

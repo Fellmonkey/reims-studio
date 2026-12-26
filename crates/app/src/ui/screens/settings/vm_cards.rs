@@ -422,6 +422,30 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     let disk_cache_windows_note =
         disk_cache_windows_warning(win32_native_aio_supported(studio), cfg!(windows))
             .then(|| tr.tr("settings-vm-disk-cache-windows"));
+    let storage_section: Option<Ui<'a>> = studio
+        .vm_config
+        .as_ref()
+        .filter(|config| config.disk_kind != DiskKind::Raw)
+        .map(|config| {
+            let path = crate::vm_paths::storage_dir(&studio.portable_root, &studio.vm.name, config);
+            let can_move = crate::vm_storage_move::active_move_available(studio, config);
+            column![
+                t::muted(theme, tr.tr("cfg-storage-label")),
+                t::body(theme, path.display().to_string()),
+                row![
+                    t::secondary_enabled(
+                        tr.tr("settings-vm-storage-change"),
+                        can_move.then(|| Message::VmListAskMoveStorage(studio.vm.name.clone())),
+                    ),
+                    t::muted_inline(theme, tr.tr("settings-vm-storage-note")),
+                ]
+                .spacing(tokens::GAP_SM)
+                .align_y(iced::Alignment::Center)
+                .wrap(),
+            ]
+            .spacing(tokens::GAP_XS)
+            ._boxed()
+        });
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("settings-vm-eyebrow"),
@@ -488,6 +512,7 @@ pub(crate) fn vm_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ]
             .spacing(tokens::GAP_XS)
             ._boxed(),
+            format::maybe(storage_section),
             t::divider(),
             // The same raw-disk fields the wizard's ExistingDisk branch
             // offers, saved into vm.toml here: re-pick a moved host device

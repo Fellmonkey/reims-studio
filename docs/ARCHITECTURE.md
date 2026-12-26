@@ -81,7 +81,9 @@ ReimsStudio/
     ├── disk.qcow2, OpenCore.qcow2, OVMF_VARS.fd
     │       (disk.qcow2 and installer.img follow an optional custom
     │        `storage_dir` instead: <storage_dir>/<name>/ and
-    │        <storage_dir>/installers/ for downloads)
+    │        <storage_dir>/installers/ for downloads; an existing VM
+    │        moves those two files with **Move storage…**, keeping the
+    │        contract, boot files and tokens here)
     ├── OVMF_CODE.fd (optional local copy)
     ├── autoinstall.json            unattended-install checkpoint (when autoinstall ran)
     ├── .reims-studio-provision.img offline first-boot provisioning image (REIMSPROV)

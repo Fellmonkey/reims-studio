@@ -554,6 +554,8 @@ pub(crate) enum VmOpKind {
     SnapshotDelete,
     /// Download/prepare the macOS installer image.
     PrepareInstaller,
+    /// Copy the VM's large files to another storage folder.
+    MoveStorage,
 }
 
 /// A snapshot restore/delete waiting for confirmation on the Machines page,
@@ -579,6 +581,25 @@ pub(crate) struct VmCloneConfirm {
     pub draft: String,
 }
 
+/// The Machines-page storage-move modal: destination draft, worker
+/// progress/cancel atomics, and the last refusal/error kept beside it.
+pub(crate) struct VmStorageMoveUiState {
+    /// Folder name of the VM whose storage is moving.
+    pub(crate) vm_name: String,
+    /// Storage base draft as typed or picked (empty = default folder).
+    pub(crate) draft: String,
+    /// A copy worker is running; fields are locked while true.
+    pub(crate) running: bool,
+    /// Bytes copied so far, written by the worker's progress callback.
+    pub(crate) copied: Arc<AtomicU64>,
+    /// Total bytes planned, written by the same callback.
+    pub(crate) total: Arc<AtomicU64>,
+    /// Cancellation flag checked by the copy worker between chunks.
+    pub(crate) cancel: Arc<AtomicBool>,
+    /// Why the last attempt failed or was refused, shown in the modal.
+    pub(crate) error: Option<String>,
+}
+
 /// Machines-page state: the scanned inventory plus per-VM operation,
 /// expansion and lazily loaded image/snapshot details, all keyed by folder
 /// name so several VMs' background work never collides.
@@ -597,6 +618,8 @@ pub(crate) struct VmManagerUiState {
     pub(crate) confirm_delete: Option<String>,
     /// A clone waiting for its new-name confirmation, if any.
     pub(crate) clone: Option<VmCloneConfirm>,
+    /// The storage-move modal, if open.
+    pub(crate) storage_move: Option<VmStorageMoveUiState>,
     /// A snapshot restore/delete waiting for confirmation, if any.
     pub(crate) snapshot_confirm: Option<VmSnapshotConfirm>,
     /// Lazily loaded `qemu-img info` per VM name.
@@ -619,6 +642,7 @@ impl Default for VmManagerUiState {
             progress: std::collections::BTreeMap::new(),
             confirm_delete: None,
             clone: None,
+            storage_move: None,
             snapshot_confirm: None,
             images: std::collections::BTreeMap::new(),
             image_stamps: std::collections::BTreeMap::new(),
