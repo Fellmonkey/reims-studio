@@ -76,7 +76,6 @@ pub(crate) fn guest_agent_for_provision(
     bridge_port: u16,
     clipboard_text_max_bytes: u64,
     mode: NetworkMode,
-    enabled: bool,
 ) -> Option<ProvisionGuestAgent> {
     let token = token.trim();
     if token.is_empty() {
@@ -94,8 +93,12 @@ pub(crate) fn guest_agent_for_provision(
     );
     let plist = crate::vm::render_guest_plist_at(&install_path);
     let host = crate::constants::bridge_host(mode);
+    // Neither the user nor the root conf bakes in the guest-tools switch:
+    // the bridge refuses `/tools` and `/bootstrap` with 403 while the switch
+    // is off, so turning it on later activates the pre-installed files
+    // automatically.
     let conf =
-        crate::vm::guest_tools_conf(token, host, bridge_port, clipboard_text_max_bytes, enabled);
+        crate::vm::guest_tools_conf(token, host, bridge_port, clipboard_text_max_bytes, true);
     Some(ProvisionGuestAgent {
         binaries: vec![
             (AGENT_FILE, agent),
@@ -117,7 +120,7 @@ pub(crate) fn guest_agent_for_provision(
             ProvisionPayloadFile {
                 name: ROOT_CONF_FILE,
                 mode: 0o100600,
-                data: root_conf(token, host, bridge_port, enabled).into_bytes(),
+                data: root_conf(token, host, bridge_port).into_bytes(),
             },
             ProvisionPayloadFile {
                 name: ROOT_PLIST_FILE,
@@ -138,7 +141,6 @@ pub(crate) fn tools_only_for_provision(
     token: &str,
     bridge_port: u16,
     mode: NetworkMode,
-    enabled: bool,
 ) -> Option<ProvisionGuestAgent> {
     let token = token.trim();
     if token.is_empty()
@@ -155,7 +157,7 @@ pub(crate) fn tools_only_for_provision(
             ProvisionPayloadFile {
                 name: ROOT_CONF_FILE,
                 mode: 0o100600,
-                data: root_conf(token, host, bridge_port, enabled).into_bytes(),
+                data: root_conf(token, host, bridge_port).into_bytes(),
             },
             ProvisionPayloadFile {
                 name: ROOT_PLIST_FILE,
@@ -172,13 +174,23 @@ pub(crate) fn tools_only_for_provision(
 /// guest binary as an artifact and does not link its crate).
 const ROOT_CONF_MIN_UID: u32 = 500;
 
-/// The daemon's root-only conf: bridge address/credential, the VM switch,
-/// and the console-account resolution floor. Values are sanitized like the
-/// user conf (no control characters can inject a second key).
-pub(crate) fn root_conf(token: &str, host: &str, port: u16, enabled: bool) -> String {
-    let mut conf = crate::vm::guest_tools_conf(token, host, port, 0, enabled);
-    conf.push_str(&format!("min_uid={ROOT_CONF_MIN_UID}\n"));
-    conf
+/// The daemon's root-only conf: bridge address/credential and the
+/// console-account resolution floor. It deliberately carries no `enabled=`
+/// line: the bridge's 403 enforces the VM switch, so an install made while
+/// guest tools are off activates automatically once the switch is turned on.
+/// Values are sanitized like the user conf (no control characters can inject
+/// a second key).
+pub(crate) fn root_conf(token: &str, host: &str, port: u16) -> String {
+    let sanitize = |text: &str| -> String {
+        text.chars()
+            .filter(|character| !character.is_control())
+            .collect()
+    };
+    format!(
+        "host={}\nport={port}\ntoken={}\nmin_uid={ROOT_CONF_MIN_UID}\n",
+        sanitize(host.trim()),
+        sanitize(token.trim())
+    )
 }
 
 #[cfg(test)]
@@ -285,6 +297,44 @@ mod tests {
         assert!(!offline.contains("__REIMS_"));
     }
 
+    /// Neither the offline provision payload nor the tools-only autoinstall
+    /// payload bakes in `enabled=false`: the bridge's 403 enforces the switch
+    /// while it is off, so enabling guest tools later activates the installed
+    /// root daemon automatically with no manual bootstrap.
+    #[test]
+    fn provision_payloads_never_bake_the_guest_tools_switch_off() {
+        let root_conf = root_conf("tok", "10.0.2.2", 8080);
+        assert!(!root_conf.contains("enabled="), "{root_conf}");
+        assert!(root_conf.contains("token=tok\n"), "{root_conf}");
+        if crate::vm::GUEST_AGENT_BIN.is_empty() {
+            eprintln!("skipping: no embedded macOS guest binaries in this build");
+            return;
+        }
+        let full =
+            super::guest_agent_for_provision("reimstest", "tok", 8080, 1024, NetworkMode::Nat)
+                .expect("full payload");
+        let tools = tools_only_for_provision("tok", 8080, NetworkMode::Nat).expect("tools payload");
+        for payload in [&full, &tools] {
+            let conf = payload
+                .files
+                .iter()
+                .find(|file| file.name == ROOT_CONF_FILE)
+                .expect("root conf");
+            let text = std::str::from_utf8(&conf.data).expect("utf8");
+            assert!(!text.contains("enabled="), "{text}");
+        }
+        let user_conf = full
+            .files
+            .iter()
+            .find(|file| file.name == CONF_FILE)
+            .expect("user conf");
+        assert!(
+            std::str::from_utf8(&user_conf.data)
+                .expect("utf8")
+                .contains("enabled=true\n")
+        );
+    }
+
     #[test]
     fn account_only_image_stays_possible_without_a_payload() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -311,7 +361,7 @@ mod tests {
             eprintln!("skipping: this build has no embedded macOS guest binaries");
             return;
         }
-        let payload = tools_only_for_provision("tok", 8080, NetworkMode::Nat, true)
+        let payload = tools_only_for_provision("tok", 8080, NetworkMode::Nat)
             .expect("embedded agent builds the tools payload");
         assert_eq!(payload.binaries.len(), 1);
         assert_eq!(payload.binaries[0].0, ROOT_AGENT_FILE);
@@ -338,13 +388,12 @@ mod tests {
         assert!(plist.contains("--tools-daemon"), "{plist}");
         assert!(plist.contains("RunAtLoad"), "{plist}");
         assert!(plist.contains("KeepAlive"), "{plist}");
-        // The root conf carries the console-account floor and the token.
-        let conf = root_conf("tok", "10.0.2.2", 8080, true);
+        // The root conf carries the console-account floor and the token,
+        // and never bakes in an off switch (bridge 403 enforces it).
+        let conf = root_conf("tok", "10.0.2.2", 8080);
         assert!(conf.contains("token=tok\n"), "{conf}");
         assert!(conf.contains("min_uid=500\n"), "{conf}");
-        assert!(conf.contains("enabled=true\n"), "{conf}");
-        let off = root_conf("tok", "10.0.2.2", 8080, false);
-        assert!(off.contains("enabled=false\n"), "{off}");
+        assert!(!conf.contains("enabled="), "{conf}");
     }
 
     /// The assembly path with this build's real embedded binaries: a
@@ -356,9 +405,7 @@ mod tests {
     fn real_payload_uses_the_embedded_binaries_when_staged() {
         use super::guest_agent_for_provision;
 
-        assert!(
-            guest_agent_for_provision("reimstest", "", 8080, 0, NetworkMode::Nat, true).is_none()
-        );
+        assert!(guest_agent_for_provision("reimstest", "", 8080, 0, NetworkMode::Nat).is_none());
         if crate::vm::GUEST_AGENT_BIN.is_empty()
             || crate::vm::GUEST_WINGEOM_BIN.is_empty()
             || crate::vm::GUEST_OVERLAYD_BIN.is_empty()
@@ -367,7 +414,7 @@ mod tests {
             return;
         }
         let payload =
-            guest_agent_for_provision("reimstest", " tok-123 ", 8080, 0, NetworkMode::Nat, true)
+            guest_agent_for_provision("reimstest", " tok-123 ", 8080, 0, NetworkMode::Nat)
                 .expect("staged binaries + token build a payload");
         assert_eq!(payload.binaries.len(), 4);
         assert_eq!(

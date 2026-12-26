@@ -465,13 +465,35 @@ pub(crate) fn set_vm_graphics(studio: &mut Studio, graphics: GraphicsMode) -> Ap
     })
 }
 
-/// Replaces the VM's guest-tools switch and saves it. Applies at the next
-/// bridge start: off stops serving the tools manifest and payload, and no
-/// update is pushed; files already installed in the guest are kept.
+/// Replaces the VM's guest-tools switch and saves it. When the bridge is
+/// running, the live switch is flipped immediately and the staged payload is
+/// refreshed (so `/bootstrap` and `/tools` answer 403 right away when off and
+/// serve the current payload when on); otherwise it applies at the next
+/// bridge start. Files already installed in the guest are never removed.
 pub(crate) fn set_vm_guest_tools(studio: &mut Studio, enabled: bool) -> AppResult<()> {
     update_saved_config(studio, |config| {
         config.guest_tools = enabled;
-    })
+    })?;
+    if let Some(handle) = &studio.bridge.guest_tools_handle {
+        *handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+        if let Some((port, token)) = crate::bridge::live_bridge_credentials(studio)
+            && let Err(error) = crate::vm::prepare_guest_agent(
+                &studio.portable_root,
+                &token,
+                &port.to_string(),
+                crate::current_clipboard_policy(studio)
+                    .limits
+                    .max_text_bytes,
+                studio.form.network_mode,
+                enabled,
+            )
+        {
+            studio.push_log(error.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Replaces the VM's audio choice and saves it. Applies at the next

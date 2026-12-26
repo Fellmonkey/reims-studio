@@ -201,20 +201,25 @@ fn generate_outcome(
         let _ = crate::vm::apply_vm_update(root, name, |config| config.guest_tools = false);
     }
     let guest_tools = config.guest_tools && !parsed.no_guest_tools;
-    let guest_agent = if !guest_tools {
-        None
-    } else {
-        let token = std::fs::read_to_string(vm_dir.join("bridge.token")).unwrap_or_default();
+    let token = std::fs::read_to_string(vm_dir.join("bridge.token")).unwrap_or_default();
+    let bridge_port = crate::settings::bridge_port_in(root);
+    let mode = reims_core::contracts::effective_network_config(&config).mode;
+    // Even with `--no-guest-tools`, stage the root LaunchDaemon payload: its
+    // conf carries no off switch and the bridge refuses `/tools` with 403
+    // while off, so enabling guest tools later activates the daemon without
+    // a manual bootstrap command.
+    let guest_agent = if guest_tools {
         crate::provision::guest_agent_for_provision(
             &account_name,
             token.trim(),
-            crate::settings::bridge_port_in(root),
+            bridge_port,
             reims_core::contracts::effective_clipboard_policy(&config)
                 .limits
                 .max_text_bytes,
-            reims_core::contracts::effective_network_config(&config).mode,
-            guest_tools,
+            mode,
         )
+    } else {
+        crate::provision::tools_only_for_provision(token.trim(), bridge_port, mode)
     };
     if let Err(error) = crate::provision::build_provision_image(
         &vm_dir,

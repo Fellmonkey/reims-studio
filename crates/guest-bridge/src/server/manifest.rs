@@ -106,6 +106,16 @@ pub(super) async fn handle_tools(
 /// File name of the guest-tools version manifest (served at
 /// `/tools/guest-agent.version`).
 pub(crate) const MANIFEST_NAME: &str = "guest-agent.version";
+/// Name of the served per-user conf.
+pub(crate) const USER_CONF_NAME: &str = "guest-tools.conf";
+/// Name of the served root-daemon conf.
+pub(crate) const DAEMON_CONF_NAME: &str = "guest-tools-daemon.conf";
+/// Files a guest holding a recently rotated token may still fetch so both
+/// the root daemon and the user agent can learn the new token and bridge
+/// address. Every other `/tools/` file stays behind the current token.
+pub(crate) fn is_conf_reconcile_file(name: &str) -> bool {
+    matches!(name, MANIFEST_NAME | USER_CONF_NAME | DAEMON_CONF_NAME)
+}
 
 /// `GET /dav-manifest/<folder-id>`: one tab-separated line per regular
 /// file below the folder — base64 relative path, size, mtime epoch

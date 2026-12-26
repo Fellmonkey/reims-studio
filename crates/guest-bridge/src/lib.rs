@@ -61,6 +61,9 @@ use tokio::sync::Mutex;
 /// base64 body (see [`MAX_BODY_BYTES`]).
 const BODY_ENVELOPE_SLACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum number of rotated tokens kept for conf reconciliation.
+const MAX_PREVIOUS_TOKENS: usize = 8;
+
 /// Maximum accepted request body for buffered (non-DAV) uploads at the
 /// default clipboard policy limits: the
 /// `/files` portal and the clipboard routes share this one cap with the
@@ -267,8 +270,16 @@ pub struct BridgeConfig {
     /// Whether the guest-tools routes (`/bootstrap`, `/tools/...`) are
     /// served at all. Off stops the automation: both answer `403` and no
     /// payload is served. Files already installed in the guest are never
-    /// touched by the host.
+    /// touched by the host. Mirrored by [`BridgeConfig::guest_tools_handle`]
+    /// so the launcher can flip the switch on a running bridge.
     pub guest_tools: bool,
+    /// Shared live switch behind [`BridgeConfig::guest_tools_handle`].
+    guest_tools_handle: Arc<RwLock<bool>>,
+    /// Recently valid bridge tokens kept for conf/manifest reconciliation
+    /// after `vms/<name>/bridge.token` changed (see
+    /// [`BridgeConfig::with_previous_tokens`]). Never authorize anything
+    /// except the version manifest and conf files on `/tools/`.
+    pub previous_tokens: Vec<String>,
     /// Extra loopback ports the bridge also listens on, so a guest agent
     /// installed against an older bridge port can still reach the bridge
     /// after the port setting changed (the agent then migrates itself to
@@ -313,6 +324,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("share_dir", &self.share_dir)
             .field("tools_dir", &self.tools_dir)
             .field("guest_tools", &self.guest_tools)
+            .field("previous_tokens", &self.previous_tokens.len())
             .field("extra_ports", &self.extra_ports)
             .field("folders", &self.folders)
             .field("clipboard_policy", &self.clipboard_policy)
@@ -378,6 +390,8 @@ impl BridgeConfig {
             share_dir,
             tools_dir,
             guest_tools: true,
+            guest_tools_handle: Arc::new(RwLock::new(true)),
+            previous_tokens: Vec::new(),
             extra_ports: Vec::new(),
             clipboard_policy: Arc::new(RwLock::new(ClipboardPolicy {
                 sync_files: true,
@@ -530,6 +544,46 @@ impl BridgeConfig {
     #[must_use]
     pub fn with_guest_tools(mut self, enabled: bool) -> Self {
         self.guest_tools = enabled;
+        *self
+            .guest_tools_handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+        self
+    }
+
+    /// A clone of the shared guest-tools switch, for live updates after this
+    /// configuration has been handed to [`serve`].
+    #[must_use]
+    pub fn guest_tools_handle(&self) -> Arc<RwLock<bool>> {
+        Arc::clone(&self.guest_tools_handle)
+    }
+
+    /// Records up to `MAX_PREVIOUS_TOKENS` recently valid bridge tokens for
+    /// conf reconciliation. They authorize only
+    /// `/tools/guest-agent.version`, `/tools/guest-tools.conf` and
+    /// `/tools/guest-tools-daemon.conf`: a guest agent or root daemon still
+    /// holding a rotated token can fetch the conf naming the current one and
+    /// migrate itself, without widening the bearer boundary for any other
+    /// route (clipboard, DAV, input or binaries).
+    #[must_use]
+    pub fn with_previous_tokens(
+        mut self,
+        tokens: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        for token in tokens {
+            let token = token.into();
+            let token = token.trim();
+            if !token.is_empty()
+                && token != self.token
+                && !self.previous_tokens.iter().any(|t| t == token)
+            {
+                self.previous_tokens.push(token.to_owned());
+            }
+            if self.previous_tokens.len() >= MAX_PREVIOUS_TOKENS {
+                self.previous_tokens.truncate(MAX_PREVIOUS_TOKENS);
+                break;
+            }
+        }
         self
     }
 
@@ -589,6 +643,15 @@ impl PartialEq for BridgeConfig {
             && self.share_dir == other.share_dir
             && self.tools_dir == other.tools_dir
             && self.guest_tools == other.guest_tools
+            && *self
+                .guest_tools_handle
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                == *other
+                    .guest_tools_handle
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            && self.previous_tokens == other.previous_tokens
             && self.extra_ports == other.extra_ports
             && self.folders == other.folders
             && *self
@@ -786,6 +849,8 @@ pub(crate) struct DavLock {
 
 struct State {
     token: String,
+    /// Recently valid tokens accepted only for conf/manifest reconciliation.
+    previous_tokens: Vec<String>,
     /// `POST /host-drag` credential; `None` or empty disables the route (`503`).
     drag_token: Option<String>,
     /// Live host-drag / guest drag-in relay; `None` disables its routes.
@@ -795,8 +860,8 @@ struct State {
     share_dir: PathBuf,
     /// Host-only guest-tools payload root (never inside a served share).
     tools_dir: PathBuf,
-    /// Whether `/bootstrap` and `/tools/...` are served.
-    guest_tools: bool,
+    /// Live switch for `/bootstrap` and `/tools/...`.
+    guest_tools_handle: Arc<RwLock<bool>>,
     folders: Vec<SharedFolderMount>,
     clipboard: Mutex<ClipboardState>,
     /// This bridge instance's opaque session epoch (see

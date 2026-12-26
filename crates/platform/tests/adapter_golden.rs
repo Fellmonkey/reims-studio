@@ -47,7 +47,7 @@ fn spec(
         installer_image: installer.then(|| String::from("BaseSystem.img")),
         qmp_port: 4444,
         bridge_port: 8080,
-        legacy_bridge_port: None,
+        legacy_bridge_ports: Vec::new(),
         shader_cache_dir: String::from("../../cache/shaders/linux64"),
         disable_video_decode: false,
         gpu_select: String::new(),

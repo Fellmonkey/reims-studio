@@ -572,26 +572,65 @@ pub(crate) fn parse_conf_port(conf: &str) -> Option<u16> {
     conf_value(conf, "port").and_then(|value| value.parse().ok())
 }
 
-/// The `legacy_port=` value of a served `guest-tools.conf`: the previous
-/// agent port the bridge keeps listening on (and the management guestfwd
-/// keeps mapped) until the agent has migrated to `port=`.
-pub(crate) fn parse_conf_legacy_port(conf: &str) -> Option<u16> {
-    conf_value(conf, "legacy_port").and_then(|value| value.parse().ok())
+/// The `legacy_port=` values of a served `guest-tools.conf`, in file order:
+/// the previous agent ports the bridge keeps listening on (and the
+/// management guestfwd keeps mapped) until every installed agent and root
+/// daemon has migrated to `port=`. Multiple lines are allowed so two
+/// consecutive port changes never strand an agent still on the first port.
+pub(crate) fn parse_conf_legacy_ports(conf: &str) -> Vec<u16> {
+    conf_values(conf, "legacy_port")
+        .filter_map(|value| value.parse::<u16>().ok())
+        .collect()
 }
 
 /// First value of `key=` in a flat conf.
 fn conf_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
-    conf.lines().find_map(|line| {
+    conf_values(conf, key).next()
+}
+
+/// Every value of `key=` in a flat conf, in file order.
+fn conf_values<'a>(conf: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
+    conf.lines().filter_map(move |line| {
         let (name, value) = line.trim_end_matches('\r').split_once('=')?;
         (name.trim() == key).then(|| value.trim())
     })
 }
 
-/// The previous agent port recorded in `guest-tools/guest-tools.conf`,
-/// when one is there to read (the dual-listen/guestfwd grace port).
-pub(crate) fn guest_agent_legacy_port_in(root: &std::path::Path) -> Option<u16> {
-    let conf = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf")).ok()?;
-    parse_conf_legacy_port(&conf)
+/// Every agent port recorded in `guest-tools/guest-tools.conf` (current
+/// first, then legacy ports), when one is there to read; an older `share/`
+/// plist supplies the current port on a pre-conf install.
+pub(crate) fn guest_agent_ports_in(root: &std::path::Path) -> Vec<u16> {
+    if let Ok(conf) = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf")) {
+        let mut ports = Vec::new();
+        if let Some(port) = parse_conf_port(&conf) {
+            ports.push(port);
+        }
+        ports.extend(parse_conf_legacy_ports(&conf));
+        if !ports.is_empty() {
+            return ports;
+        }
+    }
+    std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist"))
+        .ok()
+        .and_then(|plist| parse_guest_agent_port(&plist))
+        .into_iter()
+        .collect()
+}
+
+/// The previous agent ports recorded in `guest-tools/guest-tools.conf`,
+/// when one is there to read (the dual-listen/guestfwd grace ports).
+pub(crate) fn guest_agent_legacy_ports_in(root: &std::path::Path) -> Vec<u16> {
+    let Ok(conf) = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf"))
+    else {
+        return Vec::new();
+    };
+    let mut ports = parse_conf_legacy_ports(&conf);
+    if ports.is_empty()
+        && let Some(port) = parse_conf_port(&conf)
+    {
+        ports.push(port);
+    }
+    ports
 }
 
 /// Extracts the `REIMS_BRIDGE_PORT` value from a rendered guest

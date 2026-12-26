@@ -25,10 +25,10 @@ pub(crate) struct NetworkSockets {
     /// The guest-bridge server port on the host loopback (the
     /// management netdev's guestfwd target).
     pub bridge_port: u16,
-    /// The previous bridge port the installed agent may still dial, kept
-    /// listening (and guestfwd-mapped) until it migrates. `None` when no
-    /// port change was recorded.
-    pub legacy_bridge_port: Option<u16>,
+    /// The previous bridge ports an installed agent or root daemon may still
+    /// dial, kept listening (and guestfwd-mapped) until it migrates. Empty
+    /// when no port change was recorded.
+    pub legacy_bridge_ports: Vec<u16>,
 }
 
 /// The [`NetworkSockets`] of `name` under `root`: inside the VM's ctl
@@ -61,8 +61,14 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
     NetworkSockets {
         bridge: socket_in(&dir, "bridge.sock", "bridge", SOCKET_PATH_MAX),
         bridge_port,
-        legacy_bridge_port: crate::settings::guest_agent_legacy_port_in(root)
-            .filter(|port| *port != bridge_port),
+        legacy_bridge_ports: {
+            let mut ports = crate::settings::guest_agent_legacy_ports_in(root)
+                .into_iter()
+                .filter(|port| *port != bridge_port)
+                .collect::<Vec<_>>();
+            ports.dedup();
+            ports
+        },
     }
 }
 
