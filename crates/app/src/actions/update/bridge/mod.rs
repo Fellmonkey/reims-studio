@@ -58,14 +58,7 @@ fn group(message: &Message) -> Option<BridgeGroup> {
 
 /// Credentials of the in-process bridge for the current VM.
 pub(super) fn bridge_credentials(studio: &Studio) -> Option<(u16, String)> {
-    let port = studio.form.bridge_port.trim().parse::<u16>().ok()?;
-    // Must be the same file `start_bridge` reads. reims-ctl keeps its own copy
-    // of the VM config under `reims-ctl/vms`, but the bridge token lives in the
-    // portable VM folder; reading the wrong copy produced a 401 on every sync.
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
-    let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
-        .unwrap_or_else(|_| studio.bridge.token.clone());
-    Some((port, token.trim().to_owned()))
+    crate::bridge::live_bridge_credentials(studio)
 }
 
 /// Consecutive failed loopback probes before the bridge is reported down.

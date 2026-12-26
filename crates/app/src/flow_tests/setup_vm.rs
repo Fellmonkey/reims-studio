@@ -64,3 +64,37 @@ fn vm_step_writes_vm_and_token() {
         reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm config");
     assert_eq!(config.scan_policy, crate::constants::SCAN_POLICY);
 }
+
+/// Autoinstall with the guest-tools switch initially off still stages the
+/// tools-only REIMSPROV image, so the root LaunchDaemon is installed natively
+/// and activates automatically once the switch is turned on (B2).
+#[test]
+fn autoinstall_with_guest_tools_off_stages_the_root_daemon_image() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut studio = boot_with_root(directory.path());
+    let id = if cfg!(windows) {
+        "win64-master-test"
+    } else {
+        "linux64-master-test"
+    };
+    write_manifest(directory.path(), id);
+    studio.installed_engine_id = Some(String::from(id));
+    studio.form.autoinstall_enabled = true;
+    studio.form.autoinstall_sla_accepted = true;
+    studio.form.guest_tools = false;
+    let job = vm_create_job(&studio).expect("vm job");
+    assert!(job.autoinstall.is_some(), "autoinstall intent is set");
+    assert!(!job.guest_tools, "guest tools start off");
+    let config = match create_vm(&job) {
+        Ok(config) => config,
+        Err(error) => {
+            assert!(crate::vm::GUEST_AGENT_BIN.is_empty(), "{error}");
+            return;
+        }
+    };
+    let vm_dir = directory.path().join("vms").join(&config.name);
+    assert!(
+        crate::provision::has_provision_tools_script(&vm_dir),
+        "the tools-only REIMSPROV image carries provision-tools.sh even while guest tools are off"
+    );
+}

@@ -60,6 +60,13 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
         }
         Message::InstallerKind(kind) => {
             studio.installer.kind = kind;
+            // An imported disk never boots the REIMSPROV Recovery detour, so
+            // a provision intent left checked in the wizard would build an
+            // image that is never attached. Clear the flag with the kind.
+            if kind == crate::InstallerKind::ExistingDisk {
+                studio.form.provision_enabled = false;
+                studio.form.provision_sla_accepted = false;
+            }
             Task::none()
         }
         Message::InstallerPrepared(result) => {
@@ -204,5 +211,34 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
             Task::none()
         }
         _ => Task::none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{InstallerKind, Message};
+
+    /// Switching the wizard to an imported disk clears any offline-provision
+    /// intent: an existing disk never boots the REIMSPROV Recovery detour, so
+    /// keeping the flag would embed an image that is never attached.
+    #[test]
+    fn installer_kind_existing_disk_clears_the_provision_flag() {
+        let (_dir, mut studio) = crate::test_support::test_studio();
+        studio.installer.kind = InstallerKind::Offline;
+        studio.form.provision_enabled = true;
+        studio.form.provision_sla_accepted = true;
+        let _ = super::on_install(
+            &mut studio,
+            Message::InstallerKind(InstallerKind::ExistingDisk),
+        );
+        assert_eq!(studio.installer.kind, InstallerKind::ExistingDisk);
+        assert!(!studio.form.provision_enabled);
+        assert!(!studio.form.provision_sla_accepted);
+        assert!(
+            crate::vm::vm_config(&studio)
+                .expect("config")
+                .provision
+                .is_none()
+        );
     }
 }

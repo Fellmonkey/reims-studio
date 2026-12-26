@@ -261,7 +261,7 @@ pub fn check(portable_root: &Path, mode: Mode) -> Result<CheckReport, String> {
         installer_image,
         qmp_port: settings.qmp_port,
         bridge_port: settings.bridge_port,
-        legacy_bridge_port: sockets.legacy_bridge_port,
+        legacy_bridge_ports: sockets.legacy_bridge_ports,
         shader_cache_dir: String::from("../../cache/shaders/default"),
         disable_video_decode: false,
         gpu_select: settings.gpu_select.clone(),

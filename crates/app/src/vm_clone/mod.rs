@@ -676,6 +676,20 @@ fn clone_vm_sync_impl(
             .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()).into_bytes());
         crate::fsutil::write_atomic_private(&clone_dir.join("bridge.token"), &token_bytes)
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
+        // A source without a bridge.token gets a fresh token here; record its
+        // last served token (if any) as a previous token so the cloned guest
+        // tools can reach the clone's bridge and reconcile to the new token.
+        if std::fs::read(source_dir.join("bridge.token")).is_err() {
+            if let Ok(last) = std::fs::read_to_string(source_dir.join("bridge.last-token")) {
+                crate::bridge::remember_previous_bridge_token(&clone_dir, last.trim());
+            }
+            if let Ok(previous) = std::fs::read_to_string(source_dir.join("bridge.previous-tokens"))
+            {
+                for token in previous.lines() {
+                    crate::bridge::remember_previous_bridge_token(&clone_dir, token.trim());
+                }
+            }
+        }
         if do_register {
             let client = CtlClient::at(root.to_path_buf(), engine_id.clone());
             client

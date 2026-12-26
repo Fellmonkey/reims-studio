@@ -66,6 +66,11 @@ pub const OVERLAYD_BINARY_NAME: &str = "overlayd";
 pub const PLIST_NAME: &str = "reims-clip-agent.plist";
 /// Name of the served conf (host, port, token, enabled, clipboard cap).
 pub const CONF_NAME: &str = "guest-tools.conf";
+/// Name of the served root-daemon conf (host, port, token, legacy ports,
+/// min_uid). The root daemon reconciles its own root-only copy from this
+/// verified payload so network, port, token and switch changes propagate
+/// without manual bootstrap.
+pub const DAEMON_CONF_NAME: &str = "guest-tools-daemon.conf";
 /// Cap on the version manifest body.
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 /// First retry delay after a failed attempt at one version; doubles per

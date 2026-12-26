@@ -21,15 +21,16 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         .display()
         .to_string();
     let bridge_port = studio.form.bridge_port.trim();
+    let served_port = studio.bridge.served_port.map(|port| port.to_string());
     let bridge_url = format::bridge_base_url(
-        crate::constants::bridge_host(studio.form.network_mode),
-        bridge_port,
+        studio
+            .bridge
+            .served_bootstrap_host
+            .unwrap_or_else(|| crate::constants::bridge_host(studio.form.network_mode)),
+        served_port.as_deref().unwrap_or(bridge_port),
     );
     let dav_url = format!("{bridge_url}/dav");
-    let bootstrap = match crate::bridge::bridge_install_secret(studio) {
-        Some(secret) => format!("curl -fsS {bridge_url}/bootstrap?secret={secret} | sh"),
-        None => format!("curl -fsS {bridge_url}/bootstrap | sh"),
-    };
+    let bootstrap = bootstrap_command(studio);
     let tr = &studio.locale;
     // The per-VM switch: off stops serving the tools payload and every
     // update, and the card hides the bootstrap/reinstall actions (nothing
@@ -207,20 +208,19 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         ),
         format::maybe(ime_hint.then(|| t::muted(theme, tr.tr("dash-ime-hint"))),),
         format::maybe(
-            (!studio.bridge.agent_active && policy.enabled && guest_tools)
-                .then(|| t::code(theme, bootstrap.clone())),
+            bootstrap
+                .as_ref()
+                .map(|command| t::code(theme, command.clone()))
         ),
-        format::maybe(
-            (!studio.bridge.agent_active && policy.enabled && guest_tools).then(|| {
-                row![t::secondary(
-                    tr.tr("dash-copy-command"),
-                    Message::CopyText(bootstrap.clone())
-                )]
-                .spacing(tokens::GAP_SM)
-                .wrap()
-                ._boxed()
-            })
-        ),
+        format::maybe(bootstrap.as_ref().map(|command| {
+            row![t::secondary(
+                tr.tr("dash-copy-command"),
+                Message::CopyText(command.clone())
+            )]
+            .spacing(tokens::GAP_SM)
+            .wrap()
+            ._boxed()
+        })),
         network,
         format::maybe(studio.bridge.network_report.as_ref().map(|report| {
             let lines = report.trim().replace('\n', " · ");
@@ -321,4 +321,72 @@ pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
         "",
         body,
     )
+}
+
+/// The bootstrap command the dashboard may show. Gated only by the guest
+/// tools switch and the absence of an active agent — the clipboard policy
+/// never hides it — and always aimed at the bridge actually running so a
+/// pending port or network-mode change cannot render a command the live
+/// bridge rejects.
+pub(crate) fn bootstrap_command(studio: &Studio) -> Option<String> {
+    if !studio.form.guest_tools || studio.bridge.agent_active {
+        return None;
+    }
+    let host = studio
+        .bridge
+        .served_bootstrap_host
+        .unwrap_or_else(|| crate::constants::bridge_host(studio.form.network_mode));
+    let port = studio.bridge.served_port.map(|port| port.to_string());
+    let url = format::bridge_base_url(
+        host,
+        port.as_deref()
+            .unwrap_or_else(|| studio.form.bridge_port.trim()),
+    );
+    Some(match crate::bridge::bridge_install_secret(studio) {
+        Some(secret) => format!("curl -fsS {url}/bootstrap?secret={secret} | sh"),
+        None => format!("curl -fsS {url}/bootstrap | sh"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bootstrap_command;
+
+    /// The manual bootstrap command is shown whenever guest tools are on and
+    /// no agent is active, even with `[clipboard] enabled=false` (matching the
+    /// Setup install step and the CLI's guest diagnostics).
+    #[test]
+    fn dashboard_shows_bootstrap_with_clipboard_disabled() {
+        let (_dir, mut studio) = crate::test_support::test_studio();
+        studio.form.guest_tools = true;
+        studio.form.clipboard.enabled = false;
+        studio.bridge.agent_active = false;
+        let command = bootstrap_command(&studio).expect("bootstrap is available");
+        assert!(command.contains("/bootstrap"), "{command}");
+        studio.form.guest_tools = false;
+        assert_eq!(bootstrap_command(&studio), None);
+        studio.form.guest_tools = true;
+        studio.bridge.agent_active = true;
+        assert_eq!(bootstrap_command(&studio), None);
+    }
+
+    /// A saved port or network-mode change does not make the dashboard render
+    /// a command against the new port while the live bridge still listens on
+    /// the old one.
+    #[test]
+    fn dashboard_bootstrap_follows_the_running_bridge_after_a_port_change() {
+        let (_dir, mut studio) = crate::test_support::test_studio();
+        studio.vm.name = String::from("vm1");
+        studio.form.guest_tools = true;
+        studio.form.bridge_port = String::from("9090");
+        studio.bridge.served_port = Some(8080);
+        studio.bridge.served_bootstrap_host = Some("10.0.2.2");
+        studio.bridge.install_secret = Some((String::from("vm1"), String::from("secret")));
+        let command = bootstrap_command(&studio).expect("bootstrap");
+        assert!(
+            command.contains("http://10.0.2.2:8080/bootstrap?secret=secret"),
+            "{command}"
+        );
+        assert!(!command.contains("9090"), "{command}");
+    }
 }

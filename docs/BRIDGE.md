@@ -71,7 +71,15 @@ strict:
 - With the VM's guest-tools switch off, `/bootstrap` and `/tools/...`
   answer `403 Forbidden` (`guest tools disabled`) and no payload is
   served; nothing already installed in the guest is uninstalled. The
-  switch is `guest_tools` in `vm.toml`, on by default.
+  switch is `guest_tools` in `vm.toml`, on by default, and is shared with
+  the running bridge through a live handle so toggling it takes effect
+  without restarting the VM.
+- `/tools/guest-agent.version`, `/tools/guest-tools.conf` and
+  `/tools/guest-tools-daemon.conf` also accept the bounded list of
+  previously valid tokens recorded in `vms/<name>/bridge.previous-tokens`
+  after a `bridge.token` rotation. That lets the root daemon and user agent
+  verify and fetch the conf carrying the current token and migrate
+  automatically; no other route accepts an old token.
 - `POST /host-drag` authorizes with the per-VM host-drag token
   (`host-drag.token`) only, never the guest bridge token: it accepts the live
   enter/over/leave/drop events from the engine's OLE drop target and answers a
@@ -84,10 +92,15 @@ strict:
   liveness probe; the second is the Recovery-phase script and carries no
   secrets.
 
-The bridge also listens on the previous agent port while one is recorded
-(`legacy_port=` in `guest-tools.conf`), and the management NIC maps it too,
-so changing the bridge port cannot strand an installed agent: it reaches
-the bridge on the old port, reconciles its conf to the new one and restarts.
+The bridge also listens on every port recorded in the bounded
+`legacy_port=` history of `guest-tools.conf` (and `guest-tools-daemon.conf`),
+and the management NIC maps them too, so consecutive bridge-port changes
+cannot strand an installed agent or root daemon: it reaches the bridge on
+any port it still dials, reconciles its conf to the new one and restarts.
+A headless CLI bridge is only used for the duration of the autoinstall
+worker; a plain `vm start` returns immediately without a persistent
+loopback listener, so native root-daemon updates require the GUI bridge or
+an active autoinstall worker.
 
 ## Windows: direct TAP, or capture hub (Npcap)
 

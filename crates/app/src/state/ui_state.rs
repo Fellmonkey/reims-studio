@@ -93,6 +93,19 @@ pub(crate) struct BridgeUiState {
     /// start and cleared at stop: the UI renders the install command from
     /// it instead of assuming the shared `token` field is the served one.
     pub(crate) install_secret: Option<(String, String)>,
+    /// Primary loopback port the running bridge actually bound, stamped at
+    /// start and cleared at stop so a saved port change is never rendered
+    /// as a bootstrap command the live bridge would reject.
+    pub(crate) served_port: Option<u16>,
+    /// SLIRP host of the running bridge, so a pending network-mode change
+    /// does not render a bootstrap URL the live bridge cannot reach.
+    pub(crate) served_bootstrap_host: Option<&'static str>,
+    /// Token the running bridge actually authenticates, so a host edit of
+    /// `bridge.token` mid-session cannot make the staged conf disagree with
+    /// the live bridge.
+    pub(crate) served_token: Option<String>,
+    /// Shared guest-tools switch of the running bridge, for live toggling.
+    pub(crate) guest_tools_handle: Option<std::sync::Arc<std::sync::RwLock<bool>>>,
     /// Sender that stops the in-process guest bridge with the VM.
     pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// Whether the bridge answered its last loopback health probe.

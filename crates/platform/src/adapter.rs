@@ -87,10 +87,10 @@ pub struct VmSpec {
     pub qmp_port: u16,
     /// Guest bridge port on the SLIRP gateway.
     pub bridge_port: u16,
-    /// Previous guest bridge port kept mapped for the dual-listen grace
-    /// (a port change must not strand the installed agent). `None` when no
-    /// change was recorded.
-    pub legacy_bridge_port: Option<u16>,
+    /// Previous guest bridge ports kept mapped for the multi-listen grace
+    /// (consecutive port changes must not strand the root daemon or agent).
+    /// Empty when no change was recorded.
+    pub legacy_bridge_ports: Vec<u16>,
     /// Shader cache path relative to the VM folder.
     pub shader_cache_dir: String,
     /// Whether to disable hardware video decoding with the manifest property.
@@ -535,18 +535,24 @@ fn network_socket_args(
         "guestfwd=tcp:10.222.0.2:{}-chardev:reimstools-guestfwd",
         spec.bridge_port
     );
-    if let Some(legacy) = spec
-        .legacy_bridge_port
+    for (index, legacy) in spec
+        .legacy_bridge_ports
+        .iter()
+        .copied()
         .filter(|port| *port != spec.bridge_port)
+        .enumerate()
     {
+        let chardev = if index == 0 {
+            String::from("reimstools-guestfwd-legacy")
+        } else {
+            format!("reimstools-guestfwd-legacy-{index}")
+        };
         pairs.push((
             "-chardev",
-            format!(
-                "socket,id=reimstools-guestfwd-legacy,host=127.0.0.1,port={legacy},reconnect-ms=2000"
-            ),
+            format!("socket,id={chardev},host=127.0.0.1,port={legacy},reconnect-ms=2000"),
         ));
         guestfwd.push_str(&format!(
-            ",guestfwd=tcp:10.222.0.2:{legacy}-chardev:reimstools-guestfwd-legacy"
+            ",guestfwd=tcp:10.222.0.2:{legacy}-chardev:{chardev}"
         ));
     }
     pairs.push((

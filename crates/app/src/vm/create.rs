@@ -351,7 +351,6 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 .limits
                 .max_text_bytes,
             network_mode,
-            config.guest_tools,
         );
         crate::provision::build_provision_image(
             &vm_dir,
@@ -367,23 +366,16 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         .map_err(|error| AppError::Invalid(error.to_string()))?;
         config.provision = Some(stored);
         fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
-    } else if config.autoinstall.is_some()
-        && config.guest_tools
-        && super::guest::missing_guest_binaries().is_empty()
-    {
-        // Autoinstall without offline account provisioning still needs the
-        // guest tools: stage the account-free root-daemon payload so the
-        // Recovery detour installs it before first boot, and the daemon
-        // installs the per-user agent once Setup Assistant creates the
-        // account. Without this image the old autoinstall flow typed a
-        // missing REIMSPROV script and left the shared folder unmounted
-        // until a manual dashboard bootstrap.
-        if let Some(guest_agent) = crate::provision::tools_only_for_provision(
-            &job.token,
-            bridge_port,
-            network_mode,
-            config.guest_tools,
-        ) {
+    } else if config.autoinstall.is_some() && super::guest::missing_guest_binaries().is_empty() {
+        // Every autoinstall VM stages the account-free root-daemon payload,
+        // even when guest tools start switched off: the root conf carries no
+        // `enabled=false` and the bridge refuses `/tools` and `/bootstrap`
+        // with 403 while off. Turning the switch on later therefore
+        // activates the installed root daemon automatically, with no manual
+        // bootstrap command or manual launchd load.
+        if let Some(guest_agent) =
+            crate::provision::tools_only_for_provision(&job.token, bridge_port, network_mode)
+        {
             crate::provision::build_tools_provision_image(&vm_dir, &guest_agent)
                 .map_err(|error| AppError::Invalid(error.to_string()))?;
         }

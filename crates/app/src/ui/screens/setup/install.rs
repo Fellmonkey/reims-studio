@@ -220,19 +220,18 @@ pub(super) fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                     .then(|| t::muted(theme, tr.tr("install-offline-note"))),
             ),
             t::divider(),
-            t::muted(theme, tr.tr("install-clipboard-note")),
-            t::code(
-                theme,
-                format!(
-                    "curl -fsS {}/bootstrap{} | sh",
-                    format::bridge_base_url(
-                        crate::constants::bridge_host(studio.form.network_mode),
-                        &studio.form.bridge_port,
-                    ),
-                    crate::bridge::bridge_install_secret(studio)
-                        .map(|secret| format!("?secret={secret}"))
-                        .unwrap_or_default()
-                ),
+            format::maybe(
+                (studio.form.guest_tools && !studio.bridge.agent_active).then(|| {
+                    column![
+                        t::muted(theme, tr.tr("install-clipboard-note")),
+                        t::code(
+                            theme,
+                            dashboard::bootstrap_command(studio).unwrap_or_default()
+                        ),
+                    ]
+                    .spacing(tokens::GAP_SM)
+                    ._boxed()
+                })
             ),
         ]
         .spacing(tokens::GAP_MD)

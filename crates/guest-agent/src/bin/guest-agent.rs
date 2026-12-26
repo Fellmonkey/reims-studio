@@ -237,9 +237,11 @@ fn run_dns_proxy() -> i32 {
 
 /// `--tools-daemon`: the root LaunchDaemon that keeps the console user's
 /// agent installed and loaded. It reads its root-only conf for the bridge
-/// address, runs until killed, and exits after replacing its own binary
-/// (launchd `KeepAlive` restarts it). A missing or incomplete conf is a
-/// loud startup failure so the daemon's log shows it.
+/// address, runs until killed, and exits after replacing its own binary or
+/// reconciling its root-only conf from the host-served
+/// `guest-tools-daemon.conf` (launchd `KeepAlive` restarts it with a fresh
+/// `BridgeTransport`). A missing or incomplete conf is a loud startup
+/// failure so the daemon's log shows it.
 fn run_tools_daemon() -> i32 {
     use reims_guest_agent::tools_daemon::{
         BridgeTransport, DaemonConf, DaemonConfig, DaemonPaths, SystemHost, ToolsDaemon,
@@ -266,14 +268,22 @@ fn run_tools_daemon() -> i32 {
         );
         return 1;
     };
-    let transport =
-        match BridgeTransport::new(format!("{host}:{port}"), token, std::env::temp_dir()) {
-            Ok(transport) => transport,
-            Err(error) => {
-                eprintln!("guest-agent tools-daemon: {error}");
-                return 1;
-            }
-        };
+    let transport = match BridgeTransport::new(
+        format!("{host}:{port}"),
+        token.clone(),
+        std::env::temp_dir(),
+    ) {
+        Ok(transport) => transport.with_fallback_authorities(
+            ["10.0.2.2", "10.222.0.2"]
+                .into_iter()
+                .map(|fallback| format!("{fallback}:{port}")),
+            &token,
+        ),
+        Err(error) => {
+            eprintln!("guest-agent tools-daemon: {error}");
+            return 1;
+        }
+    };
     let mut daemon = ToolsDaemon::new(
         SystemHost,
         transport,

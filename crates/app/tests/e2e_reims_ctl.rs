@@ -1479,7 +1479,7 @@ fn rendered_start_argv_initializes_under_tcg() {
         installer_image: None,
         qmp_port,
         bridge_port: 8080,
-        legacy_bridge_port: None,
+        legacy_bridge_ports: Vec::new(),
         shader_cache_dir: String::from("shaders"),
         disable_video_decode: false,
         gpu_select: String::new(),

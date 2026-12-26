@@ -49,7 +49,10 @@ pub trait ToolsTransport {
 /// The production transport: a [`BridgeClient`] driven by a private
 /// current-thread runtime (the daemon loop itself is synchronous).
 pub struct BridgeTransport {
-    client: BridgeClient,
+    /// Primary authority from the root conf first, then the fallback SLIRP
+    /// gateways so a network-mode change never strands the daemon on a host
+    /// it can no longer reach.
+    clients: Vec<BridgeClient>,
     runtime: tokio::runtime::Runtime,
     scratch: PathBuf,
 }
@@ -58,6 +61,7 @@ impl std::fmt::Debug for BridgeTransport {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("BridgeTransport")
+            .field("authorities", &self.clients.len())
             .field("scratch", &self.scratch)
             .finish_non_exhaustive()
     }
@@ -80,10 +84,34 @@ impl BridgeTransport {
             .build()
             .map_err(|error| format!("tools runtime: {error}"))?;
         Ok(Self {
-            client: BridgeClient::new(authority, token),
+            clients: vec![BridgeClient::new(authority, token)],
             runtime,
             scratch: scratch.into(),
         })
+    }
+
+    /// Adds fallback bridge authorities tried in order after the primary
+    /// one. They share `token` and are only used until the daemon reconciles
+    /// its root conf to the host the launcher now serves.
+    #[must_use]
+    pub fn with_fallback_authorities(
+        mut self,
+        authorities: impl IntoIterator<Item = impl Into<String>>,
+        token: &str,
+    ) -> Self {
+        let existing: Vec<String> = self
+            .clients
+            .iter()
+            .map(|client| client.authority().to_owned())
+            .collect();
+        for authority in authorities {
+            let authority = authority.into();
+            if !authority.is_empty() && !existing.contains(&authority) {
+                self.clients
+                    .push(BridgeClient::new(authority, token.to_owned()));
+            }
+        }
+        self
     }
 }
 
@@ -94,25 +122,36 @@ impl ToolsTransport for BridgeTransport {
             std::process::id()
         ));
         let path = format!("{TOOLS_PREFIX}{VERSION_MANIFEST_NAME}");
-        let result = self.runtime.block_on(
-            self.client
-                .download_to_file(&path, &tmp, |bytes| bytes > MAX_MANIFEST_BYTES),
-        );
-        let fetched = match result {
-            Ok(TransferOutcome::Completed { .. }) => std::fs::read_to_string(&tmp)
-                .map_err(|error| format!("manifest read: {error}"))
-                .and_then(|text| {
-                    AgentManifest::parse(&text)
-                        .map(Fetched::Manifest)
-                        .ok_or_else(|| String::from("malformed tools manifest"))
-                }),
-            Ok(TransferOutcome::Cancelled { .. }) => Err(String::from("manifest too large")),
-            Err(ExchangeError::Status { status: 403, .. }) => Ok(Fetched::Off),
-            Err(ExchangeError::Status { status: 404, .. }) => Ok(Fetched::Absent),
-            Err(error) => Err(format!("manifest: {error}")),
-        };
-        let _ = std::fs::remove_file(&tmp);
-        fetched
+        let mut last = String::from("no bridge authority reached");
+        for client in &self.clients {
+            let result = self
+                .runtime
+                .block_on(client.download_to_file(&path, &tmp, |bytes| bytes > MAX_MANIFEST_BYTES));
+            let fetched = match result {
+                Ok(TransferOutcome::Completed { .. }) => std::fs::read_to_string(&tmp)
+                    .map_err(|error| format!("manifest read: {error}"))
+                    .and_then(|text| {
+                        AgentManifest::parse(&text)
+                            .map(Fetched::Manifest)
+                            .ok_or_else(|| String::from("malformed tools manifest"))
+                    }),
+                Ok(TransferOutcome::Cancelled { .. }) => Err(String::from("manifest too large")),
+                Err(ExchangeError::Status { status: 403, .. }) => Ok(Fetched::Off),
+                Err(ExchangeError::Status { status: 404, .. }) => Ok(Fetched::Absent),
+                Err(error) => Err(format!("manifest: {error}")),
+            };
+            match fetched {
+                Ok(value) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(value);
+                }
+                Err(detail) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    last = detail;
+                }
+            }
+        }
+        Err(last)
     }
 
     fn download(
@@ -126,32 +165,43 @@ impl ToolsTransport for BridgeTransport {
             return Err(format!("refusing a {size}-byte tool"));
         }
         let path = format!("{TOOLS_PREFIX}{name}");
-        let outcome = self
-            .runtime
-            .block_on(
-                self.client
-                    .download_to_file(&path, dest, |bytes| bytes > size),
-            )
-            .map_err(|error| format!("{name}: {error}"))?;
-        let bytes = match outcome {
-            TransferOutcome::Completed { bytes } => bytes,
-            TransferOutcome::Cancelled { bytes } => {
-                return Err(format!("{name} exceeded {size} bytes (at {bytes})"));
+        let mut last = String::from("no bridge authority reached");
+        for client in &self.clients {
+            let result = self
+                .runtime
+                .block_on(client.download_to_file(&path, dest, |bytes| bytes > size));
+            let verified = (|| -> Result<(), String> {
+                let outcome = result.map_err(|error| format!("{name}: {error}"))?;
+                let bytes = match outcome {
+                    TransferOutcome::Completed { bytes } => bytes,
+                    TransferOutcome::Cancelled { bytes } => {
+                        return Err(format!("{name} exceeded {size} bytes (at {bytes})"));
+                    }
+                };
+                if bytes != size {
+                    return Err(format!(
+                        "{name} size mismatch: expected {size} bytes, got {bytes}"
+                    ));
+                }
+                let actual =
+                    std::fs::read(dest).map_err(|error| format!("{name} read: {error}"))?;
+                use sha2::Digest as _;
+                let digest = sha2::Sha256::digest(&actual);
+                let mut actual_hash = [0_u8; 32];
+                actual_hash.copy_from_slice(&digest);
+                if actual.len() as u64 != size || actual_hash != sha256 {
+                    return Err(format!("{name} sha256 mismatch"));
+                }
+                Ok(())
+            })();
+            match verified {
+                Ok(()) => return Ok(()),
+                Err(detail) => {
+                    let _ = std::fs::remove_file(dest);
+                    last = detail;
+                }
             }
-        };
-        if bytes != size {
-            return Err(format!(
-                "{name} size mismatch: expected {size} bytes, got {bytes}"
-            ));
         }
-        let actual = std::fs::read(dest).map_err(|error| format!("{name} read: {error}"))?;
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(&actual);
-        let mut actual_hash = [0_u8; 32];
-        actual_hash.copy_from_slice(&digest);
-        if actual.len() as u64 != size || actual_hash != sha256 {
-            return Err(format!("{name} sha256 mismatch"));
-        }
-        Ok(())
+        Err(last)
     }
 }

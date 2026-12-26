@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::update::{
-    AGENT_BINARY_NAME, AgentManifest, CONF_NAME, ManifestFile, PLIST_NAME, VERSION_MANIFEST_NAME,
-    sha256_hex,
+    AGENT_BINARY_NAME, AgentManifest, CONF_NAME, DAEMON_CONF_NAME, ManifestFile, PLIST_NAME,
+    VERSION_MANIFEST_NAME, sha256_hex,
 };
 
 use super::{
@@ -517,4 +517,289 @@ fn daemon_never_reads_a_share_sourced_manifest() {
     );
     let _ = stop_tx.send(());
     let _ = bridge_thread.join();
+}
+
+/// Writes a root conf with an explicit host/token/enabled for migration tests.
+fn write_conf_full(root: &Path, host: &str, port: u16, token: &str, enabled: Option<bool>) {
+    let conf = config(root).paths.conf;
+    std::fs::create_dir_all(conf.parent().expect("conf parent")).expect("conf dir");
+    let mut text = format!("host={host}\nport={port}\ntoken={token}\nmin_uid=500\n");
+    if let Some(enabled) = enabled {
+        text.push_str(&format!("enabled={enabled}\n"));
+    }
+    std::fs::write(&conf, text).expect("conf");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600))
+            .expect("root-only conf");
+    }
+}
+
+fn write_daemon_binary(root: &Path, bytes: &[u8]) {
+    let dir = config(root).paths.install_root;
+    std::fs::create_dir_all(&dir).expect("root tools");
+    std::fs::write(dir.join(AGENT_BINARY_NAME), bytes).expect("daemon binary");
+}
+
+fn served_daemon_conf(host: &str, port: u16, token: &str) -> Vec<u8> {
+    format!("host={host}\nport={port}\ntoken={token}\nmin_uid=500\n").into_bytes()
+}
+
+fn manifest_with_daemon_conf(agent: &[u8], daemon_conf: &[u8], user_conf: &[u8]) -> AgentManifest {
+    manifest(
+        agent,
+        &[
+            (DAEMON_CONF_NAME, daemon_conf),
+            (CONF_NAME, user_conf),
+            (
+                PLIST_NAME,
+                b"<plist><string>/usr/local/bin/guest-agent</string></plist>",
+            ),
+        ],
+    )
+}
+
+/// Changing the network mode or bridge port on the host rewrites the served
+/// daemon conf; the root daemon verifies it against the manifest, replaces its
+/// root-only conf atomically and exits so launchd restarts its transport on the
+/// new bridge.
+#[test]
+fn root_daemon_reconciles_host_and_port_from_the_served_daemon_conf() {
+    let root = tempfile::tempdir().expect("temp dir");
+    write_conf_full(root.path(), "10.0.2.2", 8080, "old-token", None);
+    write_daemon_binary(root.path(), b"agent-v1");
+    let served = served_daemon_conf("10.222.0.2", 9090, "old-token");
+    let user_conf = b"host=10.222.0.2\nport=9090\ntoken=old-token\nenabled=true\n";
+    let manifest = manifest_with_daemon_conf(b"agent-v1", &served, user_conf);
+    let transport = FakeTransport::serving(&[
+        (DAEMON_CONF_NAME, &served),
+        (CONF_NAME, user_conf),
+        (
+            PLIST_NAME,
+            b"<plist><string>/usr/local/bin/guest-agent</string></plist>",
+        ),
+        (AGENT_BINARY_NAME, b"agent-v1"),
+    ])
+    .with_manifest(manifest);
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut daemon = ToolsDaemon::new(host_with_user(&home), transport, config(root.path()));
+    assert_eq!(daemon.run_once(), DaemonOutcome::ConfUpdated);
+    let written = std::fs::read_to_string(config(root.path()).paths.conf).expect("root conf");
+    assert_eq!(written, String::from_utf8(served.clone()).expect("utf8"));
+    assert!(
+        daemon
+            .host
+            .chowns
+            .iter()
+            .any(|(_, uid, gid)| (*uid, *gid) == (0, 0))
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(config(root.path()).paths.conf)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the root conf carries the bearer token");
+    }
+    // Simulate launchd KeepAlive: a fresh daemon with a transport bound to
+    // the new authority now installs the user agent with the new conf.
+    let mut restarted = ToolsDaemon::new(
+        host_with_user(&home),
+        FakeTransport::serving(&[
+            (DAEMON_CONF_NAME, &served),
+            (CONF_NAME, user_conf),
+            (
+                PLIST_NAME,
+                b"<plist><string>/usr/local/bin/guest-agent</string></plist>",
+            ),
+            (AGENT_BINARY_NAME, b"agent-v1"),
+        ])
+        .with_manifest(manifest_with_daemon_conf(b"agent-v1", &served, user_conf)),
+        config(root.path()),
+    );
+    assert_eq!(
+        restarted.run_once(),
+        DaemonOutcome::Bootstrapped { uid: 501 }
+    );
+}
+
+/// A stale `enabled=false` baked into an older REIMSPROV root conf no longer
+/// keeps the daemon idling once the launcher turns guest tools on: the served
+/// daemon conf clears it and the next launchd start installs the user agent.
+#[test]
+fn root_daemon_activates_when_the_switch_turns_on_without_baking_enabled_false() {
+    let root = tempfile::tempdir().expect("temp dir");
+    write_conf_full(root.path(), "10.0.2.2", 8080, "secret", Some(false));
+    write_daemon_binary(root.path(), b"agent-v1");
+    let served = served_daemon_conf("10.0.2.2", 8080, "secret");
+    let user_conf = b"host=10.0.2.2\nport=8080\ntoken=secret\nenabled=true\n";
+    let transport = FakeTransport::serving(&[(DAEMON_CONF_NAME, &served)])
+        .with_manifest(manifest_with_daemon_conf(b"agent-v1", &served, user_conf));
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut daemon = ToolsDaemon::new(host_with_user(&home), transport, config(root.path()));
+    assert_eq!(daemon.run_once(), DaemonOutcome::ConfUpdated);
+    assert!(
+        !std::fs::read_to_string(config(root.path()).paths.conf)
+            .expect("root conf")
+            .contains("enabled=false")
+    );
+    // With the bridge off (403), the same stale conf stays idle without
+    // touching any user files.
+    let mut off = ToolsDaemon::new(
+        host_with_user(&home),
+        FakeTransport {
+            manifest: Ok(Fetched::Off),
+            ..FakeTransport::serving(&[])
+        },
+        config(root.path()),
+    );
+    assert_eq!(
+        off.run_once(),
+        DaemonOutcome::Idle {
+            reason: "no-manifest"
+        }
+    );
+    assert!(off.host.commands.is_empty(), "{:?}", off.host.commands);
+}
+
+/// A rotated `bridge.token` reaches the root daemon through the manifest-
+/// verified daemon conf (the bridge grants the previous token access to that
+/// conf only); the daemon exits for restart with the current token.
+#[test]
+fn root_daemon_reconciles_a_rotated_token() {
+    let root = tempfile::tempdir().expect("temp dir");
+    write_conf_full(root.path(), "10.0.2.2", 8080, "old-token", None);
+    write_daemon_binary(root.path(), b"agent-v1");
+    let served = served_daemon_conf("10.0.2.2", 8080, "new-token");
+    let user_conf = b"host=10.0.2.2\nport=8080\ntoken=new-token\nenabled=true\n";
+    let transport = FakeTransport::serving(&[(DAEMON_CONF_NAME, &served)])
+        .with_manifest(manifest_with_daemon_conf(b"agent-v1", &served, user_conf));
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut daemon = ToolsDaemon::new(host_with_user(&home), transport, config(root.path()));
+    assert_eq!(daemon.run_once(), DaemonOutcome::ConfUpdated);
+    assert!(
+        std::fs::read_to_string(config(root.path()).paths.conf)
+            .expect("root conf")
+            .contains("token=new-token\n")
+    );
+}
+
+/// A network-mode change moves the bridge host (10.0.2.2 ↔ 10.222.0.2). The
+/// root daemon tries the fallback SLIRP gateways when its conf's old host is
+/// unreachable, reconciles its conf from the real bridge and recovers without
+/// any manual launchd work.
+#[test]
+fn root_daemon_reconciles_across_a_network_mode_host_change() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let share = root.path().join("share");
+    let tools = root.path().join("guest-tools");
+    std::fs::create_dir_all(&share).expect("share");
+    std::fs::create_dir_all(&tools).expect("tools");
+    let conf_dir = root.path().join("scratch");
+    std::fs::create_dir_all(&conf_dir).expect("scratch");
+
+    let (stop_tx, bridge_thread, port) = {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let share = share.clone();
+        let tools = tools.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+                    .await
+                    .expect("bind");
+                sender.send(address.port()).expect("address");
+                let config =
+                    reims_guest_bridge::BridgeConfig::new(0, "secret", share).with_tools_dir(tools);
+                tokio::select! {
+                    _ = stop_rx => {}
+                    _ = reims_guest_bridge::serve_on(listener, config) => {}
+                }
+            });
+        });
+        (stop_tx, handle, receiver.recv().expect("bridge port"))
+    };
+    // Serve a real bridge on the new host/port with a manifest-covered daemon
+    // conf naming that new address.
+    let daemon_conf = format!("host=127.0.0.1\nport={port}\ntoken=secret\nmin_uid=500\n");
+    let agent = b"agent-v1";
+    let plist = b"<plist><string>/usr/local/bin/guest-agent</string></plist>";
+    let user_conf = format!("host=127.0.0.1\nport={port}\ntoken=secret\nenabled=true\n");
+    let manifest_text = format!(
+        "version=0.6.4\nsize={}\nsha256={}\nfile={DAEMON_CONF_NAME} size={} sha256={}\nfile={CONF_NAME} size={} sha256={}\nfile={PLIST_NAME} size={} sha256={}\n",
+        agent.len(),
+        sha256_hex(agent),
+        daemon_conf.len(),
+        sha256_hex(daemon_conf.as_bytes()),
+        user_conf.len(),
+        sha256_hex(user_conf.as_bytes()),
+        plist.len(),
+        sha256_hex(plist),
+    );
+    std::fs::write(tools.join(VERSION_MANIFEST_NAME), manifest_text).expect("manifest");
+    std::fs::write(tools.join(DAEMON_CONF_NAME), &daemon_conf).expect("daemon conf");
+    std::fs::write(tools.join(CONF_NAME), &user_conf).expect("user conf");
+    std::fs::write(tools.join(PLIST_NAME), plist).expect("plist");
+    std::fs::write(tools.join(AGENT_BINARY_NAME), agent).expect("agent");
+
+    // Old NAT host is unreachable; only the fallback authority reaches the
+    // bridge at the new management host.
+    write_conf_full(root.path(), "10.0.2.2", 1, "secret", None);
+    write_daemon_binary(root.path(), agent);
+    let transport = BridgeTransport::new("10.0.2.2:1", "secret", &conf_dir)
+        .expect("transport")
+        .with_fallback_authorities([format!("127.0.0.1:{port}")], "secret");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut daemon = ToolsDaemon::new(host_with_user(&home), transport, config(root.path()));
+    assert_eq!(daemon.run_once(), DaemonOutcome::ConfUpdated);
+    assert_eq!(
+        std::fs::read_to_string(config(root.path()).paths.conf).expect("root conf"),
+        daemon_conf,
+        "the daemon migrated to the new bridge host"
+    );
+    let _ = stop_tx.send(());
+    let _ = bridge_thread.join();
+}
+
+/// A tampered daemon conf is rejected before it can replace the root conf.
+#[test]
+fn root_daemon_refuses_a_tampered_daemon_conf() {
+    let root = tempfile::tempdir().expect("temp dir");
+    write_conf_full(root.path(), "10.0.2.2", 8080, "secret", None);
+    let before = std::fs::read_to_string(config(root.path()).paths.conf).expect("root conf");
+    let served = served_daemon_conf("10.222.0.2", 9090, "evil-token");
+    let transport = FakeTransport {
+        files: [(DAEMON_CONF_NAME.to_owned(), b"host=evil\n".to_vec())]
+            .into_iter()
+            .collect(),
+        manifest: Ok(Fetched::Manifest(manifest_with_daemon_conf(
+            b"agent-v1",
+            &served,
+            b"",
+        ))),
+        ..FakeTransport::serving(&[])
+    };
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut daemon = ToolsDaemon::new(host_with_user(&home), transport, config(root.path()));
+    let DaemonOutcome::Failed { detail } = daemon.run_once() else {
+        panic!("expected Failed");
+    };
+    assert!(detail.contains("sha256 mismatch"), "{detail}");
+    assert_eq!(
+        std::fs::read_to_string(config(root.path()).paths.conf).expect("root conf"),
+        before,
+        "the tampered conf never replaced the root conf"
+    );
 }
