@@ -249,8 +249,12 @@ pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
     let control = handle.control_flags();
     let sink = handle.status_sink();
     write_install_script(&params.root);
+    let network_mode = crate::read_vm_config(&params.root, &params.vm_name)
+        .map(|config| reims_core::prelude::effective_network_config(&config).mode)
+        .unwrap_or_default();
     let limits = RunnerConfig {
         bridge_port: crate::bridge_port_in(&params.root),
+        network_mode,
         ..RunnerConfig::default()
     };
     let key = SessionKey::new(Some(params.qmp_socket.clone()), 0);

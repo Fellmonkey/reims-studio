@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use reims_core::contracts::NetworkMode;
+
 use super::Clock;
 
 /// Poll budgets and thresholds for one run. Production defaults assume a
@@ -42,6 +44,10 @@ pub(crate) struct RunnerConfig {
     /// Guest-bridge portal port the typed fetch line dials (the
     /// settings' bridge port; the worker fills it from the root).
     pub bridge_port: u16,
+    /// Guest network mode: the typed fetch line dials the bridge at the
+    /// mode's guest-side host alias (`10.0.2.2` under NAT, the management
+    /// NIC's `10.222.0.2` in bridge/off modes).
+    pub network_mode: NetworkMode,
     /// Consecutive capture/input failures before pausing for the user.
     pub error_max: usize,
     /// Disk growth over the pre-install baseline that proves the installer
@@ -65,6 +71,7 @@ impl Default for RunnerConfig {
             terminal_confirm_polls: 10,
             provision_max_polls: 300,
             bridge_port: 8080,
+            network_mode: NetworkMode::Nat,
             error_max: 12,
             disk_growth_min_bytes: 256 * 1024 * 1024,
             frame_diff_epsilon: 0.5,
