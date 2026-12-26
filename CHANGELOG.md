@@ -22,6 +22,7 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ### Fixed
 
+- Nix package wraps the launcher in an FHS environment that supplies the runtime libraries the downloaded prebuilt engine bundles (QEMU, `qemu-img`, `reims-ctl`) link or dlopen, so engines start on NixOS instead of failing on missing shared libraries; `REIMS_PACKAGE_MANAGER=nix` and the default `REIMS_PORTABLE_DIR` move into the FHS profile, and the wrapper exports `REIMS_LAUNCH_TARGET` so launch-at-login entries re-enter it instead of launching the inner store binary. The sandbox cannot elevate (`pkexec`/`sudo`), so privileged host fixes stay with `programs.reims-studio.hostTuning`, group memberships, or the manual commands Doctor prints.
 - Autoinstall's typed Recovery fetch line now dials the guest bridge at the VM's network-mode host: NAT VMs use the SLIRP gateway `10.0.2.2` instead of the management NIC's `10.222.0.2` (which does not exist under NAT), so the install script fetch no longer fails with `curl: (52) Empty reply from server`.
 - WebDAV advertises DAV classes 1 and 2 in its OPTIONS, PROPFIND and LOCK responses, so macOS `mount_webdav` mounts `~/ReimsShare` read-write instead of read-only (COPY/MOVE remain unimplemented and LOCK/UNLOCK stay the exclusive depth-infinity subset).
 - QMP screen capture (CLI `shot`, dashboard preview and tray screenshot) waits for the asynchronously written PPM after `screendump` replies, fixing `no screen dump: No such file or directory` under software Vulkan (`lavapipe`).

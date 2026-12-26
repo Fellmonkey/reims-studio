@@ -46,9 +46,9 @@ in
         default = true;
         description = ''
           Enable `hardware.graphics` and add `vulkan-loader` to
-          `hardware.graphics.extraPackages` so the NixOS Vulkan loader exists
-          at `/run/opengl-driver/lib/libvulkan.so.1` for the Doctor's `vulkan`
-          check.
+          `hardware.graphics.extraPackages` so the host Vulkan drivers and
+          ICDs live under `/run/opengl-driver` for the Doctor's `vulkan` check.
+          The package's FHS root also ships its own Vulkan loader.
         '';
       };
 
