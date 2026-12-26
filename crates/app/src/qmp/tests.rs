@@ -328,20 +328,44 @@ fn socket_ownership_waits_are_bounded_and_skip_a_private_owner() {
     let _session_lock = super::lock_for_test();
     use super::QmpSocketOwner;
     use std::time::Duration;
+    let socket = std::path::Path::new("test-qmp-owner.sock");
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
-        let _held = QmpSocketOwner::try_acquire().expect("socket free");
+        let _held = QmpSocketOwner::try_acquire(socket).expect("socket free");
         ready_tx.send(()).expect("ready");
         std::thread::sleep(Duration::from_millis(400));
     });
     ready_rx.recv().expect("holder owns the socket");
-    assert!(QmpSocketOwner::acquire_timeout(Duration::from_millis(50)).is_none());
-    assert!(QmpSocketOwner::acquire_session(Duration::from_secs(2)).is_some());
+    assert!(QmpSocketOwner::acquire_timeout(Duration::from_millis(50), socket).is_none());
+    assert!(QmpSocketOwner::acquire_session(Duration::from_secs(2), socket).is_some());
     holder.join().expect("holder thread");
-    let _private = QmpSocketOwner::acquire_timeout(Duration::ZERO).expect("socket free");
-    let skipped =
-        std::thread::spawn(|| QmpSocketOwner::acquire_session(Duration::from_secs(2)).is_none());
+    let _private = QmpSocketOwner::acquire_timeout(Duration::ZERO, socket).expect("socket free");
+    let skipped = std::thread::spawn(|| {
+        QmpSocketOwner::acquire_session(Duration::from_secs(2), socket).is_none()
+    });
     assert!(skipped.join().expect("skipper thread"));
+}
+
+/// A private connection on one VM's QMP socket never blocks another VM's
+/// socket (regression local/416).
+#[test]
+fn distinct_qmp_sockets_are_owned_independently() {
+    let _session_lock = super::lock_for_test();
+    use super::{QmpSocketOwner, socket_owned_for};
+    let first = std::path::Path::new("vm-a/qmp.sock");
+    let second = std::path::Path::new("vm-b/qmp.sock");
+    let owner_a = QmpSocketOwner::acquire_timeout(std::time::Duration::ZERO, first)
+        .expect("first socket free");
+    assert!(socket_owned_for(first));
+    assert!(!socket_owned_for(second));
+    let owner_b = QmpSocketOwner::try_acquire(second)
+        .expect("a second VM's socket stays free while the first is owned");
+    assert!(socket_owned_for(second));
+    drop(owner_a);
+    assert!(!socket_owned_for(first));
+    assert!(socket_owned_for(second));
+    drop(owner_b);
+    assert!(!socket_owned_for(second));
 }
 
 /// A private suspend connection owns the QMP socket for its whole

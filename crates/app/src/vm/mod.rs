@@ -13,6 +13,9 @@ mod lifecycle;
 mod network;
 mod runtime_state;
 mod settings;
+mod share;
+
+pub(crate) use share::{active_vm_name, drag_out_dir, share_dir};
 
 // Re-exports preserving every pre-split `crate::vm::*` path
 // (the crate root and sibling modules name these items there).

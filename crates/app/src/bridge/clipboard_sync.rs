@@ -955,7 +955,7 @@ pub(crate) fn guest_typed_clipboard(
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let is_drag = meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag);
-            let exchange = root.join("drag-out");
+            let exchange = crate::vm::drag_out_dir(root, &crate::vm::active_vm_name(root));
             // The engine only hands out files that lie inside its drag-out
             // directory, so a guest drag stages straight inside the exchange
             // rather than under clipboard-guest/.

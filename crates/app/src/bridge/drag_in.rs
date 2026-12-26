@@ -84,7 +84,7 @@ pub(crate) fn start(root: &Path, vm: &str, relay: &DragInRelay) -> Result<(), St
 }
 
 fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
-    let share = root.join("share");
+    let share = crate::vm::share_dir(root, vm);
     let socket = crate::actions::ctl::qmp_socket_path(root, vm);
     let staging = share.join(".drag-in");
     let _ = std::fs::remove_dir_all(&staging);

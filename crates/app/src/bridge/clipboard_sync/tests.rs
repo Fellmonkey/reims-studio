@@ -542,7 +542,10 @@ async fn guest_drag_payload_is_staged_inside_the_engine_exchange_directory() {
     let FilesDelivery::Drag { files } = delivery else {
         panic!("a drag payload must keep its drag delivery");
     };
-    let exchange = directory.path().join("drag-out");
+    let exchange = crate::vm::drag_out_dir(
+        directory.path(),
+        &crate::vm::active_vm_name(directory.path()),
+    );
     assert!(
         dir.starts_with(&exchange),
         "staged dir {} is outside {}",

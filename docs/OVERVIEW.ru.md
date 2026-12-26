@@ -69,7 +69,7 @@ reims-vgpu + metal2vulkan. Детали: [ARCHITECTURE.md](ARCHITECTURE.md),
 ### 9. Гость: общий буфер и файлы
 - Guest bridge — HTTP-портал с токеном: буфер обмена (текст/файлы/PNG, политики на VM, эхо-защита), файловый портал, WebDAV-шара `~/ReimsShare` (+ доп. папки `/davf/<id>`).
 - Guest agent (Rust, встраивается в лаунчер): синхронизация pasteboard через AppKit, watchdog монтирования, панель `overlayd` с журналом переносов и настоящим `NSDraggingSession` для drag-in, отчёт об активном окне, ввод текста, DNS-прокси.
-- Drag & drop: файлы, перетащенные на окно VM, принимаются живым OLE drop target движка и открываются нативным drag-сеансом в госте; обратный drag из гостя уходит через OLE-drag движка из папки `<portable>/drag-out` (`REIMS_VGPU_WINDOW_DRAG_OUT_DIR`). Обе живые drag-части окна движка пока только для Windows-хоста; координатор, мост и агент от ОС хоста не зависят.
+- Drag & drop: файлы, перетащенные на окно VM, принимаются живым OLE drop target движка и открываются нативным drag-сеансом в госте; обратный drag из гостя уходит через OLE-drag движка из папки `<portable>/drag-out/<vm>` (`REIMS_VGPU_WINDOW_DRAG_OUT_DIR`). Обе живые drag-части окна движка пока только для Windows-хоста; координатор, мост и агент от ОС хоста не зависят.
 - _код: `crates/guest-bridge/`, `crates/guest-agent/`, `crates/app/src/bridge/`, `guest-agent/*.swift`_
 
 ### 10. Обновления
