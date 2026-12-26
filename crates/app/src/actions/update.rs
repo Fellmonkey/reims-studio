@@ -349,6 +349,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ToggleVmOverflow(_) => Domain::Vms,
         Message::BridgeExited(_)
         | Message::BridgeHealth(_)
+        | Message::BridgeVmHealth { .. }
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::HostTypedClipboard(_)

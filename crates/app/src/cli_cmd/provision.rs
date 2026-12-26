@@ -202,7 +202,7 @@ fn generate_outcome(
     }
     let guest_tools = config.guest_tools && !parsed.no_guest_tools;
     let token = std::fs::read_to_string(vm_dir.join("bridge.token")).unwrap_or_default();
-    let bridge_port = crate::settings::bridge_port_in(root);
+    let bridge_port = crate::bridge_port_for(root, name);
     let mode = reims_core::contracts::effective_network_config(&config).mode;
     // Even with `--no-guest-tools`, stage the root LaunchDaemon payload: its
     // conf carries no off switch and the bridge refuses `/tools` with 403

@@ -8,7 +8,6 @@
 
 use iced::Task;
 
-use crate::ui::theme::Notice;
 use crate::{Message, Studio};
 
 mod clipboard;
@@ -104,28 +103,7 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
             if exit.session != studio.bridge.session {
                 return Task::none();
             }
-            studio.bridge.stop = None;
-            studio.bridge.healthy = false;
-            studio.bridge.network_report = None;
-            studio.bridge.guest_activity = None;
-            studio.bridge.agent_active = false;
-            // The install command is rendered from this pair: a bridge that
-            // exited must not leave it on screen for a session that is gone.
-            studio.bridge.install_secret = None;
-            crate::reset_bridge_session(studio);
-            match exit.result {
-                Ok(()) => {
-                    studio.push_log(studio.locale.tr("act-bridge-stopped-log"));
-                }
-                Err(error) => {
-                    studio.status = Notice::warning(
-                        studio
-                            .locale
-                            .tr_error("act-bridge-failed-status", error.clone()),
-                    );
-                    studio.push_log(studio.locale.tr_error("act-bridge-failed-log", error));
-                }
-            }
+            crate::bridge::sessions::on_exit(studio, &exit);
             Task::none()
         }
         Message::BridgeHealth(healthy) => {
@@ -139,6 +117,12 @@ pub(super) fn on_bridge(studio: &mut Studio, message: Message) -> Task<Message> 
                     studio.bridge.healthy = false;
                 }
             }
+            let name = studio.vm.name.clone();
+            crate::bridge::sessions::on_health(studio, &name, healthy, HEALTH_FAILURES_BEFORE_DOWN);
+            Task::none()
+        }
+        Message::BridgeVmHealth { vm, healthy } => {
+            crate::bridge::sessions::on_health(studio, &vm, healthy, HEALTH_FAILURES_BEFORE_DOWN);
             Task::none()
         }
         message => match group(&message) {
@@ -167,13 +151,30 @@ mod exit_identity_tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
         let (stop, _stopped) = tokio::sync::oneshot::channel();
-        studio.bridge.stop = Some(stop);
+        let stop = std::sync::Arc::new(std::sync::Mutex::new(Some(stop)));
+        studio.bridge.stop = Some(std::sync::Arc::clone(&stop));
         studio.bridge.healthy = true;
         studio.bridge.install_secret = Some((studio.vm.name.clone(), String::from("secret")));
         studio.bridge.session = BridgeSession {
             generation: 7,
             vm: studio.vm.name.clone(),
         };
+        studio.bridge.vms.insert(
+            studio.vm.name.clone(),
+            crate::state::VmBridgeSession {
+                session: studio.bridge.session.clone(),
+                stop,
+                healthy: true,
+                health_failures: 0,
+                health_pending: false,
+                served_port: Some(8080),
+                served_token: Some(String::from("token")),
+                install_secret: studio.bridge.install_secret.clone(),
+                guest_tools_handle: None,
+                clipboard_policy_handle: None,
+                dns_policy_handle: None,
+            },
+        );
         (directory, studio)
     }
 

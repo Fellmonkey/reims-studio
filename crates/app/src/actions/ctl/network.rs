@@ -57,12 +57,12 @@ pub(crate) fn network_socket_paths(root: &Path, name: &str) -> NetworkSockets {
     }
 
     let dir = ctl_vm_dir(root, name);
-    let bridge_port = crate::bridge_port_in(root);
+    let bridge_port = crate::bridge_port_for(root, name);
     NetworkSockets {
         bridge: socket_in(&dir, "bridge.sock", "bridge", SOCKET_PATH_MAX),
         bridge_port,
         legacy_bridge_ports: {
-            let mut ports = crate::settings::guest_agent_legacy_ports_in(root)
+            let mut ports = crate::settings::guest_agent_legacy_ports_in(root, name)
                 .into_iter()
                 .filter(|port| *port != bridge_port)
                 .collect::<Vec<_>>();

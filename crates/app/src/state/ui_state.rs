@@ -1,5 +1,6 @@
 //! Bridge, GPU, Doctor, metrics, theme, locale, update and tray UI sub-states.
 
+use super::bridge_state::{BridgeSession, BridgeStop, VmBridgeSession};
 use crate::gpu_probe;
 use crate::host_setup;
 use crate::i18n::{Locale, Translator};
@@ -46,39 +47,14 @@ pub(crate) struct PendingFrontmostPaste {
     pub(crate) method: reims_guest_bridge::ClipboardMethod,
 }
 
-/// Identity of one guest-bridge session: a monotonic generation plus the
-/// VM it serves. Stamped when the bridge starts and carried by its exit
-/// message, so a delayed exit from an older session (or another VM) is
-/// recognized instead of clearing the live session's state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BridgeSession {
-    /// Bumped by every bridge start; unique within one launcher process.
-    pub(crate) generation: u64,
-    /// VM the session serves.
-    pub(crate) vm: String,
-}
-
-impl BridgeSession {
-    /// The session after this one for `vm`: one generation later.
-    fn next(&self, vm: &str) -> Self {
-        Self {
-            generation: self.generation.wrapping_add(1),
-            vm: vm.to_owned(),
-        }
-    }
-}
-
-/// One guest-bridge exit: the session it belongs to and its outcome.
-#[derive(Debug, Clone)]
-pub(crate) struct BridgeExit {
-    /// Identity stamped when that session started.
-    pub(crate) session: BridgeSession,
-    /// Clean shutdown or the server error.
-    pub(crate) result: Result<(), String>,
-}
-
 /// In-process guest bridge and clipboard sync.
 pub(crate) struct BridgeUiState {
+    /// Every running VM's in-process bridge, keyed by VM name. The active
+    /// VM's fields below mirror its entry for the dashboard/clipboard loop.
+    pub(crate) vms: std::collections::HashMap<String, VmBridgeSession>,
+    /// Monotonic generation for every bridge session (active and inactive),
+    /// so an exit message can never collide with a session of another VM.
+    pub(crate) session_generation: u64,
     /// Identity of the bridge session this state describes, stamped by
     /// every start: an exit carrying another identity is stale and must
     /// not clear the live session's stop token, health or install pair.
@@ -106,8 +82,9 @@ pub(crate) struct BridgeUiState {
     pub(crate) served_token: Option<String>,
     /// Shared guest-tools switch of the running bridge, for live toggling.
     pub(crate) guest_tools_handle: Option<std::sync::Arc<std::sync::RwLock<bool>>>,
-    /// Sender that stops the in-process guest bridge with the VM.
-    pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Trigger that stops the active VM's in-process bridge (a clone of its
+    /// registry entry's [`BridgeStop`]).
+    pub(crate) stop: Option<BridgeStop>,
     /// Whether the bridge answered its last loopback health probe.
     pub(crate) healthy: bool,
     /// One health probe at a time.
@@ -258,11 +235,14 @@ pub(crate) struct BridgeUiState {
 }
 
 impl BridgeUiState {
-    /// Stamps the bridge session starting for `vm` and returns the
-    /// identity its exit message will carry.
-    pub(crate) fn begin_session(&mut self, vm: &str) -> BridgeSession {
-        self.session = self.session.next(vm);
-        self.session.clone()
+    /// Mints a fresh session identity for `vm` without changing which
+    /// session the dashboard is bound to (used for non-active VMs too).
+    pub(crate) fn fresh_session(&mut self, vm: &str) -> BridgeSession {
+        self.session_generation = self.session_generation.wrapping_add(1);
+        BridgeSession {
+            generation: self.session_generation,
+            vm: vm.to_owned(),
+        }
     }
 
     /// The causal seen-id a host post declares (`X-Reims-Seen-Id`): the

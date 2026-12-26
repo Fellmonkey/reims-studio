@@ -279,3 +279,39 @@ fn autostart_vm_message_gates() {
         "pending installer confirm"
     );
 }
+
+#[test]
+fn parse_serve_bridge_boot_args() {
+    use super::{BootArgs, parse_boot_args};
+    let words = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        parse_boot_args(&words(&["--serve-bridge", "demo", "--port", "8090"])),
+        Ok(BootArgs::ServeBridge {
+            vm_name: String::from("demo"),
+            port: 8090
+        })
+    );
+    assert_eq!(
+        parse_boot_args(&words(&["--serve-bridge", "demo", "--port=8091"])),
+        Ok(BootArgs::ServeBridge {
+            vm_name: String::from("demo"),
+            port: 8091
+        })
+    );
+    assert!(parse_boot_args(&words(&["--serve-bridge", "demo"])).is_err());
+    assert!(
+        parse_boot_args(&words(&[
+            "--background",
+            "--serve-bridge",
+            "demo",
+            "--port",
+            "8090"
+        ]))
+        .is_err()
+    );
+}

@@ -63,7 +63,7 @@ fn live_guest_tools_toggle_reconfigures_the_running_bridge_and_staged_conf() {
         crate::vm::set_vm_guest_tools(&mut studio, false).expect("save off");
         assert!(!*handle.read().expect("handle"), "live switch flipped off");
         let conf = std::fs::read_to_string(
-            crate::vm::guest_tools_dir(&studio.portable_root)
+            crate::vm::guest_tools_dir(&studio.portable_root, &studio.vm.name)
                 .join(crate::vm::GUEST_TOOLS_CONF_FILE),
         )
         .expect("staged conf");
@@ -71,7 +71,7 @@ fn live_guest_tools_toggle_reconfigures_the_running_bridge_and_staged_conf() {
         crate::vm::set_vm_guest_tools(&mut studio, true).expect("save on");
         assert!(*handle.read().expect("handle"), "live switch flipped on");
         let conf = std::fs::read_to_string(
-            crate::vm::guest_tools_dir(&studio.portable_root)
+            crate::vm::guest_tools_dir(&studio.portable_root, &studio.vm.name)
                 .join(crate::vm::GUEST_TOOLS_CONF_FILE),
         )
         .expect("staged conf");

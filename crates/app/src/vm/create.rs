@@ -316,8 +316,8 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     let bridge_port = job
         .bridge_port
         .trim()
-        .parse()
-        .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root));
+        .parse::<u16>()
+        .unwrap_or_else(|_| crate::bridge_port_for(&job.root, &config.name));
     let network_mode = reims_core::contracts::effective_network_config(&config).mode;
     // Offline provisioning: build the REIMSPROV image now that the VM
     // skeleton exists. The intent was taken out of `config` before the
@@ -387,8 +387,9 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     if super::guest::missing_guest_binaries().is_empty() {
         prepare_guest_agent(
             &job.root,
+            &config.name,
             &job.token,
-            &job.bridge_port,
+            &bridge_port.to_string(),
             reims_core::contracts::effective_clipboard_policy(&config)
                 .limits
                 .max_text_bytes,

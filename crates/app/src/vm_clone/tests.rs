@@ -347,10 +347,15 @@ fn clone_happy_path_writes_a_fresh_identity_and_keeps_the_source() {
         std::fs::read(clone_dir.join("disk.qcow2")).expect("overlay"),
         b"overlay-bytes"
     );
-    assert_eq!(
+    assert_ne!(
         std::fs::read_to_string(clone_dir.join("bridge.token")).expect("token"),
         "source-token",
-        "bridge token copied from the source"
+        "the clone gets a fresh bearer token, never the source's"
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone_dir.join("bridge.port")).expect("port"),
+        crate::bridge_port_for(root, &cloned.name).to_string(),
+        "the clone gets its own persisted bridge port"
     );
     #[cfg(unix)]
     crate::test_support::assert_owner_only(&clone_dir.join("bridge.token"));

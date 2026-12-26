@@ -29,6 +29,10 @@ fn lifecycle_and_other_domain_messages_are_not_routed() {
             result: Ok(()),
         }),
         Message::BridgeHealth(true),
+        Message::BridgeVmHealth {
+            vm: String::from("other"),
+            healthy: true,
+        },
         Message::Tick,
     ] {
         assert_eq!(group(&message), None, "{message:?}");

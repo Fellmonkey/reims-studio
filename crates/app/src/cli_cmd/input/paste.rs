@@ -4,7 +4,7 @@ use serde_json::json;
 
 use reims_core::prelude::KeymapConfig;
 
-use super::super::{CmdOutcome, settings};
+use super::super::CmdOutcome;
 use super::qmp::{key_chord_command, qmp_send, qmp_send_many, type_commands};
 
 /// Queues unicode text for the guest agent to insert. QMP `send-key` has
@@ -14,7 +14,7 @@ use super::qmp::{key_chord_command, qmp_send, qmp_send_many, type_commands};
 /// grant needed in the guest). Fails when the bridge is not serving
 /// (launcher not running the VM) or has no token.
 fn queue_type_via_bridge(root: &Path, vm: &str, text: &str) -> Result<(), String> {
-    let port = settings(root)?.bridge_port;
+    let port = crate::bridge_port_for(root, vm);
     let token_path = root.join("vms").join(vm).join("bridge.token");
     let token = std::fs::read_to_string(&token_path)
         .map_err(|error| format!("cannot read the bridge token ({error})"))?;

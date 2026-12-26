@@ -28,8 +28,43 @@ pub(crate) struct HeadlessBridge {
 #[cfg(test)]
 impl HeadlessBridge {
     /// The loopback port the server actually bound.
-    fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.port
+    }
+}
+
+impl HeadlessBridge {
+    /// Serves an already-built configuration on `127.0.0.1:port` on a
+    /// dedicated thread. Used by both the ephemeral autoinstall bridge and
+    /// the persistent headless daemon ([`super::service`]).
+    pub(crate) fn from_config(
+        config: reims_guest_bridge::BridgeConfig,
+        port: u16,
+    ) -> Result<Self, String> {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (ready, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
+        let join = std::thread::Builder::new()
+            .name(String::from("headless-guest-bridge"))
+            .spawn(move || serve_on_runtime(port, config, stopped, &ready))
+            .map_err(|error| format!("cannot start the guest bridge thread: {error}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(_bound)) => Ok(Self {
+                stop: Some(stop),
+                join: Some(join),
+                #[cfg(test)]
+                port: _bound,
+            }),
+            Ok(Err(error)) => {
+                let _ = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(String::from(
+                    "the guest bridge thread exited before binding",
+                ))
+            }
+        }
     }
 }
 
@@ -64,47 +99,23 @@ pub(crate) fn start_headless(
     vm_name: &str,
     port: u16,
 ) -> Result<HeadlessBridge, String> {
-    let vm_dir = root.join("vms").join(vm_name);
-    let (token, previous_tokens) = crate::bridge::served_bridge_token(&vm_dir, "");
     // `/bootstrap` serves install.sh with the persistent bridge token in it.
-    // Nothing in a headless run renders that command, so the secret is a
-    // fresh unguessable value that is never printed: the route stays closed
-    // to every caller (including the guest) while `/reims-install`, which
-    // carries no secrets, stays public for Recovery.
-    let guest_tools =
-        crate::read_vm_config(root, vm_name).map_or(true, |config| config.guest_tools);
-    let config = reims_guest_bridge::BridgeConfig::new(port, token, root.join("share"))
-        .with_tools_dir(crate::vm::guest_tools_dir(root))
-        .with_guest_tools(guest_tools)
-        .with_previous_tokens(previous_tokens)
-        .with_install_secret(Some(crate::vm::new_bridge_token()));
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let (ready, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
-    let join = std::thread::Builder::new()
-        .name(String::from("headless-guest-bridge"))
-        .spawn(move || serve_on_runtime(port, config, stopped, &ready))
-        .map_err(|error| format!("cannot start the guest bridge thread: {error}"))?;
-    match ready_rx.recv() {
-        // `_bound` is only read by the test-only field: production already
-        // knows the port it asked for.
-        Ok(Ok(_bound)) => Ok(HeadlessBridge {
-            stop: Some(stop),
-            join: Some(join),
-            #[cfg(test)]
-            port: _bound,
-        }),
-        Ok(Err(error)) => {
-            // The thread already returned after reporting; reap it.
-            let _ = join.join();
-            Err(error)
-        }
-        Err(_) => {
-            let _ = join.join();
-            Err(String::from(
-                "the guest bridge thread exited before binding",
-            ))
-        }
-    }
+    // Nothing in an ephemeral autoinstall run renders that command, so the
+    // secret is a fresh unguessable value that is never printed: the route
+    // stays closed to every caller (including the guest) while
+    // `/reims-install`, which carries no secrets, stays public for Recovery.
+    // The persistent headless daemon (`bridge::service`) uses the same
+    // shared config builder with a derived secret exposed in `guest status`.
+    let mut params = crate::bridge::config::params_from_config(
+        root,
+        vm_name,
+        port,
+        Some(crate::vm::new_bridge_token()),
+    );
+    params.drag_token = None;
+    params.prepare_payload = false;
+    let config = crate::bridge::config::build(&params)?.config;
+    HeadlessBridge::from_config(config, port)
 }
 
 /// Thread body: one current-thread runtime, one listener, then serve until

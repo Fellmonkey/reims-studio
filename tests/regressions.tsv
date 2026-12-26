@@ -399,3 +399,8 @@ local/398	The dashboard hid the manual bootstrap command when [clipboard] enable
 local/399	Changing bridge_port or network mode on a running VM rendered a dashboard bootstrap command aimed at a port the live bridge did not serve	dashboard_bootstrap_follows_the_running_bridge_after_a_port_change
 local/400	Switching the wizard installer kind to ExistingDisk left provision_enabled set, so vm_create_job built a REIMSPROV image for an imported disk that never sees Recovery	installer_kind_existing_disk_clears_the_provision_flag
 local/401	Changing network mode moved the bridge host (10.0.2.2 to 10.222.0.2) so the root daemon could no longer reach /tools to fetch its corrected conf; it now tries the fallback SLIRP gateways and reconciles	root_daemon_reconciles_across_a_network_mode_host_change
+local/402	Two running VMs shared one bridge port, token and guest-tools payload, so a non-active guest got 401 and a clone with the source token could authenticate into the source bridge	two_per_vm_daemons_serve_their_own_tools_and_bootstrap_secrets
+local/403	A host-wide bridge_port gave every VM the same port, so a second bridge could not bind alongside the first	per_vm_bridge_ports_keep_the_legacy_owner_on_settings_port
+local/404	CLI-started VMs had no bridge after the one-shot CLI process exited, so their root daemon could not reach /tools or /bootstrap	cli_commands_start_and_stop_the_headless_bridge_daemon
+local/405	The detached per-VM bridge daemon mode was not accepted on the launcher command line	parse_serve_bridge_boot_args
+local/406	Upgrading a portable root with a flat guest-tools/ directory overwrote every VM's payload with one VM's token and port	flat_guest_tools_migration_seeds_every_vm_without_changing_the_owner_port

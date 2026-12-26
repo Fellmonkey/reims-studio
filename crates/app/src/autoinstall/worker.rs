@@ -320,7 +320,7 @@ fn runner_limits(root: &Path, vm_name: &str) -> RunnerConfig {
     let vm_dir = reims_engine_mgr::vm_dir(root, vm_name);
     let provision_image = crate::provision::has_provision_image(&vm_dir);
     RunnerConfig {
-        bridge_port: crate::bridge_port_in(root),
+        bridge_port: crate::bridge_port_for(root, vm_name),
         network_mode,
         provision_image,
         provision_account: provision_image

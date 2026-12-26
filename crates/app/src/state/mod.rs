@@ -1,11 +1,13 @@
 //! Core application state: the studio model, setup steps, messages and related types.
 
+mod bridge_state;
 mod job;
 mod message;
 mod setup;
 mod ui_state;
 mod vm_state;
 
+pub(crate) use bridge_state::{BridgeExit, BridgeSession, VmBridgeSession};
 pub(crate) use job::{ActionFeedback, ActionKind, ActionResult, Job, Load, Page, SetupStep, Stage};
 pub(crate) use message::Message;
 pub(crate) use setup::{
@@ -14,10 +16,10 @@ pub(crate) use setup::{
 #[cfg(test)]
 pub(crate) use ui_state::GithubStarPhase;
 pub(crate) use ui_state::{
-    BridgeExit, BridgeSession, BridgeUiState, DataMigrateUiState, DiagnosticsDialogData,
-    DoctorUiState, Dropdown, EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState,
-    GithubStarUiState, GpuUiState, LocaleState, LogUiState, MetricsState, PendingFrontmostPaste,
-    PipeUiState, ThemeState, TrayState, UpdateUiState,
+    BridgeUiState, DataMigrateUiState, DiagnosticsDialogData, DoctorUiState, Dropdown,
+    EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GithubStarUiState, GpuUiState,
+    LocaleState, LogUiState, MetricsState, PendingFrontmostPaste, PipeUiState, ThemeState,
+    TrayState, UpdateUiState,
 };
 pub(crate) use vm_state::{
     AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,

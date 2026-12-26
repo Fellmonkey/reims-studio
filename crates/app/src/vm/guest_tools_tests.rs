@@ -37,9 +37,17 @@ fn prepare_serves_a_verified_daemon_conf_without_baking_the_switch_off() {
     if !super::missing_guest_binaries().is_empty() {
         return;
     }
-    prepare_guest_agent(root, "tok-123", "8080", 1024, NetworkMode::Nat, false)
-        .expect("prepare guest agent");
-    let tools = super::guest_tools_dir(root);
+    prepare_guest_agent(
+        root,
+        "vm-a",
+        "tok-123",
+        "8080",
+        1024,
+        NetworkMode::Nat,
+        false,
+    )
+    .expect("prepare guest agent");
+    let tools = super::guest_tools_dir(root, "vm-a");
     let daemon_conf = std::fs::read_to_string(tools.join(DAEMON_CONF_FILE)).expect("daemon conf");
     assert!(daemon_conf.contains("host=10.0.2.2\n"), "{daemon_conf}");
     assert!(daemon_conf.contains("port=8080\n"), "{daemon_conf}");
@@ -73,10 +81,13 @@ fn two_consecutive_port_changes_keep_every_previous_port_in_the_payload() {
     if !super::missing_guest_binaries().is_empty() {
         return;
     }
-    prepare_guest_agent(root, "tok", "8080", 1024, NetworkMode::Nat, true).expect("first prepare");
-    prepare_guest_agent(root, "tok", "9090", 1024, NetworkMode::Nat, true).expect("second prepare");
-    prepare_guest_agent(root, "tok", "7070", 1024, NetworkMode::Nat, true).expect("third prepare");
-    let tools = super::guest_tools_dir(root);
+    prepare_guest_agent(root, "vm-a", "tok", "8080", 1024, NetworkMode::Nat, true)
+        .expect("first prepare");
+    prepare_guest_agent(root, "vm-a", "tok", "9090", 1024, NetworkMode::Nat, true)
+        .expect("second prepare");
+    prepare_guest_agent(root, "vm-a", "tok", "7070", 1024, NetworkMode::Nat, true)
+        .expect("third prepare");
+    let tools = super::guest_tools_dir(root, "vm-a");
     for name in [GUEST_TOOLS_CONF_FILE, DAEMON_CONF_FILE] {
         let conf = std::fs::read_to_string(tools.join(name)).expect("conf");
         assert!(conf.contains("port=7070\n"), "{name}: {conf}");
@@ -84,11 +95,11 @@ fn two_consecutive_port_changes_keep_every_previous_port_in_the_payload() {
         assert!(conf.contains("legacy_port=8080\n"), "{name}: {conf}");
     }
     assert_eq!(
-        crate::settings::guest_agent_ports_in(root),
+        crate::settings::guest_agent_ports_in(root, "vm-a"),
         vec![7070, 9090, 8080]
     );
     assert_eq!(
-        crate::settings::guest_agent_legacy_ports_in(root),
+        crate::settings::guest_agent_legacy_ports_in(root, "vm-a"),
         vec![9090, 8080]
     );
 }

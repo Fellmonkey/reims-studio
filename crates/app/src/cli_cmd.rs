@@ -262,7 +262,107 @@ fn dispatch_with(
             crate::pipe_proto::PipeAttempt::NoInstance => {}
         }
     }
-    execute(root, path, args, flags)
+    // Older portable roots have one flat `guest-tools/` payload carrying the
+    // active VM's conf. Seed every VM's own payload before port resolution or
+    // any listener binds; idempotent and a no-op once migrated.
+    if let Err(error) = crate::bridge::migrate::migrate_flat_guest_tools(root) {
+        log_bridge_migration(root, &error);
+    }
+    let mut outcome = execute(root, path, args, flags);
+    reconcile_headless_bridge(root, path, args, flags, &mut outcome);
+    outcome
+}
+
+fn log_bridge_migration(root: &Path, error: &str) {
+    let path = root.join("bridge-daemon.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "guest-tools migration: {error}");
+    }
+}
+
+/// One bridge-daemon action implied by a local CLI command's successful outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BridgeAction {
+    Ensure(String),
+    Stop(String),
+}
+
+/// Pure resolution of the daemon action for a local command, so the command
+/// table can be unit-tested without spawning anything.
+pub(crate) fn bridge_action(
+    path: &[String],
+    data: &Value,
+    flags: &Flags,
+    args: &[String],
+) -> Option<BridgeAction> {
+    let name_from = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let target = || {
+        name_from("name")
+            .map(str::to_owned)
+            .or_else(|| flags.vm.clone())
+            .or_else(|| args.iter().find(|arg| !arg.starts_with('-')).cloned())
+    };
+    match (
+        path.first().map(String::as_str),
+        path.get(1).map(String::as_str),
+    ) {
+        (_, Some("start" | "restart" | "resume" | "create" | "import"))
+            if data.get("started").and_then(Value::as_bool) == Some(true) =>
+        {
+            target().map(BridgeAction::Ensure)
+        }
+        (_, Some("stop" | "force-stop" | "delete" | "suspend")) => target().map(BridgeAction::Stop),
+        _ => None,
+    }
+}
+
+/// Starts or stops the detached per-VM bridge daemon after a local command.
+/// Best-effort: a failure is surfaced in `bridge_error` (or `bridge_stop_error`)
+/// without turning the already-successful VM command into a failure.
+fn reconcile_headless_bridge(
+    root: &Path,
+    path: &[String],
+    args: &[String],
+    flags: &Flags,
+    outcome: &mut CmdOutcome,
+) {
+    if outcome.code != 0 {
+        return;
+    }
+    let Some(action) = bridge_action(path, &outcome.data, flags, args) else {
+        return;
+    };
+    let result = match action {
+        BridgeAction::Ensure(name) => {
+            let port = crate::settings::bridge_port_for(root, &name);
+            let result = crate::bridge::service::ensure_for_vm(root, &name, port);
+            if result.is_ok()
+                && let Some(map) = outcome.data.as_object_mut()
+            {
+                map.insert(String::from("bridge_started"), json!(true));
+                map.insert(String::from("bridge_port"), json!(port));
+            }
+            result.map(|_| ())
+        }
+        BridgeAction::Stop(name) => {
+            crate::bridge::service::stop_for_vm(root, &name);
+            return;
+        }
+    };
+    if let Err(error) = result
+        && let Some(map) = outcome.data.as_object_mut()
+    {
+        map.insert(String::from("bridge_error"), json!(error));
+    }
 }
 
 /// Whether a command must execute in-process instead of piping to

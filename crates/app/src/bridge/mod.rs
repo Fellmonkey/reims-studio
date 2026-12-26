@@ -1,6 +1,7 @@
 //! Guest bridge: file copying into the shared folder and the in-process
 //! clipboard bridge.
 mod clipboard_sync;
+mod config;
 mod dns;
 mod drag_in;
 mod drag_ingress;
@@ -10,11 +11,15 @@ mod drop_files;
 mod file_delivery;
 mod headless;
 mod ime;
+pub(crate) mod migrate;
+pub(crate) mod service;
+pub(crate) mod sessions;
 mod tasks;
 mod typed_body;
 mod typing;
 
 pub(crate) use headless::{HeadlessBridge, start_headless};
+pub(crate) use sessions::stop_all as stop_all_bridges;
 
 pub(crate) use ime::{
     ImeNotice, disable_ime_hook, ime_bridge_effective, start_ime_hook, stop_ime_hook,
@@ -239,223 +244,14 @@ pub(crate) fn bridge_install_secret(studio: &Studio) -> Option<&str> {
         .map(|(_, secret)| secret.as_str())
 }
 
-/// Starts the guest bridge inside the launcher process.
+/// Starts the guest bridge for the active VM inside the launcher process.
 ///
-/// The bridge is a library in this workspace, not a separate binary that must
-/// be packaged next to the launcher: the guest only needs an HTTP endpoint
-/// on loopback, so a child process would add a packaging failure mode
-/// without adding isolation.
+/// Every running VM owns its own bridge session (see [`sessions`]), with a
+/// per-VM port, token and tools payload; the active VM's fields on
+/// [`Studio::bridge`] mirror its session for the dashboard and clipboard loop.
 pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
-    if studio.bridge.stop.is_some() {
-        return Task::none();
-    }
-    // A VM adopted from a previous launcher session keeps the guest-bridge
-    // port its QEMU's guestfwd reconnects to: while the runtime record's pid
-    // is the live one, its port wins over the current settings. The form is
-    // synced so the health probe and the rendered guest-agent plist agree
-    // with the bound port; the port actually used is written back below.
-    let port = match crate::vm::recorded_runtime_bridge_port(&studio.portable_root, &studio.vm.name)
-    {
-        Some(recorded) => {
-            studio.form.bridge_port = recorded.to_string();
-            recorded
-        }
-        None => match studio.form.bridge_port.trim().parse::<u16>() {
-            Ok(port) => port,
-            Err(_) => {
-                studio.push_log(studio.locale.tr("act-bridge-port-invalid-log"));
-                return Task::none();
-            }
-        },
-    };
-    crate::vm::record_runtime_bridge_port(&studio.portable_root, &studio.vm.name, port);
-    // Identity of this session, stamped before any state it owns is
-    // written (after the only early return, so a start that never begins
-    // cannot invalidate an older session's pending exit): the exit message
-    // below carries it, so a delayed exit from an older session cannot
-    // clear this one's stop token, health or install pair.
-    let session = studio.bridge.begin_session(&studio.vm.name);
-    // Staging dirs from a previous bridge session (`clipboard-guest/<id>/`
-    // payloads that were staged but never pruned by a follow-up payload):
-    // keep only the freshest delivery so they cannot accumulate across
-    // restarts.
-    clipboard_sync::cleanup_clipboard_guest_at_start(&studio.portable_root.join("clipboard-guest"));
-    drag_ingress::start(studio.portable_root.clone());
-    let drag_in_relay = reims_guest_bridge::DragInRelay::new();
-    if let Err(error) = drag_in::start(&studio.portable_root, &studio.vm.name, &drag_in_relay) {
-        studio.push_log(error);
-    }
-    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
-    let (token, previous_tokens) = served_bridge_token(&vm_dir, &studio.bridge.token);
-    // Every port an installed agent or root daemon may still dial, read
-    // before the payload below is rewritten: consecutive settings changes
-    // must not strand the root daemon on the first port.
-    let extra_ports = crate::settings::guest_agent_ports_in(&studio.portable_root);
-    let guest_tools = studio.form.guest_tools;
-    let mut config = reims_guest_bridge::BridgeConfig::new(
-        port,
-        token.trim(),
-        studio.portable_root.join("share"),
-    )
-    .with_tools_dir(crate::vm::guest_tools_dir(&studio.portable_root))
-    .with_guest_tools(guest_tools)
-    .with_previous_tokens(previous_tokens)
-    .with_extra_ports(extra_ports)
-    .with_clipboard_policy(crate::current_clipboard_policy(studio))
-    .with_dns_policy(current_dns_config(studio))
-    .with_dns_resolver(std::sync::Arc::new(dns::HostDnsResolver::new()))
-    // The live host-drag route always carries this VM's persistent token
-    // (the same file the start env in `actions::ctl` hands the engine, so
-    // a GUI restart does not strand a running engine on a stale secret);
-    // whether the engine is told the URL at all is the start-time env gate
-    // in `actions::ctl` (capability + `drop_to_guest`), so an untold engine
-    // simply never posts.
-    .with_drag_token(Some(host_drag_token(&vm_dir)))
-    .with_drag_in(Some(drag_in_relay))
-    .with_install_secret(Some(install_secret(token.trim())));
-    // The UI renders the bootstrap command from this pair: it is stamped
-    // with the VM it belongs to, so a command is never shown for another VM
-    // (the token field itself is shared boot state and must not be
-    // overwritten here - VM creation reads it).
-    studio.bridge.install_secret = Some((studio.vm.name.clone(), install_secret(token.trim())));
-    // The command the dashboard renders uses the port and secret of the
-    // bridge actually running, even when a settings change is pending.
-    studio.bridge.served_port = Some(port);
-    studio.bridge.served_bootstrap_host =
-        Some(crate::constants::bridge_host(studio.form.network_mode));
-    studio.bridge.served_token = Some(token.clone());
-    // Keep the shared handles: the policy saver and guest-tools switch
-    // retune the running bridge through them, and a restart installs fresh
-    // handles here (the old ones simply stop mattering with the old bridge).
-    studio.bridge.guest_tools_handle = Some(config.guest_tools_handle());
-    studio.bridge.clipboard_policy_handle = Some(config.clipboard_policy_handle());
-    studio.bridge.dns_policy_handle = Some(config.dns_policy_handle());
-    // Additional named folders from vm.toml (`shared_folders`) mount beside
-    // the default share under /davf/<id>/. A folder whose configured path
-    // would escape the portable root was already refused by validation;
-    // resolve defensively anyway and skip anything suspicious.
-    let shared_folders = studio
-        .vm_config
-        .as_ref()
-        .map(|config| config.shared_folders.clone())
-        .unwrap_or_default();
-    let tools_dir = crate::vm::guest_tools_dir(&studio.portable_root);
-    for folder in &shared_folders {
-        let dir = studio.portable_root.join(&folder.path);
-        if !dir.starts_with(&studio.portable_root) {
-            continue;
-        }
-        // A mount overlapping the tools root would expose the payload the
-        // guest is told to run (and, when writable, let it replace it):
-        // skip it with a visible line instead of silently not mounting.
-        if dir.starts_with(&tools_dir) || tools_dir.starts_with(&dir) {
-            studio.push_log(studio.locale.tr_args(
-                "act-bridge-folder-tools-overlap-log",
-                &crate::i18n::make_args([("id", crate::i18n::owned_arg(folder.id.clone()))]),
-            ));
-            continue;
-        }
-        config = config.with_folder(reims_guest_bridge::SharedFolderMount {
-            id: folder.id.clone(),
-            dir,
-            writable: folder.writable,
-        });
-    }
-    // Tell the guest agent which extra mounts to create: one folder id per
-    // line in <share>/.reims-folders, which it reads on its mount retries.
-    let share_dir = studio.portable_root.join("share");
-    let manifest_path = share_dir.join(".reims-folders");
-    let folder_ids: Vec<String> = studio.vm_config.as_ref().map_or_else(Vec::new, |config| {
-        config
-            .shared_folders
-            .iter()
-            .map(|folder| folder.id.clone())
-            .collect()
-    });
-    // One error collection, one log line: whichever step fails (create,
-    // tmp write, rename, remove) is reported once, not per step.
-    let folders_result: Result<(), std::io::Error> = if folder_ids.is_empty() {
-        match std::fs::remove_file(&manifest_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    } else {
-        let tmp_path = share_dir.join(".reims-folders.tmp");
-        let write_tmp = std::fs::create_dir_all(&share_dir)
-            .and_then(|()| std::fs::write(&tmp_path, folder_ids.join("\n")));
-        match write_tmp.and_then(|()| std::fs::rename(&tmp_path, &manifest_path)) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                Err(error)
-            }
-        }
-    };
-    if let Err(error) = folders_result {
-        studio.push_log(
-            studio
-                .locale
-                .tr_error("act-bridge-folders-log", error.to_string()),
-        );
-    }
-    // Refresh the staged guest-tools payload on every bridge start, so a VM
-    // created by an older launcher picks up the current agent the next time
-    // its bootstrap runs — not only at creation time. With guest tools off
-    // the bridge refuses to serve it, but the payload (and its recorded
-    // previous port) is still staged so turning the switch back on, or just
-    // changing the bridge port, never strands the installed agent.
-    if let Err(error) = crate::vm::prepare_guest_agent(
-        &studio.portable_root,
-        token.trim(),
-        &port.to_string(),
-        crate::current_clipboard_policy(studio)
-            .limits
-            .max_text_bytes,
-        studio.form.network_mode,
-        guest_tools,
-    ) {
-        studio.push_log(
-            studio
-                .locale
-                .tr_error("act-bridge-agent-prepare-failed-log", error.to_string()),
-        );
-    }
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    studio.bridge.stop = Some(stop);
-    studio.bridge.healthy = true;
-    studio.bridge.health_failures = 0;
-    studio
-        .bridge
-        .ime_healthy_flag
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    studio.push_log(studio.locale.tr("act-bridge-started-log"));
-    // The Windows IME hook rides the bridge session: installed here
-    // when the setting is on, suspended again by `stop_bridge`.
-    // Failures are one log line (never the typed text) and leave the
-    // bridge itself untouched.
-    match start_ime_hook(studio) {
-        Ok(true) => studio.push_log(studio.locale.tr("act-ime-hook-started-log")),
-        Ok(false) => {}
-        Err(error) => studio.push_log(studio.locale.tr_error("act-ime-hook-failed-log", error)),
-    }
-    Task::perform(
-        async move {
-            let server = reims_guest_bridge::serve(config);
-            tokio::select! {
-                result = server => result.map_err(|error| error.to_string()),
-                // The receiver is dropped when the VM stops; the server then
-                // exits and the task reports a clean shutdown.
-                _ = stopped => Ok(()),
-            }
-        },
-        move |result| {
-            Message::BridgeExited(crate::state::BridgeExit {
-                session: session.clone(),
-                result,
-            })
-        },
-    )
+    let name = studio.vm.name.clone();
+    sessions::start_for_vm(studio, &name, true)
 }
 
 /// Clears the per-session clipboard/paste echo-guard state. Called when
@@ -542,22 +338,8 @@ pub(crate) fn current_dns_config(studio: &Studio) -> reims_core::contracts::DnsC
 }
 
 pub(crate) fn stop_bridge(studio: &mut Studio) {
-    // Cleared even when no stop token is left: a stale pair must never
-    // render an install command for a bridge that is gone.
-    studio.bridge.install_secret = None;
-    if let Some(stop) = studio.bridge.stop.take() {
-        // The receiver may already be gone when the server failed to bind.
-        // Its exit is reported through BridgeExited either way.
-        let _ = stop.send(());
-        studio.bridge.healthy = false;
-        studio.bridge.network_report = None;
-        studio.bridge.guest_activity = None;
-        studio.bridge.agent_active = false;
-        reset_bridge_session(studio);
-    }
-    // Outside the stop-token block on purpose: a hook installed
-    // against a bridge that already exited must still go quiet.
-    disable_ime_hook(studio);
+    let name = studio.vm.name.clone();
+    sessions::stop_for_vm(studio, &name);
 }
 
 #[cfg(test)]

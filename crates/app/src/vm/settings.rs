@@ -481,6 +481,7 @@ pub(crate) fn set_vm_guest_tools(studio: &mut Studio, enabled: bool) -> AppResul
         if let Some((port, token)) = crate::bridge::live_bridge_credentials(studio)
             && let Err(error) = crate::vm::prepare_guest_agent(
                 &studio.portable_root,
+                &studio.vm.name,
                 &token,
                 &port.to_string(),
                 crate::current_clipboard_policy(studio)

@@ -532,133 +532,13 @@ impl Ports {
     }
 }
 
-/// The bridge port stored in the portable `settings.toml` — the same
-/// file the form seeds its bridge-port field from and
-/// [`save_settings`] writes back. An unreadable settings file falls
-/// back to the host default port. Used where no form is in reach
-/// (headless creation and the guest CLI).
-pub(crate) fn bridge_port_in(root: &std::path::Path) -> u16 {
-    reims_core::contracts::load_toml::<StudioSettings>(&root.join("settings.toml")).map_or_else(
-        |_| StudioSettings::for_host(HostOs::current()).bridge_port,
-        |settings| settings.bridge_port,
-    )
-}
+mod ports;
 
-/// The bridge port the served guest-tools conf in `guest-tools/` was
-/// last rendered with, when one is there to read.
-///
-/// This is the most honest host-side source for "the port the
-/// installed guest agent still uses": `prepare_guest_agent` renders
-/// exactly this conf (and is re-run at every bridge start), and the
-/// guest pulls exactly this file when guest tools are (re)installed
-/// — so the port in it is the port the agent boots with until the
-/// next reinstall, whatever `settings.toml` has said since. The
-/// agent's own copy inside the guest is not readable from the host.
-/// A pre-conf install is still read from the old `share/` plist, so an
-/// upgrade discovers the port it must keep listening on.
-pub(crate) fn guest_agent_port_in(root: &std::path::Path) -> Option<u16> {
-    if let Ok(conf) = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf"))
-        && let Some(port) = parse_conf_port(&conf)
-    {
-        return Some(port);
-    }
-    let plist = std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist")).ok()?;
-    parse_guest_agent_port(&plist)
-}
-
-/// The `port=` value of a served `guest-tools.conf` (one `key=value`
-/// per line), when it parses as a TCP port.
-pub(crate) fn parse_conf_port(conf: &str) -> Option<u16> {
-    conf_value(conf, "port").and_then(|value| value.parse().ok())
-}
-
-/// The `legacy_port=` values of a served `guest-tools.conf`, in file order:
-/// the previous agent ports the bridge keeps listening on (and the
-/// management guestfwd keeps mapped) until every installed agent and root
-/// daemon has migrated to `port=`. Multiple lines are allowed so two
-/// consecutive port changes never strand an agent still on the first port.
-pub(crate) fn parse_conf_legacy_ports(conf: &str) -> Vec<u16> {
-    conf_values(conf, "legacy_port")
-        .filter_map(|value| value.parse::<u16>().ok())
-        .collect()
-}
-
-/// First value of `key=` in a flat conf.
-fn conf_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
-    conf_values(conf, key).next()
-}
-
-/// Every value of `key=` in a flat conf, in file order.
-fn conf_values<'a>(conf: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
-    conf.lines().filter_map(move |line| {
-        let (name, value) = line.trim_end_matches('\r').split_once('=')?;
-        (name.trim() == key).then(|| value.trim())
-    })
-}
-
-/// Every agent port recorded in `guest-tools/guest-tools.conf` (current
-/// first, then legacy ports), when one is there to read; an older `share/`
-/// plist supplies the current port on a pre-conf install.
-pub(crate) fn guest_agent_ports_in(root: &std::path::Path) -> Vec<u16> {
-    if let Ok(conf) = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf")) {
-        let mut ports = Vec::new();
-        if let Some(port) = parse_conf_port(&conf) {
-            ports.push(port);
-        }
-        ports.extend(parse_conf_legacy_ports(&conf));
-        if !ports.is_empty() {
-            return ports;
-        }
-    }
-    std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist"))
-        .ok()
-        .and_then(|plist| parse_guest_agent_port(&plist))
-        .into_iter()
-        .collect()
-}
-
-/// The previous agent ports recorded in `guest-tools/guest-tools.conf`,
-/// when one is there to read (the dual-listen/guestfwd grace ports).
-pub(crate) fn guest_agent_legacy_ports_in(root: &std::path::Path) -> Vec<u16> {
-    let Ok(conf) = std::fs::read_to_string(root.join("guest-tools").join("guest-tools.conf"))
-    else {
-        return Vec::new();
-    };
-    let mut ports = parse_conf_legacy_ports(&conf);
-    if ports.is_empty()
-        && let Some(port) = parse_conf_port(&conf)
-    {
-        ports.push(port);
-    }
-    ports
-}
-
-/// Extracts the `REIMS_BRIDGE_PORT` value from a rendered guest
-/// plist: the `<string>` element right after the key.
-pub(crate) fn parse_guest_agent_port(plist: &str) -> Option<u16> {
-    let after_key = plist.split_once("<key>REIMS_BRIDGE_PORT</key>")?.1;
-    let start = after_key.find("<string>")? + "<string>".len();
-    let rest = &after_key[start..];
-    rest[..rest.find("</string>")?].trim().parse().ok()
-}
-
-/// The port the installed guest agent effectively still uses: the
-/// `share/` plist's port when one was rendered, else the bridge
-/// port the settings file held before the pending save (what the
-/// bridge served — and the agent was installed against — most
-/// recently). The settings fallback covers a portable root whose
-/// share was never rendered by this build.
-pub(crate) fn effective_guest_agent_port(root: &std::path::Path) -> u16 {
-    guest_agent_port_in(root).unwrap_or_else(|| bridge_port_in(root))
-}
-
-/// Whether saving `new_port` strands the installed guest agent on
-/// another port: `Some(old)` (the port it keeps using until guest
-/// tools are reinstalled) when the save changes the effective port,
-/// `None` when they match and no warning is owed.
-pub(crate) fn bridge_port_agent_warning(effective_agent_port: u16, new_port: u16) -> Option<u16> {
-    (effective_agent_port != new_port).then_some(effective_agent_port)
-}
+pub(crate) use ports::{
+    allocate_bridge_port, bridge_port_agent_warning, bridge_port_file, bridge_port_for,
+    bridge_port_in, effective_guest_agent_port, guest_agent_legacy_ports_in, guest_agent_ports_in,
+    parse_conf_legacy_ports, parse_conf_port,
+};
 
 pub(crate) fn save_settings(studio: &Studio) -> AppResult<()> {
     let ports = Ports::parse(&studio.form.bridge_port, &studio.form.qmp_port)?;
@@ -794,49 +674,7 @@ pub(crate) fn progress_detail(done: u64, total: u64, tr: &crate::i18n::Translato
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        bridge_port_agent_warning, effective_guest_agent_port, guest_agent_port_in,
-        parse_guest_agent_port,
-    };
-
-    const PLIST_18080: &str = "<plist><dict>\
-        <key>REIMS_BRIDGE_PORT</key>\n<string>18080</string>\
-        </dict></plist>";
-
-    #[test]
-    fn guest_plist_port_parses_the_rendered_value() {
-        assert_eq!(parse_guest_agent_port(PLIST_18080), Some(18080));
-        assert_eq!(parse_guest_agent_port("no key here"), None);
-        assert_eq!(
-            parse_guest_agent_port("<key>REIMS_BRIDGE_PORT</key><string>nope</string>"),
-            None
-        );
-        assert_eq!(parse_guest_agent_port("<key>REIMS_BRIDGE_PORT</key>"), None);
-    }
-
-    #[test]
-    fn effective_agent_port_prefers_the_share_plist_over_settings() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let root = directory.path();
-        std::fs::write(
-            root.join("settings.toml"),
-            "schema_version = 1\nchannel = \"master\"\nbridge_port = 9090\nqmp_port = 4444\n",
-        )
-        .expect("settings fixture");
-        // No rendered plist yet: the previous settings value is the
-        // effective port.
-        assert_eq!(guest_agent_port_in(root), None);
-        assert_eq!(effective_guest_agent_port(root), 9090);
-
-        // Once rendered, the plist wins — including over a settings
-        // file changed since (the agent still boots with the plist's
-        // port until it reinstalls).
-        std::fs::create_dir_all(root.join("share")).expect("share dir");
-        std::fs::write(root.join("share/reims-clip-agent.plist"), PLIST_18080)
-            .expect("plist fixture");
-        assert_eq!(guest_agent_port_in(root), Some(18080));
-        assert_eq!(effective_guest_agent_port(root), 18080);
-    }
+    use super::bridge_port_agent_warning;
 
     #[test]
     fn bridge_port_warning_fires_only_when_the_save_changes_the_port() {

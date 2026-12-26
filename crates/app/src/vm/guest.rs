@@ -149,7 +149,7 @@ fn guest_agent_manifest(plist: &str, conf: &str, daemon_conf: &str) -> String {
 }
 
 /// Names of the embedded guest binaries that are empty in this build.
-pub(super) fn missing_guest_binaries() -> Vec<&'static str> {
+pub(crate) fn missing_guest_binaries() -> Vec<&'static str> {
     let mut missing = Vec::new();
     if GUEST_AGENT_BIN.is_empty() {
         missing.push("guest-agent");
@@ -482,11 +482,18 @@ pub(crate) fn guest_dns_disable_script() -> String {
     )
 }
 
-/// The guest-tools directory of one portable root: `<root>/guest-tools`.
-/// It sits beside, never inside, `share/` (the guest can write the share),
-/// and the bridge serves exactly this directory at `/tools/...`.
-pub(crate) fn guest_tools_dir(root: &Path) -> PathBuf {
+/// The shared root of all per-VM guest-tools payloads:
+/// `<root>/guest-tools`. It sits beside, never inside, `share/` (the guest
+/// can write the share), and is owner-only so no DAV share may overlap it.
+pub(crate) fn guest_tools_root(root: &Path) -> PathBuf {
     root.join("guest-tools")
+}
+
+/// The guest-tools directory of one VM: `<root>/guest-tools/<vm>`.
+/// Each running VM's bridge serves exactly its own payload at `/tools/...`,
+/// so two simultaneous VMs never share a token, port or conf.
+pub(crate) fn guest_tools_dir(root: &Path, vm_name: &str) -> PathBuf {
+    guest_tools_root(root).join(vm_name)
 }
 
 /// Writes the guest-tools payload into [`guest_tools_dir`]. The guest
@@ -502,6 +509,7 @@ pub(crate) fn guest_tools_dir(root: &Path) -> PathBuf {
 /// placeholders from `build.rs`) is refused here with a clear error.
 pub(crate) fn prepare_guest_agent(
     root: &Path,
+    vm_name: &str,
     token: &str,
     bridge_port: &str,
     clipboard_text_max_bytes: u64,
@@ -524,16 +532,19 @@ pub(crate) fn prepare_guest_agent(
             missing.join(", ")
         )));
     }
-    let tools = guest_tools_dir(root);
+    let root_dir = guest_tools_root(root);
+    std::fs::create_dir_all(&root_dir).map_err(AppError::io)?;
+    let tools = guest_tools_dir(root, vm_name);
     std::fs::create_dir_all(&tools).map_err(AppError::io)?;
     // The tools carry the bridge bearer token in the scripts and the conf:
-    // owner-only on Unix, both the directory and the files.
+    // owner-only on Unix, both the root and the per-VM directory and files.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // Best effort: a filesystem that refuses chmod (CIFS, some mounts)
         // must not abort VM creation or the bridge start. The token files
         // themselves are created 0600 regardless.
+        let _ = std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(0o700));
     }
     let host = constants::bridge_host(mode);
@@ -545,7 +556,7 @@ pub(crate) fn prepare_guest_agent(
     // root daemon even before its next reconcile pass.
     let existing_conf =
         std::fs::read_to_string(tools.join(GUEST_TOOLS_CONF_FILE)).unwrap_or_default();
-    let legacy_ports = legacy_agent_ports(root, &existing_conf, bridge_port);
+    let legacy_ports = legacy_agent_ports(root, vm_name, &existing_conf, bridge_port);
     let mut legacy_lines = String::new();
     for port in &legacy_ports {
         legacy_lines.push_str(&format!("legacy_port={port}\n"));
@@ -596,13 +607,13 @@ pub(crate) fn prepare_guest_agent(
 /// The bounded list of previous bridge ports an installed agent or root
 /// daemon may still be dialing, in oldest-to-newest order: every port in the
 /// current served conf, plus the settings fallback, minus the new port.
-fn legacy_agent_ports(root: &Path, existing_conf: &str, new_port: u16) -> Vec<u16> {
+fn legacy_agent_ports(root: &Path, vm_name: &str, existing_conf: &str, new_port: u16) -> Vec<u16> {
     let mut candidates = Vec::new();
     if let Some(port) = crate::settings::parse_conf_port(existing_conf) {
         candidates.push(port);
     }
     candidates.extend(crate::settings::parse_conf_legacy_ports(existing_conf));
-    candidates.extend(crate::settings::guest_agent_ports_in(root));
+    candidates.extend(crate::settings::guest_agent_ports_in(root, vm_name));
     let mut legacy = Vec::new();
     for port in candidates {
         if port != new_port && !legacy.contains(&port) {
@@ -660,6 +671,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         super::prepare_guest_agent(
             directory.path(),
+            "vm-a",
             "token",
             "8080",
             1_048_576,
@@ -671,6 +683,7 @@ mod tests {
             directory
                 .path()
                 .join("guest-tools")
+                .join("vm-a")
                 .join(super::GUEST_AGENT_VERSION_FILE),
         )
         .expect("version manifest");
@@ -778,6 +791,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         super::prepare_guest_agent(
             directory.path(),
+            "vm-a",
             "token",
             "8080",
             1_048_576,
@@ -785,7 +799,7 @@ mod tests {
             true,
         )
         .expect("prepare guest agent");
-        let tools = directory.path().join("guest-tools");
+        let tools = directory.path().join("guest-tools").join("vm-a");
         assert_eq!(
             std::fs::metadata(&tools)
                 .expect("tools dir")

@@ -309,16 +309,6 @@ pub(crate) fn recorded_bridge_port_with(
     .then_some(port)
 }
 
-/// [`recorded_bridge_port_with`] against the real platform probes.
-pub(crate) fn recorded_bridge_port(root: &Path, name: &str) -> Option<u16> {
-    recorded_bridge_port_with(
-        root,
-        name,
-        &reims_platform::qemu_process_is_alive,
-        &process_created_unix,
-    )
-}
-
 /// Removes a VM's runtime record (stop, delete, or a reconciled stale
 /// one) and any legacy refusal marker beside it. A missing file is the
 /// normal case, not an error.

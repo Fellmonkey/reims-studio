@@ -60,14 +60,14 @@ pub(super) fn guest_status_outcome(root: &Path, name: &str) -> CmdOutcome {
         }
     };
     let policy = reims_core::prelude::effective_clipboard_policy(&config);
-    let port = crate::bridge_port_in(root);
+    let port = crate::bridge_port_for(root, name);
     let (reachable, report) = bridge_report(root, name, port);
     let installed = report.as_deref().and_then(reported_agent_version);
     let state =
         crate::guest_agent_state(report.as_deref(), crate::vm::GUEST_AGENT_EXPECTED_VERSION);
     let agent = agent_state_name(&state);
     let expected = crate::vm::GUEST_AGENT_EXPECTED_VERSION;
-    let human = format!(
+    let mut human = format!(
         "{name}: guest agent {agent}, installed {}, expected {expected}, \
          clipboard sync {}, bridge {} on port {port}",
         installed.as_deref().unwrap_or("(unknown)"),
@@ -78,6 +78,24 @@ pub(super) fn guest_status_outcome(root: &Path, name: &str) -> CmdOutcome {
             "unreachable"
         },
     );
+    // A headless daemon serves `/bootstrap` with the same derived secret as
+    // the GUI bridge, so a CLI-only VM can install the user agent without
+    // opening the launcher window.
+    let token = std::fs::read_to_string(root.join("vms").join(name).join("bridge.token"))
+        .unwrap_or_default();
+    let bootstrap = (reachable && config.guest_tools && !token.trim().is_empty()).then(|| {
+        let host = crate::constants::bridge_host(
+            reims_core::contracts::effective_network_config(&config).mode,
+        );
+        format!(
+            "curl -fsS http://{host}:{port}/bootstrap?secret={} | sh",
+            crate::bridge::install_secret(token.trim())
+        )
+    });
+    if let Some(command) = &bootstrap {
+        human.push_str("\n  bootstrap: ");
+        human.push_str(command);
+    }
     CmdOutcome::ok(
         json!({
             "vm": name,
@@ -86,6 +104,7 @@ pub(super) fn guest_status_outcome(root: &Path, name: &str) -> CmdOutcome {
             "installed_version": installed,
             "agent": agent,
             "bridge": { "port": port, "reachable": reachable },
+            "bootstrap_command": bootstrap,
         }),
         human,
     )
