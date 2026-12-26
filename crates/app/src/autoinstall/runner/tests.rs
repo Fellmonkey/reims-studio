@@ -5,7 +5,7 @@ use super::{
     resume_stage,
 };
 use crate::screen::RgbaFrame;
-use reims_core::contracts::AutoInstallConfig;
+use reims_core::contracts::{AutoInstallConfig, NetworkMode};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -291,6 +291,7 @@ fn fast_limits() -> RunnerConfig {
         terminal_confirm_polls: 1,
         provision_max_polls: 200,
         bridge_port: 8080,
+        network_mode: NetworkMode::Nat,
         error_max: 12,
         disk_growth_min_bytes: 100,
         frame_diff_epsilon: 0.5,
@@ -406,7 +407,7 @@ fn happy_path_records_the_expected_input_sequence() {
     assert_eq!(events[1], "keys:shift+meta_l+t", "Recovery terminal chord");
     let typed = events[2].strip_prefix("type:").expect("typed fetch line");
     assert!(typed.contains("curl -fsS"), "{typed}");
-    assert!(typed.contains("10.222.0.2:8080/reims-install"), "{typed}");
+    assert!(typed.contains("10.0.2.2:8080/reims-install"), "{typed}");
     assert!(typed.contains("sh /tmp/reims-install.sh"), "{typed}");
     assert!(
         !typed.contains("eraseDisk"),
@@ -545,14 +546,21 @@ fn terminal_chord_retries_until_the_screen_changes() {
 
 #[test]
 fn install_fetch_line_dials_the_portal_with_retries() {
-    let line = install_fetch_line(18080);
-    assert!(line.contains("10.222.0.2:18080/reims-install"), "{line}");
+    let line = install_fetch_line(18080, NetworkMode::Nat);
+    assert!(line.contains("10.0.2.2:18080/reims-install"), "{line}");
     assert!(line.contains("seq 1 10"), "{line}");
     assert!(line.contains("sleep 3"), "{line}");
     assert!(
         line.contains("curl -fsS -m 10 -o /tmp/reims-install.sh"),
         "per-attempt timeout so a stale first guestfwd connection retries instead of hanging: {line}"
     );
+    for mode in [NetworkMode::Bridge, NetworkMode::Off] {
+        let line = install_fetch_line(18080, mode);
+        assert!(
+            line.contains("10.222.0.2:18080/reims-install"),
+            "{mode:?}: {line}"
+        );
+    }
 }
 
 #[test]

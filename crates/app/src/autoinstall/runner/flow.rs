@@ -1,6 +1,6 @@
 //! Internal control flow, the typed installer lines and the terminal-open outcome.
 
-use reims_core::contracts::MGMT_GATEWAY;
+use reims_core::contracts::{NetworkMode, bridge_host};
 
 /// Internal control flow out of a step: the checkpoint already says why.
 pub(super) enum Flow {
@@ -11,20 +11,24 @@ pub(super) enum Flow {
 /// The single line typed into the Recovery terminal: fetch the
 /// install script from the host bridge portal (public route, same
 /// SLIRP trust boundary as `/bootstrap`) and run it, retrying while
-/// Recovery networking comes up. One short line with only typer-safe
+/// Recovery networking comes up. The host is the network mode's
+/// guest-side bridge alias: NAT reaches the host at the SLIRP gateway
+/// (`10.0.2.2`), while bridge/off reach the management NIC's `guestfwd`
+/// host (`10.222.0.2`). One short line with only typer-safe
 /// characters replaces typing the whole multi-line script keystroke
 /// by keystroke — every character is a conflict opportunity removed.
-/// The per-attempt `-m 10` cap matters: the first guestfwd
-/// connection after a QEMU start can hang waiting for a response
-/// that never comes (stale chardev accepted before the bridge
-/// server/portal was reachable in that shape); without a cap the
-/// loop would sit on attempt one forever instead of retrying onto
-/// a fresh connection.
+/// The per-attempt `-m 10` cap matters: the first connection after
+/// a QEMU start can hang waiting for a response that never comes
+/// (a stale `guestfwd` chardev accepted before the bridge portal
+/// was reachable, or SLIRP routing not yet up under NAT); without
+/// a cap the loop would sit on attempt one forever instead of
+/// retrying onto a fresh connection.
 #[must_use]
-pub(crate) fn install_fetch_line(bridge_port: u16) -> String {
+pub(crate) fn install_fetch_line(bridge_port: u16, network_mode: NetworkMode) -> String {
+    let host = bridge_host(network_mode);
     format!(
         "for i in $(seq 1 10); do curl -fsS -m 10 -o /tmp/reims-install.sh \
-         http://{MGMT_GATEWAY}:{bridge_port}/reims-install && sh /tmp/reims-install.sh && break; \
+         http://{host}:{bridge_port}/reims-install && sh /tmp/reims-install.sh && break; \
          sleep 3; done"
     )
 }

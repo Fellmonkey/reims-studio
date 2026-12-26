@@ -513,7 +513,10 @@ impl Runner {
             }
         }
         self.clock.sleep(Duration::from_secs(1));
-        self.type_text(&install_fetch_line(self.limits.bridge_port))?;
+        self.type_text(&install_fetch_line(
+            self.limits.bridge_port,
+            self.limits.network_mode,
+        ))?;
         self.press(&["ret"])?;
         self.transition(
             Stage::InstallWait,
