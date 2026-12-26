@@ -311,12 +311,17 @@ pub(crate) fn qmp_socket_for(root: &Path, vm_name: &str) -> PathBuf {
 /// `vm.toml` (NAT when absent or unreadable).
 #[must_use]
 fn runner_limits(root: &Path, vm_name: &str) -> RunnerConfig {
-    let network_mode = crate::read_vm_config(root, vm_name)
-        .map(|config| reims_core::prelude::effective_network_config(&config).mode)
+    let config = crate::read_vm_config(root, vm_name).ok();
+    let network_mode = config
+        .as_ref()
+        .map(|config| reims_core::prelude::effective_network_config(config).mode)
         .unwrap_or_default();
+    let vm_dir = reims_engine_mgr::vm_dir(root, vm_name);
     RunnerConfig {
         bridge_port: crate::bridge_port_in(root),
         network_mode,
+        provision_image: crate::provision::has_provision_image(&vm_dir),
+        provision_account: config.is_some_and(|config| config.provision.is_some()),
         ..RunnerConfig::default()
     }
 }

@@ -290,6 +290,8 @@ fn fast_limits() -> RunnerConfig {
         terminal_settle_polls: 20,
         terminal_confirm_polls: 1,
         provision_max_polls: 200,
+        provision_image: true,
+        provision_account: true,
         bridge_port: 8080,
         network_mode: NetworkMode::Nat,
         error_max: 12,
@@ -496,6 +498,43 @@ fn provision_boot_runs_the_offline_script_before_finish() {
     assert!(
         events.iter().any(|event| event == "keys:right"),
         "Recovery entry selected: {events:?}"
+    );
+}
+
+#[test]
+fn no_provision_image_skips_the_provision_detour() {
+    let frames = vec![
+        apple(),
+        light(),
+        light(),
+        light(),
+        light(),
+        blank(),
+        blank(),
+        apple(),
+        light(),
+        blank(),
+        setup_assistant(),
+        setup_assistant(),
+    ];
+    let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
+    let mut limits = fast_limits();
+    limits.provision_image = false;
+    let mut harness = harness(frames, disk, limits, AutoInstallConfig::recovery_only());
+    let stage = harness.runner.run();
+    assert_eq!(
+        stage,
+        Stage::SetupAssistant,
+        "{:?}",
+        harness.runner.checkpoint()
+    );
+    let checkpoint = harness.runner.checkpoint();
+    assert!(!checkpoint.provision_done);
+    assert!(checkpoint.finish_done);
+    let events = harness.events.lock().expect("events").clone();
+    assert!(
+        !events.iter().any(|event| event.contains("REIMSPROV")),
+        "no missing REIMSPROV script is typed: {events:?}"
     );
 }
 

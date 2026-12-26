@@ -41,6 +41,15 @@ pub(crate) struct RunnerConfig {
     /// navigation, Recovery boot, terminal, script run) before the
     /// runner falls back to the plain finish action.
     pub provision_max_polls: usize,
+    /// Whether the VM has a REIMSPROV provision image staged. False is a
+    /// VM created without `[provision]` and without the tools-only image
+    /// (or a dev build without embedded guest binaries): the detour is
+    /// skipped instead of typing a script that does not exist.
+    pub provision_image: bool,
+    /// Whether that image carries offline account provisioning (a
+    /// `[provision]` intent), as opposed to the account-free guest-tools
+    /// daemon payload.
+    pub provision_account: bool,
     /// Guest-bridge portal port the typed fetch line dials (the
     /// settings' bridge port; the worker fills it from the root).
     pub bridge_port: u16,
@@ -70,6 +79,8 @@ impl Default for RunnerConfig {
             terminal_settle_polls: 40,
             terminal_confirm_polls: 10,
             provision_max_polls: 300,
+            provision_image: true,
+            provision_account: true,
             bridge_port: 8080,
             network_mode: NetworkMode::Nat,
             error_max: 12,

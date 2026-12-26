@@ -539,6 +539,13 @@ impl Runner {
             self.transition(Stage::FinishInstall, "provision already ran");
             return Ok(());
         }
+        if !self.limits.provision_image {
+            self.transition(
+                Stage::FinishInstall,
+                "provision skipped: no provision image",
+            );
+            return Ok(());
+        }
         // Restart first; the picker appears during the boot that
         // follows, so the ESC spam starts with the restart call's
         // return and runs through the first polls.
@@ -780,7 +787,7 @@ impl Runner {
             // growing. The provision detour runs next (its fallback
             // is the plain finish), unless it already ran.
             if settled && grown && (rebooted_again || disk_settled) {
-                if self.checkpoint.provision_done {
+                if self.checkpoint.provision_done || !self.limits.provision_image {
                     self.transition(Stage::FinishInstall, "installer finished");
                 } else {
                     self.transition(
@@ -818,8 +825,10 @@ impl Runner {
                 }
             }
         }
-        let message = if self.checkpoint.provision_done {
+        let message = if self.checkpoint.provision_done && self.limits.provision_account {
             "install finished and provisioned; sign in with the created account"
+        } else if self.checkpoint.provision_done {
+            "install finished; guest tools installed; complete Setup Assistant by hand"
         } else {
             "install finished; complete Setup Assistant by hand"
         };
