@@ -233,8 +233,8 @@ where
         return failure;
     }
     let vm_dir = root.join("vms").join(&name);
-    if vm_dir.exists() {
-        let message = format!("a VM named {name} already exists (vms/{name})");
+    if let Some(error) = crate::vm::existing_vm_error(root, &name) {
+        let message = error.to_string();
         return CmdOutcome::fail_with(
             json!({ "error": message, "created": false, "name": name }),
             message,
@@ -488,8 +488,8 @@ where
         return failure;
     }
     let vm_dir = root.join("vms").join(&name);
-    if vm_dir.exists() {
-        let message = format!("a VM named {name} already exists (vms/{name})");
+    if let Some(error) = crate::vm::existing_vm_error(root, &name) {
+        let message = error.to_string();
         return CmdOutcome::fail_with(
             json!({ "error": message, "created": false, "name": name }),
             message,

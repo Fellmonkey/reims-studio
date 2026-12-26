@@ -158,6 +158,73 @@ pub(crate) fn vm_toml(root: &Path, name: &str) -> PathBuf {
     root.join("vms").join(name).join("vm.toml")
 }
 
+/// The refusal text for a VM name whose `vms/<name>` folder is taken. Shared
+/// by `vm_create_job`, `create_vm` and the CLI's `vm create` / `vm import`
+/// preflight so all creation entry points answer identically.
+pub(crate) fn existing_vm_message(name: &str) -> String {
+    format!("a VM named {name} already exists (vms/{name})")
+}
+
+/// Whether `vms/<name>` is already occupied.
+///
+/// `symlink_metadata` also catches a dangling symlink at the path, which
+/// `exists()` would report as absent and let `create_dir` fail with an
+/// unhelpful I/O error instead of the duplicate-name refusal.
+pub(crate) fn existing_vm_error(root: &Path, name: &str) -> Option<AppError> {
+    root.join("vms")
+        .join(name)
+        .symlink_metadata()
+        .is_ok()
+        .then(|| AppError::Invalid(existing_vm_message(name)))
+}
+
+/// Atomically claims `vms/<name>` for a new VM.
+///
+/// `create_dir` claims the name in one filesystem operation, unlike an
+/// `exists` check followed by `create_dir_all`: two concurrent creators
+/// cannot both pass the check and then overwrite each other's `vm.toml`,
+/// `bridge.token` or `autoinstall.json` (the pattern `vm_clone` uses).
+fn claim_vm_dir(root: &Path, name: &str) -> AppResult<PathBuf> {
+    let vm_dir = root.join("vms").join(name);
+    if let Some(parent) = vm_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(AppError::io)?;
+    }
+    std::fs::create_dir(&vm_dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            AppError::Invalid(existing_vm_message(name))
+        } else {
+            AppError::io(error)
+        }
+    })?;
+    Ok(vm_dir)
+}
+
+/// The refusal text for a custom storage folder that is already present.
+fn storage_folder_exists_message(storage_dir: &Path) -> String {
+    format!(
+        "storage folder {} already exists; choose another folder",
+        storage_dir.display()
+    )
+}
+
+/// Atomically claims a custom storage folder for a new VM.
+///
+/// Any pre-existing entry is refused, including one left behind when a VM's
+/// `vms/<name>` folder was removed by hand: adopting it could overwrite an
+/// old `disk.qcow2` or `installer.img` from the previous VM.
+fn claim_storage_dir(storage_dir: &Path) -> AppResult<()> {
+    if let Some(parent) = storage_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(AppError::io)?;
+    }
+    std::fs::create_dir(storage_dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            AppError::Invalid(storage_folder_exists_message(storage_dir))
+        } else {
+            AppError::io(error)
+        }
+    })
+}
+
 /// Reads a VM contract from disk; boot, save and the catalog actions all go
 /// through this one conversion.
 pub(crate) fn read_vm_config(root: &Path, name: &str) -> AppResult<VmConfig> {
@@ -175,6 +242,11 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         .engine_id()
         .map(str::to_owned)
         .ok_or_else(|| AppError::Invalid(studio.locale.tr("vm-no-engine-selected")))?;
+    // Refuse a taken name before the wizard spawns its creation worker, so
+    // the setup step shows the same error immediately without a spinner.
+    if let Some(error) = existing_vm_error(&studio.portable_root, &studio.vm.name) {
+        return Err(error);
+    }
     let (disk_kind, raw_disk_path) = studio_disk_kind(studio);
     let storage_dir = studio.form.storage_dir_draft.trim();
     let storage_dir = (!storage_dir.is_empty()).then(|| storage_dir.to_owned());
@@ -281,21 +353,24 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     if let Some(error) = crate::vm_paths::storage_location_error(&job.root, &config.name, &config) {
         return Err(AppError::Invalid(error));
     }
-    let vm_dir = job.root.join("vms").join(&config.name);
+    // All name and storage collisions are refused before anything is
+    // created, so an existing VM's `vm.toml`, `bridge.token`, OpenCore image
+    // and `autoinstall.json` checkpoint stay byte-for-byte untouched.
+    if let Some(error) = existing_vm_error(&job.root, &config.name) {
+        return Err(error);
+    }
     let storage_dir = crate::vm_paths::storage_dir(&job.root, &config.name, &config);
-    if crate::vm_paths::has_custom_storage(&config)
-        && ["vm.toml", "disk.qcow2", "installer.img", "OpenCore.qcow2"]
-            .iter()
-            .any(|file| storage_dir.join(file).exists())
-    {
-        return Err(AppError::Invalid(format!(
-            "storage folder {} already contains VM files; choose another folder",
-            storage_dir.display()
+    let custom_storage = storage_dir != job.root.join("vms").join(&config.name);
+    if custom_storage && storage_dir.symlink_metadata().is_ok() {
+        return Err(AppError::Invalid(storage_folder_exists_message(
+            &storage_dir,
         )));
     }
-    std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
-    if storage_dir != vm_dir {
-        std::fs::create_dir_all(&storage_dir).map_err(AppError::io)?;
+    let vm_dir = claim_vm_dir(&job.root, &config.name)?;
+    if custom_storage && let Err(error) = claim_storage_dir(&storage_dir) {
+        // Do not leave an empty VM folder that would block the next attempt.
+        let _ = std::fs::remove_dir(&vm_dir);
+        return Err(error);
     }
     fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
     // The bridge token is written here so the install step can inject it into

@@ -932,3 +932,55 @@ fn import_with_a_fake_qemu_img_converts_and_registers() {
     assert!(!config.installer_attached);
     assert_eq!(config.vcpus, 2);
 }
+
+#[test]
+fn cli_create_and_import_refuse_an_existing_vm_folder() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    write_engine_fixture(root, false);
+    let vm_dir = root.join("vms/existing-vm");
+    std::fs::create_dir_all(&vm_dir).expect("existing folder");
+    std::fs::write(vm_dir.join("vm.toml"), b"existing").expect("vm.toml");
+    std::fs::write(vm_dir.join("autoinstall.json"), b"{}").expect("checkpoint");
+    let source = root.join("source.img");
+    std::fs::write(&source, b"disk").expect("source disk");
+
+    let create = super::vm_create_outcome_inner(
+        root,
+        &args(&["existing-vm", "--skip-installer"]),
+        &crate::cli_cmd::Flags::default(),
+        defaults(),
+        crate::create_vm,
+    );
+    assert_eq!(create.code, 1, "{}", create.human);
+    assert_eq!(create.data["created"], false);
+    assert!(
+        create
+            .human
+            .contains("a VM named existing-vm already exists (vms/existing-vm)")
+    );
+
+    let import = super::vm_import_outcome_inner(
+        root,
+        &args(&["existing-vm", "--disk", &source.to_string_lossy()]),
+        &crate::cli_cmd::Flags::default(),
+        defaults(),
+        crate::create_vm,
+        super::ImportTools::production(),
+    );
+    assert_eq!(import.code, 1, "{}", import.human);
+    assert_eq!(import.data["created"], false);
+    assert!(
+        import
+            .human
+            .contains("a VM named existing-vm already exists (vms/existing-vm)")
+    );
+    assert_eq!(
+        std::fs::read(vm_dir.join("vm.toml")).expect("vm.toml"),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read(vm_dir.join("autoinstall.json")).expect("checkpoint"),
+        b"{}"
+    );
+}
