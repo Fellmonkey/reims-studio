@@ -408,4 +408,7 @@ local/407	A host-wide bridge_port gave every VM the same port, so a second bridg
 local/408	CLI-started VMs had no bridge after the one-shot CLI process exited, so their root daemon could not reach /tools or /bootstrap	cli_commands_start_and_stop_the_headless_bridge_daemon
 local/409	The detached per-VM bridge daemon mode was not accepted on the launcher command line	parse_serve_bridge_boot_args
 local/410	Upgrading a portable root with a flat guest-tools/ directory overwrote every VM's payload with one VM's token and port	flat_guest_tools_migration_seeds_every_vm_without_changing_the_owner_port
-
+local/411	The active-session exit gate discarded a non-active VM's bridge exit, so its dead session was never retried	a_non_active_vms_exit_clears_only_its_own_session
+local/412	A shared_folders mount pointing at vms/<other> exposed another VM's bridge.token through DAV	bridge_config_refuses_shared_folder_overlapping_vm_credentials
+local/413	The guest's named-folder list came from one host-wide share/.reims-folders file owned by the active VM	dav_folders_list_comes_from_this_bridges_mounts
+local/414	A guest could overwrite the shared ssh-pubkey.txt or reims-install.sh and inject keys or shell into another VM's bootstrap	guests_cannot_overwrite_or_delete_host_managed_share_files

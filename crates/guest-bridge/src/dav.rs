@@ -613,6 +613,12 @@ pub(crate) async fn dispatch_dav(
             if !writable {
                 return respond(stream, "403 Forbidden", "text/plain", b"read-only folder").await;
             }
+            if root == state.share_dir
+                && segments.len() == 1
+                && crate::server::manifest::is_host_managed_share_file(&segments[0])
+            {
+                return respond(stream, "403 Forbidden", "text/plain", b"host-managed file").await;
+            }
             // A recursive delete must satisfy the covering lock *and*
             // every descendant lock; checking only the cover would let
             // `DELETE /dav/a` destroy a locked `/dav/a/b.txt`.
@@ -966,6 +972,12 @@ pub(crate) async fn handle_dav_put(
     }
     if !writable {
         return respond(stream, "403 Forbidden", "text/plain", b"read-only folder").await;
+    }
+    if root == state.share_dir
+        && segments.len() == 1
+        && crate::server::manifest::is_host_managed_share_file(&segments[0])
+    {
+        return respond(stream, "403 Forbidden", "text/plain", b"host-managed file").await;
     }
     if ensure_share_containment(&root, &resolved, true)
         .await

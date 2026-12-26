@@ -549,8 +549,8 @@ pub(crate) fn set_vm_mac(studio: &mut Studio, mac: String) -> AppResult<()> {
 /// Replaces the VM's additional shared folders and saves them
 /// (validated with the whole config: safe ids other than the reserved
 /// `share`, portable-relative paths, unique ids). Applies at the next
-/// start, where the bridge is rebuilt with the folder mounts and the
-/// `.reims-folders` manifest the guest agent mounts from.
+/// start, where that VM's bridge is rebuilt with its own folder mounts
+/// and serves the matching `/dav/.reims-folders` list to its guest.
 pub(crate) fn set_vm_shared_folders(
     studio: &mut Studio,
     folders: Vec<reims_core::prelude::SharedFolder>,

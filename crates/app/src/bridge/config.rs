@@ -84,9 +84,15 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
         if !dir.starts_with(root) {
             continue;
         }
-        // A mount overlapping the shared tools root would expose this or a
-        // sibling VM's payload (including its bearer token) through DAV.
-        if dir.starts_with(&tools_root) || tools_root.starts_with(dir) {
+        // A mount overlapping the shared tools root or the VMs folder would
+        // expose this or a sibling VM's payload and bearer credentials
+        // (`vms/<other>/bridge.token`, `host-drag.token`) through DAV.
+        let vms_root = root.join("vms");
+        if dir.starts_with(&tools_root)
+            || tools_root.starts_with(dir)
+            || dir.starts_with(&vms_root)
+            || vms_root.starts_with(dir)
+        {
             skipped_folders.push(folder.id.clone());
             continue;
         }

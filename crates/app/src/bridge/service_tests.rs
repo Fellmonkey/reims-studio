@@ -105,6 +105,40 @@ fn two_per_vm_daemons_serve_their_own_tools_and_bootstrap_secrets() {
 }
 
 #[test]
+fn bridge_config_refuses_shared_folder_overlapping_vm_credentials() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let params = crate::bridge::config::BridgeSetupParams {
+        root: root.to_path_buf(),
+        vm_name: String::from("demo"),
+        port: 0,
+        guest_tools: true,
+        clipboard_policy: reims_core::prelude::ClipboardPolicy::default(),
+        dns_config: reims_core::contracts::DnsConfig::off(),
+        network_mode: reims_core::prelude::NetworkMode::Nat,
+        install_secret: None,
+        drag_token: None,
+        drag_in: None,
+        shared_folders: vec![reims_guest_bridge::SharedFolderMount {
+            id: String::from("peer"),
+            dir: root.join("vms/other"),
+            writable: true,
+        }],
+        prepare_payload: false,
+    };
+    let setup = crate::bridge::config::build(&params).expect("build config");
+    assert_eq!(setup.skipped_folders, vec!["peer"]);
+    assert!(
+        setup
+            .config
+            .folders()
+            .iter()
+            .all(|folder| folder.id != "peer"),
+        "a DAV mount must never expose another VM's bridge.token"
+    );
+}
+
+#[test]
 fn cli_commands_start_and_stop_the_headless_bridge_daemon() {
     use crate::cli_cmd::{BridgeAction, Flags, bridge_action};
     use serde_json::json;

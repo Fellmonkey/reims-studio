@@ -102,6 +102,25 @@ pub(super) async fn dispatch(
     if !authorized(header, &state.token) {
         return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
     }
+    // The named-folder list is derived from this bridge's own mounted
+    // folders, never from a guest-writable file in the shared root: one
+    // VM's `shared_folders` cannot leak into another VM's mounts.
+    if method == "GET" && tools_path == "/dav/.reims-folders" {
+        let names: Vec<&str> = state
+            .folders
+            .iter()
+            .filter(|folder| folder.id != "share")
+            .map(|folder| folder.id.as_str())
+            .collect();
+        let text = names.join("\n");
+        return respond(
+            stream,
+            "200 OK",
+            "text/plain; charset=utf-8",
+            text.as_bytes(),
+        )
+        .await;
+    }
     if method == "GET" && target.starts_with("/dav-manifest/") {
         return manifest::handle_manifest(stream, state, target).await;
     }
@@ -275,6 +294,9 @@ pub(super) async fn dispatch(
             let Some(name) = portal_name(&path["/files/".len()..]) else {
                 return respond(stream, "400 Bad Request", "text/plain", b"unsafe name").await;
             };
+            if manifest::is_host_managed_share_file(&name) {
+                return respond(stream, "403 Forbidden", "text/plain", b"host-managed file").await;
+            }
             // A guest clipboard batch stamps its upload id: stage the
             // bytes isolated under `.portal-uploads/<id>/` (the batch
             // registers from there and the dir is removed then), so a

@@ -120,8 +120,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         ));
     }
     if active {
-        // Active-VM process-wide setup: staging dirs, drag-in relay and the
-        // `.reims-folders` manifest for the guest's extra mounts.
+        // Active-VM process-wide setup: staging dirs and drag-in relay.
         crate::bridge::clipboard_sync::cleanup_clipboard_guest_at_start(
             &root.join("clipboard-guest"),
         );
@@ -129,7 +128,6 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         if let Err(error) = crate::bridge::drag_in::start(&root, vm_name, &drag_in_relay) {
             studio.push_log(error);
         }
-        write_folders_manifest(studio, &setup.skipped_folders);
     }
     let session = studio.bridge.fresh_session(vm_name);
     let guest_tools_handle = setup.config.guest_tools_handle();
@@ -384,48 +382,4 @@ fn bridge_health_task(vm: String, port: u16) -> Task<Message> {
             healthy,
         },
     )
-}
-
-/// Writes `<share>/.reims-folders` from the active VM's config, excluding any
-/// mount skipped for overlapping the tools root.
-fn write_folders_manifest(studio: &mut Studio, skipped: &[String]) {
-    let share_dir = studio.portable_root.join("share");
-    let manifest_path = share_dir.join(".reims-folders");
-    let folder_ids: Vec<String> = studio
-        .vm_config
-        .as_ref()
-        .map(|config| {
-            config
-                .shared_folders
-                .iter()
-                .map(|folder| folder.id.clone())
-                .filter(|id| !skipped.contains(id))
-                .collect()
-        })
-        .unwrap_or_default();
-    let result: Result<(), std::io::Error> = if folder_ids.is_empty() {
-        match std::fs::remove_file(&manifest_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    } else {
-        let tmp_path = share_dir.join(".reims-folders.tmp");
-        let write_tmp = std::fs::create_dir_all(&share_dir)
-            .and_then(|()| std::fs::write(&tmp_path, folder_ids.join("\n")));
-        match write_tmp.and_then(|()| std::fs::rename(&tmp_path, &manifest_path)) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                Err(error)
-            }
-        }
-    };
-    if let Err(error) = result {
-        studio.push_log(
-            studio
-                .locale
-                .tr_error("act-bridge-folders-log", error.to_string()),
-        );
-    }
 }
