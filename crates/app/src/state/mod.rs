@@ -23,7 +23,7 @@ pub(crate) use vm_state::{
     AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,
     PendingResizeView, PreviewState, SnapshotConfirm, SnapshotUiState, SuspendUiState,
     VmCloneConfirm, VmConfirm, VmFormState, VmManagerUiState, VmOpKind, VmRuntimeState,
-    VmSnapshotConfirm,
+    VmSnapshotConfirm, VmStorageMoveUiState,
 };
 
 use crate::HelpEntry;

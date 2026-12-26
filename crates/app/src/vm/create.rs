@@ -176,6 +176,8 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         .map(str::to_owned)
         .ok_or_else(|| AppError::Invalid(studio.locale.tr("vm-no-engine-selected")))?;
     let (disk_kind, raw_disk_path) = studio_disk_kind(studio);
+    let storage_dir = studio.form.storage_dir_draft.trim();
+    let storage_dir = (!storage_dir.is_empty()).then(|| storage_dir.to_owned());
     Ok(VmCreateJob {
         root: studio.portable_root.clone(),
         name: studio.vm.name.clone(),
@@ -223,6 +225,7 @@ pub(crate) fn vm_create_job(studio: &Studio) -> AppResult<VmCreateJob> {
         disk_cache: studio.form.disk_cache,
         disk_kind,
         raw_disk_path,
+        storage_dir,
         engine_id,
         locale: studio.locale.active,
     })
@@ -256,6 +259,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         disk_cache: job.disk_cache,
         disk_kind: job.disk_kind,
         raw_disk_path: job.raw_disk_path.clone(),
+        storage_dir: job.storage_dir.clone(),
         locale: job.locale,
     }
     .config()?;
@@ -274,8 +278,25 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     // vm.toml only once its image exists (see below).
     let provision_intent = config.provision.take();
 
+    if let Some(error) = crate::vm_paths::storage_location_error(&job.root, &config.name, &config) {
+        return Err(AppError::Invalid(error));
+    }
     let vm_dir = job.root.join("vms").join(&config.name);
+    let storage_dir = crate::vm_paths::storage_dir(&job.root, &config.name, &config);
+    if crate::vm_paths::has_custom_storage(&config)
+        && ["vm.toml", "disk.qcow2", "installer.img", "OpenCore.qcow2"]
+            .iter()
+            .any(|file| storage_dir.join(file).exists())
+    {
+        return Err(AppError::Invalid(format!(
+            "storage folder {} already contains VM files; choose another folder",
+            storage_dir.display()
+        )));
+    }
     std::fs::create_dir_all(&vm_dir).map_err(AppError::io)?;
+    if storage_dir != vm_dir {
+        std::fs::create_dir_all(&storage_dir).map_err(AppError::io)?;
+    }
     fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
     // The bridge token is written here so the install step can inject it into
     // the guest LaunchAgent later. Owner-only: it is a bearer credential.
@@ -472,12 +493,15 @@ pub(crate) fn provision_vm(
     // The system disk is user data once created: engine switches reprovision
     // firmware and OpenCore, never the disk. Only a fresh VM gets a new one,
     // and a VM importing an existing disk (`create_disk` false) gets none
-    // here at all — the import renames its converted disk into place next.
-    let disk = vm_dir.join("disk.qcow2");
+    // here at all - the import renames its converted disk into place next.
+    let disk = crate::vm_paths::disk_path(root, &config.name, config);
     // A raw-passthrough VM's system disk is the host device: never mint
     // an image for it, whatever the caller asked to create.
     if disk.exists() || !create_disk || config.disk_kind == DiskKind::Raw {
         return Ok(());
+    }
+    if let Some(parent) = disk.parent() {
+        std::fs::create_dir_all(parent).map_err(AppError::io)?;
     }
     let img = tool(root, engine_id, Tool::QemuImg);
     if img.is_file() {

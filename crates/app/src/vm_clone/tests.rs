@@ -32,7 +32,7 @@ fn default_names_walk_clone_then_numbered_suffixes_case_insensitively() {
         "macos-tahoe-clone-3"
     );
     assert_eq!(
-        backing_reference(Path::new("C:/portable"), "srcvm"),
+        backing_reference(Path::new("C:/portable"), "srcvm", &VmConfig::new("srcvm")),
         Path::new("C:/portable").join("vms/srcvm/disk.qcow2")
     );
 }
@@ -48,7 +48,7 @@ fn clone_backing_heal_rebases_relative_and_stale_spellings_only() {
     });
     let root = root.as_path();
     let disk = root.join("vms").join("clonevm").join("disk.qcow2");
-    let expected = backing_reference(root, "srcvm");
+    let expected = backing_reference(root, "srcvm", &VmConfig::new("srcvm"));
     // Legacy relative spelling heals onto the sibling absolute path:
     // reims-ctl opens overlays via verbatim paths on Windows, where
     // `..` backing segments are invalid syntax.
@@ -375,6 +375,68 @@ fn clone_happy_path_writes_a_fresh_identity_and_keeps_the_source() {
     );
     assert_eq!(
         std::fs::read(root.join("vms/srcvm/disk.qcow2")).expect("src disk"),
+        b"base-disk-bytes"
+    );
+}
+
+#[test]
+fn clone_follows_custom_storage_of_the_source() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let mut config = fixture(root);
+    let base = directory.path().join("fast-vms");
+    config.storage_dir = Some(base.to_string_lossy().into_owned());
+    std::fs::write(
+        root.join("vms/srcvm/vm.toml"),
+        toml::to_string(&config).expect("serialize"),
+    )
+    .expect("vm.toml");
+    let custom_source = base.join("srcvm");
+    std::fs::create_dir_all(&custom_source).expect("custom dir");
+    std::fs::rename(
+        root.join("vms/srcvm/disk.qcow2"),
+        custom_source.join("disk.qcow2"),
+    )
+    .expect("move source disk");
+
+    let info = base_info();
+    let backing_seen = Cell::new(None);
+    let io = fake_io(&info, stamping_create(&backing_seen), |_| true);
+    let outcome = clone_vm_sync_impl(
+        root,
+        "srcvm",
+        None,
+        "",
+        Locale::ENGLISH,
+        &|_| false,
+        false,
+        &io,
+    )
+    .expect("clone");
+
+    let clone_dir = root.join("vms/srcvm-clone");
+    let cloned: VmConfig =
+        toml::from_str(&std::fs::read_to_string(clone_dir.join("vm.toml")).expect("clone toml"))
+            .expect("parse clone");
+    assert_eq!(cloned.storage_dir, config.storage_dir);
+    let expected_backing = custom_source
+        .join("disk.qcow2")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(outcome.backing_file, expected_backing);
+    assert_eq!(
+        backing_seen.take().as_deref(),
+        Some(expected_backing.as_str())
+    );
+    let clone_heavy = base.join("srcvm-clone");
+    assert_eq!(
+        std::fs::read(clone_heavy.join("disk.qcow2")).expect("overlay"),
+        b"overlay-bytes"
+    );
+    assert!(!clone_dir.join("disk.qcow2").exists());
+    assert!(clone_dir.join("OpenCore.qcow2").is_file());
+    assert_eq!(
+        std::fs::read(custom_source.join("disk.qcow2")).expect("source disk"),
         b"base-disk-bytes"
     );
 }

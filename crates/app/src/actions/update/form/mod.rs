@@ -135,6 +135,10 @@ pub(super) fn on_form(studio: &mut Studio, message: Message) -> Task<Message> {
             pick_installer_image(studio);
             Task::none()
         }
+        Message::PickStorageDir => {
+            pick_storage_dir(studio);
+            Task::none()
+        }
         message => match group(&message) {
             Some(FormGroup::VmToggles) => vm_toggles::on_vm_toggles(studio, message),
             Some(FormGroup::Display) => display::on_display(studio, message),
@@ -176,6 +180,29 @@ fn pick_installer_image(studio: &mut Studio) {
             {
                 studio.status = Notice::key(Tone::Warning, "cfg-custom-note");
                 studio.push_log(studio.locale.tr("cfg-custom-note"));
+            }
+        }
+    }
+}
+
+/// Opens the native folder picker for the per-VM storage base and stores
+/// the picked path; cancelling leaves the field untouched. The text field
+/// stays the fallback (and the only path where `rfd` has no backend).
+fn pick_storage_dir(studio: &mut Studio) {
+    let picked = rfd::FileDialog::new()
+        .set_title(studio.locale.tr("cfg-storage-browse"))
+        .pick_folder();
+    match picked {
+        Some(path) => studio.form.storage_dir_draft = path.display().to_string(),
+        None => {
+            // On Linux without an xdg-desktop-portal/zenity/kdialog
+            // backend, `rfd` returns None without ever showing a dialog,
+            // indistinguishable from Cancel - say so and point at the
+            // typeable field instead.
+            #[cfg(target_os = "linux")]
+            {
+                studio.status = Notice::key(Tone::Warning, "cfg-storage-browse-failed");
+                studio.push_log(studio.locale.tr("cfg-storage-browse-failed"));
             }
         }
     }

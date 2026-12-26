@@ -5,12 +5,15 @@
 //!
 //! The launcher's own configuration files (`settings.toml`,
 //! `ui_settings.toml`, `vms/<name>/vm.toml`, `engine.id`, …) are
-//! location-invariant — they never store absolute paths — so they copy
-//! verbatim. Absolute paths live only in generated files: the
+//! location-invariant except an optional per-VM `storage_dir` when it
+//! points inside the root; that field is rewritten at the destination.
+//! Absolute paths otherwise live in generated files: the
 //! `reims-ctl/vms/<name>/vm.toml` registrations (`disk`, `opencore`,
 //! `installer`, the `-L` firmware share in `extra_args`) and the sealed
 //! suspend metadata (`media[]` plus its `config_hash`). Those are
-//! repaired in place at the destination after the copy verifies.
+//! repaired in place at the destination after the copy verifies. A
+//! custom storage folder outside the root is not copied and keeps its
+//! absolute path untouched.
 //!
 //! Commit protocol: the destination carries a
 //! [`MARKER_FILE`] marker while the copy is in progress, and the marker
@@ -38,6 +41,8 @@ mod copy;
 mod plan;
 mod repair;
 
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 
@@ -304,8 +309,8 @@ fn preflight_migration(
 
     // VM gates, before anything is written: a live QEMU owns its files,
     // a pending suspend journal means an interrupted migration whose
-    // outcome is unknown, and a suspended snapshot can only move when
-    // every medium it names travels with the folder.
+    // outcome is unknown, and a suspended VM's metadata must be readable
+    // so its media paths can be repaired (external media stays as is).
     let entries = scan_with(&src_root, "", &[], None, probes.qemu_alive);
     let running: Vec<String> = entries
         .iter()
@@ -325,21 +330,12 @@ fn preflight_migration(
         match &entry.status {
             VmStatus::Suspended => {
                 let ctl_dir = ctl_vm_dir(&src_root, &entry.name);
-                let Some(info) = crate::suspend::read_suspend_info(&ctl_dir) else {
+                if crate::suspend::read_suspend_info(&ctl_dir).is_none() {
                     return Err(MigrationError::Refused(format!(
                         "VM {} is suspended but its suspend metadata cannot be read; \
                          discard the suspend before migrating",
                         entry.name
                     )));
-                };
-                for media in &info.media {
-                    if !repair::path_inside_root(media, &src_root) {
-                        return Err(MigrationError::Refused(format!(
-                            "suspended VM {} references media outside the data folder: {media}; \
-                             discard the suspend before migrating",
-                            entry.name
-                        )));
-                    }
                 }
             }
             VmStatus::Broken { reason } => {
@@ -430,6 +426,18 @@ pub(crate) fn migrate_data_sync_with_probes(
 
     let mut repaired_ctl: Vec<String> = Vec::new();
     let mut repaired_suspend: Vec<String> = Vec::new();
+    for vm_toml in vm_config_tomls(&dst_root) {
+        match repair::repair_vm_storage_dir(&vm_toml, &src_root, &dst_root) {
+            Ok(true) => validate_repaired(&vm_toml)?,
+            Ok(false) => {}
+            // A broken VM config is copied as-is (with the preflight
+            // warning) rather than blocking the whole data migration.
+            Err(error) => warnings.push(format!(
+                "VM config {} was not repaired: {error}",
+                vm_toml.display()
+            )),
+        }
+    }
     for ctl_toml in ctl_vm_tomls(&dst_root) {
         let changed = repair::repair_ctl_vm_toml(&ctl_toml, &src_root, &dst_root)
             .map_err(MigrationError::Failed)?;
@@ -581,6 +589,21 @@ fn pending_suspend_vms(src_root: &Path) -> Vec<String> {
     names
 }
 
+/// Every launcher VM contract under `root/vms/`, sorted.
+fn vm_config_tomls(root: &Path) -> Vec<PathBuf> {
+    let vms_root = root.join("vms");
+    let Ok(entries) = std::fs::read_dir(&vms_root) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join("vm.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    paths
+}
+
 /// Every ctl registration file under the destination, sorted.
 fn ctl_vm_tomls(root: &Path) -> Vec<PathBuf> {
     vm_subfiles(root, "vm.toml")
@@ -637,7 +660,13 @@ fn validate_repaired(path: &Path) -> Result<(), MigrationError> {
 /// is actually gone, plus one warning per leftover.
 fn delete_old_root(src_root: &Path) -> (bool, Vec<String>) {
     let mut warnings: Vec<String> = Vec::new();
-    for dir in plan::DATA_DIRS {
+    let extra_storage = plan::custom_storage_rel_dirs(src_root);
+    let data_dirs: Vec<PathBuf> = plan::DATA_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .chain(extra_storage.iter().cloned())
+        .collect();
+    for dir in &data_dirs {
         let target = src_root.join(dir);
         if target.symlink_metadata().is_ok()
             && let Err(error) = crate::vm_delete::remove_dir_all_with_retry(&target)
@@ -646,6 +675,20 @@ fn delete_old_root(src_root: &Path) -> (bool, Vec<String>) {
                 "old data folder {} was not removed: {error}",
                 target.display()
             ));
+        }
+    }
+    // Prune empty parents left by their removed custom storage child
+    // folders (never the root itself or a folder holding other files).
+    for rel in &extra_storage {
+        let mut parent = rel.parent();
+        while let Some(dir) = parent {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if std::fs::remove_dir(src_root.join(dir)).is_err() {
+                break;
+            }
+            parent = dir.parent();
         }
     }
     for config in plan::ROOT_CONFIG_FILES {
@@ -659,7 +702,7 @@ fn delete_old_root(src_root: &Path) -> (bool, Vec<String>) {
             )),
         }
     }
-    let cleaned = plan::DATA_DIRS
+    let cleaned = data_dirs
         .iter()
         .all(|dir| src_root.join(dir).symlink_metadata().is_err())
         && plan::ROOT_CONFIG_FILES

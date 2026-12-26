@@ -8,13 +8,13 @@ usage: vm create <name> [--cpus N] [--memory SIZE] [--disk-size SIZE] \
 [--disk-controller nvme|ahci] [--audio|--no-audio] \
 [--macos-version latest|NAME|26|26.4|26.4.1|25G83] \
 [--installer-kind online|offline] [--installer <path>] [--skip-installer] \
-[--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] \
-[--no-guest-tools] [--start]";
+[--storage-dir <path>] [--forward-ssh] [--forward-smb] [--forward-screen-sharing] \
+[--gpu VID:DID] [--no-guest-tools] [--start]";
 
 pub(crate) const IMPORT_USAGE: &str = "\
 usage: vm import <name> --disk <path> [--cpus N] [--memory SIZE] \
 [--resolution WxH] [--displays 1..4] [--graphics reims|svga-safe] \
-[--disk-controller nvme|ahci] [--audio|--no-audio] \
+[--disk-controller nvme|ahci] [--audio|--no-audio] [--storage-dir <path>] \
 [--forward-ssh] [--forward-smb] [--forward-screen-sharing] [--gpu VID:DID] \
 [--no-guest-tools] [--start]";
 
@@ -353,6 +353,8 @@ pub(crate) struct CreateArgs {
     pub(crate) audio: Option<bool>,
     pub(crate) macos_version: Option<String>,
     pub(crate) installer_plan: InstallerPlan,
+    /// Optional absolute base folder for the VM's large files.
+    pub(crate) storage_dir: Option<String>,
     pub(crate) forward_ssh: bool,
     pub(crate) forward_smb: bool,
     pub(crate) forward_screen_sharing: bool,
@@ -374,6 +376,8 @@ pub(crate) struct ImportArgs {
     pub(crate) graphics: Option<GraphicsMode>,
     pub(crate) disk_bus: Option<DiskBus>,
     pub(crate) audio: Option<bool>,
+    /// Optional absolute base folder for the VM's large files.
+    pub(crate) storage_dir: Option<String>,
     pub(crate) forward_ssh: bool,
     pub(crate) forward_smb: bool,
     pub(crate) forward_screen_sharing: bool,
@@ -504,6 +508,7 @@ pub(crate) fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
         "--macos-version",
         "--installer-kind",
         "--installer",
+        "--storage-dir",
     ]);
     let mut booleans: Vec<&str> = FORWARD_BOOLS.to_vec();
     booleans.extend([
@@ -585,6 +590,10 @@ pub(crate) fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
             .transpose()
             .map_err(|e| format!("{e}\n{CREATE_USAGE}"))?,
         installer_plan: plan,
+        storage_dir: scan
+            .last("--storage-dir")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
         forward_ssh: scan.has_bool("--forward-ssh"),
         forward_smb: scan.has_bool("--forward-smb"),
         forward_screen_sharing: scan.has_bool("--forward-screen-sharing"),
@@ -598,7 +607,7 @@ pub(crate) fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
 /// belong to `create` are unknown here and usage-error.
 pub(crate) fn parse_import_args(args: &[String]) -> Result<ImportArgs, String> {
     let mut valued: Vec<&str> = SIZING_VALUED.to_vec();
-    valued.push("--disk");
+    valued.extend(["--disk", "--storage-dir"]);
     let mut booleans: Vec<&str> = FORWARD_BOOLS.to_vec();
     booleans.extend(["--audio", "--no-audio", "--no-guest-tools", "--start"]);
     let scan = scan_flags(args, &valued, &booleans).map_err(|e| format!("{e}\n{IMPORT_USAGE}"))?;
@@ -622,6 +631,10 @@ pub(crate) fn parse_import_args(args: &[String]) -> Result<ImportArgs, String> {
         graphics,
         disk_bus,
         audio,
+        storage_dir: scan
+            .last("--storage-dir")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
         forward_ssh: scan.has_bool("--forward-ssh"),
         forward_smb: scan.has_bool("--forward-smb"),
         forward_screen_sharing: scan.has_bool("--forward-screen-sharing"),

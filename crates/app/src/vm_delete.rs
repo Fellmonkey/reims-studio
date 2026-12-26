@@ -146,6 +146,17 @@ fn delete_vm_sync_inner(
 ) -> Result<VmDeleteOutcome, VmDeleteError> {
     let ctl_dir = ctl_vm_dir(root, name);
     let vm_dir = reims_engine_mgr::vm_dir(root, name);
+    let config = crate::load_vm_config(root, name);
+    let storage_dir = config.as_ref().map_or_else(
+        || vm_dir.clone(),
+        |config| crate::vm_paths::storage_dir(root, name, config),
+    );
+    // Never remove a folder a hand-edited config pointed into launcher
+    // data (for example the portable root's own `vms/` container).
+    let remove_custom_storage = storage_dir != vm_dir
+        && config.as_ref().is_none_or(|config| {
+            crate::vm_paths::storage_location_error(root, name, config).is_none()
+        });
     let registration_existed = ctl_dir.is_dir();
     let vm_dir_existed = vm_dir.is_dir();
     let existed = registration_existed || vm_dir_existed;
@@ -160,7 +171,11 @@ fn delete_vm_sync_inner(
 
     // Backing-parent guard, still before any mutation: a disk that clone
     // overlays read must not disappear underneath them.
-    let children = crate::vm_clone::cow_children_with(root, &vm_dir.join("disk.qcow2"), disk_info);
+    let disk = config.as_ref().map_or_else(
+        || vm_dir.join("disk.qcow2"),
+        |config| crate::vm_paths::disk_path(root, name, config),
+    );
+    let children = crate::vm_clone::cow_children_with(root, &disk, disk_info);
     if !children.is_empty() {
         return Err(VmDeleteError::BackingInUse(children));
     }
@@ -212,6 +227,9 @@ fn delete_vm_sync_inner(
     if !keep_files {
         remove_dir_all_with_retry(&vm_dir)?;
         vm_dir_removed = vm_dir_existed && !vm_dir.exists();
+        if remove_custom_storage {
+            remove_dir_all_with_retry(&storage_dir)?;
+        }
     }
 
     Ok(VmDeleteOutcome {

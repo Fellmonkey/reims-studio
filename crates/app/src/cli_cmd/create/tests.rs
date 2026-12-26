@@ -341,6 +341,23 @@ fn import_parses_disk_and_rejects_create_only_flags() {
     }
 }
 
+#[test]
+fn create_and_import_parse_storage_dir() {
+    let create = parse_create_args(&args(&["vm1", "--storage-dir", "/fast/vms"]))
+        .expect("create storage dir");
+    assert_eq!(create.storage_dir.as_deref(), Some("/fast/vms"));
+    let import: ImportArgs = parse_import_args(&args(&[
+        "vm1",
+        "--disk",
+        "src.qcow2",
+        "--storage-dir=/fast/vms",
+    ]))
+    .expect("import storage dir");
+    assert_eq!(import.storage_dir.as_deref(), Some("/fast/vms"));
+    let default = parse_create_args(&args(&["vm1"])).expect("no storage dir");
+    assert_eq!(default.storage_dir, None);
+}
+
 /// `--no-guest-tools` is the per-VM switch: create and import parse it,
 /// and the default stays on so release users do nothing.
 #[test]
@@ -409,7 +426,9 @@ fn build_job_maps_forwards_and_existing_disk() {
         Some(PathBuf::from("src.qcow2")),
         "eng-1",
         true,
+        Some(String::from("/fast/vms")),
     );
+    assert_eq!(job.storage_dir.as_deref(), Some("/fast/vms"));
     assert_eq!(job.forwards.len(), 2);
     assert_eq!(job.forwards[0].host_port, 2222);
     assert_eq!(job.forwards[1].host_port, 1445);
@@ -447,6 +466,7 @@ fn build_job_maps_forwards_and_existing_disk() {
         disk_cache: job.disk_cache,
         disk_kind: job.disk_kind,
         raw_disk_path: job.raw_disk_path.clone(),
+        storage_dir: job.storage_dir.clone(),
         locale: job.locale,
     }
     .config()
@@ -490,6 +510,7 @@ fn fake_create_vm(job: &crate::VmCreateJob) -> crate::AppResult<reims_core::prel
         disk_cache: job.disk_cache,
         disk_kind: job.disk_kind,
         raw_disk_path: job.raw_disk_path.clone(),
+        storage_dir: job.storage_dir.clone(),
         locale: job.locale,
     }
     .config()?;
@@ -499,8 +520,12 @@ fn fake_create_vm(job: &crate::VmCreateJob) -> crate::AppResult<reims_core::prel
     std::fs::write(vm_dir.join("bridge.token"), job.token.as_bytes())
         .map_err(crate::AppError::io)?;
     std::fs::write(vm_dir.join("engine.id"), &job.engine_id).map_err(crate::AppError::io)?;
+    let storage_dir = crate::vm_paths::storage_dir(&job.root, &config.name, &config);
+    if storage_dir != vm_dir {
+        std::fs::create_dir_all(&storage_dir).map_err(crate::AppError::io)?;
+    }
     if job.disk_import.is_none() {
-        std::fs::write(vm_dir.join("disk.qcow2"), b"disk").map_err(crate::AppError::io)?;
+        std::fs::write(storage_dir.join("disk.qcow2"), b"disk").map_err(crate::AppError::io)?;
     }
     Ok(config)
 }
@@ -710,6 +735,81 @@ fn import_preflight_refuses_raw_devices_and_missing_sources() {
 /// registration drives the bundled binary. `disk::import_disk`
 /// already took its `qemu-img` path explicitly; this seam carries
 /// the same injection up to the outcome.
+/// `vm import --storage-dir` converts the image into the custom storage
+/// folder and records `storage_dir` in the VM contract.
+#[test]
+fn import_into_custom_storage_converts_to_the_chosen_folder() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let custom = directory.path().join("fast-storage");
+    write_engine_fixture(root, false);
+    let bin = root.join("engines").join(FAKE_ENGINE).join("bin");
+    let img_shim = reims_testkit::write_executable(
+        &bin,
+        "qemu-img",
+        "@echo off\r\n\
+             if \"%1\"==\"convert\" goto convert\r\n\
+             if \"%1\"==\"check\" exit /b 0\r\n\
+             echo {\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":68719476736,\"snapshots\":[]}\r\n\
+             exit /b 0\r\n\
+             :convert\r\n\
+             for %%a in (%*) do set \"DST=%%a\"\r\n\
+             echo x>\"%DST%\"\r\n\
+             exit /b 0\r\n",
+        "#!/bin/sh\n\
+             case \"$1\" in\n\
+             info) echo '{\"format\":\"qcow2\",\"actual-size\":1024,\"virtual-size\":68719476736,\"snapshots\":[]}' ;;\n\
+             convert) for a in \"$@\"; do last=\"$a\"; done; : > \"$last\" ;;\n\
+             check) exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+    );
+    let img_for_resolver = img_shim.clone();
+    let resolve_tool =
+        move |root: &Path, engine_id: &str, tool_kind: reims_engine_mgr::Tool| match tool_kind {
+            reims_engine_mgr::Tool::QemuImg => img_for_resolver.clone(),
+            other => reims_engine_mgr::tool(root, engine_id, other),
+        };
+    let register = |_root: &Path, _name: &str, _engine: &str, _offline: bool, _gpu: &str| Ok(());
+    let tools = super::ImportTools {
+        resolve_tool: &resolve_tool,
+        register: &register,
+    };
+    let source = root.join("src.qcow2");
+    std::fs::write(&source, b"src").expect("source disk");
+    let outcome = super::vm_import_outcome_inner(
+        root,
+        &args(&[
+            "imp-custom",
+            "--disk",
+            &source.to_string_lossy(),
+            "--storage-dir",
+            &custom.to_string_lossy(),
+        ]),
+        &crate::cli_cmd::Flags::default(),
+        defaults(),
+        fake_create_vm,
+        tools,
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.human);
+    let vm_dir = root.join("vms").join("imp-custom");
+    let heavy = custom.join("imp-custom");
+    assert!(
+        heavy.join("disk.qcow2").is_file(),
+        "converted into custom storage"
+    );
+    assert!(
+        !vm_dir.join("disk.qcow2").exists(),
+        "no disk in the root VM folder"
+    );
+    let config: reims_core::prelude::VmConfig =
+        reims_core::contracts::load_toml(&vm_dir.join("vm.toml")).expect("vm.toml");
+    assert_eq!(
+        config.storage_dir.as_deref(),
+        Some(custom.to_string_lossy().as_ref())
+    );
+}
+
 #[test]
 fn import_with_a_fake_qemu_img_converts_and_registers() {
     let directory = tempfile::tempdir().expect("temp dir");

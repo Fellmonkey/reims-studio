@@ -300,6 +300,8 @@ pub(crate) enum Message {
     InstallerKind(InstallerKind),
     /// Open a native file picker for a custom installer image.
     PickInstallerImage,
+    /// Open a native folder picker for the per-VM storage folder.
+    PickStorageDir,
     /// Result of the automatic installer preparation.
     InstallerPrepared(Result<(), String>),
     /// Result of importing an existing disk into the fresh VM: the
@@ -414,6 +416,29 @@ pub(crate) enum Message {
     VmListConfirmClone,
     /// Dismiss the clone new-name dialog.
     VmListCancelClone,
+    /// Open the storage-move dialog for one VM by folder name.
+    VmListAskMoveStorage(String),
+    /// Edit the storage-move destination draft as typed.
+    VmStorageMoveDraft(String),
+    /// Clear the destination draft so the VM uses the default folder.
+    VmStorageMoveUseDefault,
+    /// Open a native folder picker for the storage-move destination.
+    VmStorageMoveBrowse,
+    /// Start copying the VM's large files to the drafted storage folder.
+    VmStorageMoveStart,
+    /// Cancel the running storage copy at the next chunk.
+    VmStorageMoveCancel,
+    /// Dismiss the storage-move dialog (ignored while a copy runs).
+    VmStorageMoveClose,
+    /// Result of one storage-move worker: a report, or why it failed.
+    VmStorageMoveFinished {
+        /// Folder name of the VM the move targeted.
+        name: String,
+        /// Whether the worker stopped because the cancel flag was set.
+        cancelled: bool,
+        /// What moved, or the failure text.
+        result: Result<crate::vm_storage_move::VmStorageMoveReport, String>,
+    },
     /// Result of a Machines-page VM deletion.
     VmListDeleted {
         /// Folder name of the deleted VM.

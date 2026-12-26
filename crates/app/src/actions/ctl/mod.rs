@@ -351,7 +351,7 @@ fn plan_registration(
     // image-backed VM, the stored host device for a raw passthrough one
     // (in-place either way; a raw device never takes a `--disk-size`).
     let disk_path: std::ffi::OsString = match config.disk_kind {
-        DiskKind::Image => vm_dir.join("disk.qcow2").into_os_string(),
+        DiskKind::Image => crate::vm_paths::disk_path(root, &config.name, config).into_os_string(),
         DiskKind::Raw => match config
             .raw_disk_path
             .as_deref()
@@ -368,7 +368,7 @@ fn plan_registration(
         },
     };
     let opencore_path = vm_dir.join("OpenCore.qcow2");
-    let installer_path = vm_dir.join("installer.img");
+    let installer_path = crate::vm_paths::installer_path(root, &config.name, config);
     // One typed per-VM spec owns every fragment-bearing decision: the
     // create argv reads its fields, and its `render` produces the
     // `extra_args` string and post-register argv exactly once.
@@ -1404,5 +1404,7 @@ mod nvram_tests {
     }
 }
 
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;

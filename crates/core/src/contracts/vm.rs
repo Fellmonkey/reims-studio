@@ -229,6 +229,19 @@ fn is_default_disk_kind(value: &DiskKind) -> bool {
     value.is_default()
 }
 
+/// Whether `value` spells an absolute path on either supported host:
+/// a POSIX root, a Windows drive root (`C:\` or `C:/`), or a UNC prefix.
+/// Cross-platform on purpose so a `vm.toml` written on one host still
+/// validates its stored spelling on the other.
+fn is_absolute_path_spelling(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    drive_root || value.starts_with('/') || value.starts_with("\\\\")
+}
+
 /// Whether `value` spells a whole host device or device partition rather
 /// than a disk image file: a Windows physical-drive / volume /
 /// harddisk-partition device path (`\\.\PhysicalDrive0`,
@@ -1419,6 +1432,14 @@ pub struct VmConfig {
     /// [`DiskKind::Raw`] (validated); absent writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_disk_path: Option<String>,
+    /// Optional absolute base folder for the VM's large files. The system
+    /// disk, installer image and installer download cache live under
+    /// `<storage_dir>/<name>/` (and `<storage_dir>/installers/`); absent
+    /// writes nothing and keeps everything inside the portable root under
+    /// `vms/<name>/`. A path inside the data folder moves with it;
+    /// an outside path stays where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dir: Option<String>,
     /// Whether the installer image is attached at `ide.1`.
     pub installer_attached: bool,
     /// Graphics adapter mode.
@@ -1583,6 +1604,7 @@ impl VmConfig {
             disk_cache: DiskCache::Default,
             disk_kind: DiskKind::Image,
             raw_disk_path: None,
+            storage_dir: None,
             installer_attached: true,
             graphics: GraphicsMode::Reims,
             audio: true,
@@ -1783,6 +1805,33 @@ impl Validate for VmConfig {
                 });
             }
             (DiskKind::Image, None) => {}
+        }
+        if let Some(dir) = &self.storage_dir {
+            ContractError::require(
+                !dir.is_empty(),
+                "storage_dir",
+                "must not be empty when present",
+            )?;
+            ContractError::require(
+                dir == dir.trim(),
+                "storage_dir",
+                "must not have surrounding whitespace",
+            )?;
+            ContractError::require(
+                !dir.chars().any(char::is_control),
+                "storage_dir",
+                "must not contain control characters",
+            )?;
+            ContractError::require(
+                is_absolute_path_spelling(dir),
+                "storage_dir",
+                "expected an absolute folder path",
+            )?;
+            ContractError::require(
+                !dir.split(['/', '\\']).any(|part| part == ".."),
+                "storage_dir",
+                "must not contain '..' components",
+            )?;
         }
         for device in &self.usb_devices {
             device.validate()?;
@@ -2114,5 +2163,7 @@ impl Validate for HostProfile {
 
 #[cfg(test)]
 mod guest_tools_tests;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;

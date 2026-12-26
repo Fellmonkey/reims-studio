@@ -240,6 +240,18 @@ fn every_message() -> Vec<Message> {
         Message::VmListCloneDraft(String::from("other-clone")),
         Message::VmListConfirmClone,
         Message::VmListCancelClone,
+        Message::VmListAskMoveStorage(String::from("other")),
+        Message::VmStorageMoveDraft(String::from("D:/VMs")),
+        Message::VmStorageMoveUseDefault,
+        Message::VmStorageMoveBrowse,
+        Message::VmStorageMoveStart,
+        Message::VmStorageMoveCancel,
+        Message::VmStorageMoveClose,
+        Message::VmStorageMoveFinished {
+            name: String::from("other"),
+            cancelled: false,
+            result: Err(String::from("x")),
+        },
         Message::VmListDeleted {
             name: String::from("other"),
             result: Err(String::from("x")),
@@ -276,6 +288,7 @@ fn every_message() -> Vec<Message> {
         },
         Message::Edit(Field::Ram, String::from("8192")),
         Message::PickInstallerImage,
+        Message::PickStorageDir,
         Message::ToggleSshForward(true),
         Message::ToggleSmbForward(false),
         Message::ToggleScreenSharingForward(true),
@@ -600,6 +613,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::VmTuningDone(_) => Domain::Telemetry,
         Message::Edit(_, _)
         | Message::PickInstallerImage
+        | Message::PickStorageDir
         | Message::SaveSettings
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)
@@ -676,6 +690,14 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::VmListCloneDraft(_)
         | Message::VmListConfirmClone
         | Message::VmListCancelClone
+        | Message::VmListAskMoveStorage(_)
+        | Message::VmStorageMoveDraft(_)
+        | Message::VmStorageMoveUseDefault
+        | Message::VmStorageMoveBrowse
+        | Message::VmStorageMoveStart
+        | Message::VmStorageMoveCancel
+        | Message::VmStorageMoveClose
+        | Message::VmStorageMoveFinished { .. }
         | Message::VmListDeleted { .. }
         | Message::VmListSnapshotOp { .. }
         | Message::VmListAskSnapshotConfirm { .. }

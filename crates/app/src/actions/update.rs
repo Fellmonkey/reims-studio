@@ -330,6 +330,14 @@ fn domain(message: &Message) -> Domain {
         | Message::VmListCloneDraft(_)
         | Message::VmListConfirmClone
         | Message::VmListCancelClone
+        | Message::VmListAskMoveStorage(_)
+        | Message::VmStorageMoveDraft(_)
+        | Message::VmStorageMoveUseDefault
+        | Message::VmStorageMoveBrowse
+        | Message::VmStorageMoveStart
+        | Message::VmStorageMoveCancel
+        | Message::VmStorageMoveClose
+        | Message::VmStorageMoveFinished { .. }
         | Message::VmListDeleted { .. }
         | Message::VmListSnapshotOp { .. }
         | Message::VmListAskSnapshotConfirm { .. }
@@ -365,6 +373,7 @@ fn domain(message: &Message) -> Domain {
         | Message::VmTuningDone(_) => Domain::Telemetry,
         Message::Edit(_, _)
         | Message::PickInstallerImage
+        | Message::PickStorageDir
         | Message::SaveSettings
         | Message::ToggleSshForward(_)
         | Message::ToggleSmbForward(_)

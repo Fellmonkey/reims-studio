@@ -84,7 +84,7 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     // Checked before any registration or start mutation.
     crate::vm_clone::ensure_not_backing_parent(
         &job.root,
-        &reims_engine_mgr::vm_dir(&job.root, &job.name).join("disk.qcow2"),
+        &crate::disk::vm_disk_path(&job.root, &job.name, &config),
         &tool(&job.root, &job.engine_id, Tool::QemuImg),
     )?;
     // The config registration will be planned from: with auto-resolution
@@ -387,7 +387,14 @@ pub(crate) fn start_disk_import_task(studio: &mut Studio) -> Task<Message> {
     );
     let img = tool(&studio.portable_root, &engine_id, Tool::QemuImg);
     let src = PathBuf::from(studio.installer.source.trim());
-    let dst_dir = studio.portable_root.join("vms").join(&studio.vm.name);
+    let config = crate::read_vm_config(&studio.portable_root, &studio.vm.name)
+        .ok()
+        .or_else(|| studio.vm_config.clone())
+        .or_else(|| crate::vm::vm_config(studio).ok());
+    let dst_dir = config.as_ref().map_or_else(
+        || studio.portable_root.join("vms").join(&studio.vm.name),
+        |config| crate::vm_paths::storage_dir(&studio.portable_root, &studio.vm.name, config),
+    );
     let enable_extended_l2 = studio.form.disk_extended_l2;
     let locale = studio.locale.active;
     Task::perform(

@@ -90,6 +90,9 @@ pub(crate) struct VmCreateJob {
     pub(crate) disk_kind: DiskKind,
     /// The raw device path, when `disk_kind` is [`DiskKind::Raw`].
     pub(crate) raw_disk_path: Option<String>,
+    /// Optional absolute base folder for this VM's large files (system
+    /// disk, installer image and installer download cache).
+    pub(crate) storage_dir: Option<String>,
     pub(crate) engine_id: String,
     /// Locale captured at job creation, for worker-thread error wording.
     pub(crate) locale: crate::i18n::Locale,
@@ -132,6 +135,7 @@ impl std::fmt::Debug for VmCreateJob {
             .field("disk_cache", &self.disk_cache)
             .field("disk_kind", &self.disk_kind)
             .field("raw_disk_path", &self.raw_disk_path)
+            .field("storage_dir", &self.storage_dir)
             .field("engine_id", &self.engine_id)
             .field("locale", &self.locale)
             .finish()
@@ -242,6 +246,8 @@ pub(crate) enum Field {
     SharedFolderPath,
     /// Raw device path typed in the wizard's passthrough branch.
     RawDiskPath,
+    /// Per-VM storage folder typed in the wizard (empty = default).
+    StorageDir,
     /// Guest language tag for the unattended install (wizard field;
     /// blank means the contract default `en-US`).
     AutoInstallGuestLang,

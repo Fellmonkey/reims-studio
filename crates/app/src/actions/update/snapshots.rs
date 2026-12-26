@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use iced::Task;
 use reims_engine_mgr::{Tool, tool};
 
-use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op, validate_snapshot_name};
+use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op_in, validate_snapshot_name};
 use crate::state::Load;
 use crate::ui::theme::Notice;
 use crate::{Message, Studio, vm_is_running, vm_qmp_socket};
@@ -17,7 +17,10 @@ pub(super) fn snapshot_paths_for(
     engine_id: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let img = tool(root, engine_id, Tool::QemuImg);
-    let disk = root.join("vms").join(name).join("disk.qcow2");
+    let disk = crate::load_vm_config(root, name).map_or_else(
+        || root.join("vms").join(name).join("disk.qcow2"),
+        |config| crate::vm_paths::disk_path(root, name, &config),
+    );
     (img, disk)
 }
 
@@ -116,10 +119,11 @@ pub(super) fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) 
         .busy(studio.locale.tr(working_key), Some(name.clone()));
     let reply_name = name.clone();
     let locale = studio.locale.active;
+    let root = studio.portable_root.clone();
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                run_snapshot_op(&img, &disk, op, &name, locale)
+                run_snapshot_op_in(&root, &img, &disk, op, &name, locale)
             })
             .await
             {
@@ -349,10 +353,11 @@ pub(super) fn on_resize_disk(studio: &mut Studio) -> Task<Message> {
         .toasts
         .busy(studio.locale.tr("act-resizing-disk"), None);
     let locale = studio.locale.active;
+    let root = studio.portable_root.clone();
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                crate::disk::resize_disk(&img, &disk, &spec, locale)
+                crate::disk::resize_disk_in(&root, &img, &disk, &spec, locale)
             })
             .await
             {
@@ -367,11 +372,19 @@ pub(super) fn on_resize_disk(studio: &mut Studio) -> Task<Message> {
 /// Records that the guest APFS volume was expanded by hand: the marker
 /// beside the disk goes away and the dashboard banner clears with it.
 pub(super) fn on_mark_guest_expanded(studio: &mut Studio) -> Task<Message> {
-    let disk = studio
-        .portable_root
-        .join("vms")
-        .join(&studio.vm.name)
-        .join("disk.qcow2");
+    let disk = crate::read_vm_config(&studio.portable_root, &studio.vm.name)
+        .ok()
+        .or_else(|| studio.vm_config.clone())
+        .map_or_else(
+            || {
+                studio
+                    .portable_root
+                    .join("vms")
+                    .join(&studio.vm.name)
+                    .join("disk.qcow2")
+            },
+            |config| crate::vm_paths::disk_path(&studio.portable_root, &studio.vm.name, &config),
+        );
     crate::disk::clear_pending_resize(&disk);
     studio.snapshots.pending_resize = None;
     let text = studio.locale.tr("act-resize-expanded-marked");
@@ -417,10 +430,12 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
         Some(studio.locale.tr("act-compacting-desc")),
     );
     let locale = studio.locale.active;
+    let root = studio.portable_root.clone();
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                crate::disk::compact_disk_with_l2(
+                crate::disk::compact_disk_with_l2_in(
+                    &root,
                     &img,
                     &disk,
                     &progress,

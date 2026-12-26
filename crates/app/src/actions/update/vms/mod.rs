@@ -21,13 +21,14 @@ use super::snapshots::snapshot_paths_for;
 use crate::actions::ctl::CtlClient;
 use crate::i18n::{Translator, make_args, owned_arg, str_arg};
 use crate::installer::prepare_installer_sync;
-use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op, validate_snapshot_name};
+use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op_in, validate_snapshot_name};
 use crate::state::{Load, VmCloneConfirm, VmOpKind, VmSnapshotConfirm};
 use crate::ui::theme::Notice;
 use crate::vm_inventory::{ActiveHint, VmEntry, VmStatus, load_disk_info, scan_with};
 use crate::{InstallerKind, Message, Studio};
 
 mod gates;
+mod storage_move;
 
 use gates::*;
 
@@ -177,6 +178,18 @@ pub(super) fn on_vms(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.vms.clone = None;
             Task::none()
         }
+        Message::VmListAskMoveStorage(name) => storage_move::on_ask(studio, name),
+        Message::VmStorageMoveDraft(draft) => storage_move::on_draft(studio, draft),
+        Message::VmStorageMoveUseDefault => storage_move::on_use_default(studio),
+        Message::VmStorageMoveBrowse => storage_move::on_browse(studio),
+        Message::VmStorageMoveStart => storage_move::on_start(studio),
+        Message::VmStorageMoveCancel => storage_move::on_cancel(studio),
+        Message::VmStorageMoveClose => storage_move::on_close(studio),
+        Message::VmStorageMoveFinished {
+            name,
+            cancelled,
+            result,
+        } => storage_move::on_finished(studio, name, cancelled, result),
         Message::VmListDeleted { name, result } => on_deleted(studio, name, result),
         Message::VmListSnapshotOp { name, op, tag } => on_snapshot_op(studio, name, op, tag),
         Message::VmListAskSnapshotConfirm { name, op, tag } => {
@@ -269,6 +282,12 @@ fn on_vms_scanned(studio: &mut Studio, result: Result<Vec<VmEntry>, String>) -> 
         .is_some_and(|confirm| !present.contains(&confirm.vm_name))
     {
         studio.vms.snapshot_confirm = None;
+    }
+    if let Some(state) = &studio.vms.storage_move
+        && !state.running
+        && !present.contains(&state.vm_name)
+    {
+        studio.vms.storage_move = None;
     }
     if studio
         .vms
@@ -410,28 +429,31 @@ fn on_compact(studio: &mut Studio, name: String) -> Task<Message> {
     studio.vms.progress.insert(name.clone(), progress.clone());
     let locale = studio.locale.active;
     let reply_name = name.clone();
+    let root = studio.portable_root.clone();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                crate::disk::compact_disk(&img, &disk, &progress, locale).map(|compacted| {
-                    Translator::new(locale).format_args(
-                        "act-compacted-status",
-                        Some(&make_args([
-                            (
-                                "reclaimed",
-                                owned_arg(crate::ui::format::bytes(compacted.reclaimed_bytes)),
-                            ),
-                            (
-                                "before",
-                                owned_arg(crate::ui::format::bytes(compacted.before_bytes)),
-                            ),
-                            (
-                                "after",
-                                owned_arg(crate::ui::format::bytes(compacted.after_bytes)),
-                            ),
-                        ])),
-                    )
-                })
+                crate::disk::compact_disk_in(&root, &img, &disk, &progress, locale).map(
+                    |compacted| {
+                        Translator::new(locale).format_args(
+                            "act-compacted-status",
+                            Some(&make_args([
+                                (
+                                    "reclaimed",
+                                    owned_arg(crate::ui::format::bytes(compacted.reclaimed_bytes)),
+                                ),
+                                (
+                                    "before",
+                                    owned_arg(crate::ui::format::bytes(compacted.before_bytes)),
+                                ),
+                                (
+                                    "after",
+                                    owned_arg(crate::ui::format::bytes(compacted.after_bytes)),
+                                ),
+                            ])),
+                        )
+                    },
+                )
             })
             .await
             .map(|result| result.map_err(|error| error.to_string()))
@@ -468,8 +490,15 @@ fn on_prepare_installer(studio: &mut Studio, name: String) -> Task<Message> {
     let root = studio.portable_root.clone();
     let util = tool(&root, &engine_id, Tool::ReimsUtil);
     let img = tool(&root, &engine_id, Tool::QemuImg);
-    let vm_dir = root.join("vms").join(&name);
-    let installers = root.join("installers");
+    let config = entry.usable_config().cloned();
+    let installer_dir = config.as_ref().map_or_else(
+        || root.join("vms").join(&name),
+        |config| crate::vm_paths::storage_dir(&root, &name, config),
+    );
+    let installers = config.as_ref().map_or_else(
+        || root.join("installers"),
+        |config| crate::vm_paths::installers_dir(&root, &name, config),
+    );
     let version = crate::installer::installer_version(&studio.form.macos_version);
     let full_version = studio.form.macos_version.clone();
     let locale = studio.locale.active;
@@ -487,8 +516,9 @@ fn on_prepare_installer(studio: &mut Studio, name: String) -> Task<Message> {
                     version: &version,
                     full_version: &full_version,
                     custom: "",
+                    portable_root: &root,
                     installers: &installers,
-                    vm_dir: &vm_dir,
+                    installer_dir: &installer_dir,
                     done: &done,
                     total: &total,
                     tr: &tr,
@@ -535,7 +565,8 @@ fn on_op_finished(
                 | VmOpKind::SnapshotRestore
                 | VmOpKind::SnapshotDelete
                 | VmOpKind::Clone
-                | VmOpKind::Delete => summary,
+                | VmOpKind::Delete
+                | VmOpKind::MoveStorage => summary,
             };
             studio.status = Notice::success(text.clone());
             studio.push_log(text);
@@ -845,12 +876,15 @@ fn on_snapshot_op(studio: &mut Studio, name: String, op: SnapshotOp, tag: String
     let (img, disk) = snapshot_paths_for(&studio.portable_root, &name, &engine_id);
     let locale = studio.locale.active;
     let reply_name = name.clone();
+    let root = studio.portable_root.clone();
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || run_snapshot_op(&img, &disk, op, &tag, locale))
-                .await
-                .map(|result| result.map_err(|error| error.to_string()))
-                .unwrap_or_else(|error| Err(format!("snapshot task failed: {error}")))
+            tokio::task::spawn_blocking(move || {
+                run_snapshot_op_in(&root, &img, &disk, op, &tag, locale)
+            })
+            .await
+            .map(|result| result.map_err(|error| error.to_string()))
+            .unwrap_or_else(|error| Err(format!("snapshot task failed: {error}")))
         },
         move |result| Message::VmOpFinished {
             name: reply_name.clone(),

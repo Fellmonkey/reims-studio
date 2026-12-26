@@ -34,7 +34,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use reims_core::contracts::is_safe_name;
-use reims_core::prelude::{ForwardProtocol, GuestForward, Validate};
+use reims_core::prelude::{ForwardProtocol, GuestForward, Validate, VmConfig};
 use reims_engine_mgr::Tool;
 
 use crate::AppResult;
@@ -94,8 +94,8 @@ impl std::error::Error for VmCloneError {}
 /// start time by rebasing onto the sibling disk under the then-current
 /// root (see [`clone_backing_heal_target`]).
 #[must_use]
-pub(crate) fn backing_reference(root: &Path, source: &str) -> PathBuf {
-    reims_engine_mgr::vm_dir(root, source).join("disk.qcow2")
+pub(crate) fn backing_reference(root: &Path, source: &str, config: &VmConfig) -> PathBuf {
+    crate::vm_paths::disk_path(root, source, config)
 }
 
 /// The default clone name for `source`: `<source>-clone`, then `-2`, `-3`,
@@ -277,7 +277,10 @@ pub(crate) fn clone_backing_heal_target(
     if source_name.is_empty() || source_name == "." || source_name == ".." {
         return None;
     }
-    let expected = backing_reference(root, &source_name);
+    let expected = crate::load_vm_config(root, &source_name).map_or_else(
+        || reims_engine_mgr::vm_dir(root, &source_name).join("disk.qcow2"),
+        |config| backing_reference(root, &source_name, &config),
+    );
     // A self-backing recording (filename only) names no source VM.
     if normalize_path_for_compare(&expected) == normalize_path_for_compare(disk) {
         return None;
@@ -338,7 +341,10 @@ pub(crate) fn cow_children_with(
         if entry.images.system_disk.is_none() {
             continue;
         }
-        let disk = root.join(&entry.dir_rel).join("disk.qcow2");
+        let disk = entry.usable_config().map_or_else(
+            || root.join(&entry.dir_rel).join("disk.qcow2"),
+            |config| crate::vm_paths::disk_path(root, &entry.name, config),
+        );
         let backing = info_of(&disk).and_then(|info| info.backing_file);
         inventoried.push((entry.name.clone(), disk, backing));
     }
@@ -533,10 +539,11 @@ fn clone_vm_sync_impl(
             "VM {source_name} has the installer attached; eject the installer before cloning"
         ));
     }
-    let source_disk = source_dir.join("disk.qcow2");
+    let source_disk = crate::disk::vm_disk_path(root, source_name, &source_config);
     if !source_disk.is_file() {
         return refused(format!(
-            "VM {source_name} has no system disk (vms/{source_name}/disk.qcow2 missing)"
+            "VM {source_name} has no system disk ({} missing)",
+            source_disk.display()
         ));
     }
     let Some(engine_id) = entry.engine.installed_id().map(ToOwned::to_owned) else {
@@ -615,13 +622,15 @@ fn clone_vm_sync_impl(
         .validate()
         .map_err(|error| VmCloneError::Refused(error.to_string()))?;
 
-    let backing = backing_reference(root, source_name);
+    let backing = backing_reference(root, source_name, &source_config);
     let clone_dir = reims_engine_mgr::vm_dir(root, &name);
     let clone_ctl_dir = ctl_vm_dir(root, &name);
+    let clone_storage = crate::vm_paths::storage_dir(root, &name, &clone_config);
+    let custom_storage = clone_storage != clone_dir;
     // Ensure the parent tree (the `vms` container) exists, then claim
     // the clone folder atomically with `create_dir` (which fails when
     // the name already exists). Two concurrent clones racing for the
-    // same name resolve here — and only the clone that actually created
+    // same name resolve here - and only the clone that actually created
     // the folder may remove it on failure, so a loser never
     // `remove_dir_all`'s the winner's VM. `create_dir_all` would have
     // let both "succeed" and then race the cleanup below.
@@ -631,13 +640,26 @@ fn clone_vm_sync_impl(
     std::fs::create_dir(&clone_dir).map_err(|error| {
         VmCloneError::Failed(format!("cannot create {}: {error}", clone_dir.display()))
     })?;
+    if custom_storage {
+        if let Some(parent) = clone_storage.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::create_dir(&clone_storage) {
+            let _ = std::fs::remove_dir_all(&clone_dir);
+            let _ = std::fs::remove_dir_all(&clone_ctl_dir);
+            return Err(VmCloneError::Failed(format!(
+                "cannot create {}: {error}",
+                clone_storage.display()
+            )));
+        }
+    }
 
     // From here on the clone folder(s) exist: any failure removes them
     // again (best-effort) so a failed clone leaves no half-made VM behind.
     let outcome = (|| -> Result<VmCloneOutcome, VmCloneError> {
-        let overlay_info =
-            (io.create_overlay)(&img, &backing, &clone_dir.join("disk.qcow2"), locale)
-                .map_err(|error| VmCloneError::Failed(error.to_string()))?;
+        let clone_disk = crate::vm_paths::disk_path(root, &name, &clone_config);
+        let overlay_info = (io.create_overlay)(&img, &backing, &clone_disk, locale)
+            .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         crate::fsutil::write_toml(&clone_dir.join("vm.toml"), &clone_config)
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         // Fresh OpenCore/firmware and engine.id for the clone's own engine;
@@ -676,6 +698,9 @@ fn clone_vm_sync_impl(
     if outcome.is_err() {
         let _ = std::fs::remove_dir_all(&clone_dir);
         let _ = std::fs::remove_dir_all(&clone_ctl_dir);
+        if custom_storage {
+            let _ = std::fs::remove_dir_all(&clone_storage);
+        }
     }
     outcome
 }

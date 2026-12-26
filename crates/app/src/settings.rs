@@ -67,6 +67,7 @@ pub(crate) fn apply_edit(studio: &mut Studio, field: Field, value: String) {
         Field::SharedFolderId => studio.form.shared_folder_id_draft = value,
         Field::SharedFolderPath => studio.form.shared_folder_path_draft = value,
         Field::RawDiskPath => studio.form.raw_disk_path_draft = value,
+        Field::StorageDir => studio.form.storage_dir_draft = value,
         Field::AutoInstallGuestLang => studio.form.autoinstall_guest_lang = value,
         Field::ProvisionFullName => studio.form.provision_full_name = value,
         Field::ProvisionAccountName => studio.form.provision_account_name = value,
@@ -383,6 +384,7 @@ fn continue_gate_fingerprint(studio: &Studio, step: SetupStep) -> u64 {
             studio.installer.source.hash(&mut hasher);
             studio.form.raw_disk_passthrough.hash(&mut hasher);
             studio.form.raw_disk_path_draft.hash(&mut hasher);
+            studio.form.storage_dir_draft.hash(&mut hasher);
             // The ExistingDisk gate probes the image file's existence; fold a
             // cheap identity of the probed path into the fingerprint so a
             // background download (or a vanished file) invalidates the cached
@@ -431,6 +433,7 @@ fn hash_vm_form(hasher: &mut std::collections::hash_map::DefaultHasher, studio: 
     form.ram.hash(hasher);
     form.vcpus.hash(hasher);
     form.disk_size_gib.hash(hasher);
+    form.storage_dir_draft.hash(hasher);
     form.resolution.hash(hasher);
     form.forward_ssh.hash(hasher);
     form.forward_smb.hash(hasher);

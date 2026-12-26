@@ -83,6 +83,11 @@ pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
         )
         || studio.suspend.busy
         || studio.data_migrate.running
+        || studio
+            .vms
+            .storage_move
+            .as_ref()
+            .is_some_and(|state| state.running)
         || studio.autoinstall.busy
         || studio.autoinstall.is_running()
         || studio.snapshots.compacting

@@ -235,7 +235,12 @@ pub(super) fn tick_host_metrics(studio: &mut Studio, tasks: &mut Vec<Task<Messag
     memo(|memo| memo.last_host_sample = Some(now));
     studio.metrics.busy = true;
     let root = studio.portable_root.clone();
-    let disk = root.join("vms").join(&studio.vm.name).join("disk.qcow2");
+    let disk = crate::load_vm_config(&root, &studio.vm.name)
+        .or_else(|| studio.vm_config.clone())
+        .map_or_else(
+            || root.join("vms").join(&studio.vm.name).join("disk.qcow2"),
+            |config| crate::vm_paths::disk_path(&root, &studio.vm.name, &config),
+        );
     tasks.push(Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || reims_platform::sample(&root, Some(&disk)))

@@ -17,9 +17,18 @@ pub(super) fn on_install(studio: &mut Studio, message: Message) -> Task<Message>
     match message {
         Message::PrepareInstaller => prepare_installer_task(studio),
         Message::RetryInstaller => {
-            let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
+            let config = crate::read_vm_config(&studio.portable_root, &studio.vm.name)
+                .ok()
+                .or_else(|| studio.vm_config.clone())
+                .or_else(|| crate::vm::vm_config(studio).ok());
+            let installer_dir = config.as_ref().map_or_else(
+                || studio.portable_root.join("vms").join(&studio.vm.name),
+                |config| {
+                    crate::vm_paths::storage_dir(&studio.portable_root, &studio.vm.name, config)
+                },
+            );
             for name in ["installer.img", "installer.img.part"] {
-                let path = vm_dir.join(name);
+                let path = installer_dir.join(name);
                 // A stale image would make the retry look like a no-op, so a
                 // failed removal is reported instead of ignored.
                 if let Err(error) = std::fs::remove_file(&path)

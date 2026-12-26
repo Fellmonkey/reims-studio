@@ -331,6 +331,7 @@ fn form_with_disk(disk_size_gib: &str) -> VmForm<'_> {
         disk_cache: reims_core::prelude::DiskCache::Default,
         disk_kind: reims_core::prelude::DiskKind::Image,
         raw_disk_path: None,
+        storage_dir: None,
         locale: crate::i18n::Locale::ENGLISH,
     }
 }
