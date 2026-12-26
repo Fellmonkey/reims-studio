@@ -23,6 +23,12 @@ const CONFIRM_WAIT: Duration = Duration::from_millis(2500);
 /// How long a dropped guest drag has to end before the engine is answered
 /// with no effect.
 const DROP_WAIT: Duration = Duration::from_secs(6);
+/// How long `overlayd`'s drag panel gets on screen before its centre is pressed:
+/// the panel is ordered front from the helper's timer and AppKit commits the
+/// window order only after that run-loop turn returns, so a click that arrives
+/// immediately can pass through to the app underneath and leave the source
+/// waiting until its `no-press` timeout.
+const PANEL_SETTLE: Duration = Duration::from_millis(120);
 /// How long accepted drags stay readable for the target's copy from `~/ReimsShare`.
 const ACCEPTED_CLEANUP_DELAY: Duration = Duration::from_secs(600);
 /// How long a cancelled or rejected staging dir is kept.
@@ -255,6 +261,7 @@ fn handle_guest(
             // placed it when the drag started, and the host pointer may have
             // moved since. Only the confirmation of a native drag lets the
             // pointer follow the host.
+            std::thread::sleep(PANEL_SETTLE);
             match start_drag(socket, (x, y)) {
                 Ok(()) => {
                     session.started = true;

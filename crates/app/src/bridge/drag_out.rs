@@ -47,17 +47,21 @@ pub(super) fn publish_drag_out_request(exchange: &Path, generation: u64, files: 
     if std::fs::write(&tmp, &text).is_err() {
         return;
     }
-    let request = exchange.join("request");
+    replace_file(&tmp, &exchange.join("request"));
+}
+
+/// Moves `tmp` over `dest`, retrying briefly while a reader holds `dest` open and replacing it
+/// outright if the rename keeps failing.
+fn replace_file(tmp: &Path, dest: &Path) {
     for _ in 0..40 {
-        if std::fs::rename(&tmp, &request).is_ok() {
+        if std::fs::rename(tmp, dest).is_ok() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    // The engine held `request` open for a moment: replace it outright.
-    let _ = std::fs::remove_file(&request);
-    let _ = std::fs::rename(&tmp, &request);
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(dest);
+    let _ = std::fs::rename(tmp, dest);
+    let _ = std::fs::remove_file(tmp);
 }
 
 /// Writes the launcher's `ready` for `generation` atomically. The caller holds
@@ -66,7 +70,7 @@ pub(super) fn publish_drag_out_request(exchange: &Path, generation: u64, files: 
 pub(super) fn write_drag_out_ready(exchange: &Path, generation: u64) {
     let tmp = exchange.join(format!("ready.tmp-{generation}"));
     if std::fs::write(&tmp, format!("gen={generation}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, exchange.join("ready"));
+        replace_file(&tmp, &exchange.join("ready"));
     }
 }
 
@@ -114,4 +118,22 @@ pub(super) fn take_drag_out_result(exchange: &Path, generation: u64) -> Option<b
         let _ = std::fs::remove_file(&claimed);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_replaces_a_stale_generation_and_leaves_no_temp_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let exchange = directory.path();
+        std::fs::write(exchange.join("ready"), "gen=1\n").expect("stale ready");
+        write_drag_out_ready(exchange, 2);
+        assert_eq!(
+            std::fs::read_to_string(exchange.join("ready")).expect("ready"),
+            "gen=2\n"
+        );
+        assert!(!exchange.join("ready.tmp-2").exists());
+    }
 }
