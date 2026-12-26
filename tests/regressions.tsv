@@ -381,3 +381,5 @@ local/380	The Nix FHS wrapper's launch-at-login entry pointed at the inner store
 local/381	Autoinstall VMs created without offline provisioning never installed guest tools, so the shared folder stayed unmounted until a manual bootstrap command	tools_only_image_carries_the_daemon_payload_without_an_account
 local/382	Autoinstall's provision detour typed a missing REIMSPROV script and marked provisioning done when the VM had no provision image	no_provision_image_skips_the_provision_detour
 local/383	An account-only REIMSPROV image (no guest-tools payload) still had provision-tools.sh typed into Recovery, failing on the missing script	account_only_image_skips_the_missing_tools_script
+local/384	Creating a GUI VM with an existing VM name overwrote its metadata and left the old autoinstall checkpoint behind, which blocked automatic installation for the new VM; creation now refuses an existing vms/<name> folder like vm create	creating_a_vm_refuses_an_existing_vm_folder
+

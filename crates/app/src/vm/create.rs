@@ -282,6 +282,12 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         return Err(AppError::Invalid(error));
     }
     let vm_dir = job.root.join("vms").join(&config.name);
+    if vm_dir.exists() {
+        return Err(AppError::Invalid(format!(
+            "a VM named {} already exists (vms/{})",
+            config.name, config.name
+        )));
+    }
     let storage_dir = crate::vm_paths::storage_dir(&job.root, &config.name, &config);
     if crate::vm_paths::has_custom_storage(&config)
         && ["vm.toml", "disk.qcow2", "installer.img", "OpenCore.qcow2"]

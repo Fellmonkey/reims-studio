@@ -220,3 +220,26 @@ fn configure_view_renders_the_storage_row_on_every_installer_source() {
         let _ = crate::ui::view(&studio);
     }
 }
+
+#[test]
+fn creating_a_vm_refuses_an_existing_vm_folder() {
+    let root = tempfile::tempdir().expect("root");
+    let storage = tempfile::tempdir().expect("storage");
+    let studio = studio_with_engine(root.path(), "test-engine", storage.path());
+    let vm_dir = root.path().join("vms/macos-custom");
+    std::fs::create_dir_all(&vm_dir).expect("existing vm folder");
+    std::fs::write(vm_dir.join("autoinstall.json"), b"{}").expect("stale checkpoint");
+
+    let job = vm_create_job(&studio).expect("vm job");
+    let error = create_vm(&job).expect_err("must refuse an existing VM folder");
+    assert!(
+        error
+            .to_string()
+            .contains("a VM named macos-custom already exists"),
+        "{error}"
+    );
+    assert!(
+        vm_dir.join("autoinstall.json").is_file(),
+        "the existing VM's state stays untouched"
+    );
+}
