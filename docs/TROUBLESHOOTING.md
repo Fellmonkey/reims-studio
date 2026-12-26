@@ -12,7 +12,7 @@ The first setup step is **Doctor**. It reports every host finding with a level (
 | Catalog refresh `http status: 404` | Only `engines-master` is published; set `channel = "master"` in `settings.toml`. The launcher also retries master when an unpublished channel returns 404 |
 | `/dev/kvm` or `/dev/udmabuf` not accessible | Add your user to the `kvm` group, reload the session |
 | No `vulkaninfo` | Optional: install the Vulkan SDK so Doctor can list GPUs |
-| `libxkbcommon-x11.so.0` missing (Linux) | Install it — Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0`. The AppImage bundles the library and the Nix flake wrapper supplies it, so this finding concerns the portable tarball or an unwrapped local build. The base `libxkbcommon.so.0` does not satisfy winit's loader; Doctor names the package as a blocker instead of the GUI panicking. The probe also accepts the library from a dir on `LD_LIBRARY_PATH` |
+| `libxkbcommon-x11.so.0` missing (Linux) | Install it — Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0`. The AppImage bundles the library and the Nix flake's FHS package supplies it, so this finding concerns the portable tarball or an unwrapped local build. The base `libxkbcommon.so.0` does not satisfy winit's loader; Doctor names the package as a blocker instead of the GUI panicking. The probe also accepts the library from a dir on `LD_LIBRARY_PATH` |
 | In-app update says the build is managed by nix | The Nix package sets `REIMS_PACKAGE_MANAGER=nix` and refuses to overwrite `/nix/store`. Update the flake input (`nix flake update reims-studio`) and rebuild the system profile |
 | NixOS or source build with "guest binaries not bundled" | Restore the committed helpers under `crates/app/assets-prebuilt/` (`guest-agent`, `wingeom`, `overlayd`) or override `reims-studio` with `guestAssets = ./guest-assets`; official AppImage/tarball bundles and default Nix builds already embed them. `prepare_guest_agent` refuses to serve an empty payload |
 | No capture driver (Windows, warning) | Bridge mode only: apply the Doctor TAP-Windows fix (silent install, no reboot) or install Npcap ≥ 1.83, then re-run Doctor. NAT and off modes are unaffected — see [Bridge networking](#bridge-mode-windows-capture-driver-missing-or-npcap-too-old) |
@@ -74,7 +74,7 @@ After the VM is created the wizard shows the mandatory Recovery steps on the sam
 
 ## Missing DLL or GLIBC error
 
-These errors mean the engine bundle does not match the host. Use an official release for your platform rather than a locally assembled bundle. On Linux, a `GLIBC_2.xx not found` message indicates a bundle built for a newer distribution.
+These errors mean the engine bundle does not match the host. Use an official release for your platform rather than a locally assembled bundle. On Linux, a `GLIBC_2.xx not found` message indicates a bundle built for a newer distribution. On NixOS, the flake package wraps the launcher in an FHS environment that supplies the runtime libraries the prebuilt engine bundles need, so use `nix run github:Fellmonkey/reims-studio` or the NixOS module rather than the portable tarball.
 
 ## Bridge mode: Windows capture driver missing or Npcap too old
 

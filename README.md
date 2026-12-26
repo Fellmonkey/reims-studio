@@ -205,13 +205,17 @@ Without the module, add
 `environment.systemPackages`, or apply `inputs.reims-studio.overlays.default`
 and install `pkgs.reims-studio`.
 
-The flake builds the launcher from source for x86-64 and ARM64 Linux. Its
-wrapper provides the X11/Wayland libraries (including `libxkbcommon-x11`) and
-the Vulkan loader through `LD_LIBRARY_PATH`, keeps portable data in
-`$XDG_DATA_HOME/reims-studio` (default `~/.local/share/reims-studio`, override
-with `REIMS_PORTABLE_DIR`), ships `reims-clip-tool` beside the launcher for
-clipboard sync, and marks the build as managed by Nix so the in-app updater
-tells you to update through Nix instead of overwriting the store.
+The flake builds the launcher from source for x86-64 and ARM64 Linux and wraps
+it in an FHS environment: the downloaded prebuilt engine bundles (QEMU,
+`qemu-img`, `reims-ctl`) are built for an FHS distribution, so the FHS root
+supplies every library they link or dlopen along with the launcher's
+X11/Wayland stack (including `libxkbcommon-x11`) and the Vulkan loader, while
+host GPU drivers and Vulkan ICDs come from `/run/opengl-driver`. The wrapper
+keeps portable data in `$XDG_DATA_HOME/reims-studio` (default
+`~/.local/share/reims-studio`, override with `REIMS_PORTABLE_DIR`), ships
+`reims-clip-tool` beside the launcher for clipboard sync, and marks the build
+as managed by Nix so the in-app updater tells you to update through Nix instead
+of overwriting the store.
 
 The NixOS module also configures the Linux host prerequisites Doctor checks
 through `programs.reims-studio.hostTuning` (all enabled by default, each fix
@@ -562,7 +566,7 @@ approval.
 - Ubuntu 22.04 or a compatible distribution
 - KVM access
 - `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`) for the tar.gz
-  bundle; the AppImage bundles it and the Nix flake wrapper provides it
+  bundle; the AppImage bundles it and the Nix flake's FHS package provides it
 - Vulkan 1.3 graphics driver for guest GPU acceleration
 
 Optional wired bridge networking requires:
