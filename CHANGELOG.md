@@ -20,6 +20,12 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- WebDAV advertises DAV classes 1 and 2 in its OPTIONS, PROPFIND and LOCK responses, so macOS `mount_webdav` mounts `~/ReimsShare` read-write instead of read-only (COPY/MOVE remain unimplemented and LOCK/UNLOCK stay the exclusive depth-infinity subset).
+- QMP screen capture (CLI `shot`, dashboard preview and tray screenshot) waits for the asynchronously written PPM after `screendump` replies, fixing `no screen dump: No such file or directory` under software Vulkan (`lavapipe`).
+- CLI help and coordinate usage errors for `click`, `mouse` and `drag` now state that coordinates are QEMU tablet units `0..32767`, not pixels.
+
 ## [0.6.5] - 2026-12-26
 
 ### Added

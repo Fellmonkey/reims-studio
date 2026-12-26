@@ -12,11 +12,20 @@
 use std::fmt;
 use std::io::BufReader;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::qmp::{SessionKey, expect_success, read_reply, send, with_qmp_session};
 /// Screen dumps are shown in a small preview; downsampling keeps the per-tick
 /// copy under a megabyte and avoids repainting a 1920x1080 buffer.
 const MAX_FRAME_WIDTH: u32 = 640;
+
+/// How long a capture waits for QEMU to finish writing the throwaway PPM
+/// after the `screendump` QMP reply. QEMU usually writes it first, but the
+/// reims-vgpu display read can run asynchronously under software Vulkan and
+/// leave the file in flight for seconds after the reply.
+const DUMP_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Poll interval while waiting for an asynchronous screendump file.
+const DUMP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// One captured frame, ready for `iced::widget::image`.
 #[derive(Clone)]
@@ -124,6 +133,10 @@ fn capture_inner(
     // can stall behind QEMU's main loop). Screendump is idempotent, so a
     // failed attempt retries once on a fresh connection; asynchronous
     // events arriving meanwhile are skipped by `read_reply`.
+    // Remove any stale dump before asking QEMU for a fresh one, so a wait
+    // below can never mistake an abandoned file from an earlier capture
+    // for this reply.
+    let _ = std::fs::remove_file(target);
     let key = SessionKey::new(socket.map(|path| path.to_path_buf()), port);
     let dump = |reader: &mut BufReader<crate::qmp::QmpStream>| -> Result<(), String> {
         send(
@@ -138,12 +151,49 @@ fn capture_inner(
     if with_qmp_session(&key, dump).is_err() {
         with_qmp_session(&key, dump)?;
     }
-    // The dump is a throwaway transport file: read it, then remove it on
-    // every outcome (a decode failure must not leave a stale PPM behind).
-    let read = std::fs::read(target);
-    let _ = std::fs::remove_file(target);
-    let bytes = read.map_err(|error| format!("no screen dump: {error}"))?;
-    decode_ppm(&bytes, max_width)
+    // The dump is a throwaway transport file. Wait for it to become a
+    // complete PPM because QMP can answer before the asynchronous vGPU
+    // display read has finished writing it, then remove it on every outcome.
+    let started = Instant::now();
+    loop {
+        let last_error = match std::fs::read(target) {
+            Ok(bytes) if !bytes.is_empty() => match decode_ppm(&bytes, max_width) {
+                Ok(frame) => {
+                    let _ = std::fs::remove_file(target);
+                    return Ok(frame);
+                }
+                Err(error) if dump_may_still_be_writing(&bytes, &error) => error,
+                Err(error) => {
+                    let _ = std::fs::remove_file(target);
+                    return Err(error);
+                }
+            },
+            Ok(_) => String::from("empty screen dump"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => error.to_string(),
+            Err(error) => {
+                let _ = std::fs::remove_file(target);
+                return Err(format!("no screen dump: {error}"));
+            }
+        };
+        if started.elapsed() >= DUMP_WAIT_TIMEOUT {
+            let _ = std::fs::remove_file(target);
+            return Err(format!(
+                "no screen dump: {last_error} (waited {}s)",
+                DUMP_WAIT_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(DUMP_POLL_INTERVAL);
+    }
+}
+
+/// Whether a PPM decode failure is consistent with a dump that QEMU is still
+/// writing. A definitive bad magic (for example a garbage test dump) fails
+/// immediately instead of waiting out the async-dump timeout.
+fn dump_may_still_be_writing(bytes: &[u8], error: &str) -> bool {
+    error.starts_with("truncated screen dump")
+        || (bytes.len() < 2 && b"P6".starts_with(bytes))
+        || (bytes.starts_with(b"P6")
+            && (error.starts_with("bad screen dump") || error == "invalid screen dump header"))
 }
 
 /// Decoded PPM pixels before they become an iced handle.
@@ -430,6 +480,40 @@ mod tests {
         let frame = capture(None, port, &target).expect("captured frame");
         server.join().expect("server thread");
         assert_eq!((frame.width, frame.height), (1, 1));
+        assert!(!target.exists(), "the throwaway PPM must be removed");
+    }
+
+    /// Regression: reims-vgpu's delayed display read can answer QMP
+    /// `screendump` before the PPM is on disk; capture waits for the file
+    /// instead of failing with ENOENT on the first read.
+    #[test]
+    fn waits_for_a_screendump_file_that_lands_after_the_qmp_reply() {
+        let _session_lock = crate::qmp::lock_for_test();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("delayed.ppm");
+        let server_target = target.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let writer_target = server_target.clone();
+            let _captured = crate::qmp::serve_fake_qmp(stream, move |request, _captured| {
+                if request["execute"] != "screendump" {
+                    return crate::qmp::FakeAction::AutoReply;
+                }
+                let target = writer_target.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    std::fs::write(&target, b"P6\n1 1\n255\n\x01\x02\x03").expect("write dump");
+                });
+                crate::qmp::FakeAction::ReplyThenClose(serde_json::json!({ "return": {} }))
+            });
+        });
+        let (width, height, pixels) =
+            crate::screen::capture_pixels(None, port, &target).expect("delayed captured frame");
+        server.join().expect("server thread");
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(pixels, vec![1, 2, 3, 255]);
         assert!(!target.exists(), "the throwaway PPM must be removed");
     }
 

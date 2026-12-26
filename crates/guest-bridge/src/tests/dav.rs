@@ -51,6 +51,34 @@ async fn dav_propfind_lists_the_share_root() {
 }
 
 #[tokio::test]
+async fn options_and_propfind_advertise_dav_class_2_for_macos_read_write_mounts() {
+    let fixture = fixture().await;
+    let options = request(
+        fixture.address,
+        b"OPTIONS /dav/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n",
+    )
+    .await;
+    assert!(options.contains("200 OK"), "got: {options}");
+    assert!(options.contains("DAV: 1, 2\r\n"), "got: {options}");
+
+    let listing = request(
+        fixture.address,
+        b"PROPFIND /dav/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nDepth: 1\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(listing.contains("207 Multi-Status"), "got: {listing}");
+    assert!(listing.contains("DAV: 1, 2\r\n"), "got: {listing}");
+
+    let shallow = request(
+        fixture.address,
+        b"PROPFIND /dav/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nDepth: 0\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(shallow.contains("207 Multi-Status"), "got: {shallow}");
+    assert!(shallow.contains("DAV: 1, 2\r\n"), "got: {shallow}");
+}
+
+#[tokio::test]
 async fn dav_propfind_streams_a_large_listing_with_an_exact_content_length() {
     let fixture = fixture().await;
     tokio::fs::create_dir_all(&fixture.share)
@@ -190,7 +218,7 @@ async fn dav_requires_auth_and_rejects_traversal() {
     )
     .await;
     assert!(response.contains("200 OK"), "got: {response}");
-    assert!(response.contains("DAV: 1\r\n"), "got: {response}");
+    assert!(response.contains("DAV: 1, 2\r\n"), "got: {response}");
 }
 
 #[tokio::test]
@@ -328,13 +356,14 @@ const LOCK_BODY: &[u8] = b"<?xml version=\"1.0\"?><D:lockinfo xmlns:D=\"DAV\">\
 #[tokio::test]
 async fn dav_lock_blocks_others_and_unlock_releases() {
     let fixture = fixture().await;
-    // OPTIONS advertises DAV class 1 with LOCK in Allow (the lock subset).
+    // OPTIONS advertises DAV classes 1 and 2 with LOCK in Allow (the lock
+    // subset); class 2 is what makes macOS mount_webdav mount read-write.
     let response = request(
         fixture.address,
         &http_request_extra("OPTIONS", "/dav/", "", b""),
     )
     .await;
-    assert!(response.contains("DAV: 1\r\n"), "got: {response}");
+    assert!(response.contains("DAV: 1, 2\r\n"), "got: {response}");
     assert!(response.contains("LOCK"), "got: {response}");
 
     let response = request(
@@ -517,19 +546,19 @@ async fn dav_concurrent_locks_exactly_one_wins() {
 }
 
 #[tokio::test]
-async fn dav_ancestor_lock_covers_children_and_options_advertises_dav1() {
+async fn dav_ancestor_lock_covers_children_and_options_advertises_dav2() {
     let fixture = fixture().await;
 
-    // OPTIONS advertises DAV class 1 only (LOCK/UNLOCK are a deliberate
-    // subset; class 2 would promise COPY/MOVE).
+    // OPTIONS advertises DAV classes 1 and 2 (LOCK/UNLOCK are the exclusive
+    // depth-infinity subset; macOS mount_webdav requires class 2 in the DAV
+    // header before it offers writes, as COPY/MOVE are still absent).
     let response = request(
         fixture.address,
         &http_request_extra("OPTIONS", "/dav/", "", b""),
     )
     .await;
     assert!(response.contains("200 OK"), "got: {response}");
-    assert!(response.contains("DAV: 1\r\n"), "got: {response}");
-    assert!(!response.contains("DAV: 1, 2"), "got: {response}");
+    assert!(response.contains("DAV: 1, 2\r\n"), "got: {response}");
     assert!(response.contains("LOCK"), "got: {response}");
 
     tokio::fs::create_dir_all(fixture.share.join("lockeddir"))

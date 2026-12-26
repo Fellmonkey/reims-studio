@@ -6,7 +6,8 @@ use super::super::{CmdOutcome, settings};
 use super::qmp::qmp_send;
 
 /// Builds the `input-send-event` command for an absolute move. Coordinates
-/// are device units (the tablet's absolute range) and pass through untouched.
+/// are QEMU tablet device units (0..=32767, not screen pixels) and pass
+/// through untouched.
 pub(super) fn move_command(x: u64, y: u64) -> Value {
     json!({
         "execute": "input-send-event",
@@ -102,7 +103,9 @@ pub(crate) fn drag_commands(x1: u64, y1: u64, x2: u64, y2: u64) -> Vec<Value> {
 pub(crate) fn pointer_outcome(root: &Path, vm: &str, args: &[String], click: bool) -> CmdOutcome {
     let name = if click { "click" } else { "mouse" };
     let (Some(x), Some(y)) = (args.first(), args.get(1)) else {
-        return CmdOutcome::usage(format!("{name} requires coordinates: {name} <x> <y>"));
+        return CmdOutcome::usage(format!(
+            "{name} requires coordinates: {name} <x> <y> (QEMU tablet units, 0..32767)"
+        ));
     };
     let (Ok(x), Ok(y)) = (x.parse::<u64>(), y.parse::<u64>()) else {
         return CmdOutcome::usage(format!(
@@ -135,7 +138,7 @@ pub(crate) fn drag_outcome(root: &Path, vm: &str, args: &[String]) -> CmdOutcome
         .flatten();
     let Some([x1, y1, x2, y2]) = coords else {
         return CmdOutcome::usage(
-            "drag requires coordinates: drag <x1> <y1> <x2> <y2> (device units, 0..32767)",
+            "drag requires coordinates: drag <x1> <y1> <x2> <y2> (QEMU tablet units, 0..32767)",
         );
     };
     if let Err(error) = settings(root) {
