@@ -221,8 +221,89 @@ fn configure_view_renders_the_storage_row_on_every_installer_source() {
     }
 }
 
+/// Every file in `dir` with its exact bytes, sorted by name: a refused
+/// creation must leave the whole folder untouched, not just the checkpoint.
+fn folder_snapshot(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .expect("read folder")
+        .map(|entry| {
+            let entry = entry.expect("dir entry");
+            let bytes = std::fs::read(entry.path()).expect("file bytes");
+            (entry.file_name(), bytes)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 #[test]
 fn creating_a_vm_refuses_an_existing_vm_folder() {
+    let root = tempfile::tempdir().expect("root");
+    let storage = tempfile::tempdir().expect("storage");
+    let studio = studio_with_engine(root.path(), "test-engine", storage.path());
+    // Capture the job while the name is still free, then populate the folder
+    // before `create_vm` runs: this also covers the race between the wizard's
+    // preflight and its background creation worker.
+    let job = vm_create_job(&studio).expect("vm job");
+    let vm_dir = root.path().join("vms/macos-custom");
+    std::fs::create_dir_all(&vm_dir).expect("existing vm folder");
+    std::fs::write(vm_dir.join("vm.toml"), b"existing contract").expect("vm.toml");
+    std::fs::write(vm_dir.join("bridge.token"), b"existing token").expect("bridge.token");
+    std::fs::write(vm_dir.join("OpenCore.qcow2"), b"existing opencore").expect("opencore");
+    std::fs::write(
+        vm_dir.join("autoinstall.json"),
+        br#"{"stage":"install_wait","status":"running"}"#,
+    )
+    .expect("stale checkpoint");
+    let before = folder_snapshot(&vm_dir);
+
+    let error = create_vm(&job).expect_err("must refuse an existing VM folder");
+    assert_eq!(
+        error.to_string(),
+        "a VM named macos-custom already exists (vms/macos-custom)"
+    );
+    assert_eq!(
+        folder_snapshot(&vm_dir),
+        before,
+        "the existing VM's metadata and autoinstall checkpoint stay untouched"
+    );
+    assert!(
+        !storage.path().join("macos-custom").exists(),
+        "no custom storage folder was claimed on refusal"
+    );
+}
+
+#[test]
+fn creating_a_vm_refuses_a_preexisting_custom_storage_folder() {
+    let root = tempfile::tempdir().expect("root");
+    let storage = tempfile::tempdir().expect("storage");
+    let studio = studio_with_engine(root.path(), "test-engine", storage.path());
+    let heavy = storage.path().join("macos-custom");
+    std::fs::create_dir_all(&heavy).expect("pre-existing storage folder");
+    std::fs::write(heavy.join("disk.qcow2"), b"old disk").expect("old disk");
+    let before = folder_snapshot(&heavy);
+
+    let job = vm_create_job(&studio).expect("vm job");
+    let error = create_vm(&job).expect_err("must refuse an existing storage folder");
+    assert!(
+        error
+            .to_string()
+            .contains("already exists; choose another folder"),
+        "{error}"
+    );
+    assert_eq!(
+        folder_snapshot(&heavy),
+        before,
+        "the old disk stays untouched"
+    );
+    assert!(
+        !root.path().join("vms/macos-custom").exists(),
+        "refusal does not leave a VM skeleton behind"
+    );
+}
+
+#[test]
+fn vm_create_job_refuses_an_existing_vm_folder_before_the_worker() {
     let root = tempfile::tempdir().expect("root");
     let storage = tempfile::tempdir().expect("storage");
     let studio = studio_with_engine(root.path(), "test-engine", storage.path());
@@ -230,16 +311,13 @@ fn creating_a_vm_refuses_an_existing_vm_folder() {
     std::fs::create_dir_all(&vm_dir).expect("existing vm folder");
     std::fs::write(vm_dir.join("autoinstall.json"), b"{}").expect("stale checkpoint");
 
-    let job = vm_create_job(&studio).expect("vm job");
-    let error = create_vm(&job).expect_err("must refuse an existing VM folder");
-    assert!(
-        error
-            .to_string()
-            .contains("a VM named macos-custom already exists"),
-        "{error}"
+    let error = vm_create_job(&studio).expect_err("must refuse an existing VM folder");
+    assert_eq!(
+        error.to_string(),
+        "a VM named macos-custom already exists (vms/macos-custom)"
     );
-    assert!(
-        vm_dir.join("autoinstall.json").is_file(),
-        "the existing VM's state stays untouched"
+    assert_eq!(
+        std::fs::read(vm_dir.join("autoinstall.json")).expect("checkpoint"),
+        b"{}"
     );
 }
