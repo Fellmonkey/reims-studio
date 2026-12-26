@@ -634,36 +634,40 @@ pub(super) fn crc32_ieee(data: &[u8]) -> u32 {
     reims_core::units::crc32_ieee(data)
 }
 
-#[cfg(test)]
-pub(super) fn find_file_in_hfs_plus_image(
+/// Locates one root file in a built GPT+HFS+ image, returning its
+/// `(offset, size)` in `image`.
+///
+/// Walks the protective GPT header to the HFS+ partition, then its
+/// catalog B-tree leaf records to the named file's data fork. Used by
+/// the autoinstall worker to check which scripts a staged REIMSPROV
+/// image actually carries, and by the image round-trip tests.
+pub(crate) fn find_file_in_hfs_plus_image(
     image: &[u8],
     target_name: &str,
 ) -> Option<(usize, usize)> {
-    // Port of the Go test helper `FindFileInHFSPlusImage` (read side):
-    // GPT -> first HFS+ partition -> catalog leaf -> file record fork.
-    fn u32le(data: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes(data[at..at + 4].try_into().expect("gpt field"))
+    fn u32le(data: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
     }
-    fn u64le(data: &[u8], at: usize) -> u64 {
-        u64::from_le_bytes(data[at..at + 8].try_into().expect("gpt field"))
+    fn u64le(data: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
     }
-    fn u32be(data: &[u8], at: usize) -> u32 {
-        u32::from_be_bytes(data[at..at + 4].try_into().expect("hfs field"))
+    fn u64be(data: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
     }
-    fn u16be(data: &[u8], at: usize) -> u16 {
-        u16::from_be_bytes([data[at], data[at + 1]])
+    fn u32be(data: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    }
+    fn u16be(data: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
     }
 
-    if image.get(0..4) == Some(b"xar!") {
-        return Some((0, image.len()));
-    }
     let header = image.get(512..1024)?;
     if &header[0..8] != b"EFI PART" {
         return None;
     }
-    let entries_lba = usize::try_from(u64le(header, 72)).ok()?;
-    let num_entries = u32le(header, 80) as usize;
-    let entry_size = u32le(header, 84) as usize;
+    let entries_lba = usize::try_from(u64le(header, 72)?).ok()?;
+    let num_entries = u32le(header, 80)? as usize;
+    let entry_size = u32le(header, 84)? as usize;
     if !(128..=1024).contains(&entry_size) || num_entries == 0 || num_entries > 1024 {
         return None;
     }
@@ -672,7 +676,7 @@ pub(super) fn find_file_in_hfs_plus_image(
         let at = entries_lba * 512 + index * entry_size;
         let entry = image.get(at..at + entry_size)?;
         if entry[0..16] == APPLE_HFS_PLUS_GUID {
-            part_start = Some(usize::try_from(u64le(entry, 32)).ok()? * 512);
+            part_start = Some(usize::try_from(u64le(entry, 32)?).ok()? * 512);
             break;
         }
     }
@@ -681,20 +685,20 @@ pub(super) fn find_file_in_hfs_plus_image(
     if &volume[0..2] != b"H+" {
         return None;
     }
-    let block_size = u32be(volume, 40) as usize;
+    let block_size = u32be(volume, 40)? as usize;
     if block_size == 0 || !block_size.is_multiple_of(512) {
         return None;
     }
-    let catalog_start_block = u32be(volume, 272 + 16) as usize;
-    let catalog_block_count = u32be(volume, 272 + 20) as usize;
+    let catalog_start_block = u32be(volume, 272 + 16)? as usize;
+    let catalog_block_count = u32be(volume, 272 + 20)? as usize;
     if catalog_block_count == 0 {
         return None;
     }
     let catalog_base = part_start + catalog_start_block * block_size;
     let bt_header = image.get(catalog_base..catalog_base + 512)?;
-    let node_size = usize::from(u16be(bt_header, 32));
-    let first_leaf = u32be(bt_header, 24) as usize;
-    let total_nodes = u32be(bt_header, 36) as usize;
+    let node_size = usize::from(u16be(bt_header, 32)?);
+    let first_leaf = u32be(bt_header, 24)? as usize;
+    let total_nodes = u32be(bt_header, 36)? as usize;
     if node_size < 512 || first_leaf == 0 {
         return None;
     }
@@ -705,29 +709,38 @@ pub(super) fn find_file_in_hfs_plus_image(
         }
         let node_at = catalog_base + current * node_size;
         let node = image.get(node_at..node_at + node_size)?;
-        let next = u32be(node, 0) as usize;
+        let next = u32be(node, 0)? as usize;
         if node[8] != 0xff {
             break;
         }
-        let num_records = usize::from(u16be(node, 10));
+        let num_records = usize::from(u16be(node, 10)?);
         for record_index in 0..num_records {
             let offset_at = node_size - 2 - 2 * record_index;
-            let record_at = usize::from(u16be(node, offset_at));
+            let Some(record_at) = u16be(node, offset_at).map(usize::from) else {
+                continue;
+            };
             if record_at + 8 > node_size {
                 continue;
             }
-            let key_len = usize::from(u16be(node, record_at));
+            let Some(key_len) = u16be(node, record_at).map(usize::from) else {
+                continue;
+            };
             if key_len < 6 || record_at + 2 + key_len > node_size {
                 continue;
             }
-            let parent = u32be(node, record_at + 2);
-            let name_chars = usize::from(u16be(node, record_at + 6));
+            let Some(parent) = u32be(node, record_at + 2) else {
+                continue;
+            };
+            let Some(name_chars) = u16be(node, record_at + 6).map(usize::from) else {
+                continue;
+            };
             if parent != 2 || 6 + 2 * name_chars > key_len {
                 continue;
             }
-            let units: Vec<u16> = (0..name_chars)
-                .map(|index| u16be(node, record_at + 8 + 2 * index))
-                .collect();
+            let mut units = Vec::with_capacity(name_chars);
+            for index in 0..name_chars {
+                units.push(u16be(node, record_at + 8 + 2 * index)?);
+            }
             let name = String::from_utf16_lossy(&units);
             if !name.eq_ignore_ascii_case(target_name) {
                 continue;
@@ -736,15 +749,12 @@ pub(super) fn find_file_in_hfs_plus_image(
             if data_at % 2 != 0 {
                 data_at += 1;
             }
-            if data_at + 168 > node_size || u16be(node, data_at) != 2 {
+            if data_at + 168 > node_size || u16be(node, data_at)? != 2 {
                 continue;
             }
             let fork_at = data_at + 88;
-            let logical_size = usize::try_from(u64::from_be_bytes(
-                node[fork_at..fork_at + 8].try_into().expect("fork length"),
-            ))
-            .ok()?;
-            let start_block = u32be(node, fork_at + 16) as usize;
+            let logical_size = usize::try_from(u64be(node, fork_at)?).ok()?;
+            let start_block = u32be(node, fork_at + 16)? as usize;
             return Some((part_start + start_block * block_size, logical_size));
         }
         current = next;

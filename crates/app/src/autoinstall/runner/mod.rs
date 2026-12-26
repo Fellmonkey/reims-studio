@@ -643,12 +643,14 @@ impl Runner {
         polls = self.wait_for_stable_terminal(polls, &mut errors)?;
         // The tools-only daemon payload runs in the same root terminal,
         // no password: the image carries the root LaunchDaemon and its
-        // root-only conf, and the daemon starts on the next boot. A
-        // missing script just prints a shell error and the stable-frame
-        // wait ends again; the finish path is unchanged.
-        self.type_text("sh /Volumes/REIMSPROV/provision-tools.sh")?;
-        self.press(&["ret"])?;
-        let _ = self.wait_for_stable_terminal(polls, &mut errors)?;
+        // root-only conf, and the daemon starts on the next boot. An
+        // account-only image has no tools script, so only type it when
+        // the staged image actually carries it.
+        if self.limits.provision_tools {
+            self.type_text("sh /Volumes/REIMSPROV/provision-tools.sh")?;
+            self.press(&["ret"])?;
+            let _ = self.wait_for_stable_terminal(polls, &mut errors)?;
+        }
         self.checkpoint.provision_done = true;
         self.persist(true);
         self.transition(
@@ -790,10 +792,12 @@ impl Runner {
                 if self.checkpoint.provision_done || !self.limits.provision_image {
                     self.transition(Stage::FinishInstall, "installer finished");
                 } else {
-                    self.transition(
-                        Stage::ProvisionBoot,
-                        "installer finished; provisioning the account",
-                    );
+                    let message = if self.limits.provision_account {
+                        "installer finished; provisioning the account"
+                    } else {
+                        "installer finished; installing guest tools"
+                    };
+                    self.transition(Stage::ProvisionBoot, message);
                 }
                 return Ok(());
             }
@@ -825,10 +829,14 @@ impl Runner {
                 }
             }
         }
-        let message = if self.checkpoint.provision_done && self.limits.provision_account {
-            "install finished and provisioned; sign in with the created account"
-        } else if self.checkpoint.provision_done {
-            "install finished; guest tools installed; complete Setup Assistant by hand"
+        let message = if self.checkpoint.provision_done {
+            if self.limits.provision_account {
+                "install finished and provisioned; sign in with the created account"
+            } else if self.limits.provision_tools {
+                "install finished; guest tools installed; complete Setup Assistant by hand"
+            } else {
+                "install finished; complete Setup Assistant by hand"
+            }
         } else {
             "install finished; complete Setup Assistant by hand"
         };

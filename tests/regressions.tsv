@@ -380,3 +380,4 @@ local/379	Autoinstall's Recovery fetch line dialed 10.222.0.2 even on NAT VMs wh
 local/380	The Nix FHS wrapper's launch-at-login entry pointed at the inner store binary, bypassing the FHS environment so engines failed after autostart; the wrapper now supplies its path for launch-at-login	launch_target_prefers_the_appimage_then_a_wrapper_path
 local/381	Autoinstall VMs created without offline provisioning never installed guest tools, so the shared folder stayed unmounted until a manual bootstrap command	tools_only_image_carries_the_daemon_payload_without_an_account
 local/382	Autoinstall's provision detour typed a missing REIMSPROV script and marked provisioning done when the VM had no provision image	no_provision_image_skips_the_provision_detour
+local/383	An account-only REIMSPROV image (no guest-tools payload) still had provision-tools.sh typed into Recovery and reported guest tools as installed	account_only_image_skips_the_missing_tools_script

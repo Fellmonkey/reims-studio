@@ -50,6 +50,10 @@ pub(crate) struct RunnerConfig {
     /// `[provision]` intent), as opposed to the account-free guest-tools
     /// daemon payload.
     pub provision_account: bool,
+    /// Whether the staged image carries `provision-tools.sh`. Account-only
+    /// images built without a guest-tools payload do not, so the detour
+    /// types only the scripts the image actually has.
+    pub provision_tools: bool,
     /// Guest-bridge portal port the typed fetch line dials (the
     /// settings' bridge port; the worker fills it from the root).
     pub bridge_port: u16,
@@ -81,6 +85,7 @@ impl Default for RunnerConfig {
             provision_max_polls: 300,
             provision_image: true,
             provision_account: true,
+            provision_tools: true,
             bridge_port: 8080,
             network_mode: NetworkMode::Nat,
             error_max: 12,
