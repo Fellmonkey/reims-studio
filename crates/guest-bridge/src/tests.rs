@@ -7,6 +7,7 @@ mod clipboard;
 mod dav;
 mod drag;
 mod fixture;
+mod folder_guard;
 mod http_units;
 mod limits;
 mod longpoll;

@@ -666,16 +666,18 @@ fn clone_vm_sync_impl(
         // no disk is created here (the overlay above is the system disk).
         crate::provision_vm(root, &engine_id, &clone_config, locale, false)
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
-        // The guest agent inside the clone already knows the source's bridge
-        // token, so it is copied when present; a source without one gets a
-        // freshly generated token (the boot sequence's spelling). Owner-only:
-        // it is a bearer credential.
-        let token_bytes = std::fs::read(source_dir.join("bridge.token"))
-            .ok()
-            .filter(|bytes| !bytes.is_empty())
-            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()).into_bytes());
-        crate::fsutil::write_atomic_private(&clone_dir.join("bridge.token"), &token_bytes)
-            .map_err(|error| VmCloneError::Failed(error.to_string()))?;
+        // The clone gets a fresh bearer token AND a fresh per-VM bridge port:
+        // sharing either with the source would let one VM's guest authenticate
+        // into the other's bridge (a cross-VM data leak). Owner-only: the
+        // token is a bearer credential.
+        let fresh_token = format!("{:032x}", rand::random::<u128>());
+        crate::fsutil::write_atomic_private(
+            &clone_dir.join("bridge.token"),
+            fresh_token.as_bytes(),
+        )
+        .map_err(|error| VmCloneError::Failed(error.to_string()))?;
+        let clone_port = crate::bridge_port_for(root, &name);
+        crate::settings::persist_bridge_port(root, &name, clone_port);
         // A source without a bridge.token gets a fresh token here; record its
         // last served token (if any) as a previous token so the cloned guest
         // tools can reach the clone's bridge and reconcile to the new token.
@@ -689,6 +691,22 @@ fn clone_vm_sync_impl(
                     crate::bridge::remember_previous_bridge_token(&clone_dir, token.trim());
                 }
             }
+        }
+        // Stage the clone's own guest-tools payload (fresh token and port)
+        // before registration so its guestfwd points at the clone's listener.
+        if crate::vm::missing_guest_binaries().is_empty() {
+            crate::vm::prepare_guest_agent(
+                root,
+                &name,
+                &fresh_token,
+                &clone_port.to_string(),
+                reims_core::contracts::effective_clipboard_policy(&clone_config)
+                    .limits
+                    .max_text_bytes,
+                reims_core::contracts::effective_network_config(&clone_config).mode,
+                clone_config.guest_tools,
+            )
+            .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         }
         if do_register {
             let client = CtlClient::at(root.to_path_buf(), engine_id.clone());

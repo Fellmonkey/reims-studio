@@ -308,7 +308,7 @@ fn headless_bridge_port_with(root: &Path, vm_name: &str, qemu_alive: &dyn Fn(u32
         &crate::vm::process_created_unix,
     )
     .or_else(|| start_time_bridge_port(root, vm_name))
-    .unwrap_or_else(|| crate::bridge_port_in(root))
+    .unwrap_or_else(|| crate::bridge_port_for(root, vm_name))
 }
 
 /// The guest-bridge port from the running QEMU's own registration: the

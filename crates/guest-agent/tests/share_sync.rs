@@ -324,7 +324,6 @@ async fn both_sides_changed_is_a_host_wins_conflict() {
 #[tokio::test]
 async fn named_folder_syncs_through_the_folders_list() {
     let fixture = fixture().await;
-    std::fs::write(fixture.share_dir.join(".reims-folders"), "extra\n").expect("folders list");
     std::fs::write(fixture.extra_dir.join("extra.txt"), b"extra-bytes").expect("seed extra");
 
     let (backend, _mount) = fake_mount();
@@ -394,9 +393,12 @@ async fn mount_webdav_success_flips_mode_and_symlink_and_attempt_gates_retry() {
     let mount_calls = lock_state(&mount)
         .calls
         .iter()
-        .filter(|call| call.starts_with("mount_webdav"))
+        .filter(|call| *call == "mount_webdav:share")
         .count();
-    assert_eq!(mount_calls, 1, "retry gate suppresses the second attempt");
+    assert_eq!(
+        mount_calls, 1,
+        "retry gate suppresses the second attempt on the default root"
+    );
 }
 
 #[tokio::test]

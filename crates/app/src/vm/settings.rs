@@ -481,6 +481,7 @@ pub(crate) fn set_vm_guest_tools(studio: &mut Studio, enabled: bool) -> AppResul
         if let Some((port, token)) = crate::bridge::live_bridge_credentials(studio)
             && let Err(error) = crate::vm::prepare_guest_agent(
                 &studio.portable_root,
+                &studio.vm.name,
                 &token,
                 &port.to_string(),
                 crate::current_clipboard_policy(studio)
@@ -548,8 +549,8 @@ pub(crate) fn set_vm_mac(studio: &mut Studio, mac: String) -> AppResult<()> {
 /// Replaces the VM's additional shared folders and saves them
 /// (validated with the whole config: safe ids other than the reserved
 /// `share`, portable-relative paths, unique ids). Applies at the next
-/// start, where the bridge is rebuilt with the folder mounts and the
-/// `.reims-folders` manifest the guest agent mounts from.
+/// start, where that VM's bridge is rebuilt with its own folder mounts
+/// and serves the matching `/dav/.reims-folders` list to its guest.
 pub(crate) fn set_vm_shared_folders(
     studio: &mut Studio,
     folders: Vec<reims_core::prelude::SharedFolder>,

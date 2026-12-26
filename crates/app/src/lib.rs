@@ -88,7 +88,7 @@ pub(crate) use bridge::{
     frontmost_paste_press_task, guest_agent_state, guest_clipboard_stats_task, guest_dns_state,
     guest_network_task, guest_paste_pending_task, guest_paste_send_task,
     guest_typed_clipboard_task, host_drag_token, host_typed_capture_task, method_for_capture,
-    post_clipboard, reset_bridge_session, start_bridge, stop_bridge, typed_clipboard_post_task,
+    post_clipboard, start_bridge, stop_bridge, typed_clipboard_post_task,
 };
 pub(crate) use diagnose::{
     apply_doctor_fix, apply_fix_task, apply_post_install, diagnose, finish_doctor, run_doctor,
@@ -98,8 +98,9 @@ pub(crate) use installer::{
     apply_catalog, open_path, open_url, prepare_installer_task, start_install,
 };
 pub(crate) use settings::{
-    apply_edit, bridge_port_agent_warning, bridge_port_in, can_continue, doctor_report_for_setup,
-    effective_guest_agent_port, progress_detail, save_settings, setup_succeeded,
+    apply_edit, bridge_port_agent_warning, bridge_port_for, bridge_port_in, can_continue,
+    doctor_report_for_setup, effective_guest_agent_port, progress_detail, save_settings,
+    setup_succeeded,
 };
 // Items reached from crate root only by tests (`use super::*` in `flow_tests` and
 // `provision_tests`); their home modules keep them `pub(crate)` for all builds.

@@ -18,7 +18,6 @@ use super::{apply_ui_prefs, persist_github_star_prefs};
 use crate::ui::theme::{Notice, NoticeArg, Tone};
 use crate::{
     Message, Stage, Studio, load_vm_config, open_url, run_doctor, setup_succeeded, start_bridge,
-    stop_bridge,
 };
 
 mod logs;
@@ -471,7 +470,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Exit => {
-            stop_bridge(studio);
+            crate::bridge::stop_all_bridges(studio);
             iced::exit()
         }
         Message::UpdateCheckFinished { channel, result } => {

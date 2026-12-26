@@ -340,11 +340,12 @@ forwards renumbered onto free ports.
 
 - **Unicode `type` into a non-active VM while the GUI is running.**
   Text that QMP `send-key` cannot spell travels through the guest
-  bridge queue, and the running GUI's bridge serves the *active* VM's
-  agent/token only. Typing such text into another VM can therefore be
-  refused (401) or wait out the paste-confirmation timeout (~90 s)
-  even though the other VM is running. ASCII `type` over QMP is
-  unaffected.
+  bridge queue. Each running VM now has its own bridge port, token and
+  payload (`vms/<name>/bridge.port`, `guest-tools/<vm>/`), so the CLI
+  resolves the target VM's bridge directly; the remaining limitation is
+  that host clipboard/drag-in relays follow the GUI's active VM only, so
+  the paste-confirmation path can still time out (~90 s) for a non-active
+  VM. ASCII `type` over QMP is unaffected.
 - **One MCP process per portable root.** With no GUI instance to
   arbitrate over the pipe, two `--mcp` processes against the same
   root can open competing QMP sessions and race lifecycle commands.

@@ -15,7 +15,7 @@ mod clipboard_http;
 mod clipboard_support;
 mod dispatch;
 pub(crate) mod dns;
-mod manifest;
+pub(crate) mod manifest;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

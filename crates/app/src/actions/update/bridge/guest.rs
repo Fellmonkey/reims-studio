@@ -162,6 +162,7 @@ pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
             };
             match crate::vm::prepare_guest_agent(
                 &studio.portable_root,
+                &studio.vm.name,
                 &token,
                 &port.to_string(),
                 current_clipboard_policy(studio).limits.max_text_bytes,

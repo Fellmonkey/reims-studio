@@ -37,6 +37,14 @@ fn bootstrap_secret(target: &str) -> Option<&str> {
     })
 }
 
+/// Files the host manages in the shared root that a guest must never be
+/// able to overwrite or delete: the public Recovery script and the SSH key
+/// appended to `~/.ssh/authorized_keys` by `install.sh`. A guest in one VM
+/// could otherwise inject its own key or shell into another VM's bootstrap.
+pub(crate) fn is_host_managed_share_file(name: &str) -> bool {
+    matches!(name, "reims-install.sh" | "ssh-pubkey.txt")
+}
+
 /// `GET /reims-install`: the autoinstall runner's Recovery-phase
 /// script (erase + `startosinstall`), fetched by the single curl
 /// line typed into the Recovery terminal. Public like `/bootstrap`

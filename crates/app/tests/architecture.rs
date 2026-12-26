@@ -352,6 +352,10 @@ fn process_spawning_stays_in_known_modules() {
         // two agents never race over mount and drag state. Everything else
         // in the agent goes through the supervisor's seams.
         "crates/guest-agent/src/bin/guest-agent.rs",
+        // The detached per-VM headless bridge daemon spawns this same
+        // executable in `--serve-bridge` mode with null stdio, so CLI-started
+        // VMs keep serving `/tools` and `/bootstrap` after the CLI exits.
+        "crates/app/src/bridge/service.rs",
     ];
     let bad = offenders(&root, &files, "Command::new(", ALLOWLIST);
     assert!(
@@ -1109,7 +1113,6 @@ fn legacy_notice_sites_stay_on_a_count_ratchet() {
         ("crates/app/src/actions/update/bridge/clipboard.rs", 4),
         ("crates/app/src/actions/update/bridge/frontmost.rs", 10),
         ("crates/app/src/actions/update/bridge/guest.rs", 3),
-        ("crates/app/src/actions/update/bridge/mod.rs", 1),
         ("crates/app/src/actions/update/catalog.rs", 11),
         ("crates/app/src/actions/update/datamigrate.rs", 7),
         ("crates/app/src/actions/update/doctor.rs", 12),

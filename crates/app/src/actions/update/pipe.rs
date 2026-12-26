@@ -790,6 +790,7 @@ mod tests {
             studio
                 .portable_root
                 .join("guest-tools")
+                .join(&studio.vm.name)
                 .join("reims-clip-agent.plist")
                 .is_file(),
             "the message refreshed the staged agent files"

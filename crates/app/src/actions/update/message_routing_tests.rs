@@ -136,6 +136,10 @@ fn every_message() -> Vec<Message> {
             result: Ok(()),
         }),
         Message::BridgeHealth(true),
+        Message::BridgeVmHealth {
+            vm: String::from("other"),
+            healthy: true,
+        },
         Message::HostClipboardRead(Some(String::from("text"))),
         Message::ClipboardPosted(Ok(String::from("text"))),
         Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
@@ -589,6 +593,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::AutoInstallProgress { .. } => Domain::Vm,
         Message::BridgeExited(_)
         | Message::BridgeHealth(_)
+        | Message::BridgeVmHealth { .. }
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::HostTypedClipboard(_)

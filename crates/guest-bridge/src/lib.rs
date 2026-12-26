@@ -264,9 +264,14 @@ pub struct BridgeConfig {
     /// live outside every served share root: the guest can write the share
     /// (`POST /files`, DAV `PUT`), and it must never be able to replace the
     /// tools it is asked to run. The launcher points this at
-    /// `<portable>/guest-tools/`; [`serve_on`] refuses a configuration
+    /// `<portable>/guest-tools/<vm>/`; [`serve_on`] refuses a configuration
     /// whose tools directory overlaps a served root.
     pub tools_dir: PathBuf,
+    /// Parent of all per-VM tools payloads (`<portable>/guest-tools`), when
+    /// the launcher hosts several VMs. A served folder overlapping this root
+    /// would expose a sibling VM's payload (including its bearer token), so
+    /// it is refused alongside `tools_dir`.
+    pub tools_root: Option<PathBuf>,
     /// Whether the guest-tools routes (`/bootstrap`, `/tools/...`) are
     /// served at all. Off stops the automation: both answer `403` and no
     /// payload is served. Files already installed in the guest are never
@@ -389,6 +394,7 @@ impl BridgeConfig {
             }],
             share_dir,
             tools_dir,
+            tools_root: None,
             guest_tools: true,
             guest_tools_handle: Arc::new(RwLock::new(true)),
             previous_tokens: Vec::new(),
@@ -487,12 +493,13 @@ impl BridgeConfig {
         }
         // The guest-tools root must stay outside every served share root:
         // the guest can write those, and a tools file reachable there could
-        // be replaced with one the agent is asked to run. `with_folder`
-        // already refuses such a mount; this re-check catches a
-        // `with_tools_dir` called after the folders were registered.
+        // be replaced with one the agent is asked to run, or a sibling VM's
+        // bearer token could be read through an overlapping DAV mount.
+        // `with_folder` already refuses such a mount; this re-check catches
+        // `with_tools_dir`/`with_tools_root` called after folders were added.
         if self.guest_tools {
             for folder in &self.folders {
-                if paths_overlap(&folder.dir, &self.tools_dir) {
+                if self.tools_overlaps(&folder.dir) {
                     return Err(BridgeError::InvalidRequest(format!(
                         "guest-tools directory {} overlaps the served folder {}",
                         self.tools_dir.display(),
@@ -502,6 +509,22 @@ impl BridgeConfig {
             }
         }
         Ok(())
+    }
+
+    /// Whether `dir` overlaps this VM's tools payload or the shared tools
+    /// root (which contains every VM's payload).
+    fn tools_overlaps(&self, dir: &std::path::Path) -> bool {
+        paths_overlap(dir, &self.tools_dir)
+            || self
+                .tools_root
+                .as_ref()
+                .is_some_and(|root| paths_overlap(dir, root))
+    }
+
+    /// The shared-folder mounts currently registered on this configuration.
+    #[must_use]
+    pub fn folders(&self) -> &[SharedFolderMount] {
+        &self.folders
     }
 
     /// Adds a shared-folder mount served under `/davf/<mount.id>/...`.
@@ -518,11 +541,12 @@ impl BridgeConfig {
     pub fn with_folder(mut self, mount: SharedFolderMount) -> Self {
         if !is_valid_safe_segment(&mount.id)
             || self.folders.iter().any(|folder| folder.id == mount.id)
-            // A mount overlapping the tools directory would expose it as a
-            // DAV alias (readable, and writable when the mount is), so it is
-            // refused like an invalid id: the tools root must stay
-            // unreachable from every share path.
-            || paths_overlap(&mount.dir, &self.tools_dir)
+            // A mount overlapping the tools directory or its parent root
+            // would expose a VM's payload (or a sibling VM's) as a DAV alias
+            // (readable, and writable when the mount is), so it is refused
+            // like an invalid id: the tools root must stay unreachable from
+            // every share path.
+            || self.tools_overlaps(&mount.dir)
         {
             return self;
         }
@@ -535,6 +559,15 @@ impl BridgeConfig {
     #[must_use]
     pub fn with_tools_dir(mut self, tools_dir: impl Into<PathBuf>) -> Self {
         self.tools_dir = tools_dir.into();
+        self
+    }
+
+    /// Sets the shared parent of per-VM tools payloads (see
+    /// [`BridgeConfig::tools_root`]). Any share overlapping it is refused,
+    /// including the root itself and sibling VM folders.
+    #[must_use]
+    pub fn with_tools_root(mut self, tools_root: impl Into<PathBuf>) -> Self {
+        self.tools_root = Some(tools_root.into());
         self
     }
 

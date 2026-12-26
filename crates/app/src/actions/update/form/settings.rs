@@ -15,7 +15,7 @@ pub(super) fn on_settings(studio: &mut Studio, message: Message) -> Task<Message
     // `effective_guest_agent_port`) until guest tools are
     // reinstalled — capture it before the save overwrites
     // the settings value it must be compared against.
-    let agent_port = crate::effective_guest_agent_port(&studio.portable_root);
+    let agent_port = crate::effective_guest_agent_port(&studio.portable_root, &studio.vm.name);
     match save_settings(studio) {
         Ok(()) => {
             studio.status = Notice::key(Tone::Success, "act-settings-saved-status");

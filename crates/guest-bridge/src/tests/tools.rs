@@ -291,3 +291,38 @@ async fn a_rotated_token_authorizes_conf_reconciliation_only() {
     );
     server.abort();
 }
+
+/// A shared folder pointing at the parent tools root or a sibling VM's
+/// payload is refused by `with_folder` (and again by `validate_for_serve`),
+/// so a guest can never reach another VM's bearer token through DAV.
+#[test]
+fn tools_root_guard_refuses_parent_and_sibling_mounts() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let share = root.join("share");
+    let tools_root = root.join("guest-tools");
+    let own = tools_root.join("vm-a");
+    let sibling = tools_root.join("vm-b");
+    let mut config = crate::BridgeConfig::new(8080, "token", &share)
+        .with_tools_dir(&own)
+        .with_tools_root(&tools_root);
+    for dir in [&tools_root, &own, &sibling] {
+        config = config.with_folder(crate::SharedFolderMount {
+            id: String::from("probe"),
+            dir: dir.clone(),
+            writable: true,
+        });
+        assert!(
+            config.folders().iter().all(|folder| folder.id != "probe"),
+            "a mount overlapping {} must be refused",
+            dir.display()
+        );
+    }
+    // A folder outside the tools root still mounts.
+    config = config.with_folder(crate::SharedFolderMount {
+        id: String::from("docs"),
+        dir: root.join("docs"),
+        writable: true,
+    });
+    assert!(config.folders().iter().any(|folder| folder.id == "docs"));
+}

@@ -2,7 +2,7 @@
 
 use super::job::Stage;
 use super::setup::{Diagnosis, Field, InstallerKind, KeyMod};
-use super::ui_state::{BridgeExit, DiagnosticsDialogData, Dropdown};
+use super::{BridgeExit, DiagnosticsDialogData, Dropdown};
 use crate::CtlReplyKind;
 use crate::disk;
 use crate::error::AppError;
@@ -495,8 +495,10 @@ pub(crate) enum Message {
     /// payload names the session it belonged to, so a delayed exit from an
     /// older one does not clear the live bridge's state.
     BridgeExited(BridgeExit),
-    /// Result of a loopback health probe of the guest bridge.
+    /// Result of a loopback health probe of the active guest bridge.
     BridgeHealth(bool),
+    /// Result of a loopback health probe of a non-active VM's bridge.
+    BridgeVmHealth { vm: String, healthy: bool },
     /// Current host clipboard text, read for the host-to-guest direction.
     HostClipboardRead(Option<String>),
     /// Result of pushing host clipboard text to the bridge: `Ok` carries

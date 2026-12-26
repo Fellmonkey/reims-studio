@@ -283,12 +283,17 @@ pub(super) fn tick_bridge_health(
         && studio.ticks.is_multiple_of(periodic)
     {
         studio.bridge.health_pending = true;
-        if let Ok(port) = studio.form.bridge_port.trim().parse::<u16>() {
+        if let Some(port) = studio
+            .bridge
+            .served_port
+            .or_else(|| studio.form.bridge_port.trim().parse::<u16>().ok())
+        {
             tasks.push(bridge_health_task(port));
         } else {
             studio.bridge.health_pending = false;
         }
     }
+    tasks.extend(crate::bridge::sessions::health_tasks(studio, periodic));
 }
 
 /// Fast ticks between two preview screendumps (3 s at the 250 ms tick; the
@@ -577,18 +582,18 @@ pub(super) fn tick_adopt_vm_and_retry_bridge(
             ));
         }
     }
-    // A bridge that exited at adoption (e.g. its bind raced the
-    // previous launcher listener's TIME_WAIT sockets after a GUI
-    // restart) retries on the periodic tick while its VM stays
-    // launched; `stop` returning to `None` is the exited signal, and
-    // VM stop clears `launched` so this never resurrects a stopped
-    // VM's bridge.
-    if studio.stage == Stage::Dashboard
-        && studio.vm.launched
-        && studio.bridge.stop.is_none()
-        && studio.ticks.is_multiple_of(periodic)
-    {
-        tasks.push(crate::start_bridge(studio));
+    // Keep one bridge per running VM: bridges that exited at adoption
+    // (e.g. a bind raced TIME_WAIT sockets after a GUI restart) retry on the
+    // periodic tick, non-active VMs started over the pipe get their own
+    // listener, and bridges of stopped VMs are torn down.
+    if studio.stage == Stage::Dashboard && studio.ticks.is_multiple_of(periodic) {
+        tasks.extend(crate::bridge::sessions::sync_with_running_vms(studio));
+        // The active VM's `launched` flag can be set before its pidfile
+        // lands (or in adopted state), so retry its bridge even when the
+        // pidfile inventory does not list it yet.
+        if studio.vm.launched && !studio.bridge.vms.contains_key(&studio.vm.name) {
+            tasks.push(crate::bridge::start_bridge(studio));
+        }
     }
 }
 

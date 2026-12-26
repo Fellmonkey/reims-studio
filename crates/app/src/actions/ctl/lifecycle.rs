@@ -274,7 +274,7 @@ impl CtlClient {
             crate::load_vm_config(&self.root, name).is_some_and(|config| config.drop_to_guest),
         );
         if drop_enabled {
-            let port = crate::bridge_port_in(&self.root);
+            let port = crate::bridge_port_for(&self.root, name);
             let drag_url = format!("http://127.0.0.1:{port}/host-drag");
             // Same persisted token file `start_bridge` installs.
             let token = crate::host_drag_token(&self.root.join("vms").join(name));

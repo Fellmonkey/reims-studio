@@ -56,18 +56,20 @@ strict:
 - `GET /bootstrap` serves `install.sh`, which embeds the bridge bearer
   token. When an install secret is configured it requires
   `?secret=<secret>` and answers `401 Unauthorized` otherwise. The GUI
-  bridge always configures one, derived from the bridge token and included
-  in the bootstrap command it shows. The headless CLI bridge configures a
-  random unprinted one, so the route is closed there. Only a standalone
-  bridge built without an install secret serves it publicly.
+  bridge and the persistent headless daemon always configure one, derived
+  from that VM's bridge token and included in the bootstrap command the GUI
+  or `guest status` shows. The ephemeral autoinstall bridge configures a
+  random unprinted one, so the route stays closed during Recovery. Only a
+  standalone bridge built without an install secret serves it publicly.
 - `GET /tools/<name>` serves the guest-tools payload (agent, helpers,
   version manifest, static LaunchAgent, conf, install and DNS scripts)
   behind the same bearer token as the rest of the guest routes. The
-  payload lives in `<portable>/guest-tools/`, a host-only directory
+  payload lives in `<portable>/guest-tools/<vm>/`, a host-only directory
   **outside** every shared folder: the guest can write the share
   (`POST /files`, DAV `PUT`) but never the tools it is asked to run. A
-  mount or share root overlapping the tools directory is refused, so the
-  payload is not reachable through a DAV alias either.
+  mount or share root overlapping `<portable>/guest-tools` (including a
+  sibling VM's payload) is refused, so no payload is reachable through a
+  DAV alias either.
 - With the VM's guest-tools switch off, `/bootstrap` and `/tools/...`
   answer `403 Forbidden` (`guest tools disabled`) and no payload is
   served; nothing already installed in the guest is uninstalled. The
@@ -97,10 +99,16 @@ The bridge also listens on every port recorded in the bounded
 and the management NIC maps them too, so consecutive bridge-port changes
 cannot strand an installed agent or root daemon: it reaches the bridge on
 any port it still dials, reconciles its conf to the new one and restarts.
-A headless CLI bridge is only used for the duration of the autoinstall
-worker; a plain `vm start` returns immediately without a persistent
-loopback listener, so native root-daemon updates require the GUI bridge or
-an active autoinstall worker.
+Every running VM owns a stable per-VM port persisted in
+`vms/<name>/bridge.port`: the first (legacy) VM keeps `settings.bridge_port`
+so installed guests are not stranded, and additional VMs get collision-free
+ports avoiding the QMP port, user `forwards` and every other VM's current or
+legacy agent ports. GUI sessions run one bridge per live VM; CLI-started VMs
+(`vm create --start`, `vm start`, `vm restart`, `vm resume`) spawn a detached
+`--serve-bridge` daemon holding an OS file lock on `vms/<name>/`, which exits
+on the VM's stop marker, QEMU exit or when a GUI takes over the port. An
+ephemeral headless bridge is still used only for the duration of the
+autoinstall worker.
 
 ## Windows: direct TAP, or capture hub (Npcap)
 

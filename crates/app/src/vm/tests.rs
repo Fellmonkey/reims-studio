@@ -267,6 +267,7 @@ fn prepare_guest_agent_requires_embedded_binaries() {
     let directory = tempfile::tempdir().expect("temp dir");
     let result = prepare_guest_agent(
         directory.path(),
+        "vm-a",
         "token-123",
         "8080",
         1_048_576,
@@ -288,7 +289,7 @@ fn prepare_guest_agent_requires_embedded_binaries() {
         );
     } else {
         result.expect("embedded binaries");
-        let tools = directory.path().join("guest-tools");
+        let tools = directory.path().join("guest-tools").join("vm-a");
         for name in ["guest-agent", "wingeom", "overlayd"] {
             let bytes = std::fs::read(tools.join(name)).expect("binary in guest-tools");
             assert!(!bytes.is_empty(), "{name} must be written non-empty");

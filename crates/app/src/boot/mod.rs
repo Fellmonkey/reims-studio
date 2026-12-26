@@ -64,6 +64,9 @@ pub(crate) enum BootArgs {
     /// `--tap-create <inf>`: internal elevated helper for the
     /// TAP-Windows install fix (creates the adapter instance).
     TapCreate(std::path::PathBuf),
+    /// `--serve-bridge <vm> --port <port>`: internal detached daemon for
+    /// CLI-started VMs (see [`crate::bridge::service`]).
+    ServeBridge { vm_name: String, port: u16 },
     /// `--help`/`-h`: print the usage and exit.
     Help,
 }
@@ -81,7 +84,14 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
         if let Some(other) = args.iter().find(|arg| {
             matches!(
                 arg.as_str(),
-                "--cli" | "--check" | "--e2e" | "--mcp" | "--help" | "-h" | "--tap-create"
+                "--cli"
+                    | "--check"
+                    | "--e2e"
+                    | "--mcp"
+                    | "--help"
+                    | "-h"
+                    | "--tap-create"
+                    | "--serve-bridge"
             )
         }) {
             return Err(format!(
@@ -106,6 +116,42 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
             Some([inf]) => Ok(BootArgs::TapCreate(std::path::PathBuf::from(inf))),
             _ => Err(String::from(
                 "Usage: reims-studio --tap-create <driver-inf-path>",
+            )),
+        },
+        Some("--serve-bridge") => match args.get(1..) {
+            Some([vm_name, flag, value]) if flag == "--port" && !vm_name.starts_with('-') => {
+                value.parse::<u16>().map_or_else(
+                    |_| {
+                        Err(String::from(
+                            "Usage: reims-studio --serve-bridge <vm> --port <port>",
+                        ))
+                    },
+                    |port| {
+                        Ok(BootArgs::ServeBridge {
+                            vm_name: vm_name.clone(),
+                            port,
+                        })
+                    },
+                )
+            }
+            Some([vm_name, inline]) if !vm_name.starts_with('-') => inline
+                .strip_prefix("--port=")
+                .and_then(|port| port.parse::<u16>().ok())
+                .map_or_else(
+                    || {
+                        Err(String::from(
+                            "Usage: reims-studio --serve-bridge <vm> --port <port>",
+                        ))
+                    },
+                    |port| {
+                        Ok(BootArgs::ServeBridge {
+                            vm_name: vm_name.clone(),
+                            port,
+                        })
+                    },
+                ),
+            _ => Err(String::from(
+                "Usage: reims-studio --serve-bridge <vm> --port <port>",
             )),
         },
         Some("--help" | "-h") => Ok(BootArgs::Help),
@@ -166,6 +212,9 @@ pub fn run() -> iced::Result {
             console::attach_for_cli();
             std::process::exit(crate::mcp::run(&rest));
         }
+        Ok(BootArgs::ServeBridge { vm_name, port }) => std::process::exit(
+            crate::bridge::service::run_service(&portable_root(), &vm_name, port),
+        ),
         Ok(BootArgs::TapCreate(inf)) => {
             console::attach_for_cli();
             match reims_platform::create_tap_adapter(&inf) {

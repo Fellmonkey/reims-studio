@@ -96,12 +96,7 @@ pub(crate) fn start_ime_hook(studio: &mut Studio) -> Result<bool, String> {
         }
         return Ok(false);
     }
-    let port = studio
-        .form
-        .bridge_port
-        .trim()
-        .parse::<u16>()
-        .map_err(|_| String::from("bridge port is not a number"))?;
+    let port = crate::bridge_port_for(&studio.portable_root, &studio.vm.name);
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
     let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
         .unwrap_or_else(|_| studio.bridge.token.clone());

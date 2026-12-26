@@ -367,6 +367,11 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         )));
     }
     let vm_dir = claim_vm_dir(&job.root, &config.name)?;
+    // The port is computed before creation (pure) and persisted only now
+    // that `vms/<name>` is claimed, so a preflight cannot create the folder
+    // and trip the duplicate-VM guard.
+    let bridge_port = crate::bridge_port_for(&job.root, &config.name);
+    crate::settings::persist_bridge_port(&job.root, &config.name, bridge_port);
     if custom_storage && let Err(error) = claim_storage_dir(&storage_dir) {
         // Do not leave an empty VM folder that would block the next attempt.
         let _ = std::fs::remove_dir(&vm_dir);
@@ -388,11 +393,6 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         job.locale,
         job.disk_import.is_none() && config.disk_kind != DiskKind::Raw,
     )?;
-    let bridge_port = job
-        .bridge_port
-        .trim()
-        .parse()
-        .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root));
     let network_mode = reims_core::contracts::effective_network_config(&config).mode;
     // Offline provisioning: build the REIMSPROV image now that the VM
     // skeleton exists. The intent was taken out of `config` before the
@@ -462,8 +462,9 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
     if super::guest::missing_guest_binaries().is_empty() {
         prepare_guest_agent(
             &job.root,
+            &config.name,
             &job.token,
-            &job.bridge_port,
+            &bridge_port.to_string(),
             reims_core::contracts::effective_clipboard_policy(&config)
                 .limits
                 .max_text_bytes,

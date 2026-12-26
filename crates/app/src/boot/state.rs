@@ -17,7 +17,6 @@ use crate::fsutil::portable_root;
 use crate::load_vm_config;
 use crate::pipe_server;
 use crate::run_doctor;
-use crate::start_bridge;
 use crate::state::Load;
 use crate::state::{
     BridgeSession, BridgeUiState, DataMigrateUiState, DiskImportUiState, DoctorUiState,
@@ -114,13 +113,18 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     } else {
         Task::none()
     };
-    // An adopted VM (launcher restarted mid-run) gets its guest bridge back
+    // Seed per-VM tools payloads from an older flat `guest-tools/` before any
+    // bridge binds, so the first VM keeps its installed agent and port.
+    if let Err(error) = crate::bridge::migrate::migrate_flat_guest_tools(&studio.portable_root) {
+        studio.push_log(
+            studio
+                .locale
+                .tr_error("act-bridge-agent-prepare-failed-log", error),
+        );
+    }
+    // Every running VM (including an adopted one) gets its own guest bridge
     // immediately instead of waiting for the next manual start.
-    let bridge = if studio.vm.launched {
-        start_bridge(&mut studio)
-    } else {
-        Task::none()
-    };
+    let bridge = Task::batch(crate::bridge::sessions::sync_with_running_vms(&mut studio));
     // Refresh the engine catalog in the background: the cache loaded at
     // boot may predate newly published builds (new changelogs included).
     // Silent by design — a failure keeps the cached catalog, no toast.
@@ -414,6 +418,8 @@ pub(super) fn boot_from_with_probe(
             total: 0,
         },
         bridge: BridgeUiState {
+            vms: std::collections::HashMap::new(),
+            session_generation: 0,
             session: BridgeSession::default(),
             token: bridge_token,
             install_secret: None,

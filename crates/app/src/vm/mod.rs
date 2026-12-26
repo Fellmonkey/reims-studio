@@ -26,7 +26,6 @@ pub(crate) use network::*;
 pub(crate) use runtime_state::{
     Adoption, clear as clear_runtime_record, probe as probe_runtime_record, process_created_unix,
     record_bridge_port as record_runtime_bridge_port, record_started as record_runtime_started,
-    recorded_bridge_port as recorded_runtime_bridge_port,
     recorded_bridge_port_with as recorded_runtime_bridge_port_with,
 };
 pub(crate) use settings::*;
