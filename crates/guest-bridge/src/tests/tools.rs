@@ -2,7 +2,12 @@
 //! the off switch, authentication, and the DAV-alias containment. Split
 //! out of `http_units.rs` for the source-files line cap.
 
-use super::fixture::{fixture, http_request, request};
+use super::fixture::{fixture, http_request, request, request_bytes};
+
+fn bearer(token: &str, path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n")
+        .into_bytes()
+}
 
 #[tokio::test]
 async fn tools_are_served_from_outside_the_share() {
@@ -182,4 +187,107 @@ async fn tools_require_the_bearer_token() {
     .await;
     assert!(response.contains("401 Unauthorized"), "got: {response}");
     assert!(!response.contains("agent"), "payload leaked: {response}");
+}
+
+/// Toggling guest tools on a running VM reconfigures the live bridge through
+/// the shared handle: the dashboard's bootstrap command is no longer rejected
+/// with 403 until the VM restarts.
+#[tokio::test]
+async fn live_guest_tools_switch_reconfigures_the_running_bridge() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let share = directory.path().join("share");
+    let tools = directory.path().join("guest-tools");
+    tokio::fs::create_dir_all(&tools).await.expect("tools");
+    tokio::fs::write(tools.join("guest-agent.version"), b"version=1.2.3\n")
+        .await
+        .expect("manifest");
+    tokio::fs::write(tools.join("install.sh"), b"echo install\n")
+        .await
+        .expect("install");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
+    let config = crate::BridgeConfig::new(0, "secret", share)
+        .with_tools_dir(tools)
+        .with_guest_tools(false);
+    let handle = config.guest_tools_handle();
+    let server = tokio::spawn(crate::serve_on(listener, config));
+    for target in ["/tools/guest-agent.version", "/bootstrap"] {
+        let response = request(address, &http_request("GET", target, b"")).await;
+        assert!(response.contains("403 Forbidden"), "{target}: {response}");
+    }
+    *handle.write().expect("lock") = true;
+    for target in ["/tools/guest-agent.version", "/bootstrap"] {
+        let response = request(address, &http_request("GET", target, b"")).await;
+        assert!(response.contains("200 OK"), "{target}: {response}");
+    }
+    *handle.write().expect("lock") = false;
+    let response = request(
+        address,
+        &http_request("GET", "/tools/guest-agent.version", b""),
+    )
+    .await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    server.abort();
+}
+
+/// After `bridge.token` rotates, the previously served token still fetches
+/// the version manifest and the two confs so the root daemon and user agent
+/// can learn the current token. It never authorizes binaries, bootstrap or
+/// any clipboard/other route.
+#[tokio::test]
+async fn a_rotated_token_authorizes_conf_reconciliation_only() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let share = directory.path().join("share");
+    let tools = directory.path().join("guest-tools");
+    tokio::fs::create_dir_all(&tools).await.expect("tools");
+    tokio::fs::write(
+        tools.join("guest-agent.version"),
+        b"version=1.2.3\nsize=5\nsha256=0000000000000000000000000000000000000000000000000000000000000000\n",
+    )
+    .await
+    .expect("manifest");
+    for name in ["guest-tools.conf", "guest-tools-daemon.conf"] {
+        tokio::fs::write(tools.join(name), b"token=new-secret\n")
+            .await
+            .expect("conf");
+    }
+    tokio::fs::write(tools.join("guest-agent"), b"agent")
+        .await
+        .expect("agent");
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind");
+    let config = crate::BridgeConfig::new(0, "new-secret", share)
+        .with_tools_dir(tools)
+        .with_previous_tokens(["old-secret"])
+        .with_install_secret(Some(String::from("bootstrap-secret")));
+    let server = tokio::spawn(crate::serve_on(listener, config));
+    for target in [
+        "/tools/guest-agent.version",
+        "/tools/guest-tools.conf",
+        "/tools/guest-tools-daemon.conf",
+    ] {
+        let response = request_bytes(address, &bearer("old-secret", target)).await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains("200 OK"), "{target}: {response}");
+    }
+    for target in [
+        "/tools/guest-agent",
+        "/bootstrap?secret=wrong",
+        "/clipboard",
+    ] {
+        let response = request_bytes(address, &bearer("old-secret", target)).await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.contains("401 Unauthorized"),
+            "{target}: {response}"
+        );
+    }
+    let response = request_bytes(address, &bearer("new-secret", "/tools/guest-agent")).await;
+    assert!(
+        String::from_utf8_lossy(&response).contains("agent"),
+        "the current token still serves binaries"
+    );
+    server.abort();
 }

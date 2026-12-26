@@ -32,6 +32,7 @@ use crate::{Message, Studio, catalog, selected};
 pub(crate) use autoinstall::{autoinstall_configured, autoinstall_status_and_controls};
 use autoinstall::{autoinstall_panel, should_show_autoinstall_panel};
 use engine_update::engine_update_banner;
+pub(crate) use guest_tools::bootstrap_command;
 use guest_tools::guest_tools;
 use inspector::{inspector_card, log_card};
 use preview::preview_card;

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::update::{
-    AGENT_BINARY_NAME, CONF_NAME, ManifestFile, OVERLAYD_BINARY_NAME, PLIST_NAME,
+    AGENT_BINARY_NAME, CONF_NAME, DAEMON_CONF_NAME, ManifestFile, OVERLAYD_BINARY_NAME, PLIST_NAME,
     WINGEOM_BINARY_NAME, marker_matches, sha256_hex, write_marker,
 };
 
@@ -144,6 +144,10 @@ pub enum DaemonOutcome {
     },
     /// The daemon replaced its own binary; launchd restarts it.
     SelfUpdated,
+    /// The daemon reconciled its root-only conf (host, port, token,
+    /// legacy ports or a stale `enabled=false`); launchd restarts it with a
+    /// fresh `BridgeTransport`.
+    ConfUpdated,
     /// The pass failed; the backoff applies.
     Failed {
         /// What failed, for the log.
@@ -226,12 +230,16 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
         }
     }
 
-    /// The daemon loop: pass, sleep, repeat; a self-update ends it so
-    /// launchd's `KeepAlive` starts the replaced binary.
+    /// The daemon loop: pass, sleep, repeat; a self-update or a conf
+    /// reconciliation ends it so launchd's `KeepAlive` starts a fresh binary
+    /// with a fresh `BridgeTransport`.
     pub fn run(&mut self) {
         loop {
             let outcome = self.run_once();
-            if matches!(outcome, DaemonOutcome::SelfUpdated) {
+            if matches!(
+                outcome,
+                DaemonOutcome::SelfUpdated | DaemonOutcome::ConfUpdated
+            ) {
                 return;
             }
             let delay = outcome.delay(&self.config.timing, self.failures);
@@ -240,20 +248,22 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
     }
 
     fn reconcile(&mut self) -> Result<DaemonOutcome, String> {
-        let Some(conf) = DaemonConf::load(&self.config.paths.conf)? else {
-            return Ok(DaemonOutcome::Idle { reason: "no-conf" });
-        };
-        if !conf.enabled.unwrap_or(true) {
-            // Off idles: the user agent is deliberately left loaded and its
-            // files untouched.
-            return Ok(DaemonOutcome::Idle { reason: "off" });
+        let mut conf = DaemonConf::load(&self.config.paths.conf)?.unwrap_or_default();
+        // A local `enabled=false` (baked into an older REIMSPROV image) is
+        // honored while the bridge is off or unreachable, but never blocks
+        // activation once the launcher actively serves tools: the root conf
+        // is reconciled from the verified host payload first.
+        if conf.enabled == Some(false) {
+            match self.transport.manifest() {
+                Ok(Fetched::Manifest(manifest)) => {
+                    if self.reconcile_root_conf(&manifest)? {
+                        return Ok(DaemonOutcome::ConfUpdated);
+                    }
+                    return Ok(DaemonOutcome::Idle { reason: "off" });
+                }
+                _ => return Ok(DaemonOutcome::Idle { reason: "off" }),
+            }
         }
-        let min_uid = conf.min_uid.unwrap_or(self.config.paths.min_uid);
-        let Some(user) = self.console_user(min_uid)? else {
-            return Ok(DaemonOutcome::Idle {
-                reason: "no-console-user",
-            });
-        };
         let manifest = match self.wait_for_manifest()? {
             Some(manifest) => manifest,
             None => {
@@ -261,6 +271,19 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
                     reason: "no-manifest",
                 });
             }
+        };
+        if self.reconcile_root_conf(&manifest)? {
+            return Ok(DaemonOutcome::ConfUpdated);
+        }
+        conf = DaemonConf::load(&self.config.paths.conf)?.unwrap_or(conf);
+        if !conf.enabled.unwrap_or(true) {
+            return Ok(DaemonOutcome::Idle { reason: "off" });
+        }
+        let min_uid = conf.min_uid.unwrap_or(self.config.paths.min_uid);
+        let Some(user) = self.console_user(min_uid)? else {
+            return Ok(DaemonOutcome::Idle {
+                reason: "no-console-user",
+            });
         };
         if conf.token.is_none() || conf.host.is_none() || conf.port.is_none() {
             return Err(String::from("guest-tools.conf needs host, port and token"));
@@ -276,6 +299,85 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
         } else {
             DaemonOutcome::UpToDate { uid: user.uid }
         })
+    }
+
+    /// Reconciles the root-only daemon conf from the manifest-covered
+    /// `guest-tools-daemon.conf` served by the host. Every byte is verified
+    /// against the manifest's size and SHA-256 before the private (0600,
+    /// root:wheel) temp file is renamed over the root conf. Returns `true`
+    /// when the conf changed; the caller then exits so launchd restarts it
+    /// with the new host, port, token or legacy ports.
+    fn reconcile_root_conf(
+        &mut self,
+        manifest: &crate::update::AgentManifest,
+    ) -> Result<bool, String> {
+        let Some(file) = manifest
+            .files
+            .iter()
+            .find(|file| file.name == DAEMON_CONF_NAME)
+        else {
+            return Ok(false);
+        };
+        let current = DaemonConf::load(&self.config.paths.conf)?;
+        let tmp = temp_beside(&self.config.paths.conf);
+        // Create the temp file private before the download writes to it: the
+        // conf carries the bearer token and must never be world-readable.
+        std::fs::write(&tmp, b"").map_err(|error| format!("daemon conf tmp: {error}"))?;
+        self.host
+            .set_mode(&tmp, 0o600)
+            .map_err(|error| format!("daemon conf chmod: {error}"))?;
+        self.host
+            .chown(&tmp, 0, 0)
+            .map_err(|error| format!("daemon conf chown: {error}"))?;
+        if let Err(error) = self
+            .transport
+            .download(DAEMON_CONF_NAME, &tmp, file.size, file.sha256)
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("daemon conf download: {error}"));
+        }
+        if !file_hashes(&tmp, file.sha256) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(String::from("daemon conf sha256 mismatch"));
+        }
+        let served_text =
+            std::fs::read_to_string(&tmp).map_err(|error| format!("daemon conf read: {error}"))?;
+        let served = DaemonConf::parse(&served_text);
+        if served.host.is_none() || served.port.is_none() || served.token.is_none() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(String::from(
+                "served daemon conf needs host, port and token",
+            ));
+        }
+        let changed = current.as_ref().is_none_or(|current| {
+            current.host != served.host
+                || current.port != served.port
+                || current.token != served.token
+                || current.min_uid != served.min_uid
+                || current.enabled != served.enabled
+        });
+        if !changed {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        if let Some(parent) = self.config.paths.conf.parent()
+            && !parent.exists()
+        {
+            self.host
+                .create_dir(parent, 0, 0)
+                .map_err(|error| format!("daemon conf dir: {error}"))?;
+        }
+        self.host
+            .set_mode(&tmp, 0o600)
+            .map_err(|error| format!("daemon conf chmod: {error}"))?;
+        self.host
+            .chown(&tmp, 0, 0)
+            .map_err(|error| format!("daemon conf chown: {error}"))?;
+        std::fs::rename(&tmp, &self.config.paths.conf).map_err(|error| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("daemon conf rename: {error}")
+        })?;
+        Ok(true)
     }
 
     /// The console user, or `None` while loginwindow/root still owns

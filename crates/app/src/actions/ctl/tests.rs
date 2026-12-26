@@ -1867,7 +1867,7 @@ fn owned_fragments_render_one_main_netdev_per_mode() {
     let sockets = super::NetworkSockets {
         bridge: PathBuf::from("/tmp/vm/bridge.sock"),
         bridge_port: 8080,
-        legacy_bridge_port: None,
+        legacy_bridge_ports: Vec::new(),
     };
     let mut bridge = planner_config(GraphicsMode::Reims);
     bridge.set_network_config(NetworkConfig {
@@ -1934,7 +1934,7 @@ fn owned_fragments_tap_shape_keeps_the_owned_id() {
     let sockets = super::NetworkSockets {
         bridge: PathBuf::from("/tmp/vm/bridge.sock"),
         bridge_port: 8080,
-        legacy_bridge_port: None,
+        legacy_bridge_ports: Vec::new(),
     };
     let mut bridge = planner_config(GraphicsMode::Reims);
     bridge.set_network_config(NetworkConfig {

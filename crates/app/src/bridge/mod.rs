@@ -49,10 +49,19 @@ use drop_files::{
 
 use crate::{Message, Studio};
 use iced::Task;
+use std::path::Path;
 
 /// File name of the persistent host-drag token inside a VM's launcher
 /// folder (`vms/<name>/`), beside `bridge.token`.
 pub(crate) const HOST_DRAG_TOKEN_FILE: &str = "host-drag.token";
+/// Owner-only record of the last bridge token served for this VM, so a
+/// later edit or regeneration of `bridge.token` is recognized as a rotation.
+const LAST_BRIDGE_TOKEN_FILE: &str = "bridge.last-token";
+/// Owner-only list of recently served tokens, accepted only for conf
+/// reconciliation after a rotation (one token per line).
+const PREVIOUS_BRIDGE_TOKENS_FILE: &str = "bridge.previous-tokens";
+/// Cap on retained previous tokens.
+const MAX_PREVIOUS_BRIDGE_TOKENS: usize = 8;
 
 /// Path of a VM's host-drag token file: `host-drag.token` in the
 /// launcher VM folder — the same folder that holds `bridge.token`,
@@ -122,6 +131,84 @@ pub(crate) fn host_drag_token(vm_dir: &std::path::Path) -> String {
         return existing;
     }
     token
+}
+
+/// A non-empty, single-line bridge token from a persisted file.
+pub(crate) fn read_bridge_token_text(text: &str) -> Option<String> {
+    let token = text.trim();
+    (!token.is_empty() && !token.chars().any(char::is_control)).then(|| token.to_owned())
+}
+
+/// The VM's persistent bridge token plus the bounded list of recently valid
+/// tokens. Reading and minting mirror the headless path, and every rotation
+/// of `bridge.token` (host edit, regeneration, clone with a missing source
+/// token) is recorded so the bridge can let installed agents reconcile their
+/// confs to the current token without widening the bearer boundary.
+///
+/// All state files are owner-only (`write_atomic_private`) because they hold
+/// bearer credentials.
+pub(crate) fn served_bridge_token(vm_dir: &Path, fallback: &str) -> (String, Vec<String>) {
+    let path = vm_dir.join("bridge.token");
+    let token = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| read_bridge_token_text(&text))
+        .unwrap_or_else(|| {
+            let minted = crate::vm::new_bridge_token();
+            let _ = std::fs::create_dir_all(vm_dir);
+            let _ = crate::fsutil::write_atomic_private(&path, minted.as_bytes());
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| read_bridge_token_text(&text))
+                .unwrap_or_else(|| {
+                    read_bridge_token_text(fallback).unwrap_or_else(crate::vm::new_bridge_token)
+                })
+        });
+    let last_path = vm_dir.join(LAST_BRIDGE_TOKEN_FILE);
+    let previous_path = vm_dir.join(PREVIOUS_BRIDGE_TOKENS_FILE);
+    let mut previous: Vec<String> = std::fs::read_to_string(&previous_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(read_bridge_token_text)
+        .collect();
+    if let Some(last) = std::fs::read_to_string(&last_path)
+        .ok()
+        .and_then(|text| read_bridge_token_text(&text))
+        && last != token
+        && !previous.contains(&last)
+    {
+        previous.push(last);
+    }
+    previous.retain(|entry| entry != &token);
+    while previous.len() > MAX_PREVIOUS_BRIDGE_TOKENS {
+        previous.remove(0);
+    }
+    let _ = std::fs::create_dir_all(vm_dir);
+    let _ = crate::fsutil::write_atomic_private(&last_path, token.as_bytes());
+    let _ = crate::fsutil::write_atomic_private(&previous_path, previous.join("\n").as_bytes());
+    (token, previous)
+}
+
+/// Adds `token` to `vm_dir`'s persisted previous-token list (owner-only),
+/// used when cloning a VM whose source had no `bridge.token`: the guest
+/// image still knows the source's last served token.
+pub(crate) fn remember_previous_bridge_token(vm_dir: &Path, token: &str) {
+    let Some(token) = read_bridge_token_text(token) else {
+        return;
+    };
+    let path = vm_dir.join(PREVIOUS_BRIDGE_TOKENS_FILE);
+    let mut previous: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(read_bridge_token_text)
+        .collect();
+    if !previous.contains(&token) {
+        previous.push(token);
+    }
+    while previous.len() > MAX_PREVIOUS_BRIDGE_TOKENS {
+        previous.remove(0);
+    }
+    let _ = std::fs::create_dir_all(vm_dir);
+    let _ = crate::fsutil::write_atomic_private(&path, previous.join("\n").as_bytes());
 }
 
 /// The `/bootstrap` query secret for a bridge serving `token`: derived
@@ -199,12 +286,11 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
         studio.push_log(error);
     }
     let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
-    let token = std::fs::read_to_string(vm_dir.join("bridge.token"))
-        .unwrap_or_else(|_| studio.bridge.token.clone());
-    // The port the installed agent still dials, read before the payload below
-    // is rewritten: a settings change must not strand it, so the old port is
-    // kept listening beside the new one until the agent migrates.
-    let previous_agent_port = crate::settings::effective_guest_agent_port(&studio.portable_root);
+    let (token, previous_tokens) = served_bridge_token(&vm_dir, &studio.bridge.token);
+    // Every port an installed agent or root daemon may still dial, read
+    // before the payload below is rewritten: consecutive settings changes
+    // must not strand the root daemon on the first port.
+    let extra_ports = crate::settings::guest_agent_ports_in(&studio.portable_root);
     let guest_tools = studio.form.guest_tools;
     let mut config = reims_guest_bridge::BridgeConfig::new(
         port,
@@ -213,7 +299,8 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     )
     .with_tools_dir(crate::vm::guest_tools_dir(&studio.portable_root))
     .with_guest_tools(guest_tools)
-    .with_extra_ports((previous_agent_port != port).then_some(previous_agent_port))
+    .with_previous_tokens(previous_tokens)
+    .with_extra_ports(extra_ports)
     .with_clipboard_policy(crate::current_clipboard_policy(studio))
     .with_dns_policy(current_dns_config(studio))
     .with_dns_resolver(std::sync::Arc::new(dns::HostDnsResolver::new()))
@@ -231,9 +318,16 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     // (the token field itself is shared boot state and must not be
     // overwritten here - VM creation reads it).
     studio.bridge.install_secret = Some((studio.vm.name.clone(), install_secret(token.trim())));
-    // Keep the shared handle: the policy saver retunes the running
-    // bridge through it, and a restart installs a fresh handle here
-    // (the old one simply stops mattering with the old bridge).
+    // The command the dashboard renders uses the port and secret of the
+    // bridge actually running, even when a settings change is pending.
+    studio.bridge.served_port = Some(port);
+    studio.bridge.served_bootstrap_host =
+        Some(crate::constants::bridge_host(studio.form.network_mode));
+    studio.bridge.served_token = Some(token.clone());
+    // Keep the shared handles: the policy saver and guest-tools switch
+    // retune the running bridge through them, and a restart installs fresh
+    // handles here (the old ones simply stop mattering with the old bridge).
+    studio.bridge.guest_tools_handle = Some(config.guest_tools_handle());
     studio.bridge.clipboard_policy_handle = Some(config.clipboard_policy_handle());
     studio.bridge.dns_policy_handle = Some(config.dns_policy_handle());
     // Additional named folders from vm.toml (`shared_folders`) mount beside
@@ -368,6 +462,10 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
 /// the bridge stops or exits so a restarted bridge never replays stale
 /// guards (sequences, applied ids, pending pastes) into the new session.
 pub(crate) fn reset_bridge_session(studio: &mut Studio) {
+    studio.bridge.served_port = None;
+    studio.bridge.served_bootstrap_host = None;
+    studio.bridge.served_token = None;
+    studio.bridge.guest_tools_handle = None;
     studio.bridge.clipboard_capture_pending = false;
     studio.bridge.clipboard_guest_pending = false;
     studio.bridge.clipboard_guest_since = 0;
@@ -398,6 +496,28 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
         .bridge
         .ime_healthy_flag
         .store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Credentials and port of the bridge actually serving the current VM,
+/// whether it is running (bound port wins over a pending settings change) or
+/// starting next. Reads `vms/<name>/bridge.token` like `start_bridge` does.
+pub(crate) fn live_bridge_credentials(studio: &Studio) -> Option<(u16, String)> {
+    let port = studio
+        .bridge
+        .served_port
+        .or_else(|| studio.form.bridge_port.trim().parse::<u16>().ok())?;
+    let vm_dir = studio.portable_root.join("vms").join(&studio.vm.name);
+    let token = studio
+        .bridge
+        .served_token
+        .clone()
+        .unwrap_or_else(|| {
+            std::fs::read_to_string(vm_dir.join("bridge.token"))
+                .unwrap_or_else(|_| studio.bridge.token.clone())
+        })
+        .trim()
+        .to_owned();
+    Some((port, token))
 }
 
 /// The clipboard policy in effect right now: the saved VM's effective
@@ -444,6 +564,8 @@ pub(crate) fn stop_bridge(studio: &mut Studio) {
 mod drag_token_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tools_tests;
 
 /// The reset's own guard table, inline here (not in the `tests` sibling)
 /// because that file sits at its architecture review cap: every echo guard

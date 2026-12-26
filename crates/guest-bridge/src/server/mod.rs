@@ -382,12 +382,13 @@ fn build_state(config: BridgeConfig) -> State {
     }
     State {
         token: config.token,
+        previous_tokens: config.previous_tokens,
         drag_token: config.drag_token,
         drag_in: config.drag_in,
         install_secret: config.install_secret,
         share_dir: config.share_dir,
         tools_dir: config.tools_dir,
-        guest_tools: config.guest_tools,
+        guest_tools_handle: config.guest_tools_handle,
         folders: config.folders,
         clipboard: Mutex::new(ClipboardState::default()),
         session_epoch: crate::next_session_epoch(),

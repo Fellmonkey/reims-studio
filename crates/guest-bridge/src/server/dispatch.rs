@@ -48,7 +48,7 @@ pub(super) async fn dispatch(
     // under the SLIRP trust boundary. With guest tools off the route is
     // explicitly closed instead of serving a stale payload.
     if method == "GET" && (target == "/bootstrap" || target.starts_with("/bootstrap?")) {
-        if !state.guest_tools {
+        if !guest_tools_enabled(state) {
             return respond(
                 stream,
                 "403 Forbidden",
@@ -77,7 +77,7 @@ pub(super) async fn dispatch(
     // instead of retrying a 404 forever.
     let tools_path = target.split_once('?').map_or(target, |(path, _)| path);
     if method == "GET" && tools_path.starts_with("/tools/") {
-        if !state.guest_tools {
+        if !guest_tools_enabled(state) {
             return respond(
                 stream,
                 "403 Forbidden",
@@ -86,7 +86,15 @@ pub(super) async fn dispatch(
             )
             .await;
         }
-        if !authorized(header, &state.token) {
+        let name = &tools_path["/tools/".len()..];
+        let current = authorized(header, &state.token);
+        let reconciling = !current
+            && manifest::is_conf_reconcile_file(name)
+            && state
+                .previous_tokens
+                .iter()
+                .any(|token| authorized(header, token));
+        if !current && !reconciling {
             return respond(stream, "401 Unauthorized", "text/plain", b"unauthorized").await;
         }
         return manifest::handle_tools(stream, state, tools_path).await;
@@ -437,6 +445,15 @@ async fn handle_drag_in_event(
     }
     relay.handle_guest_event(event);
     respond(stream, "204 No Content", "text/plain", b"").await
+}
+
+/// The live guest-tools switch, read through the shared handle so toggling
+/// it in the launcher takes effect on the running bridge immediately.
+fn guest_tools_enabled(state: &State) -> bool {
+    *state
+        .guest_tools_handle
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The configured host-drag token, `None` when the route is off. An

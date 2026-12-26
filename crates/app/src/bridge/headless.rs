@@ -46,33 +46,14 @@ impl Drop for HeadlessBridge {
     }
 }
 
-/// The VM's persistent bridge token: read when valid, else minted, written
-/// owner-only and re-read so concurrent processes converge on the file.
-fn persistent_bridge_token(vm_dir: &Path) -> String {
-    let path = vm_dir.join("bridge.token");
-    if let Some(token) = read_bridge_token(&path) {
-        return token;
-    }
-    let token = crate::vm::new_bridge_token();
-    let _ = std::fs::create_dir_all(vm_dir);
-    let _ = crate::fsutil::write_atomic_private(&path, token.as_bytes());
-    read_bridge_token(&path).unwrap_or(token)
-}
-
-/// A non-empty trimmed token from `path`, when the file holds one.
-fn read_bridge_token(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|token| !token.is_empty())
-}
-
 /// Serves the guest bridge on `127.0.0.1:port` for a CLI process without an
 /// iced event loop. The VM's persisted bridge token is used, minted and
 /// written when the file is absent (exactly like the GUI's fallback) so a
 /// later route (or a later run) reads the same secret instead of a token
-/// that vanished with this process; the portable `share/` folder is the
-/// served directory the worker stages `reims-install.sh` into.
+/// that vanished with this process; recently rotated tokens are recorded by
+/// [`crate::bridge::served_bridge_token`] for conf reconciliation. The
+/// portable `share/` folder is the served directory the worker stages
+/// `reims-install.sh` into.
 ///
 /// # Errors
 ///
@@ -84,7 +65,7 @@ pub(crate) fn start_headless(
     port: u16,
 ) -> Result<HeadlessBridge, String> {
     let vm_dir = root.join("vms").join(vm_name);
-    let token = persistent_bridge_token(&vm_dir);
+    let (token, previous_tokens) = crate::bridge::served_bridge_token(&vm_dir, "");
     // `/bootstrap` serves install.sh with the persistent bridge token in it.
     // Nothing in a headless run renders that command, so the secret is a
     // fresh unguessable value that is never printed: the route stays closed
@@ -95,6 +76,7 @@ pub(crate) fn start_headless(
     let config = reims_guest_bridge::BridgeConfig::new(port, token, root.join("share"))
         .with_tools_dir(crate::vm::guest_tools_dir(root))
         .with_guest_tools(guest_tools)
+        .with_previous_tokens(previous_tokens)
         .with_install_secret(Some(crate::vm::new_bridge_token()));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (ready, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();

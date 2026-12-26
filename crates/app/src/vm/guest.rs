@@ -99,6 +99,20 @@ pub(crate) const GUEST_AGENT_VERSION_FILE: &str = "guest-agent.version";
 /// changed token/port/cap is a conf rewrite, never a plist reload.
 pub(crate) const GUEST_TOOLS_CONF_FILE: &str = "guest-tools.conf";
 
+/// Name of the host-served conf for the root LaunchDaemon. The daemon
+/// reconciles its own root-only conf from this manifest-verified file, so
+/// network mode, port, token and switch changes propagate automatically.
+pub(crate) const DAEMON_CONF_FILE: &str = "guest-tools-daemon.conf";
+
+/// How many previous bridge ports stay reachable while installed agents
+/// migrate. Bounded so repeated port changes can never strand a daemon but
+/// also cannot grow the listener/guestfwd set without limit.
+pub(crate) const MAX_LEGACY_PORTS: usize = 4;
+
+/// Lowest console uid the root daemon treats as a user (mirrors
+/// `reims_guest_agent::tools_daemon::DEFAULT_MIN_UID`).
+pub(crate) const DAEMON_MIN_UID: u32 = 500;
+
 /// Lowercase hex SHA-256 of `bytes`.
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -112,7 +126,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Renders [`GUEST_AGENT_VERSION_FILE`]'s content: the agent's version and
 /// exact length plus a hashed entry for every other served tool file. The
 /// guest verifies each hash before it installs or runs anything.
-fn guest_agent_manifest(plist: &str, conf: &str) -> String {
+fn guest_agent_manifest(plist: &str, conf: &str, daemon_conf: &str) -> String {
     let mut manifest = format!(
         "version={GUEST_AGENT_EXPECTED_VERSION}\nsize={}\nsha256={}\n",
         GUEST_AGENT_BIN.len(),
@@ -123,6 +137,7 @@ fn guest_agent_manifest(plist: &str, conf: &str) -> String {
         ("overlayd", GUEST_OVERLAYD_BIN),
         ("reims-clip-agent.plist", plist.as_bytes()),
         (GUEST_TOOLS_CONF_FILE, conf.as_bytes()),
+        (DAEMON_CONF_FILE, daemon_conf.as_bytes()),
     ] {
         manifest.push_str(&format!(
             "file={name} size={} sha256={}\n",
@@ -524,22 +539,24 @@ pub(crate) fn prepare_guest_agent(
     let host = constants::bridge_host(mode);
     let plist = render_guest_plist();
     let mut conf = guest_tools_conf(token, host, bridge_port, clipboard_text_max_bytes, enabled);
-    // Keep the port the installed agent may still dial reachable for one
-    // more generation: the host bridge listens on it too and the management
-    // guestfwd maps it, so a port change can never strand the agent. The
-    // previous port is carried forward until the agent has migrated.
+    // Keep every port an installed agent or root daemon may still dial
+    // reachable: the host bridge listens on all of them and the management
+    // guestfwd maps them, so back-to-back port changes cannot strand the
+    // root daemon even before its next reconcile pass.
     let existing_conf =
         std::fs::read_to_string(tools.join(GUEST_TOOLS_CONF_FILE)).unwrap_or_default();
-    let old_port = crate::settings::parse_conf_port(&existing_conf)
-        .or_else(|| crate::settings::guest_agent_port_in(root));
-    let old_legacy = crate::settings::parse_conf_legacy_port(&existing_conf);
-    let legacy_port = match old_port {
-        Some(old) if old != bridge_port => Some(old),
-        _ => old_legacy.filter(|port| *port != bridge_port),
-    };
-    if let Some(legacy) = legacy_port {
-        conf.push_str(&format!("legacy_port={legacy}\n"));
+    let legacy_ports = legacy_agent_ports(root, &existing_conf, bridge_port);
+    let mut legacy_lines = String::new();
+    for port in &legacy_ports {
+        legacy_lines.push_str(&format!("legacy_port={port}\n"));
     }
+    conf.push_str(&legacy_lines);
+    // The root daemon's conf carries no `enabled=` line: the bridge's 403
+    // enforces the switch, so turning it on later activates the installed
+    // root daemon automatically. `min_uid` stays pinned by the root conf.
+    let daemon_conf = format!(
+        "host={host}\nport={bridge_port}\ntoken={token}\nmin_uid={DAEMON_MIN_UID}\n{legacy_lines}"
+    );
     let install = guest_install_script(token, bridge_port, mode);
     let dns_apply = guest_dns_apply_script(token, bridge_port, mode);
     let dns_disable = guest_dns_disable_script();
@@ -547,6 +564,7 @@ pub(crate) fn prepare_guest_agent(
     for (name, content) in [
         ("reims-clip-agent.plist", plist.as_str()),
         (GUEST_TOOLS_CONF_FILE, conf.as_str()),
+        (DAEMON_CONF_FILE, daemon_conf.as_str()),
         ("install.sh", install.as_str()),
         ("apply-dns.sh", dns_apply.as_str()),
         ("disable-dns.sh", dns_disable.as_str()),
@@ -566,9 +584,35 @@ pub(crate) fn prepare_guest_agent(
     // describes files already in place, and the guest's hash check rejects
     // a manifest that raced a rewrite anyway.
     let manifest_tmp = tools.join(format!("{GUEST_AGENT_VERSION_FILE}.tmp"));
-    std::fs::write(&manifest_tmp, guest_agent_manifest(&plist, &conf)).map_err(AppError::io)?;
+    std::fs::write(
+        &manifest_tmp,
+        guest_agent_manifest(&plist, &conf, &daemon_conf),
+    )
+    .map_err(AppError::io)?;
     std::fs::rename(&manifest_tmp, tools.join(GUEST_AGENT_VERSION_FILE)).map_err(AppError::io)?;
     Ok(())
+}
+
+/// The bounded list of previous bridge ports an installed agent or root
+/// daemon may still be dialing, in oldest-to-newest order: every port in the
+/// current served conf, plus the settings fallback, minus the new port.
+fn legacy_agent_ports(root: &Path, existing_conf: &str, new_port: u16) -> Vec<u16> {
+    let mut candidates = Vec::new();
+    if let Some(port) = crate::settings::parse_conf_port(existing_conf) {
+        candidates.push(port);
+    }
+    candidates.extend(crate::settings::parse_conf_legacy_ports(existing_conf));
+    candidates.extend(crate::settings::guest_agent_ports_in(root));
+    let mut legacy = Vec::new();
+    for port in candidates {
+        if port != new_port && !legacy.contains(&port) {
+            legacy.push(port);
+        }
+        if legacy.len() >= MAX_LEGACY_PORTS {
+            break;
+        }
+    }
+    legacy
 }
 
 /// The build script's manifest parser and its fixture tests, included only

@@ -602,6 +602,12 @@ impl BridgeClient {
         }
     }
 
+    /// The `host:port` authority this client dials.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
     /// Records the newest host payload id this guest has consumed;
     /// later clipboard writes declare it as their causal predecessor.
     pub fn set_clipboard_seen(&self, id: u64) {
