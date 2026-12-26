@@ -1,6 +1,6 @@
 [package]
 name = "reims-packetbridge"
-version = "0.6.4"
+version = "0.6.5"
 description = "User-space Ethernet bridge over Npcap capture with AF_UNIX chardevs for QEMU guests"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,7 @@ repository.workspace = true
 bench-api = []
 
 [dependencies]
-reims-core = { version = "0.6.4", path = "../core" }
+reims-core = { version = "0.6.5", path = "../core" }
 thiserror.workspace = true
 
 [dev-dependencies]

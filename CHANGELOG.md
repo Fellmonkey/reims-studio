@@ -20,6 +20,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.5] - 2026-12-26
+
 ### Added
 
 - NixOS module `programs.reims-studio.hostTuning` (all fixes enabled by default, each individually toggleable): enables `hardware.graphics` and adds `vulkan-loader` for the Doctor Vulkan check, persists `options kvm ignore_msrs=Y`, sets `vm.max_map_count` (as a default so an explicit sysctl wins), and installs the USB/raw-disk udev rules at the paths Doctor checks.
