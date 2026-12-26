@@ -307,8 +307,9 @@ pub(crate) fn qmp_socket_for(root: &Path, vm_name: &str) -> PathBuf {
 }
 
 /// Runner limits for one VM from the portable root: the bridge port
-/// from `settings.toml` and the effective guest network mode from
-/// `vm.toml` (NAT when absent or unreadable).
+/// from `settings.toml`, the effective guest network mode from `vm.toml`
+/// (NAT when absent or unreadable), and the presence/contents of the
+/// staged REIMSPROV image in the VM folder.
 #[must_use]
 fn runner_limits(root: &Path, vm_name: &str) -> RunnerConfig {
     let config = crate::read_vm_config(root, vm_name).ok();
