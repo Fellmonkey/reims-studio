@@ -246,8 +246,10 @@ pub(crate) fn guest_agent_port_in(root: &Path, name: &str) -> Option<u16> {
     // Only the legacy owner may still have a `share/` plist rendered with
     // its port; another VM's plist is not served by this VM's bridge.
     if legacy_share_plist_applies(root, name) {
-        let plist =
-            std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist")).ok()?;
+        let plist = std::fs::read_to_string(
+            crate::vm::share_dir(root, name).join("reims-clip-agent.plist"),
+        )
+        .ok()?;
         return parse_guest_agent_port(&plist);
     }
     None
@@ -268,7 +270,7 @@ pub(crate) fn guest_agent_ports_in(root: &Path, name: &str) -> Vec<u16> {
     }
     if legacy_share_plist_applies(root, name)
         && let Some(port) =
-            std::fs::read_to_string(root.join("share").join("reims-clip-agent.plist"))
+            std::fs::read_to_string(crate::vm::share_dir(root, name).join("reims-clip-agent.plist"))
                 .ok()
                 .and_then(|plist| parse_guest_agent_port(&plist))
     {

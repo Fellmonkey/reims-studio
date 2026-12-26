@@ -231,7 +231,8 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
             }
         }
         Message::SendIncomingToGuest => {
-            let incoming = studio.portable_root.join("share").join("incoming");
+            let incoming =
+                crate::vm::share_dir(&studio.portable_root, &studio.vm.name).join("incoming");
             let files = crate::bridge::collect_incoming_files(&incoming);
             start_frontmost_send(studio, files)
         }
@@ -262,7 +263,7 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                 }
                 return Task::none();
             };
-            let share = studio.portable_root.join("share");
+            let share = crate::vm::share_dir(&studio.portable_root, &studio.vm.name);
             let before = crate::bridge::collect_incoming_files(&share.join("incoming"));
             let locale = studio.locale.active;
             Task::perform(
@@ -294,7 +295,8 @@ pub(super) fn on_frontmost(studio: &mut Studio, message: Message) -> Task<Messag
                 Task::none()
             }
             Ok(_) => {
-                let incoming = studio.portable_root.join("share").join("incoming");
+                let incoming =
+                    crate::vm::share_dir(&studio.portable_root, &studio.vm.name).join("incoming");
                 let after = crate::bridge::collect_incoming_files(&incoming);
                 let files = crate::bridge::new_incoming_files(&before, &after);
                 start_frontmost_send(studio, files)

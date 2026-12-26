@@ -315,7 +315,10 @@ fn preview_capture_due(studio: &Studio, now: Instant) -> bool {
         && studio.ticks.is_multiple_of(PREVIEW_TICKS)
         && !studio.preview.busy
         && !studio.suspend.busy
-        && !crate::qmp::socket_owned()
+        && !crate::qmp::socket_owned_for(&crate::actions::ctl::qmp_socket_path(
+            &studio.portable_root,
+            &studio.vm.name,
+        ))
         && super::should_capture_preview(
             studio.stage == Stage::Dashboard,
             studio.tray.hidden,
@@ -833,7 +836,8 @@ mod tests {
 
         // While a private connection lives, the guard covers it even
         // without the UI flag (a synchronous discard never sets it).
-        let owner = crate::qmp::QmpSocketOwner::try_acquire().expect("socket is free here");
+        let socket = crate::actions::ctl::qmp_socket_path(&studio.portable_root, &studio.vm.name);
+        let owner = crate::qmp::QmpSocketOwner::try_acquire(&socket).expect("socket is free here");
         assert!(!preview_capture_due(&studio, Instant::now()));
         drop(owner);
         assert!(preview_capture_due(&studio, Instant::now()));

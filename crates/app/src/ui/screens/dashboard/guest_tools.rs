@@ -13,13 +13,9 @@ use crate::{Message, Studio};
 /// Shared folder, clipboard bootstrap and bridge address: the tools a user
 /// actually reaches for while macOS is running.
 pub(super) fn guest_tools<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
-    let share = studio.portable_root.join("share").display().to_string();
-    let incoming = studio
-        .portable_root
-        .join("share")
-        .join("incoming")
-        .display()
-        .to_string();
+    let vm_share = crate::vm::share_dir(&studio.portable_root, &studio.vm.name);
+    let share = vm_share.display().to_string();
+    let incoming = vm_share.join("incoming").display().to_string();
     let bridge_port = studio.form.bridge_port.trim();
     let served_port = studio.bridge.served_port.map(|port| port.to_string());
     let bridge_url = format::bridge_base_url(

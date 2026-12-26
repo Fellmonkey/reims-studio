@@ -16,7 +16,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::drag_out::{
@@ -32,15 +32,22 @@ const MANIFEST_NAME: &str = "reims-drag-manifest.txt";
 /// How long a portal upload may take before its placeholder drag gives up.
 const UPLOAD_WAIT: Duration = Duration::from_secs(180);
 
-static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static WATCHER_STARTED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-/// Starts the manifest watcher once per launcher process and clears any
-/// exchange files a previous launcher process left beside the new ones.
-pub(crate) fn start(root: PathBuf) {
-    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+/// Starts the manifest watcher once per VM and clears any exchange files a
+/// previous launcher process left beside the new ones. Each VM watches its
+/// own share root and engine drag-out exchange, so two running VMs never
+/// consume or overwrite each other's portal batches.
+pub(crate) fn start(root: PathBuf, vm: String) {
+    let mut started = WATCHER_STARTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !started.insert(vm.clone()) {
         return;
     }
-    let exchange = root.join("drag-out");
+    drop(started);
+    let exchange = crate::vm::drag_out_dir(&root, &vm);
     for name in ["request", "taken", "result", "ready"] {
         let _ = std::fs::remove_file(exchange.join(name));
     }
@@ -73,17 +80,18 @@ pub(crate) fn start(root: PathBuf) {
     }
     let error_root = root.clone();
     let spawned = std::thread::Builder::new()
-        .name(String::from("reims-studio.drag-ingress"))
-        .spawn(move || scan(root));
+        .name(format!("reims-studio.drag-ingress-{vm}"))
+        .spawn(move || scan(root, vm));
     if let Err(error) = spawned {
         log_line(
             &error_root,
+            "",
             &format!("drag-ingress watcher did not start: {error}"),
         );
     }
 }
 
-fn log_line(root: &Path, line: &str) {
+fn log_line(root: &Path, vm: &str, line: &str) {
     use std::io::Write as _;
     let log_dir = root.join("clipboard-guest");
     let _ = std::fs::create_dir_all(&log_dir);
@@ -93,12 +101,12 @@ fn log_line(root: &Path, line: &str) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{line}");
+        let _ = writeln!(file, "vm={vm} {line}");
     }
 }
 
-fn scan(root: PathBuf) {
-    let portal_root = root.join("share").join(".portal-uploads");
+fn scan(root: PathBuf, vm: String) {
+    let portal_root = crate::vm::share_dir(&root, &vm).join(".portal-uploads");
     let mut handled: HashSet<PathBuf> = HashSet::new();
     loop {
         if let Ok(entries) = std::fs::read_dir(&portal_root) {
@@ -120,11 +128,12 @@ fn scan(root: PathBuf) {
                 }
                 handled.insert(dir.clone());
                 let root = root.clone();
+                let vm = vm.clone();
                 let error_dir = dir.clone();
                 let spawned = std::thread::Builder::new()
                     .name(format!("reims-studio.drag-{}", manifest.batch))
                     .spawn(move || {
-                        handle_drag(&root, &dir, manifest);
+                        handle_drag(&root, &vm, &dir, manifest);
                         let _ = std::fs::remove_dir_all(&dir);
                     });
                 if spawned.is_err() {
@@ -143,10 +152,10 @@ fn staged_path(root: &Path, relative: &str) -> PathBuf {
         .fold(root.to_path_buf(), |path, part| path.join(part))
 }
 
-fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
+fn handle_drag(root: &Path, vm: &str, portal_dir: &Path, manifest: Manifest) {
     let batch = manifest.batch;
-    let log = |line: &str| log_line(root, &format!("batch={batch} {line}"));
-    let exchange = root.join("drag-out");
+    let log = |line: &str| log_line(root, vm, &format!("batch={batch} {line}"));
+    let exchange = crate::vm::drag_out_dir(root, vm);
     // The engine refuses every request path outside its exchange directory,
     // so the staged files live under drag-out/ itself.
     let staged = exchange.join(format!("drag-{batch}"));
@@ -246,7 +255,7 @@ fn handle_drag(root: &Path, portal_dir: &Path, manifest: Manifest) {
     let _ = std::fs::remove_dir_all(portal_dir);
     mark_drag_out_ready(&exchange, generation);
     log(&format!("gen={generation} ready"));
-    wait_for_outcome(root, &exchange, generation, &staged);
+    wait_for_outcome(root, vm, &exchange, generation, &staged);
 }
 
 /// Withdraws `request` when it is still this generation's: the engine will
@@ -271,8 +280,8 @@ fn withdraw_request(exchange: &Path, generation: u64) {
 /// Cleans up after the engine's drag of `generation`: a result ends it, a
 /// generation superseded before being taken is abandoned at once, and a
 /// request nobody took within 20 s is withdrawn.
-fn wait_for_outcome(root: &Path, exchange: &Path, generation: u64, staged: &Path) {
-    let log = |line: &str| log_line(root, &format!("gen={generation} {line}"));
+fn wait_for_outcome(root: &Path, vm: &str, exchange: &Path, generation: u64, staged: &Path) {
+    let log = |line: &str| log_line(root, vm, &format!("gen={generation} {line}"));
     let started = Instant::now();
     let mut taken = false;
     let mut taken_at: Option<Instant> = None;
@@ -329,9 +338,10 @@ mod tests {
             drag_out_manifest::parse("id=7\nname=notes.txt\nsize=5\n").expect("manifest");
         let worker_root = root.clone();
         let worker_portal = portal.clone();
-        let worker =
-            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
-        let exchange = root.join("drag-out");
+        let worker = std::thread::spawn(move || {
+            handle_drag(&worker_root, "test-vm", &worker_portal, manifest)
+        });
+        let exchange = root.join("drag-out/test-vm");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !exchange.join("ready").is_file() {
             assert!(
@@ -382,9 +392,10 @@ mod tests {
         let manifest = drag_out_manifest::parse(text).expect("extended manifest");
         let worker_root = root.clone();
         let worker_portal = portal.clone();
-        let worker =
-            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
-        let exchange = root.join("drag-out");
+        let worker = std::thread::spawn(move || {
+            handle_drag(&worker_root, "test-vm", &worker_portal, manifest)
+        });
+        let exchange = root.join("drag-out/test-vm");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !exchange.join("ready").is_file() {
             assert!(
@@ -436,9 +447,10 @@ mod tests {
         let manifest = drag_out_manifest::parse(text).expect("extended manifest");
         let worker_root = root.clone();
         let worker_portal = portal.clone();
-        let worker =
-            std::thread::spawn(move || handle_drag(&worker_root, &worker_portal, manifest));
-        let exchange = root.join("drag-out");
+        let worker = std::thread::spawn(move || {
+            handle_drag(&worker_root, "test-vm", &worker_portal, manifest)
+        });
+        let exchange = root.join("drag-out/test-vm");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !exchange.join("ready").is_file() {
             assert!(Instant::now() < deadline, "watcher did not mark ready");

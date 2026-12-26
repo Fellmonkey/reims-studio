@@ -63,35 +63,39 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
     let extra_ports = crate::settings::guest_agent_ports_in(root, vm_name);
     let tools_root = crate::vm::guest_tools_root(root);
     let tools_dir = crate::vm::guest_tools_dir(root, vm_name);
-    let mut config =
-        reims_guest_bridge::BridgeConfig::new(params.port, token.trim(), root.join("share"))
-            .with_tools_dir(tools_dir)
-            .with_tools_root(&tools_root)
-            .with_guest_tools(params.guest_tools)
-            .with_previous_tokens(previous_tokens)
-            .with_extra_ports(extra_ports)
-            .with_clipboard_policy(params.clipboard_policy)
-            .with_dns_policy(params.dns_config.clone())
-            .with_dns_resolver(std::sync::Arc::new(
-                crate::bridge::dns::HostDnsResolver::new(),
-            ))
-            .with_drag_token(params.drag_token.clone())
-            .with_drag_in(params.drag_in.clone())
-            .with_install_secret(params.install_secret.clone());
+    let share_root = root.join("share");
+    let share_dir = crate::vm::share_dir(root, vm_name);
+    let _ = std::fs::create_dir_all(&share_dir);
+    let mut config = reims_guest_bridge::BridgeConfig::new(params.port, token.trim(), share_dir)
+        .with_tools_dir(tools_dir)
+        .with_tools_root(&tools_root)
+        .with_guest_tools(params.guest_tools)
+        .with_previous_tokens(previous_tokens)
+        .with_extra_ports(extra_ports)
+        .with_clipboard_policy(params.clipboard_policy)
+        .with_dns_policy(params.dns_config.clone())
+        .with_dns_resolver(std::sync::Arc::new(
+            crate::bridge::dns::HostDnsResolver::new(),
+        ))
+        .with_drag_token(params.drag_token.clone())
+        .with_drag_in(params.drag_in.clone())
+        .with_install_secret(params.install_secret.clone());
     let mut skipped_folders = Vec::new();
     for folder in &params.shared_folders {
         let dir = &folder.dir;
         if !dir.starts_with(root) {
             continue;
         }
-        // A mount overlapping the shared tools root or the VMs folder would
-        // expose this or a sibling VM's payload and bearer credentials
-        // (`vms/<other>/bridge.token`, `host-drag.token`) through DAV.
+        // A mount overlapping the tools root, the VMs folder or the parent
+        // share root would expose sibling VMs' payloads, shares and bearer
+        // credentials (`vms/<other>/bridge.token`, `host-drag.token`) via DAV.
         let vms_root = root.join("vms");
         if dir.starts_with(&tools_root)
             || tools_root.starts_with(dir)
             || dir.starts_with(&vms_root)
             || vms_root.starts_with(dir)
+            || dir.starts_with(&share_root)
+            || share_root.starts_with(dir)
         {
             skipped_folders.push(folder.id.clone());
             continue;

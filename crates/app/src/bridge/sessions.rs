@@ -124,7 +124,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         crate::bridge::clipboard_sync::cleanup_clipboard_guest_at_start(
             &root.join("clipboard-guest"),
         );
-        crate::bridge::drag_ingress::start(root.clone());
+        crate::bridge::drag_ingress::start(root.clone(), vm_name.to_owned());
         if let Err(error) = crate::bridge::drag_in::start(&root, vm_name, &drag_in_relay) {
             studio.push_log(error);
         }
@@ -338,6 +338,36 @@ pub(crate) fn sync_with_running_vms(studio: &mut Studio) -> Vec<Task<Message>> {
         stop_for_vm(studio, &name);
     }
     tasks
+}
+
+/// Retunes one VM's live bridge policy handles, including a non-active
+/// VM whose config is edited over the pipe. Stale handles on a later
+/// bridge restart are overwritten from `vm.toml` anyway.
+pub(crate) fn retune_vm_handles(
+    studio: &Studio,
+    vm_name: &str,
+    guest_tools: Option<bool>,
+    clipboard_policy: Option<reims_core::prelude::ClipboardPolicy>,
+    dns_config: Option<reims_core::contracts::DnsConfig>,
+) {
+    let Some(entry) = studio.bridge.vms.get(vm_name) else {
+        return;
+    };
+    if let (Some(value), Some(handle)) = (guest_tools, &entry.guest_tools_handle) {
+        *handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
+    if let (Some(value), Some(handle)) = (clipboard_policy, &entry.clipboard_policy_handle) {
+        *handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
+    if let (Some(value), Some(handle)) = (dns_config, &entry.dns_policy_handle) {
+        *handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
 }
 
 /// One loopback health probe task for each non-active bridge. The active VM

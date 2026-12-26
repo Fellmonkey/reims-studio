@@ -184,6 +184,23 @@ fn guest_pipe_message(
         "disable" if target == studio.vm.name && studio.vm_config.is_some() => {
             Message::SetClipboardEnabled(false)
         }
+        // The shared executor saves another VM's `vm.toml`; retune that
+        // VM's live bridge handle here so the change takes effect without
+        // restarting its bridge.
+        "enable" | "disable" if target != studio.vm.name => {
+            if let Ok(config) = crate::read_vm_config(&studio.portable_root, target) {
+                let mut policy = reims_core::prelude::effective_clipboard_policy(&config);
+                policy.enabled = verb == "enable";
+                crate::bridge::sessions::retune_vm_handles(
+                    studio,
+                    target,
+                    None,
+                    Some(policy),
+                    None,
+                );
+            }
+            return None;
+        }
         _ => return None,
     };
     let before = studio.form.clipboard.enabled;

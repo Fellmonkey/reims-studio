@@ -210,8 +210,8 @@ fn acquire_worker_guard(vm_dir: &Path) -> Result<crate::fsutil::FileLock, String
 /// (the runner types one short curl line instead of the whole
 /// script). Best-effort: a failed write surfaces as fetch failures
 /// in the guest, never as a spawn failure here.
-fn write_install_script(root: &Path) {
-    let share = root.join("share");
+fn write_install_script(root: &Path, vm_name: &str) {
+    let share = crate::vm::share_dir(root, vm_name);
     if std::fs::create_dir_all(&share).is_err() {
         return;
     }
@@ -248,7 +248,7 @@ pub(crate) fn spawn_worker(params: WorkerParams) -> Arc<WorkerHandle> {
     };
     let control = handle.control_flags();
     let sink = handle.status_sink();
-    write_install_script(&params.root);
+    write_install_script(&params.root, &params.vm_name);
     let limits = runner_limits(&params.root, &params.vm_name);
     let key = SessionKey::new(Some(params.qmp_socket.clone()), 0);
     let mut runner = Runner::new(
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn install_script_is_staged_into_the_share_dir() {
         let directory = tempfile::tempdir().expect("temp dir");
-        super::write_install_script(directory.path());
+        super::write_install_script(directory.path(), reims_engine_mgr::DEFAULT_VM);
         let staged = std::fs::read_to_string(directory.path().join("share/reims-install.sh"))
             .expect("staged");
         assert!(staged.contains("eraseDisk APFS"), "{staged}");

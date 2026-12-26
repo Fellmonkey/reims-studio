@@ -579,11 +579,12 @@ mod tests {
 
     /// Holds the single QMP socket owner on another thread for `hold`, so a
     /// probe with a shorter timeout sees exactly the busy refusal.
-    fn with_held_qmp_owner<R>(hold: Duration, run: impl FnOnce() -> R) -> R {
+    fn with_held_qmp_owner<R>(hold: Duration, socket: &Path, run: impl FnOnce() -> R) -> R {
+        let socket = socket.to_path_buf();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let owner =
-                QmpSocketOwner::acquire_timeout(Duration::from_secs(10)).expect("test owns QMP");
+            let owner = QmpSocketOwner::acquire_timeout(Duration::from_secs(10), &socket)
+                .expect("test owns QMP");
             ready_tx.send(()).expect("ready");
             std::thread::sleep(hold);
             drop(owner);
@@ -602,12 +603,13 @@ mod tests {
         let _session = lock_for_test();
         // No listener: the dial would answer "absent" if it were reached.
         let socket = Path::new("no-such-qmp.sock");
-        let busy = with_held_qmp_owner(Duration::from_millis(300), || {
-            match probe_connect(socket, Duration::from_millis(50), "probing") {
-                Err(error) => error,
-                Ok(_) => panic!("a busy socket must not read as absent"),
-            }
-        });
+        let busy =
+            with_held_qmp_owner(Duration::from_millis(300), socket, || {
+                match probe_connect(socket, Duration::from_millis(50), "probing") {
+                    Err(error) => error,
+                    Ok(_) => panic!("a busy socket must not read as absent"),
+                }
+            });
         assert!(busy.contains("QMP is busy"), "{busy}");
         assert!(!busy.contains("not answering"), "{busy}");
     }
@@ -625,14 +627,18 @@ mod tests {
         std::fs::write(meta_path(dir.path()), b"{}").expect("meta file");
         assert!(has_suspend_state(dir.path()), "fixture is sealed");
 
-        let error = with_held_qmp_owner(Duration::from_millis(300), || {
-            discard_suspend_state_with_timeout(
-                Path::new("no-such-qmp.sock"),
-                dir.path(),
-                Duration::from_millis(50),
-            )
-            .expect_err("a busy socket must refuse the discard")
-        });
+        let error = with_held_qmp_owner(
+            Duration::from_millis(300),
+            Path::new("no-such-qmp.sock"),
+            || {
+                discard_suspend_state_with_timeout(
+                    Path::new("no-such-qmp.sock"),
+                    dir.path(),
+                    Duration::from_millis(50),
+                )
+                .expect_err("a busy socket must refuse the discard")
+            },
+        );
         assert!(error.contains("QMP is busy"), "{error}");
         assert!(
             has_suspend_state(dir.path()),

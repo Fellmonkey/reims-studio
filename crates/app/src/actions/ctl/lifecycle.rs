@@ -288,7 +288,7 @@ impl CtlClient {
         // paths outside this directory and ignores the variable when it is
         // not absolute. Set for every engine: one that does not know the
         // switch ignores it.
-        command.env(DRAG_OUT_DIR_ENV, self.root.join("drag-out"));
+        command.env(DRAG_OUT_DIR_ENV, self.root.join("drag-out").join(name));
         let attempt = AttemptSnapshot::capture(self, name);
         let output = match Self::bounded_output_typed(&mut command, timeout) {
             Ok(output) => output,
@@ -627,7 +627,8 @@ impl CtlClient {
     /// only another thread's ownership yields [`QmpQuit::SkippedBusy`].
     fn qmp_quit(&self, name: &str) -> QmpQuit {
         let socket = qmp_socket_path(&self.root, name);
-        let Some(_owner) = crate::qmp::QmpSocketOwner::acquire_timeout(Duration::ZERO) else {
+        let Some(_owner) = crate::qmp::QmpSocketOwner::acquire_timeout(Duration::ZERO, &socket)
+        else {
             return QmpQuit::SkippedBusy;
         };
         let Ok(mut reader) = crate::qmp::connect_unix(&socket, Duration::from_secs(3)) else {
@@ -1024,7 +1025,8 @@ mod bounded_tests {
         let (holding, held) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
         let owner = std::thread::spawn(move || {
-            let owner = QmpSocketOwner::try_acquire().expect("the QMP socket is free");
+            let socket = super::qmp_socket_path(root.path(), "vm1");
+            let owner = QmpSocketOwner::try_acquire(&socket).expect("the QMP socket is free");
             holding.send(()).expect("announce ownership");
             released.recv().expect("wait for release");
             drop(owner);
@@ -1062,7 +1064,8 @@ mod bounded_tests {
         // Hold the socket on this thread: a nested quit must proceed to the
         // best-effort connect (which fails for a missing socket, but is not
         // skipped as busy) instead of being refused.
-        let _owner = QmpSocketOwner::try_acquire().expect("the QMP socket is free");
+        let socket = super::qmp_socket_path(root.path(), "vm1");
+        let _owner = QmpSocketOwner::try_acquire(&socket).expect("the QMP socket is free");
         let outcome = client.qmp_quit("vm1");
         assert_ne!(
             outcome,

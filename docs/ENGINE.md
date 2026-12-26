@@ -60,7 +60,7 @@ this list):
   Older engines used the same capability name for the removed paste/click drop
   reports; the launcher no longer has that path.
 - Drag-out is the same window in the other direction: the launcher sets
-  `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` to `<portable>/drag-out` at every start
+  `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` to `<portable>/drag-out/<vm>` at every start
   (the engine reads it on Windows, and requires every staged path to lie inside
   that directory). A guest drag uploads a `reims-drag-manifest.txt` into its
   portal staging dir first; the simple format is `id=<batch>` then flat

@@ -156,7 +156,7 @@ enum OwnerKind {
     Private,
 }
 
-/// Who currently owns the single QMP socket, and how deep.
+/// Who currently owns one QMP socket, and how deep.
 ///
 /// Private connections nest on one thread: a suspend flow that reconnects
 /// (or reconciles recursively) dials again while its previous connection is
@@ -171,11 +171,12 @@ struct SocketOwnerState {
     kind: Option<OwnerKind>,
 }
 
-/// The single QMP socket has one owning thread at a time. QEMU's socket
-/// chardev serves one client at a time, so two independent dials would
-/// fight over the slot: the second connect queues behind the first, and
-/// commands on a stale cached session can land on (or stall) the
-/// connection a suspend migration is using.
+/// Each VM's QMP socket has one owning thread at a time. QEMU's socket
+/// chardev serves one client at a time per VM, so two independent dials to
+/// the *same* socket would fight over the slot: the second connect queues
+/// behind the first, and commands on a stale cached session can land on (or
+/// stall) the connection a suspend migration is using. Different VMs' Unix
+/// sockets are independent, so a suspend on VM A never blocks input on VM B.
 ///
 /// Ownership is an RAII latch, not the connection mutex:
 ///
@@ -192,12 +193,9 @@ struct SocketOwnerState {
 /// [`QmpBusy`] from [`with_qmp_session`] after a short bounded wait for
 /// another session, or waits in [`connect_unix`] up to its own timeout.
 /// Nobody ever opens a second concurrent client.
-static QMP_SOCKET_OWNER: std::sync::Mutex<SocketOwnerState> =
-    std::sync::Mutex::new(SocketOwnerState {
-        thread: None,
-        depth: 0,
-        kind: None,
-    });
+static QMP_SOCKET_OWNER: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SocketOwnerState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 static QMP_SOCKET_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// How long a shared session operation waits for another session
@@ -212,10 +210,12 @@ const SESSION_OWNER_WAIT: Duration = Duration::from_secs(2);
 /// on [`QMP_SOCKET_OWNER`]). Dropping it releases one ownership level, and
 /// the last level wakes the next waiter.
 #[derive(Debug)]
-pub(crate) struct QmpSocketOwner;
+pub(crate) struct QmpSocketOwner {
+    socket: std::path::PathBuf,
+}
 
 impl QmpSocketOwner {
-    /// Waits up to `wait` for the socket to be free and takes one private
+    /// Waits up to `wait` for `socket` to be free and takes one private
     /// ownership level; a nested private dial on this thread nests instead
     /// of waiting. Returns `None` when another thread still owns the socket
     /// at the deadline.
@@ -226,50 +226,70 @@ impl QmpSocketOwner {
     /// ownership. A probe or the QMP `quit` fallback passes its own short
     /// timeout, so it stops waiting instead of queueing behind a migration
     /// forever.
-    pub(crate) fn acquire_timeout(wait: Duration) -> Option<Self> {
+    pub(crate) fn acquire_timeout(wait: Duration, socket: &std::path::Path) -> Option<Self> {
         let current = std::thread::current().id();
         let deadline = std::time::Instant::now() + wait;
-        let mut state = lock_unpoisoned(&QMP_SOCKET_OWNER);
-        if state.thread == Some(current) {
+        let mut owners = lock_unpoisoned(&QMP_SOCKET_OWNER);
+        let mut nested = false;
+        if let Some(state) = owners.get_mut(socket)
+            && state.thread == Some(current)
+        {
             state.depth += 1;
-            return Some(Self);
+            nested = true;
         }
-        while state.depth > 0 {
+        if nested {
+            return Some(Self {
+                socket: socket.to_path_buf(),
+            });
+        }
+        while owners.get(socket).is_some_and(|state| state.depth > 0) {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return None;
             }
             let (next, timed_out) = QMP_SOCKET_RELEASED
-                .wait_timeout(state, remaining)
+                .wait_timeout(owners, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next;
-            if timed_out.timed_out() && state.depth > 0 {
+            owners = next;
+            if timed_out.timed_out() && owners.get(socket).is_some_and(|state| state.depth > 0) {
                 return None;
             }
         }
-        state.thread = Some(current);
-        state.depth = 1;
-        state.kind = Some(OwnerKind::Private);
-        Some(Self)
+        owners.insert(
+            socket.to_path_buf(),
+            SocketOwnerState {
+                thread: Some(current),
+                depth: 1,
+                kind: Some(OwnerKind::Private),
+            },
+        );
+        Some(Self {
+            socket: socket.to_path_buf(),
+        })
     }
 
-    /// Takes one shared-session level, waiting up to `wait` for another
-    /// session operation to finish but never for a private connection: that
-    /// one may hold the socket across a whole suspend migration, so a
-    /// preview skips the frame and input reports busy instead of queueing a
-    /// second client on QEMU's single slot.
+    /// Takes one shared-session level for `socket`, waiting up to `wait`
+    /// for another session operation to finish but never for a private
+    /// connection: that one may hold the socket across a whole suspend
+    /// migration, so a preview skips the frame and input reports busy
+    /// instead of queueing a second client on QEMU's single slot.
     ///
     /// Deliberately not reentrant — a nested session operation on the same
     /// thread would deadlock on the session mutex anyway, so it is refused
     /// here first.
-    fn acquire_session(wait: Duration) -> Option<Self> {
+    fn acquire_session(wait: Duration, socket: &std::path::Path) -> Option<Self> {
         let current = std::thread::current().id();
         let deadline = std::time::Instant::now() + wait;
-        let mut state = lock_unpoisoned(&QMP_SOCKET_OWNER);
-        if state.thread == Some(current) {
+        let mut owners = lock_unpoisoned(&QMP_SOCKET_OWNER);
+        if owners
+            .get(socket)
+            .is_some_and(|state| state.thread == Some(current))
+        {
             return None;
         }
-        while state.depth > 0 {
+        while let Some(state) = owners.get(socket)
+            && state.depth > 0
+        {
             if state.kind == Some(OwnerKind::Private) {
                 return None;
             }
@@ -278,50 +298,65 @@ impl QmpSocketOwner {
                 return None;
             }
             let (next, timed_out) = QMP_SOCKET_RELEASED
-                .wait_timeout(state, remaining)
+                .wait_timeout(owners, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next;
-            if timed_out.timed_out() && state.depth > 0 {
+            owners = next;
+            if timed_out.timed_out() && owners.get(socket).is_some_and(|state| state.depth > 0) {
                 return None;
             }
         }
-        state.thread = Some(current);
-        state.depth = 1;
-        state.kind = Some(OwnerKind::Session);
-        Some(Self)
+        owners.insert(
+            socket.to_path_buf(),
+            SocketOwnerState {
+                thread: Some(current),
+                depth: 1,
+                kind: Some(OwnerKind::Session),
+            },
+        );
+        Some(Self {
+            socket: socket.to_path_buf(),
+        })
     }
 
-    /// Takes one ownership level only if no thread owns the socket. Used by
+    /// Takes one ownership level only if no thread owns `socket`. Used by
     /// session operations that must not wait at all (the preview's own
     /// frame gate decides before this) and by tests.
-    pub(crate) fn try_acquire() -> Option<Self> {
-        Self::acquire_session(Duration::ZERO)
-    }
-
-    /// Whether any thread owns the socket right now.
-    pub(crate) fn is_held() -> bool {
-        lock_unpoisoned(&QMP_SOCKET_OWNER).depth > 0
+    pub(crate) fn try_acquire(socket: &std::path::Path) -> Option<Self> {
+        Self::acquire_session(Duration::ZERO, socket)
     }
 }
 
 impl Drop for QmpSocketOwner {
     fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&QMP_SOCKET_OWNER);
-        state.depth = state.depth.saturating_sub(1);
-        if state.depth == 0 {
-            state.thread = None;
-            state.kind = None;
-            drop(state);
+        let mut owners = lock_unpoisoned(&QMP_SOCKET_OWNER);
+        let release = if let Some(state) = owners.get_mut(&self.socket) {
+            state.depth = state.depth.saturating_sub(1);
+            state.depth == 0
+        } else {
+            false
+        };
+        if release {
+            owners.remove(&self.socket);
+            drop(owners);
             QMP_SOCKET_RELEASED.notify_all();
         }
     }
 }
 
-/// Whether a QMP client (a running session operation or a private
-/// connection) currently owns the socket. The preview skips a frame while
-/// true instead of dialing onto the slot.
+/// Whether any QMP socket currently has a client (a running session
+/// operation or a private connection). Test-only now that production checks
+/// the active VM's socket via [`socket_owned_for`].
+#[cfg(test)]
 pub(crate) fn socket_owned() -> bool {
-    QmpSocketOwner::is_held()
+    !lock_unpoisoned(&QMP_SOCKET_OWNER).is_empty()
+}
+
+/// Whether one specific VM's QMP socket is currently owned. A suspend on
+/// another VM does not gate this VM's preview.
+pub(crate) fn socket_owned_for(socket: &std::path::Path) -> bool {
+    lock_unpoisoned(&QMP_SOCKET_OWNER)
+        .get(socket)
+        .is_some_and(|state| state.depth > 0)
 }
 
 /// The single QMP socket is owned elsewhere, so [`with_qmp_session`]
@@ -462,7 +497,7 @@ pub(crate) fn connect_unix(
     // client at a time). The wait is bounded by the caller's own timeout:
     // a probe or the QMP `quit` fallback must never queue behind a suspend
     // migration forever, and a leaked owner must not hang a VM stop.
-    let Some(owner) = QmpSocketOwner::acquire_timeout(io_timeout) else {
+    let Some(owner) = QmpSocketOwner::acquire_timeout(io_timeout, socket) else {
         return Err(QmpBusy.to_string());
     };
     invalidate_qmp_session();
@@ -655,9 +690,10 @@ fn with_qmp_session_io<R>(
     // session operations (typing vs. a preview dump) instead wait briefly
     // for each other: they used to serialize on the session mutex, and
     // failing fast here dropped keystrokes on that contention.
-    let _owner = match QmpSocketOwner::try_acquire() {
+    let socket = key.socket.as_deref().unwrap_or(std::path::Path::new(""));
+    let _owner = match QmpSocketOwner::try_acquire(socket) {
         Some(owner) => owner,
-        None => match QmpSocketOwner::acquire_session(SESSION_OWNER_WAIT) {
+        None => match QmpSocketOwner::acquire_session(SESSION_OWNER_WAIT, socket) {
             Some(owner) => owner,
             None => return Err(QmpBusy.to_string()),
         },

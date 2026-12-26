@@ -105,6 +105,55 @@ fn two_per_vm_daemons_serve_their_own_tools_and_bootstrap_secrets() {
 }
 
 #[test]
+fn retune_updates_a_non_active_vms_live_policy_handles() {
+    let (_directory, mut studio) = crate::test_support::test_studio();
+    let tools = std::sync::Arc::new(std::sync::RwLock::new(true));
+    let clipboard = std::sync::Arc::new(std::sync::RwLock::new(
+        reims_core::prelude::ClipboardPolicy::default(),
+    ));
+    let dns = std::sync::Arc::new(std::sync::RwLock::new(
+        reims_core::contracts::DnsConfig::off(),
+    ));
+    studio.bridge.vms.insert(
+        String::from("other-vm"),
+        crate::state::VmBridgeSession {
+            session: crate::state::BridgeSession {
+                generation: 1,
+                vm: String::from("other-vm"),
+            },
+            stop: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            healthy: true,
+            health_failures: 0,
+            health_pending: false,
+            served_port: Some(8081),
+            served_token: None,
+            install_secret: None,
+            guest_tools_handle: Some(std::sync::Arc::clone(&tools)),
+            clipboard_policy_handle: Some(std::sync::Arc::clone(&clipboard)),
+            dns_policy_handle: Some(std::sync::Arc::clone(&dns)),
+        },
+    );
+    let policy = reims_core::prelude::ClipboardPolicy {
+        enabled: false,
+        ..reims_core::prelude::ClipboardPolicy::default()
+    };
+    let dns_config = reims_core::contracts::DnsConfig {
+        mode: reims_core::contracts::DnsMode::Doh,
+        endpoint: String::from("https://dns.example/dns-query"),
+    };
+    crate::bridge::sessions::retune_vm_handles(
+        &studio,
+        "other-vm",
+        Some(false),
+        Some(policy),
+        Some(dns_config.clone()),
+    );
+    assert!(!*tools.read().expect("tools"));
+    assert!(!clipboard.read().expect("clipboard").enabled);
+    assert_eq!(dns.read().expect("dns").mode, dns_config.mode);
+}
+
+#[test]
 fn bridge_config_refuses_shared_folder_overlapping_vm_credentials() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
