@@ -841,9 +841,9 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   key <chord>             send a key chord (esc, cmd+c, ctrl+alt+delete), repeatable
                           --keymap mac sends host Ctrl as Cmd; vm.toml bindings apply
   type <text>             type text into the guest, key by key
-  click <x> <y>           absolute pointer press/release at (x, y)
-  mouse <x> <y>           absolute pointer move to (x, y)
-  drag <x1> <y1> <x2> <y2> press at (x1, y1), move to (x2, y2), release
+  click <x> <y>           absolute pointer press/release at (x, y) (QEMU tablet units 0..32767)
+  mouse <x> <y>           absolute pointer move to (x, y) (QEMU tablet units 0..32767)
+  drag <x1> <y1> <x2> <y2> press at (x1, y1), move to (x2, y2), release (QEMU tablet units 0..32767)
   focus                   focus the running GUI instance (running instance only)
   update check [--channel stable|alpha|dev]
                           report whether a newer GitHub release exists on the

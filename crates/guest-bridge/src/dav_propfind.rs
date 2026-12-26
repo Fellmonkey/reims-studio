@@ -85,7 +85,7 @@ pub(crate) async fn handle_propfind(
             "207 Multi-Status",
             "application/xml; charset=utf-8",
             head.as_bytes(),
-            &[("DAV", "1")],
+            &[("DAV", "1, 2")],
         )
         .await;
     }
@@ -122,7 +122,7 @@ pub(crate) async fn handle_propfind(
         total += scratch.len();
     }
     let response_head = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {total}\r\nContent-Type: application/xml; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nDAV: 1\r\n\r\n"
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {total}\r\nContent-Type: application/xml; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nDAV: 1, 2\r\n\r\n"
     );
     // One deadline for the whole response, scaled to its measured size: a
     // fresh deadline per flush lets a trickling client hold the slot

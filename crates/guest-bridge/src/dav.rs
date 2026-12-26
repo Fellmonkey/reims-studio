@@ -1,10 +1,11 @@
 //! WebDAV semantics for the shared folder: PROPFIND listings, streamed
 //! PUT uploads (temporary file, then rename into place), GET/HEAD via the
 //! HTTP file responder, MKCOL, DELETE and exclusive depth-infinity write
-//! locks (LOCK/UNLOCK; advertised as DAV class 1 — COPY/MOVE are not
-//! implemented, and locks ignore the requested Depth). Paths are decoded
-//! and resolved segment-by-segment so a request can never escape the
-//! share directory.
+//! locks (LOCK/UNLOCK; advertised as DAV classes 1 and 2 - macOS
+//! `mount_webdav` mounts read-only unless the DAV header names class 2,
+//! while COPY/MOVE are still not implemented and locks ignore the
+//! requested Depth). Paths are decoded and resolved segment-by-segment so
+//! a request can never escape the share directory.
 
 use std::path::PathBuf;
 
@@ -556,9 +557,12 @@ pub(crate) async fn dispatch_dav(
                 "text/plain",
                 b"",
                 &[
-                    // Class 1: LOCK/UNLOCK below are a deliberate subset
-                    // (exclusive, depth-infinity); COPY/MOVE are absent.
-                    ("DAV", "1"),
+                    // Class 1 plus the class-2 LOCK/UNLOCK method: macOS
+                    // mount_webdav keeps the volume read-only unless the
+                    // DAV header names class 2, even though COPY/MOVE stay
+                    // unimplemented and locks are the exclusive
+                    // depth-infinity subset below.
+                    ("DAV", "1, 2"),
                     (
                         "Allow",
                         "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, LOCK, UNLOCK",
@@ -870,7 +874,7 @@ async fn lock_response(
         "application/xml; charset=utf-8",
         body.as_bytes(),
         &[
-            ("DAV", "1"),
+            ("DAV", "1, 2"),
             ("Lock-Token", &format!("<{token}>")),
             ("Timeout", &format!("Second-{timeout_secs}")),
         ],
