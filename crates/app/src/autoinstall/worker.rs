@@ -307,16 +307,25 @@ pub(crate) fn qmp_socket_for(root: &Path, vm_name: &str) -> PathBuf {
 }
 
 /// Runner limits for one VM from the portable root: the bridge port
-/// from `settings.toml` and the effective guest network mode from
-/// `vm.toml` (NAT when absent or unreadable).
+/// from `settings.toml`, the effective guest network mode from `vm.toml`
+/// (NAT when absent or unreadable), and the presence/contents of the
+/// staged REIMSPROV image in the VM folder.
 #[must_use]
 fn runner_limits(root: &Path, vm_name: &str) -> RunnerConfig {
-    let network_mode = crate::read_vm_config(root, vm_name)
-        .map(|config| reims_core::prelude::effective_network_config(&config).mode)
+    let config = crate::read_vm_config(root, vm_name).ok();
+    let network_mode = config
+        .as_ref()
+        .map(|config| reims_core::prelude::effective_network_config(config).mode)
         .unwrap_or_default();
+    let vm_dir = reims_engine_mgr::vm_dir(root, vm_name);
+    let provision_image = crate::provision::has_provision_image(&vm_dir);
     RunnerConfig {
         bridge_port: crate::bridge_port_in(root),
         network_mode,
+        provision_image,
+        provision_account: provision_image
+            && config.is_some_and(|config| config.provision.is_some()),
+        provision_tools: crate::provision::has_provision_tools_script(&vm_dir),
         ..RunnerConfig::default()
     }
 }
@@ -410,5 +419,72 @@ mod tests {
             NetworkMode::Nat,
             "an unreadable vm.toml falls back to NAT"
         );
+    }
+
+    #[test]
+    fn runner_limits_read_the_staged_provision_image_contents() {
+        use crate::provision::{
+            ProvisionAppearance, ProvisionConfig, ProvisionGuestAgent, build_provision_image,
+            build_tools_provision_image,
+        };
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let vm_dir = root.join("vms/demo");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let mut config = VmConfig::new("demo");
+        config.provision = Some(reims_core::contracts::StoredProvision {
+            full_name: String::from("Reims Test User"),
+            account_name: String::from("reimstest"),
+            appearance: reims_core::contracts::ProvisionAppearance::Auto,
+            sla_accepted: true,
+            state: reims_core::contracts::ProvisionState::Staged,
+        });
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            toml::to_string(&config).expect("vm.toml fixture"),
+        )
+        .expect("vm.toml");
+
+        let limits = runner_limits(root, "demo");
+        assert!(!limits.provision_image);
+        assert!(!limits.provision_account);
+        assert!(!limits.provision_tools);
+
+        // An account-only image (no guest-tools payload) has no tools script.
+        build_provision_image(
+            &vm_dir,
+            ProvisionConfig {
+                full_name: String::from("Reims Test User"),
+                account_name: String::from("reimstest"),
+                password: String::from("MyTestPass!99"),
+                appearance: ProvisionAppearance::Dark,
+                sla_accepted: true,
+            },
+            None,
+        )
+        .expect("account-only image");
+        let limits = runner_limits(root, "demo");
+        assert!(limits.provision_image);
+        assert!(limits.provision_account);
+        assert!(!limits.provision_tools);
+
+        // A tools-only image carries the daemon script instead.
+        config.provision = None;
+        std::fs::write(
+            vm_dir.join("vm.toml"),
+            toml::to_string(&config).expect("vm.toml fixture"),
+        )
+        .expect("vm.toml");
+        let payload = ProvisionGuestAgent {
+            binaries: vec![("gt-tools-guest-agent", b"FIXTURE-AGENT")],
+            files: Vec::new(),
+            tools_script: Some(String::from("#!/bin/sh\necho tools\n")),
+        };
+        build_tools_provision_image(&vm_dir, &payload).expect("tools-only image");
+        let limits = runner_limits(root, "demo");
+        assert!(limits.provision_image);
+        assert!(!limits.provision_account);
+        assert!(limits.provision_tools);
     }
 }

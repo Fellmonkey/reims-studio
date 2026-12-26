@@ -313,6 +313,12 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         job.locale,
         job.disk_import.is_none() && config.disk_kind != DiskKind::Raw,
     )?;
+    let bridge_port = job
+        .bridge_port
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root));
+    let network_mode = reims_core::contracts::effective_network_config(&config).mode;
     // Offline provisioning: build the REIMSPROV image now that the VM
     // skeleton exists. The intent was taken out of `config` before the
     // first write, so a generation failure leaves no dangling
@@ -340,14 +346,11 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         let guest_agent = crate::provision::guest_agent_for_provision(
             &stored.account_name,
             &job.token,
-            job.bridge_port
-                .trim()
-                .parse()
-                .unwrap_or_else(|_| crate::settings::bridge_port_in(&job.root)),
+            bridge_port,
             reims_core::contracts::effective_clipboard_policy(&config)
                 .limits
                 .max_text_bytes,
-            reims_core::contracts::effective_network_config(&config).mode,
+            network_mode,
             config.guest_tools,
         );
         crate::provision::build_provision_image(
@@ -364,6 +367,26 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         .map_err(|error| AppError::Invalid(error.to_string()))?;
         config.provision = Some(stored);
         fsutil::write_toml(&vm_dir.join("vm.toml"), &config)?;
+    } else if config.autoinstall.is_some()
+        && config.guest_tools
+        && super::guest::missing_guest_binaries().is_empty()
+    {
+        // Autoinstall without offline account provisioning still needs the
+        // guest tools: stage the account-free root-daemon payload so the
+        // Recovery detour installs it before first boot, and the daemon
+        // installs the per-user agent once Setup Assistant creates the
+        // account. Without this image the old autoinstall flow typed a
+        // missing REIMSPROV script and left the shared folder unmounted
+        // until a manual dashboard bootstrap.
+        if let Some(guest_agent) = crate::provision::tools_only_for_provision(
+            &job.token,
+            bridge_port,
+            network_mode,
+            config.guest_tools,
+        ) {
+            crate::provision::build_tools_provision_image(&vm_dir, &guest_agent)
+                .map_err(|error| AppError::Invalid(error.to_string()))?;
+        }
     }
     // A build without the embedded macOS guest binaries still creates and
     // runs the VM (they are placeholders in dev/CI builds): the agent can be

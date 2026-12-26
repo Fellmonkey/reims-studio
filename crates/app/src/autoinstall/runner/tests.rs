@@ -290,6 +290,9 @@ fn fast_limits() -> RunnerConfig {
         terminal_settle_polls: 20,
         terminal_confirm_polls: 1,
         provision_max_polls: 200,
+        provision_image: true,
+        provision_account: true,
+        provision_tools: true,
         bridge_port: 8080,
         network_mode: NetworkMode::Nat,
         error_max: 12,
@@ -421,8 +424,8 @@ fn happy_path_records_the_expected_input_sequence() {
     assert_eq!(loaded, *checkpoint);
 }
 
-#[test]
-fn provision_boot_runs_the_offline_script_before_finish() {
+/// Frames that reach the provision detour and open its Recovery terminal.
+fn provision_boot_frames() -> Vec<RgbaFrame> {
     // OC picker shape: black field, bright icon row, no bar.
     let mut picker = solid(rgb(0, 0, 0));
     for x0 in [55, 85, 115, 140] {
@@ -431,7 +434,7 @@ fn provision_boot_runs_the_offline_script_before_finish() {
     // Recovery language chooser shape: dark card, accent row.
     let mut language = solid(rgb(10, 10, 10));
     rect(&mut language, 80, 40, 120, 50, rgb(0, 122, 255));
-    let frames = vec![
+    vec![
         apple(),
         light(), // language -> Enter
         light(),
@@ -444,7 +447,7 @@ fn provision_boot_runs_the_offline_script_before_finish() {
         blank(), // second reboot
         setup_assistant(),
         setup_assistant(), // settle -> ProvisionBoot
-        picker.clone(),
+        picker,
         language,
         light(), // utilities settling (1)
         light(), // (2)
@@ -456,10 +459,14 @@ fn provision_boot_runs_the_offline_script_before_finish() {
         blank(),
         blank(),
         blank(),
-    ];
+    ]
+}
+
+#[test]
+fn provision_boot_runs_the_offline_script_before_finish() {
     let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
     let mut harness = harness(
-        frames,
+        provision_boot_frames(),
         disk,
         fast_limits(),
         AutoInstallConfig::recovery_only(),
@@ -496,6 +503,123 @@ fn provision_boot_runs_the_offline_script_before_finish() {
     assert!(
         events.iter().any(|event| event == "keys:right"),
         "Recovery entry selected: {events:?}"
+    );
+}
+
+#[test]
+fn no_provision_image_skips_the_provision_detour() {
+    let frames = vec![
+        apple(),
+        light(),
+        light(),
+        light(),
+        light(),
+        blank(),
+        blank(),
+        apple(),
+        light(),
+        blank(),
+        setup_assistant(),
+        setup_assistant(),
+    ];
+    let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
+    let mut limits = fast_limits();
+    limits.provision_image = false;
+    let mut harness = harness(frames, disk, limits, AutoInstallConfig::recovery_only());
+    let stage = harness.runner.run();
+    assert_eq!(
+        stage,
+        Stage::SetupAssistant,
+        "{:?}",
+        harness.runner.checkpoint()
+    );
+    let checkpoint = harness.runner.checkpoint();
+    assert!(!checkpoint.provision_done);
+    assert!(checkpoint.finish_done);
+    let events = harness.events.lock().expect("events").clone();
+    assert!(
+        !events.iter().any(|event| event.contains("REIMSPROV")),
+        "no missing REIMSPROV script is typed: {events:?}"
+    );
+}
+
+#[test]
+fn tools_only_provision_boot_reports_guest_tools() {
+    let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
+    let mut limits = fast_limits();
+    limits.provision_account = false;
+    let mut harness = harness(
+        provision_boot_frames(),
+        disk,
+        limits,
+        AutoInstallConfig::recovery_only(),
+    );
+    let stage = harness.runner.run();
+    assert_eq!(
+        stage,
+        Stage::SetupAssistant,
+        "{:?}",
+        harness.runner.checkpoint()
+    );
+    let checkpoint = harness.runner.checkpoint();
+    assert!(checkpoint.provision_done);
+    assert!(checkpoint.finish_done);
+    assert_eq!(
+        checkpoint.message,
+        "install finished; guest tools installed; complete Setup Assistant by hand"
+    );
+    let events = harness.events.lock().expect("events").clone();
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "type:sh /Volumes/REIMSPROV/provision-offline.sh"),
+        "offline stub typed: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "type:sh /Volumes/REIMSPROV/provision-tools.sh"),
+        "root daemon script typed: {events:?}"
+    );
+}
+
+#[test]
+fn account_only_image_skips_the_missing_tools_script() {
+    let disk = FakeDisk::seq(&[1000, 1000, 2000, 5000, 9000, 9000, 9000, 9000]);
+    let mut limits = fast_limits();
+    limits.provision_tools = false;
+    let mut harness = harness(
+        provision_boot_frames(),
+        disk,
+        limits,
+        AutoInstallConfig::recovery_only(),
+    );
+    let stage = harness.runner.run();
+    assert_eq!(
+        stage,
+        Stage::SetupAssistant,
+        "{:?}",
+        harness.runner.checkpoint()
+    );
+    let checkpoint = harness.runner.checkpoint();
+    assert!(checkpoint.provision_done);
+    assert!(checkpoint.finish_done);
+    assert_eq!(
+        checkpoint.message,
+        "install finished and provisioned; sign in with the created account"
+    );
+    let events = harness.events.lock().expect("events").clone();
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "type:sh /Volumes/REIMSPROV/provision-offline.sh"),
+        "account provisioning script typed: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.contains("provision-tools.sh")),
+        "no missing tools script is typed: {events:?}"
     );
 }
 

@@ -130,18 +130,10 @@ pub(crate) fn guest_agent_for_provision(
 }
 
 /// The tools-only payload: the root daemon files and its Recovery script,
-/// with no per-user agent and no account. A VM that already has an account
-/// can still install the daemon from Recovery; the script creates no user.
-///
-/// The full payload already carries these files; this constructor is the
-/// account-free subset kept for the tools-only path and its test.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the full provision payload carries the same daemon files; the tools-only subset is exercised by its test"
-    )
-)]
+/// with no per-user agent and no account. This is the account-free subset
+/// staged by autoinstall VMs that have no `[provision]` account settings:
+/// the root daemon installs the user agent after the first login instead
+/// of needing a manual dashboard bootstrap command.
 pub(crate) fn tools_only_for_provision(
     token: &str,
     bridge_port: u16,
@@ -149,7 +141,11 @@ pub(crate) fn tools_only_for_provision(
     enabled: bool,
 ) -> Option<ProvisionGuestAgent> {
     let token = token.trim();
-    if token.is_empty() || crate::vm::GUEST_AGENT_BIN.is_empty() {
+    if token.is_empty()
+        || crate::vm::GUEST_AGENT_BIN.is_empty()
+        || crate::vm::GUEST_WINGEOM_BIN.is_empty()
+        || crate::vm::GUEST_OVERLAYD_BIN.is_empty()
+    {
         return None;
     }
     let host = crate::constants::bridge_host(mode);
