@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reims_core::contracts::ClipboardPolicy;
+use reims_core::contracts::{ClipboardDirection, ClipboardPolicy};
 use reims_guest_agent::{
     Agent, AgentConfig, FakePasteboard, MountBackend, Pasteboard, PasteboardError,
     PasteboardSnapshot, Probe, SAMPLE_PNG_1X1, SnapshotFlavor, TickOutcome, file_checksum_bytes,
@@ -290,6 +290,68 @@ impl Pasteboard for WrongFilesPasteboard {
 
     fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
         self.0.frontmost_bundle_id()
+    }
+}
+
+/// A pasteboard whose text writes fail while `fail` is set and land
+/// normally otherwise: pins the failed-write retry path for host text.
+struct FailingTextWritePasteboard {
+    inner: Arc<FakePasteboard>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Pasteboard for FailingTextWritePasteboard {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    fn probe(&self) -> Result<Probe, PasteboardError> {
+        self.inner.probe()
+    }
+
+    fn types(&self) -> Result<Vec<String>, PasteboardError> {
+        self.inner.types()
+    }
+
+    fn text(&self) -> Result<Option<String>, PasteboardError> {
+        self.inner.text()
+    }
+
+    fn write_text(&self, text: &str, stealth: bool) -> Result<(), PasteboardError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PasteboardError::WriteRefused(String::from(
+                "simulated write failure",
+            )));
+        }
+        self.inner.write_text(text, stealth)
+    }
+
+    fn write_files(&self, paths: &[PathBuf]) -> Result<(), PasteboardError> {
+        self.inner.write_files(paths)
+    }
+
+    fn image_png(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+        self.inner.image_png()
+    }
+
+    fn image_tiff(&self) -> Result<Option<Vec<u8>>, PasteboardError> {
+        self.inner.image_tiff()
+    }
+
+    fn write_image_png(&self, png: &[u8]) -> Result<(), PasteboardError> {
+        self.inner.write_image_png(png)
+    }
+
+    fn snapshot_flavors(&self) -> Result<PasteboardSnapshot, PasteboardError> {
+        self.inner.snapshot_flavors()
+    }
+
+    fn restore_flavors(&self, flavors: &[SnapshotFlavor]) -> Result<(), PasteboardError> {
+        self.inner.restore_flavors(flavors)
+    }
+
+    fn frontmost_bundle_id(&self) -> Result<Option<String>, PasteboardError> {
+        self.inner.frontmost_bundle_id()
     }
 }
 
@@ -590,6 +652,9 @@ enum ProxyMode {
     /// close without answering — the ephemeral connect/stall
     /// shape a live upload can hit; later uploads relay normally.
     DropFirstUpload,
+    /// Answer the first legacy text post (`POST /clipboard`) with a
+    /// `409 stale clipboard post`; later requests relay normally.
+    RejectFirstLegacyTextPost,
 }
 
 struct Proxy {
@@ -644,20 +709,23 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
     let bytes_requests = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&bytes_requests);
     let upload_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let legacy_text_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let accept_task = tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let counter = Arc::clone(&counter);
             let upload_dropped = Arc::clone(&upload_dropped);
+            let legacy_text_rejected = Arc::clone(&legacy_text_rejected);
             let action_file = state_dir.join("overlay-action.txt");
             tokio::spawn(async move {
                 let Some(request) = proxy_read_request(&mut client).await else {
                     return;
                 };
                 let text = String::from_utf8_lossy(&request).into_owned();
-                let path = text
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
+                let first_line = text.lines().next().unwrap_or_default();
+                let method = first_line.split_whitespace().next().unwrap_or_default();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
                     .unwrap_or_default()
                     .to_owned();
                 let is_bytes = path.starts_with("/clipboard/bytes/");
@@ -668,6 +736,21 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
                     && path.starts_with("/files/")
                     && !upload_dropped.swap(true, Ordering::SeqCst)
                 {
+                    let _ = client.shutdown().await;
+                    return;
+                }
+                if mode == ProxyMode::RejectFirstLegacyTextPost
+                    && method == "POST"
+                    && path == "/clipboard"
+                    && !legacy_text_rejected.swap(true, Ordering::SeqCst)
+                {
+                    let body = r#"{"error":"stale clipboard post"}"#;
+                    let response = format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = client.write_all(response.as_bytes()).await;
                     let _ = client.shutdown().await;
                     return;
                 }
@@ -691,7 +774,7 @@ async fn spawn_proxy(real: SocketAddr, mode: ProxyMode, state_dir: PathBuf) -> P
                     return;
                 }
                 match mode {
-                    ProxyMode::DropFirstUpload => {
+                    ProxyMode::DropFirstUpload | ProxyMode::RejectFirstLegacyTextPost => {
                         let _ = client.write_all(&response).await;
                     }
                     ProxyMode::TruncateBytes => {
@@ -845,6 +928,150 @@ async fn a_fresh_guest_copy_wins_over_an_older_host_text_apply() {
     assert_eq!(agent.last_text(), "guest new");
 }
 
+/// A host text equal to the last synced marker must still be applied when
+/// the actual pasteboard drifted away (guest copy that could not upload):
+/// the marker is confirmed echo state, never proof of the pasteboard.
+#[tokio::test]
+async fn host_text_reapplies_when_actual_pasteboard_drifted_from_last_marker() {
+    let fixture = fixture().await;
+    host_post_text(&fixture, "same host").await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    let first = agent.tick().await;
+    assert!(first.legacy_host_applied);
+    assert_eq!(fake.text().expect("text").as_deref(), Some("same host"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
+    assert_eq!(agent.last_text(), "same host");
+
+    // Guest-to-host forbidden: the guest copy stays local and unsynced.
+    let mut policy = current_policy(&fixture);
+    policy.direction = ClipboardDirection::HostToGuest;
+    set_policy(&fixture, policy);
+    let adopted = agent.tick().await;
+    assert!(adopted.clipboard_block_ok, "policy refreshed on the 304");
+
+    fake.user_copy_text("guest drift");
+    host_post_text(&fixture, "same host").await;
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    assert!(
+        outcome.legacy_host_applied,
+        "the pasteboard holds guest drift, not the host text"
+    );
+    assert!(!outcome.legacy_guest_uploaded);
+    assert_eq!(fake.text().expect("text").as_deref(), Some("same host"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "2"
+    );
+    assert_eq!(agent.last_text(), "same host");
+    assert_eq!(agent.seen_text(), "same host");
+    let events = event_lines(&fixture.state_dir);
+    let h2g = events.iter().filter(|event| event["dir"] == "h2g").count();
+    let g2h = events.iter().filter(|event| event["dir"] == "g2h").count();
+    assert_eq!(h2g, 2, "both host applies journaled: {events:?}");
+    assert_eq!(g2h, 0, "no guest upload/echo event: {events:?}");
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+
+    // Normal echo suppression still holds: the applied host text is the
+    // local pasteboard and the confirmed last marker, so nothing loops.
+    let cc = fake.probe().expect("probe").change_count;
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "304");
+    assert!(!outcome.legacy_host_applied);
+    assert!(!outcome.legacy_guest_uploaded);
+    assert_eq!(fake.probe().expect("probe").change_count, cc);
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+}
+
+/// A fresh guest copy whose POST fails (409/network) is not overwritten by
+/// an older host slot in the same tick: the upload retries next tick and
+/// the pasteboard keeps the guest text.
+#[tokio::test]
+async fn failed_fresh_guest_upload_keeps_copy_and_blocks_host_apply() {
+    let fixture = fixture().await;
+    host_post_text(&fixture, "older host").await;
+    let proxy = spawn_proxy(
+        fixture.address,
+        ProxyMode::RejectFirstLegacyTextPost,
+        fixture.state_dir.clone(),
+    )
+    .await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent_via(&fixture, &fake, proxy.address);
+    fake.user_copy_text("fresh guest");
+
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    assert!(outcome.clipboard_block_ok);
+    assert!(!outcome.legacy_guest_uploaded);
+    assert!(
+        !outcome.legacy_host_applied,
+        "a failed fresh upload must not let the host slot overwrite it"
+    );
+    assert_eq!(fake.text().expect("text").as_deref(), Some("fresh guest"));
+    assert_eq!(bridge_text(&fixture).await, "older host");
+    assert!(
+        !fixture.state_dir.join("clipboard-host-last-id").exists(),
+        "typed apply was skipped too"
+    );
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+
+    // Next tick retries the upload: it succeeds and the guest copy stays.
+    let outcome = agent.tick().await;
+    assert!(outcome.legacy_guest_uploaded);
+    assert!(!outcome.legacy_host_applied);
+    assert_eq!(fake.text().expect("text").as_deref(), Some("fresh guest"));
+    assert_eq!(bridge_text(&fixture).await, "fresh guest");
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 1);
+}
+
+/// A failed host text write records no applied id and advances no marker;
+/// the retained longpoll snapshot retries the write on the next tick.
+#[tokio::test]
+async fn failed_host_text_write_keeps_id_for_next_tick_retry() {
+    let fixture = fixture().await;
+    host_post_text(&fixture, "retry host").await;
+    let fake = Arc::new(FakePasteboard::new());
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut agent = agent_boxed(
+        &fixture,
+        Box::new(FailingTextWritePasteboard {
+            inner: Arc::clone(&fake),
+            fail: Arc::clone(&fail),
+        }),
+    );
+
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "200");
+    assert!(!outcome.legacy_host_applied);
+    assert!(!outcome.legacy_guest_uploaded);
+    assert_eq!(fake.text().expect("text"), None, "pasteboard untouched");
+    assert!(
+        !fixture.state_dir.join("clipboard-host-last-id").exists(),
+        "a failed write must not record the applied id"
+    );
+    assert_eq!(agent.last_text(), "", "failed writes update no markers");
+
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = agent.tick().await;
+    assert_eq!(outcome.lp_status, "304", "retained snapshot retries");
+    assert!(outcome.legacy_host_applied);
+    assert_eq!(fake.text().expect("text").as_deref(), Some("retry host"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.state_dir.join("clipboard-host-last-id"))
+            .expect("host_last_id"),
+        "1"
+    );
+    assert_eq!(agent.last_text(), "retry host");
+    assert_eq!(agent.seen_text(), "retry host");
+}
+
 #[tokio::test]
 async fn empty_slot_waits_out_the_longpoll_and_never_acks() {
     let fixture = fixture().await;
@@ -924,6 +1151,91 @@ async fn oversize_text_is_seen_once_and_never_uploaded() {
     let outcome = agent.tick().await;
     assert!(!outcome.legacy_guest_uploaded);
     assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+}
+
+/// Ineligible text (here a string naming an existing file) is re-evaluated
+/// every tick instead of staying permanently swallowed by `seen_text`: once
+/// it becomes eligible it uploads without waiting for a new copy.
+#[tokio::test]
+async fn ineligible_text_uploads_once_it_becomes_eligible() {
+    let fixture = fixture().await;
+    let scratch = fixture_home(&fixture).join("guest-text");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let file = scratch.join("becomes-eligible.txt");
+    std::fs::write(&file, b"bytes").expect("write file");
+    let path_text = file.to_string_lossy().into_owned();
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    fake.user_copy_text(&path_text);
+
+    let outcome = agent.tick().await;
+    assert!(!outcome.legacy_guest_uploaded);
+    assert_eq!(agent.seen_text(), path_text, "ineligible text noted seen");
+    assert_eq!(agent.last_text(), "");
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+    assert_eq!(bridge_text(&fixture).await, "");
+
+    std::fs::remove_file(&file).expect("remove file");
+    let outcome = agent.tick().await;
+    assert!(
+        outcome.legacy_guest_uploaded,
+        "same text becomes eligible once the file no longer exists"
+    );
+    assert_eq!(bridge_text(&fixture).await, path_text);
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 1);
+}
+
+/// Text-only policy: a multi-file copy that also carries its paths as
+/// plain text must not upload as text; the change gate still detects the
+/// file payload once per copy and replays the flag on unchanged ticks.
+#[tokio::test]
+async fn multi_file_paths_never_upload_as_text_with_files_and_images_off() {
+    let fixture = fixture_with_policy(Some(ClipboardPolicy {
+        sync_text: true,
+        sync_files: false,
+        sync_images: false,
+        ..ClipboardPolicy::default()
+    }))
+    .await;
+    let fake = Arc::new(FakePasteboard::new());
+    let mut agent = agent(&fixture, &fake);
+    let one = fixture.state_dir.join("one.txt");
+    let two = fixture.state_dir.join("two.txt");
+    std::fs::write(&one, b"one").expect("write one");
+    std::fs::write(&two, b"two").expect("write two");
+    fake.user_copy_files_with_pbpaste_text(&[
+        one.to_string_lossy().into_owned(),
+        two.to_string_lossy().into_owned(),
+    ]);
+
+    let outcome = agent.tick().await;
+    assert!(
+        outcome.clip_has_files,
+        "the file payload is detected with file/image uploads off"
+    );
+    assert!(!outcome.legacy_guest_uploaded);
+    assert_eq!(agent.seen_text(), "", "file paths are not marked seen text");
+    assert_eq!(agent.last_text(), "");
+    assert_eq!(bridge_text(&fixture).await, "");
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+
+    // Unchanged tick replays the cached detection: no second probe, no reject.
+    let outcome = agent.tick().await;
+    assert!(outcome.clip_has_files);
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 0);
+    let rejects = event_lines(&fixture.state_dir)
+        .into_iter()
+        .filter(|event| event["error"] == "policy-files-off")
+        .count();
+    assert_eq!(rejects, 1, "detected once, not re-synced every tick");
+
+    // Legitimate text still uploads under the same text-only policy.
+    fake.user_copy_text("legit text");
+    let outcome = agent.tick().await;
+    assert!(!outcome.clip_has_files);
+    assert!(outcome.legacy_guest_uploaded);
+    assert_eq!(bridge_text(&fixture).await, "legit text");
+    assert_eq!(bridge_stats(&fixture).await["g2h_text"], 1);
 }
 
 #[tokio::test]

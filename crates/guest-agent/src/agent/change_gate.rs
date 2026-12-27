@@ -45,9 +45,10 @@ impl ChangeGate {
     /// `None` when it must run: a different pasteboard count, a policy
     /// kind change, or an upload-retry deadline not yet granted. A
     /// failed count query opens the gate without caching (the probe's
-    /// own failure path decides). With every kind forbidden it reports
-    /// no files, exactly like the old early return, without touching
-    /// the cache.
+    /// own failure path decides). With every upload kind forbidden the
+    /// gate still caches the change count and the file detection: the
+    /// text path needs the file flag to keep copied file paths off the
+    /// wire, and unchanged ticks replay the cached flag with no probe.
     pub(super) fn open(
         &mut self,
         pasteboard: &dyn Pasteboard,
@@ -58,14 +59,12 @@ impl ChangeGate {
             policy.guest_upload_allowed("files"),
             policy.guest_upload_allowed("image"),
         );
-        if allowed == (false, false) {
-            return Some(false);
-        }
         let Ok(count) = pasteboard.change_count() else {
             return None;
         };
         let due = due_retry(state_dir);
-        let retry = due.is_some_and(|due| self.retry_granted != Some(due));
+        let retry =
+            (allowed.0 || allowed.1) && due.is_some_and(|due| self.retry_granted != Some(due));
         if self.last == Some(count) && self.allowed == allowed && !retry {
             return Some(self.detection.has_files);
         }
@@ -379,8 +378,19 @@ mod tests {
         );
         assert_eq!(
             gate.open(&fake, dir.path(), &policy(false, false)),
-            Some(false),
-            "nothing allowed reports no files"
+            None,
+            "a policy switch to text-only still detects files once"
+        );
+        assert!(gate.record(true));
+        assert_eq!(
+            gate.open(&fake, dir.path(), &policy(false, false)),
+            Some(true),
+            "text-only unchanged ticks replay the cached file flag without probing"
+        );
+        assert_eq!(
+            gate.open(&fake, dir.path(), &policy(false, true)),
+            None,
+            "re-enabling image uploads re-runs the detection"
         );
         gate.invalidate();
         assert_eq!(
