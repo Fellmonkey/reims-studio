@@ -28,8 +28,8 @@ use reims_guest_agent::apps::plist::{
     is_binary_plist, parse_info_plist, parse_mount_point, top_level_strings,
 };
 use reims_guest_agent::apps::protocol::{
-    ErrorCode, JobOutcome, decode_root_job, decode_user_job, encode_result_envelope,
-    parse_job_envelope,
+    ErrorCode, JobOutcome, LaunchArgs, LaunchTarget, UserJob, decode_root_job, decode_user_job,
+    encode_result_envelope, parse_job_envelope,
 };
 use reims_guest_agent::apps::root::{RootPkgConfig, handle_root_job_body};
 use reims_guest_agent::apps::staging::{StagedKind, parse_inbox_path, validate_staged};
@@ -1072,4 +1072,201 @@ fn root_install_pkg_validates_runs_installer_and_replays_cache() {
     assert_eq!(value["error"]["detail"]["exit"], 3);
     let _ = pkg;
     let _ = directory2;
+}
+
+#[test]
+fn system_app_roots_list_dedupe_launch_and_stay_protected() {
+    let directory = tempfile::tempdir().expect("temp");
+    let mut config = test_config(directory.path());
+    let sys_root = directory.path().join("sys-apps");
+    let sys_utils = sys_root.join("Utilities");
+    let crypt = directory.path().join("cryptex-apps");
+    std::fs::create_dir_all(&sys_utils).expect("sys utils");
+    std::fs::create_dir_all(&crypt).expect("cryptex root");
+    config.system_applications_dirs = vec![sys_root.clone(), sys_utils.clone(), crypt.clone()];
+    let platform = FakePlatform::new();
+    let backend = CoreBackend::new(config.clone(), Arc::new(platform.clone()));
+
+    let user_notes = write_app(
+        &config.applications_dir,
+        "Notes.app",
+        "com.apple.Notes",
+        "Notes",
+        &["x86_64"],
+        Some("4.0"),
+    );
+    let system_notes = write_app(
+        &sys_root,
+        "Notes.app",
+        "com.apple.Notes",
+        "Notes",
+        &["x86_64"],
+        Some("4.0"),
+    );
+    let terminal = write_app(
+        &sys_utils,
+        "Terminal.app",
+        "com.apple.Terminal",
+        "Terminal",
+        &["x86_64", "arm64"],
+        Some("2.14"),
+    );
+    let safari = write_app(
+        &crypt,
+        "Safari.app",
+        "com.apple.Safari",
+        "Safari",
+        &["x86_64"],
+        Some("26.0"),
+    );
+    // An `.app` nested inside another bundle must not be listed.
+    write_app(
+        &terminal.join("Contents").join("Helpers"),
+        "Inner.app",
+        "com.example.Inner",
+        "Inner",
+        &["x86_64"],
+        Some("1.0"),
+    );
+    let png = png_signature_256();
+    platform.with(|state| {
+        state.icons.insert(safari.clone(), png.clone());
+        state.icons.insert(terminal.clone(), png.clone());
+    });
+
+    let result = expect_ok(parse_and_run(
+        &backend,
+        "list_apps",
+        json!({"with_icons": true, "icon_size": 256, "max_icons": 48}),
+    ));
+    let apps = result["apps"].as_array().expect("apps");
+    let names: Vec<&str> = apps
+        .iter()
+        .map(|app| app["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, vec!["Notes", "Safari", "Terminal"]);
+    let notes = apps
+        .iter()
+        .find(|app| app["bundle"] == "com.apple.Notes")
+        .expect("notes");
+    assert_eq!(
+        Path::new(notes["path"].as_str().expect("notes path")),
+        user_notes.as_path(),
+        "user root wins the duplicate bundle id"
+    );
+    let safari_entry = apps
+        .iter()
+        .find(|app| app["bundle"] == "com.apple.Safari")
+        .expect("safari");
+    assert_eq!(
+        Path::new(safari_entry["path"].as_str().expect("safari path")),
+        safari.as_path()
+    );
+    let terminal_entry = apps
+        .iter()
+        .find(|app| app["bundle"] == "com.apple.Terminal")
+        .expect("terminal");
+    assert_eq!(
+        Path::new(terminal_entry["path"].as_str().expect("terminal path")),
+        terminal.as_path(),
+        "nested Utilities bundle is listed once"
+    );
+    assert_eq!(terminal_entry["arch"], json!(["arm64", "x86_64"]));
+    assert!(
+        apps.iter().all(|app| app["bundle"] != "com.example.Inner"),
+        "nested bundle inside an .app must not be listed"
+    );
+    let icons = result["icons"].as_array().expect("icons");
+    assert_eq!(icons.len(), 2);
+    assert!(
+        icons
+            .iter()
+            .any(|icon| icon["bundle"] == "com.apple.Safari")
+    );
+    assert!(
+        icons
+            .iter()
+            .any(|icon| icon["bundle"] == "com.apple.Terminal")
+    );
+    assert_eq!(result["icons_truncated"], false);
+
+    // Bundle-id launch resolves a system app and opens its canonical path.
+    platform.with(|state| {
+        state.running.push(RunningAppInfo {
+            pid: 700,
+            bundle: String::from("com.apple.Safari"),
+            path: Some(safari.to_string_lossy().into_owned()),
+        });
+    });
+    let launched = expect_ok(parse_and_run(
+        &backend,
+        "launch",
+        json!({"bundle": "com.apple.Safari"}),
+    ));
+    assert_eq!(launched["pid"], 700);
+    assert!(platform.command_args("open").iter().any(|args| {
+        args.first().is_some_and(|arg| arg == "-a") && Path::new(&args[1]) == safari.as_path()
+    }));
+    // Absolute system-root launch paths are accepted by the backend and by
+    // the protocol shape check for real POSIX system paths.
+    let path_job = UserJob::Launch(LaunchArgs {
+        target: LaunchTarget::Path(safari.to_string_lossy().into_owned()),
+    });
+    let launched = expect_ok(backend.execute(&path_job));
+    assert_eq!(launched["pid"], 700);
+    let posix_inbound = parse_job_envelope(&job_body(
+        UUID_A,
+        "launch",
+        json!({"path": "/System/Applications/Notes.app"}),
+    ))
+    .expect("envelope");
+    assert!(decode_user_job(&posix_inbound).is_ok());
+
+    // Uninstalling a system app reports InvalidPath with the protected path
+    // and never moves it to the Trash.
+    let (code, detail) = expect_err(parse_and_run(
+        &backend,
+        "uninstall",
+        json!({"bundle": "com.apple.Safari"}),
+    ));
+    assert_eq!(code, ErrorCode::InvalidPath);
+    assert_eq!(
+        Path::new(detail.expect("detail")["path"].as_str().expect("path")),
+        safari.as_path()
+    );
+    assert!(safari.is_dir());
+    assert!(platform.with(|state| state.trashed.is_empty()));
+
+    // Installing a user app with the same bundle id does not touch or trash
+    // the system copy (install conflicts scan user roots only).
+    let source_dir = directory.path().join("safari-source");
+    let source = write_app(
+        &source_dir,
+        "Safari.app",
+        "com.apple.Safari",
+        "Safari",
+        &["x86_64"],
+        Some("27.0"),
+    );
+    let staged = config
+        .share_root
+        .join(".apps-inbox")
+        .join(UUID_A)
+        .join("Safari.app");
+    apps_support::copy_dir(&source, &staged);
+    let installed = expect_ok(parse_and_run(
+        &backend,
+        "install",
+        json!({
+            "path": format!(".apps-inbox/{UUID_A}/Safari.app"),
+            "kind": "app",
+            "sha256": "0".repeat(64),
+            "replace": true,
+        }),
+    ));
+    assert_eq!(installed["replaced"], false);
+    assert!(config.applications_dir.join("Safari.app").is_dir());
+    assert!(safari.is_dir(), "the system Safari bundle stays in place");
+    assert!(platform.with(|state| state.trashed.is_empty()));
+    let _ = (system_notes, user_notes);
 }

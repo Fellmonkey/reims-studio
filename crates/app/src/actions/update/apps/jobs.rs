@@ -417,7 +417,7 @@ pub(super) fn on_uninstall_confirm(studio: &mut Studio, bundle: String) -> Task<
         report_problem(studio, &vm, &problem, tile, true);
         return Task::none();
     };
-    if !apps_registry::valid_guest_app_path(&record.path) {
+    if !apps_registry::valid_guest_install_path(&record.path) {
         let problem =
             AppProblem::local_failed("InvalidPath", "apps-error-invalid-path", String::new());
         report_problem(studio, &vm, &problem, tile, true);
@@ -481,7 +481,7 @@ pub(crate) fn start_uninstall_external(
         ));
     };
     let name = record.name.clone();
-    if !apps_registry::valid_guest_app_path(&record.path) {
+    if !apps_registry::valid_guest_install_path(&record.path) {
         return Err(format!("app {bundle} has no valid installed path"));
     }
     let pending_busy = studio.apps.pending.values().any(|job| {

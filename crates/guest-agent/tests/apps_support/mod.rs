@@ -403,6 +403,7 @@ pub fn test_config(root: &Path) -> BackendConfig {
     }
     let mut config = BackendConfig::macos(&home, &share);
     config.applications_dir = apps;
+    config.system_applications_dirs = Vec::new();
     config.data_volume = data;
     config.launch_pid_wait_ms = 0;
     config.hdiutil = String::from("/fake/hdiutil");

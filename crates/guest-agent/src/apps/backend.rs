@@ -16,6 +16,10 @@ pub struct BackendConfig {
     pub applications_dir: PathBuf,
     /// Per-user applications directory (`~/Applications`).
     pub user_applications_dir: PathBuf,
+    /// Read-only system application roots listed/launched but never
+    /// installed to or uninstalled from (`/System/Applications`,
+    /// `/System/Applications/Utilities`, `/System/Cryptexes/App/System/Applications`).
+    pub system_applications_dirs: Vec<PathBuf>,
     /// Data volume probed for free space and APFS trim (`/System/Volumes/Data`).
     pub data_volume: PathBuf,
     /// `hdiutil` path.
@@ -54,6 +58,11 @@ impl BackendConfig {
             home,
             share_root: share_root.into(),
             applications_dir: PathBuf::from("/Applications"),
+            system_applications_dirs: vec![
+                PathBuf::from("/System/Applications"),
+                PathBuf::from("/System/Applications/Utilities"),
+                PathBuf::from("/System/Cryptexes/App/System/Applications"),
+            ],
             data_volume: PathBuf::from("/System/Volumes/Data"),
             hdiutil: String::from("/usr/bin/hdiutil"),
             ditto: String::from("/usr/bin/ditto"),
