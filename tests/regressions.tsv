@@ -623,9 +623,9 @@ local/622	A title-only window snapshot forced a full surface redraw instead of u
 local/623	A guest window move was applied immediately or redrew every surface instead of settling and exposing only the moved surface	guest_move_is_held_until_settled_then_exposes_only_the_moved_surface
 local/624	Fresh damage for a pending guest geometry change waited for the settle timer instead of applying the new placement immediately	fresh_damage_for_pending_geometry_applies_the_new_placement
 local/625	Focus picked the smart modifier context from the stale guest frontmost app instead of the focused surface's app	focus_uses_the_focused_surface_for_modifier_context
-local/626	A key sent right after focusing an App window reached the guest before the synthetic title-bar activation click	focus_activation_click_is_queued_before_later_keys
-local/627	A forwarded click on the focused surface did not cancel the standalone focus activation click, sending an extra title-bar click	forwarded_click_cancels_standalone_focus_activation_click
-local/628	Hidden or tiny surfaces received a synthetic focus activation click	focus_on_hidden_or_tiny_surface_skips_activation_click
+local/626	A key sent right after focusing an App window did not raise the guest window without moving the pointer	focus_emits_raise_request_without_pointer_motion_or_delayed_click
+local/627	A forwarded click on the focused surface sent an extra synthetic title-bar click and pointer motion	forwarded_click_reaches_guest_without_focus_pointer_motion
+local/628	Hidden surfaces received a synthetic focus activation or raise request	hidden_surface_skips_raise_while_visible_tiny_surface_raises
 local/629	User resized or moved events forced a full redraw instead of only reporting the geometry effect	resized_and_moved_by_user_only_emit_the_geometry_effect
 local/630	Windows App windows were fit-shrunk and centered instead of mapping guest points one to one	native_policy_keeps_app_windows_one_to_one_without_fit_shrink
 local/631	Oversized guest windows under the Native policy were shrunk instead of clipped to the display	native_policy_clips_to_display_and_never_shrinks_oversized_windows
@@ -654,3 +654,32 @@ local/653	A failed fresh guest upload let host text overwrite the new guest copy
 local/654	Copied file paths leaked to the host as clipboard text when files and images uploads were disabled	multi_file_paths_never_upload_as_text_with_files_and_images_off
 local/655	Oversize or file-path text stayed stuck in the seen-text marker after it became eligible	ineligible_text_uploads_once_it_becomes_eligible
 local/656	The guest change gate skipped detection or probed every tick when typed uploads were off or policy changed	gate_replays_or_opens_on_change_policy_and_retry
+local/657	Resize target projection lost the per-window offset for dragged edges	resize_rect_follows_new_host_edges_with_constant_offset
+local/658	Parts of a window covered by another guest window stayed black instead of using confirmed pixels	covered_part_of_a_window_is_filled_from_confirmed_clean_cache
+local/659	Fresh damage did not invalidate cached pixels and a stack change kept unconfirmed captures	damage_invalidates_clean_and_stack_change_drops_pending_capture
+local/660	Moving or resizing windows without changing the window id list kept stale pending captures	cover_change_with_the_same_window_list_drops_pending_capture
+local/661	Geometry changes kept serving the old cached window frame	geometry_change_invalidates_cached_window_frame
+local/662	Resizing the host client stretched or misplaced the old frame instead of anchoring it one to one	anchored_paint_geometry_keeps_content_at_the_grab_edge
+local/663	Guest tablet pointer mapping did not stay in range at the display corners and center	tablet_mapper_corners_center_and_scale
+local/664	The green traffic-light button entered macOS fullscreen with a forwarded double-click	zoom_option_click_sequence_presses_and_releases_alt_around_the_click
+local/665	Resize hit testing swallowed traffic lights or missed edges and corners	resize_band_and_corner_zone_cover_edges_without_swallowing_traffic_lights
+local/666	Resize hits did not map to the right cursors and SC_SIZE commands	resize_hits_map_to_codes_cursors_and_sc_size_commands
+local/667	Finishing a host edge resize did not force a reconciliation present	geometry_settled_forces_a_reconciliation_present
+local/668	Resize drags targeted stale client coordinates and overshot the guest window	guest_pointer_move_is_independent_of_stale_placements
+local/669	Absolute guest pointer moves were not mapped to tablet coordinates	tablet_mapper_maps_absolute_guest_points_and_clamps
+local/670	Resize drags were sent as client-relative moves instead of absolute guest coordinates	resize_drags_emit_guest_display_absolute_moves
+local/671	Restoring a zoomed window left stale foreign pixels in windows underneath	zoom_like_grow_and_restore_repaints_the_back_window_from_master
+local/672	Windows whose visible region grew were not repainted without new RFB damage	visible_growth_reveal_exposes_without_new_damage
+local/673	Occlusion captures taken while geometry was settling were confirmed as clean pixels	held_geometry_blocks_occlusion_captures_and_confirmation
+local/674	Traffic-light detection missed the standard and inset button clusters	detects_standard_and_inset_button_clusters_at_native_scale
+local/675	Traffic-light detection did not scale to doubled framebuffer density	detects_button_clusters_with_doubled_framebuffer_density
+local/676	Traffic-light detection invented centers for gray or missing buttons	gray_buttons_or_missing_clusters_fall_back_to_none
+local/677	Covered or clipped title strips still produced traffic-light centers	covered_or_clipped_button_strip_is_not_detected
+local/678	Detected traffic-light centers never reached the surface placement	detected_centers_land_in_the_surface_placement
+local/679	Gray inactive buttons lost the last detected traffic-light centers or standard fallback	gray_restyles_keep_last_detected_centers_and_fall_back_to_standard
+local/680	Zoom clicks were not routed to the detected green button center	zoom_click_route_targets_the_detected_button_center
+local/681	The title bar hit test used fixed traffic-light constants and the wrong title band	titlebar_hit_matches_standard_traffic_lights_and_title_band
+local/682	Inset Finder-style green buttons were forwarded as raw client clicks	inset_titlebar_hit_uses_detected_centers_and_never_forwards_the_zoom_area
+local/683	Resize zones overlapped detected standard and inset traffic lights	resize_hit_test_excludes_standard_and_inset_button_centers
+local/684	Zoom clicks targeted a fixed offset instead of the detected zoom center	zoom_option_click_targets_the_detected_zoom_center
+local/685	Corner resize grabs landed where macOS treated the drag as a single edge	resize_grab_points_inset_edges_and_rounded_corners

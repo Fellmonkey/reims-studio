@@ -404,21 +404,32 @@ leaves `apps.json` and both icon caches alone.
   strip. Mac mode, popups and the menu bar strip have no host drag/resize zone
   (compositor shortcuts such as Super+drag may move them). Focus and raise use
   the compositor's activation protocol when it is available.
-- On Windows App windows, hit testing is done in guest window points:
-  traffic-light circles sit at close (16, 14), minimize (35, 14) and zoom
-  (55, 14). The red close button and everything left of 76 pt forward input to
-  the guest; the yellow minimize button minimizes the host window to the
-  taskbar; the green zoom button forwards a double-click to the guest title
-  bar, which zooms the guest window instead of entering macOS fullscreen. The
-  top title band (guest y < 28 pt, x >= 76 pt) is a caption: a drag there runs
-  the Windows move loop, while a click without drag, a double-click and
-  right/middle clicks are forwarded to the guest. The initial position is
-  clamped into the primary work area; afterwards a window can be dragged
-  anywhere, including other monitors. A host move is kept as a per-surface
-  offset: the guest window does not move, sheets and popups follow their
-  owner's offset, guest layout updates keep the offset and closing the window
-  resets it. Host edge-resize is not supported on Windows; resize from the
-  guest window's own edges.
+- On Windows App windows, hit testing is done in guest window points using the
+  per-window traffic-light centers detected from the guest title strip
+  (standard close (15.5, 15.5), minimize (38.5, 15.5), zoom (61.5, 15.5), with
+  inset styles such as Finder detected a little further in; cached per surface
+  with the last known or standard centers as fallback). The red close button
+  stays client input forwarded to the guest; the yellow minimize button
+  minimizes the host window to the taskbar; the green zoom button sends a
+  synthetic Option-click at the detected zoom center, which zooms or fills the
+  guest window instead of entering macOS fullscreen. The rest of the button
+  cluster is swallowed by the host so a stray click cannot reach the guest as a
+  raw click. The top title band (guest y < 28 pt, right of the cluster) is a
+  caption: a drag there runs the Windows move loop, while a click without drag,
+  a double-click and right/middle clicks are forwarded to the guest. The
+  initial position is clamped into the primary work area; afterwards a window
+  can be dragged anywhere, including other monitors. A host move is kept as a
+  per-surface offset: the guest window does not move, sheets and popups follow
+  their owner's offset, guest layout updates keep the offset and closing the
+  window resets it.
+- On Windows, App windows also resize from their host edges and corners: edge
+  bands and corner zones show the system resize cursors, run the Windows
+  `SC_SIZE` loop while the surface applies each proposed rectangle live with an
+  anchored 1:1 repaint of the old frame (no stretching), and drive the guest
+  window through a synthetic pointer drag sent in absolute guest display points
+  from the grabbed edge or corner. When the drag ends, the host rectangle
+  reconciles to the final guest bounds (preserving the per-surface offset), so
+  an application minimum or maximum size snaps the host window back.
 - Closing a streamed app window through the host (taskbar Close, Alt+F4) sends
   a best-effort Cmd+W to the guest for application windows; the guest's red
   traffic-light close button is forwarded to the guest itself. The surface
@@ -437,14 +448,13 @@ leaves `apps.json` and both icon caches alone.
   chosen from the focused host surface's application bundle (falling back to
   the guest frontmost app when the surface has no bundle): host Ctrl acts as
   guest Cmd outside terminal applications, while known terminal bundles keep
-  raw Ctrl. Focusing an App window activates the guest window with a synthetic
-  title-bar click after 40 ms (cancelled by a click forwarded to the same
-  surface, clamped to window and display, skipped for hidden windows smaller
-  than 80×28 pt) so keys typed right after switching reach that window; a key
-  arriving earlier flushes the activation click first. Custom smart settings
-  and terminal lists are not exposed in Settings yet, and per-VM
-  `[[keymap.bindings]]` plus the CLI `--keymap` override are not applied to
-  streamed windows yet.
+  raw Ctrl. Focusing an App window activates the guest window through a
+  non-pointer `raise_window` job and a `RaiseWindow` engine effect (without
+  moving the guest pointer) so keys typed right after switching reach that
+  window; the smart modifier context updates immediately from the focused
+  surface. Custom smart settings and terminal lists are not exposed in Settings
+  yet, and per-VM `[[keymap.bindings]]` plus the CLI `--keymap` override are not
+  applied to streamed windows yet.
 - Unicode text that the QMP key path cannot express is posted to the guest
   bridge's `POST /input/type` route (64 KiB limit) for the existing staged
   paste path.
@@ -706,20 +716,28 @@ guest agent:
   (a per-surface offset not reported to the guest): the guest window stays at
   its position, Mission Control and guest snaps still show the guest position,
   and a later guest geometry change moves the host window by the guest delta
-  from where it was dragged; closing the window resets the offset. There is no
-  host edge-resize (resize from the guest window's own edges), and the green
-  button zooms the guest window with a forwarded double-click instead of
-  entering macOS fullscreen. Rounded corners use a window region without
-  anti-aliasing or pixel alpha. Pixels are 1:1 in host logical pixels at 100%
-  DPI; on HiDPI the host scales the window, a guest framebuffer density other
-  than 1 differs in density, and host geometry is still taken once for the
-  primary monitor, so dragging to a monitor with a different DPI can produce
-  scale or offset mismatches until per-monitor DPI handling lands. The 40 ms
-  synthetic title-bar focus click can still fire an extra click if an OS focus
-  event arrives more than 40 ms apart from its own click. Closing a streamed
-  app window through the host is best-effort Cmd+W. Live verification of the
-  borderless 1:1 surfaces, native drag and multi-monitor placement, focus
-  activation and clipboard contention changes is still pending.
+  from where it was dragged; closing the window resets the offset. Guest pixels
+  are only available where the guest compositor draws them in the full display
+  frame: a part of a guest window that is covered by another guest window while
+  the host moves the covering window away can remain black or stale until the
+  guest repaints it, and a window area never exposed in the guest frame cannot
+  be recovered (confirmed cache fills cover areas that were visible earlier).
+  Host edge resizing follows the guest window through synthetic pointer drags;
+  if the grabbed edge is clipped or covered by another guest window, or the
+  guest application enforces its own minimum/maximum size, the host rectangle
+  snaps back to the final guest bounds after the drag. Traffic-light centers are
+  detected from saturated title-strip pixels: gray buttons on an inactive window
+  of an inset style (such as Finder) fall back to the standard centers, so a
+  first click in such a window's button cluster activates the window and is
+  swallowed until the colored title strip is detected (the next click zooms);
+  zoom clicks are deferred about 160 ms so activation reaches the guest first.
+  Rounded corners use a window region without anti-aliasing or pixel alpha.
+  Pixels are 1:1 in host logical pixels at 100% DPI; on HiDPI the host scales
+  the window, a guest framebuffer density other than 1 differs in density, and
+  host geometry is still taken once for the primary monitor, so dragging to a
+  monitor with a different DPI can produce scale or offset mismatches until
+  per-monitor DPI handling lands. Closing a streamed app window through the host
+  is best-effort Cmd+W.
 - **Clipboard limits.** Clipboard sync follows the active mirror only (a
   non-active VM's bridge clipboard contour is not synchronized); files and
   images are read in separate platform calls; a copied file under a text-only
