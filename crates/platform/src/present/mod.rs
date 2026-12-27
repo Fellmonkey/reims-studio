@@ -29,8 +29,12 @@ mod mapping;
 #[cfg(test)]
 mod tests;
 
+mod wayland;
+
 #[cfg(windows)]
 mod win32;
+
+pub use wayland::WaylandBackend;
 
 /// The host window system a backend targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
