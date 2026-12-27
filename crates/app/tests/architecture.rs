@@ -755,7 +755,10 @@ fn crate_dependencies_point_downwards() {
         // Sans-I/O stream logic: standalone leaf by design.
         ("reims-stream", &[]),
         // Host APIs sit on core and the pure stream crate; testkit is dev-only.
-        ("reims-platform", &["reims-core", "reims-stream", "reims-testkit"]),
+        (
+            "reims-platform",
+            &["reims-core", "reims-stream", "reims-testkit"],
+        ),
         // Leaf helper binary: no workspace crate at all.
         ("reims-clip-tool", &[]),
         // Engine releases sit on core contracts; testkit is dev-only.
@@ -763,7 +766,10 @@ fn crate_dependencies_point_downwards() {
         // Vulkan layer selector: standalone by design.
         ("vk-gpu-select", &[]),
         // Loopback guest portal sits on core and the stream wire DTOs; testkit is dev-only.
-        ("reims-guest-bridge", &["reims-core", "reims-stream", "reims-testkit"]),
+        (
+            "reims-guest-bridge",
+            &["reims-core", "reims-stream", "reims-testkit"],
+        ),
         // Guest endpoint: core, the host-side bridge and testkit appear
         // only in [dev-dependencies] (integration fixtures over the wire).
         (
