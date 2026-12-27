@@ -81,7 +81,22 @@ shopt -s nullglob
 for rom in vendor/qemu/pc-bios/*.bin vendor/qemu/pc-bios/*.rom; do
   cp "$rom" "$root/bundle/share/qemu/"
 done
+# VNC loads its keyboard map at startup through QEMU's keymap lookup
+# (`ui/keymaps.c` asks for `keymaps/en-us` from the data directory), and the
+# build tree does not always carry the generated keymaps. Ship the source
+# tree's set beside the ROMs so `-vnc` starts without an extra `-L` or `-k`.
+if [ -d vendor/qemu/pc-bios/keymaps ]; then
+  mkdir -p "$root/bundle/share/qemu/keymaps"
+  for keymap in vendor/qemu/pc-bios/keymaps/*; do
+    if [ -f "$keymap" ] && [ "${keymap##*/}" != meson.build ]; then
+      cp "$keymap" "$root/bundle/share/qemu/keymaps/"
+    fi
+  done
+fi
 shopt -u nullglob
+if [ ! -f "$root/bundle/share/qemu/keymaps/en-us" ]; then
+  echo "warning: keymaps/en-us is missing from QEMU's pc-bios" >&2
+fi
 # kvmvapic is an x86 device; the warning is meaningless for the arm64 guest.
 if [[ "$guest_arch" == "x86_64" ]]; then
   test -f "$root/bundle/share/qemu/kvmvapic.bin" || \
