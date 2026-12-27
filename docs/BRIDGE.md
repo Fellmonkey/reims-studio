@@ -185,13 +185,13 @@ lease-based redelivery and idempotent result acceptance.
 Queues, leases and history live in an `AppsJobService` attached to one bridge
 session (`BridgeConfig::with_apps_jobs`); they are memory-only and disappear
 when the bridge session ends, so the host creates a fresh service per session.
-A bridge without an attached service answers every `/apps/*` and
-`/apps/root/*` route `503 Service Unavailable` with body `apps jobs disabled`.
-All four routes require the bridge bearer token (`401 Unauthorized` otherwise).
-The launcher does not attach the service to its bridge sessions yet (host app
-registry and job wiring are pending), so shipped sessions currently answer
-`503` until that wiring lands; the guest agent worker and root helper already
-speak the protocol and back off on `503`/`404`.
+The launcher attaches a fresh service to every bridge session it serves (GUI
+sessions, headless CLI-started bridges and the `--serve-bridge` daemon) and
+resets/forgets it when the VM stops. A bridge constructed without a service
+still answers every `/apps/*` and `/apps/root/*` route `503 Service Unavailable`
+with body `apps jobs disabled`; the guest agent worker and root helper back
+off on `503`/`404`. All four routes require the bridge bearer token
+(`401 Unauthorized` otherwise).
 
 | Route | Behavior |
 |---|---|
@@ -274,15 +274,29 @@ errors, including `503`/`404`), executes one job at a time on a blocking
 thread, and posts the result to `/apps/result`. It caches recent results in
 `apps-results.json` under its state directory and replays the cached body when
 a lease redelivers the same job id, so a repeated id never executes twice. Its
-operations are the allowlisted user ops above: it enumerates `/Applications`
-and `~/Applications` (`Info.plist` plus Mach-O architecture parsing in the
-agent, optional `lipo` fallback from the Command Line Tools), creates icons
-through `NSWorkspace`, opens apps through `/usr/bin/open -a`, installs
-`.dmg`/`.app` bundles with `hdiutil`/`ditto`/ad-hoc `codesign`, moves uninstalled
-bundles to the Trash, and performs raise/resize through AppKit and Accessibility
-(`_AXUIElementGetWindow` resolved dynamically via `dlsym`) and disk trim through
-`diskutil apfs trimspace`. It validates every staged path with `lstat` and
-canonical containment checks beneath the share root.
+operations are the allowlisted user ops above: `list_apps` enumerates
+`/Applications`, `~/Applications` and the read-only system roots
+`/System/Applications`, `/System/Applications/Utilities` and
+`/System/Cryptexes/App/System/Applications` (one nested directory level below
+each root, never inside a `.app`), deduplicating bundles by bundle id and path
+with priority `/Applications` → `~/Applications` → system roots. Each entry
+comes from `Info.plist` plus Mach-O architecture parsing in the agent
+(optional `lipo` fallback from the Command Line Tools), with icons created
+through `NSWorkspace`; `launch` opens bundle ids or guest-side absolute `.app`
+paths through `/usr/bin/open -a` (system apps included); `install` accepts
+`.dmg`/`.app` (user channel) and installs with `hdiutil`/`ditto`/ad-hoc
+`codesign`; `uninstall` moves user-root bundles (`/Applications`,
+`~/Applications`) to the Trash and refuses a system bundle with `InvalidPath`
+and `detail.path`; `raise_window`/`resize_window` use AppKit and Accessibility
+(`_AXUIElementGetWindow` resolved dynamically via `dlsym`), and disk trim uses
+`diskutil apfs trimspace`. Installs and uninstalls are limited to
+`/Applications` and `~/Applications`; system apps are listed read-only on the
+host side (`managed: false`) and can be launched, opened and used for host
+shortcuts. The agent validates every staged path with `lstat` and canonical
+containment checks beneath the share root; the launcher stages `.dmg`, `.pkg`
+and `.app` inputs into `<share>/.apps-inbox/<uuid-v4>/<name>` and cleans them
+after each install, when a bridge session starts (entries older than 24 hours)
+and when the VM stops.
 
 **Root package helper (opt-in).** The root tools daemon polls
 `/apps/root/poll?agent=guest-tools-daemon` and executes `install_pkg` only when
@@ -295,8 +309,12 @@ reconcile passes. An optional `share_root=` line overrides the share root
 (300 s), waits briefly for a new/changed app bundle under `/Applications`,
 returns `"elevation":"root_helper"` in its success result, and replays cached
 results from `pkg-results.json`. The helper is opt-in and off by default; the
-launcher's `vm.toml` carries `pkg_helper = true|false` (default `false`), but
-the host does not write `pkg_helper=1` into the served root conf yet.
+launcher's `vm.toml` carries `pkg_helper = true|false` (default `false`), and
+every guest-tools payload generator writes `pkg_helper=1` or `pkg_helper=0`
+into the root `guest-tools-daemon.conf` (VM creation/settings, provisioning,
+clones, migration and the live bridge payload re-staged when the Settings
+toggle changes). The root daemon reconciles the key from the manifest-covered
+conf and restarts its transport on change.
 
 ## Windows: direct TAP, or capture hub (Npcap)
 

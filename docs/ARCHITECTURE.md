@@ -78,7 +78,9 @@ ReimsStudio/
 │   └── qmp.sock (or temp-dir fallback)  QMP endpoint of the running VM
 ├── share/                          guest-facing files (flat for the first/legacy VM, share/<vm>/ for additional VMs),
 │                                   incl. apply-dns.sh / disable-dns.sh /
-│                                   reims-dns-proxy.plist (guest DNS proxy, see below)
+│                                   reims-dns-proxy.plist (guest DNS proxy, see below) and
+│                                   .apps-inbox/<uuid>/<name> installer staging (cleaned after
+│                                   each install, on bridge start when stale, and on VM stop)
 ├── .reims-migration-incomplete     present only while a `data migrate` copy into
 │                                   this folder has not reached its commit point
 └── vms/<name>/
@@ -98,13 +100,15 @@ ReimsStudio/
     │                                 ready = boot-ok serial marker observed)
     ├── .reims-mcp-session.json     MCP session-clone marker (ownership authority
     │                                 for `session_delete`; absent on normal VMs)
+    ├── app-icons/<bundle>.ico      PNG-in-ICO app icons (engine default `icon_dir`;
+    │                                 used by Windows Start menu shortcuts; survive stop)
     └── runtime/                    Stream profile ephemeral state (created on Stream start)
         ├── stream.endpoint         published VNC endpoint line (unix:<path>)
         ├── stream.password         per-launch VNC password (owner-only, removed on stop)
         ├── session.view            current Stream view (app_windows | mac_mode)
         ├── vnc.sock                QEMU VNC AF_UNIX socket (or temp-dir fallback for long paths)
-        └── apps.json, app-icons/   reserved for the guest app library and icon cache
-                                    (not written yet); survive stop
+        ├── apps.json               host app registry v1 (atomic, owner-only); survives stop
+        └── app-icons/<sha>.png     cached 256x256 PNG app icons; pruned with the registry
 ```
 
 There is no `portable.flag`: portability comes from every path being relative to the launcher, plus UTF-8 names and the `longPathAware` manifest. The portable root resolves as `REIMS_PORTABLE_DIR` when set, else the binary's own directory when a `settings.toml`, `engines/` or `vms/` beside it marks a portable root (so a Linux menu launch starting in `$HOME` still finds the bundle beside the binary), else the current directory; `REIMS_PORTABLE_DIR` (or `Path=` in the .desktop entry) still overrides it explicitly.
@@ -124,7 +128,11 @@ Every persistent change the launcher makes outside the portable folder goes thro
 | Windows | Doctor fix `hyperv_hypervisor` | Hyper-V hypervisor and Hypervisor Platform features |
 | Windows | Doctor fix `tap-windows` | Bundled TAP-Windows driver staging and install, TAP adapter and network bridge membership, in one UAC prompt |
 | Windows | Bridge-mode TAP membership | TAP bridge membership check/prepare at bridge start |
+| Windows | App shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Reims Studio Apps\<name> (<bundle>).lnk` targeting the launcher with `--launch-app <bundle>` and the `.ico` icon |
+| Windows | App file associations | `HKCU\Software\Classes`: `.dmg` → `ReimsStudio.MacDiskImage`, `.pkg` → `ReimsStudio.MacPackage` open commands, and the `.app` folder verb `Install in Reims Studio` under `Directory\shell` |
 | Linux | Launch at login | `~/.config/autostart/reims-studio.desktop` (or `$XDG_CONFIG_HOME/autostart`) |
+| Linux | App shortcut | `$XDG_DATA_HOME/applications/<app_id>.desktop` (shared Wayland `app_id`) with `--launch-app <bundle>`, optional PNG icon in `hicolor/256x256/apps/<app_id>.png` |
+| Linux | App file associations | `$XDG_DATA_HOME/mime/packages/reims-studio-macos.xml`, `reims-studio-install-{dmg,pkg}.desktop` handlers, `update-mime-database` and `xdg-mime default` |
 | Linux | Doctor fix: `udmabuf` module | loads `udmabuf` and writes `/etc/modules-load.d/reims-studio.conf` |
 | Linux | Doctor fix: `kvm` group | adds the invoking account to the `kvm` group |
 | Linux | Doctor fix: `vm.max_map_count` | writes `vm.max_map_count` and `/etc/sysctl.d/99-reims-studio.conf` |
@@ -145,11 +153,13 @@ Every persistent change the launcher makes outside the portable folder goes thro
 
 Ownership is strict: only operations in the manifest are recorded and cleaned up; `list`, `status` and Settings show manifest entries, while a probe for a concrete mutation reports a pre-existing target as `present`. Pre-existing or user-created entries are never adopted or deleted; the launch-at-login toggle is the exception that manages its fixed app-named entry, including legacy entries. A recorded file whose content changes on the host becomes `stale` and cleanup leaves it in place. A failed apply rolls back partial work and records no manifest entry; cleanup also reverts residual owned state when a primary probe is already absent (for example a group membership or an attached uplink). Cleanup removes entries in reverse order and keeps `failed` and `stale` entries for retry or attention; it does not check live VM sessions, so stop running VMs before cleaning up. Windows TAP cleanup removes only the recorded adapter, its bridge membership and PnP device, and leaves the driver package in the Windows DriverStore, which other software may share.
 
+App shortcuts and file associations are `MutationSpec::AppShortcut` (id `app-shortcut:<bundle>`) and `MutationSpec::AppFileAssociations` (kind `app-file-associations`) entries recorded with fingerprints, so only manifest-owned entries are updated or removed. An unowned existing target (a foreign `.lnk`/`.desktop`, a foreign `xdg-mime` default, or another `.dmg`/`.pkg` default) is reported and refused, never adopted or overwritten; a recorded target changed on the host becomes `stale` and cleanup refuses it. Windows edits only per-user `HKCU\Software\Classes` (no `UserChoice`/Default Apps hash and no `DefaultIcon`); Linux refuses to replace an existing default handler, requires `xdg-mime` and `update-mime-database`, and strips only its own handler token from `mimeapps.list` on removal. The shared app-id helper `reims_platform::app_identity::{sanitize_app_id_part, desktop_app_id}` produces the same `reims-<bundle>` identity used for Wayland `app_id`/`StartupWMClass` and the `.desktop` filename.
+
 Elevation stays explicit and per action: each Doctor fix asks for Windows UAC or Linux `pkexec` (with `sudo` fallback) at apply time, and Linux bridge-mode TAP preparation uses the existing bounded privilege path at bridge start. The layer adds no services, drivers or background helpers and never elevates implicitly.
 
 `reims-studio --cli host integration list|status|cleanup [--json]` inspects entries and statuses; cleanup prints the plan and requires `--yes` to execute, and `--portable <dir>` selects the portable folder. JSON output includes the manifest path, entries and statuses, cleanup steps and counts; a cleanup run reports `removed`, `already_absent`, `skipped`, `failed` and `remaining`. Settings shows a **Host integration** card with the recorded mutations, their statuses and a **Clean up all host integration** action that first lists what will be removed, confirms, runs off the UI thread and reports removed and failed counts; it is localized in all seven locales and RTL-safe.
 
-Exceptions to the portable-folder promise: the explicit launch-at-login entry and explicit Doctor host fixes or Linux bridge-mode TAP preparation above (tracked in the manifest once they create host state); launcher self-update, which replaces the executable in place and extracts shipped extras beside it on Linux, not recorded as a host mutation; user-chosen outputs and destinations (diagnostics export, screenshots, custom storage folder, data migration destination) and transient runtime sockets/temp files; on NixOS the Nix module configures host prerequisites declaratively instead of the launcher; and the reboot/restart command, a one-shot elevation action rather than a persistent mutation. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for cleanup limits.
+Exceptions to the portable-folder promise: the explicit launch-at-login entry, explicit app shortcuts and file associations, and explicit Doctor host fixes or Linux bridge-mode TAP preparation above (tracked in the manifest once they create host state); launcher self-update, which replaces the executable in place and extracts shipped extras beside it on Linux, not recorded as a host mutation; user-chosen outputs and destinations (diagnostics export, screenshots, custom storage folder, data migration destination) and transient runtime sockets/temp files; on NixOS the Nix module configures host prerequisites declaratively instead of the launcher; and the reboot/restart command, a one-shot elevation action rather than a persistent mutation. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for cleanup limits.
 
 ## Runtime model
 
@@ -339,59 +349,153 @@ tools daemon long-polls `/apps/root/*` only when `pkg_helper=1` is set in its
 root-only `guest-tools-daemon.conf` (opt-in, off by default), verifies the
 staged `.pkg` path and SHA-256, runs `installer -pkg` without a shell, requires
 the success result to carry `"elevation":"root_helper"`, and caches results in
-`pkg-results.json`. The launcher has a typed client over the service
-(`crates/app/src/bridge/apps.rs`, `AppsJobClient`), but its bridge sessions do
-not attach the service and no host-side app registry exists yet: the routes
-answer `503` in the shipped launcher, `runtime/apps.json` and
-`runtime/app-icons/` stay reserved, the host-side inbox staging/registry/job
-wiring is the next step, and the Apps page library and `--launch-app` submit
-remain stubs until then.
+`pkg-results.json`. The launcher writes `pkg_helper=1|0` into the root conf
+from `VmConfig.pkg_helper` in every generator (VM create/settings/clone/migrate,
+offline provisioning and live bridge payload re-staging), and the **Package
+helper** toggle in Settings updates it. Every launcher bridge session — GUI,
+headless CLI bridge and the `--serve-bridge` daemon — attaches a fresh
+`AppsJobService`, so the routes answer `503` only for a bridge constructed
+without one. `crates/app/src/bridge/apps.rs` (`AppsJobClient`) is the typed
+client over the service (`list_apps`, `launch`, `install`, `install_pkg`,
+`uninstall`, `raise_window`, `resize_window`).
+
+**System applications.** The guest agent's `list_apps` scans `/Applications`,
+`~/Applications` and the read-only system roots `/System/Applications`,
+`/System/Applications/Utilities` and `/System/Cryptexes/App/System/Applications`
+(one nested directory level, never inside a `.app` bundle), deduplicating by
+bundle id and path with priority `/Applications` → `~/Applications` → system
+roots. System entries appear in the registry with `managed: false`; the host
+validates guest app paths against user and system roots (`valid_guest_app_path`)
+but install paths only against user roots (`valid_guest_install_path`), drops a
+forged managed system entry on load, and the guest returns `InvalidPath` with
+`detail.path` when asked to uninstall a system bundle. Launch, open and host
+shortcuts are allowed for system apps; install and uninstall are not.
+
+**Host app registry and app flows.** `crates/app/src/apps_registry.rs`
+(`icons.rs`, `staging.rs`) owns the per-VM registry
+`vms/<vm>/runtime/apps.json` (schema v1, atomic owner-only write, strict load
+validation; unknown schema or corrupt files load empty), caches 256×256 PNG
+icons in `runtime/app-icons/<sha>.png` and PNG-in-ICO files in
+`vms/<vm>/app-icons/<bundle>.ico` (the engine's default `icon_dir`), prunes
+unused icons after every save, and stages installers under the VM share's
+`.apps-inbox/<uuid-v4>/<name>` (`.part` plus atomic rename, streamed SHA-256,
+32 GiB and 100,000-entry/depth-64 limits, symlink/escape checks, free-space
+check of twice the size plus 1 GiB; cleanup after each attempt, stale entries
+older than 24 hours at bridge start, the whole inbox on VM stop). Registry
+merging keeps `managed` records until uninstall, mirrors `list_apps` updates and
+removes apps that disappeared from the guest.
+
+`crates/app/src/actions/update/apps.rs` and `apps/{jobs,install,problem}.rs`
+drive the flows: enqueue through `AppsJobClient`, await with `Task::perform`,
+allow one active install/uninstall/refresh job per VM with `launch`/`raise`
+queued in order, sync running apps and window ids from the `/windows` feed, run
+icon follow-up `list_apps` calls in chunks of at most 48, auto-sync when the
+Apps page opens or a session goes live, map every guest error code to an
+`apps-error-*` notice (and the helper-off refusal to the actionable banner),
+and show progress banners, placeholder tiles and toasts. The `--launch-app`
+hook enqueues a `launch` job on the VM's service and reports asynchronous
+failures with `stream-launch-app-not-found`/`stream-launch-app-failed` plus
+tray attention; an uninstall success or `NotFound` retires the app's owned host
+shortcut. `state/apps_state.rs` holds the pending jobs, deferred waits/installs,
+install dialog and running-app view.
+
+**Installing from the host and pipe v4.** The single-instance pipe protocol v4
+adds the additive `install_app` request (`cmd: ["install_app"]`, installer path
+in `args[0]`, optional `vm`) beside `launch_app`. Top-level
+`--install-app <path> [--vm <name>]` validates the host path (absolute or
+relative resolved against the cwd, existing regular `.dmg`/`.pkg` file or
+`.app` directory, no symlinks, no control characters, at most 4096 bytes;
+invalid input exits 2), forwards `install_app` to a running instance (accepted
+exits 0, refused exits 1) or cold-starts hidden with the Apps stage and the
+install pending. `crates/app/src/launch_app.rs` and `launch_app/flow.rs`
+generalize the open flow to `RequestKind::{Open, Install}`: both share the VM
+start, view switch, wake and login checks, 240 s budget, one active request,
+four queued and 3 s duplicate suppression (deduplicated separately per
+request kind). `request_app_install` validates path, busy state, package
+helper and live session, then stages on the next app tick and reuses the same
+install job pipeline; external install/uninstall failures also set the tray
+attention badge through `report_external_app_failure`. The CLI `app`
+commands (`crates/app/src/cli_cmd/app.rs`) expose `list` (local-only, reads the
+registry), `install`, `open`, `remove --yes` (without `--yes` an exit-2
+dry-run refusal) and `sync` over the same pipe handlers in
+`actions/update/apps/pipe.rs`; GUI-backed commands require the running
+launcher.
+
+**Host shortcuts and file associations.** `crates/app/src/app_integration.rs`
+(`installer.rs`) sits over `reims_platform::host_mutations`: it builds
+`MutationSpec::AppShortcut` and `MutationSpec::AppFileAssociations` entries,
+resolves the launcher path (Windows `current_exe()`; Linux
+`REIMS_LAUNCH_TARGET` → `APPIMAGE` → `current_exe()`), maps manifest probes to
+`Off`/`Active`/`NeedsRepair`/`Conflict`/`Failed`/`Unsupported` rows and an
+overall summary, and offers apply/remove per app, apply/remove all, repair of
+recorded entries, and owned-only shortcut retirement after uninstall. App
+shortcuts run the launcher with `--launch-app <bundle>`; file associations run
+it with `--install-app` for `.dmg`/`.pkg` (and the `.app` folder verb on
+Windows). Status and actions live in `state/shortcuts_state.rs`,
+`actions/update/apps/shortcuts.rs` and `ui/screens/settings/shortcuts.rs`
+(confirm dialog through the settings overlay); the Host integration card and
+cleanup also see the recorded app entries.
 
 **App launch hand-off, tray and pipe v4.** The single-instance pipe protocol is
 version 4: the request envelope gained an additive optional `target` field and
-the `launch_app` command (versions 1–3 still decode; older command requests
-serialize byte-for-byte as before, and a compact v4 alias is also accepted).
-On the GUI command line, `--tray` is the hidden tray start (same as
-`--background`), and `--launch-app <target> [--vm <name>]` validates the target
-(bundle identifier or absolute `.app` path) and optional VM name, sends a
-`launch_app` request to a running instance and exits with 0 on acceptance or 1
-on refusal without starting the UI; with no running instance it starts hidden
-in the tray (or visible on the Apps page when the tray is unavailable) with the
-request pending. The GUI `--portable <dir>` option sets the portable root before
-the root or pipe endpoint resolves. `crates/app/src/launch_app` (with the pure
-state machine in `launch_app/flow.rs`) keeps one active flow plus a queue of
-four, ignores duplicates for the same VM and target within 3 s or while already
-queued, and bounds the whole start/wake/wait-for-live flow to 240 s. It starts
-a stopped VM in the Stream profile in App windows for that request only
+the `launch_app` command, plus the additive `install_app` request
+(`cmd: ["install_app"]`, installer path in `args[0]`, optional `vm`; versions
+1–3 still decode; older command requests serialize byte-for-byte as before,
+and a compact v4 alias is also accepted). On the GUI command line, `--tray` is
+the hidden tray start (same as `--background`), `--launch-app <target>
+[--vm <name>]` validates the target (bundle identifier or absolute `.app`
+path) and optional VM name, and `--install-app <path> [--vm <name>]` validates
+an existing host `.dmg`/`.pkg` file or `.app` directory (relative paths resolve
+against the current directory, symlinks and invalid paths are usage errors).
+Both send their pipe request to a running instance and exit with 0 on
+acceptance or 1 on refusal without starting the UI; with no running instance
+they start hidden in the tray (or visible on the Apps page when the tray is
+unavailable) with the request pending. The GUI `--portable <dir>` option sets
+the portable root before the root or pipe endpoint resolves.
+`crates/app/src/launch_app` (with the pure state machine in
+`launch_app/flow.rs`) handles `RequestKind::{Open, Install}` through one flow:
+one active request plus a queue of four, duplicates for the same VM and target
+within 3 s or while already queued ignored (open and install deduplicated
+separately), and the whole start/wake/wait-for-live flow bounded to 240 s. It
+starts a stopped VM in the Stream profile in App windows for that request only
 (without rewriting `vm.toml`), switches a live Mac mode session to App windows,
 wakes a paused session once, waits for `live`, and reports terminal states as
-localized notices (`stream-launch-*`), log lines and a tray attention flag:
-unknown VM, missing `window-stream`, hibernated VM, Window-profile VM
-(`NeedsStreamProfile`, without restarting it automatically), waiting for login,
-Stream/start failures, timeout or a full queue. Once the VM is `live`, the
-narrow `request_app_open` hand-off returns `NotWired` in this build (info notice
-`stream-launch-app-not-wired`) until the app registry replaces it. The current
-tray stack has no native notification API, so attention is a red dot on the
-tray icon plus an `Action needed` tooltip suffix; opening the window clears it.
+localized notices (`stream-launch-*`/`stream-install-*`), log lines and a tray
+attention flag: unknown VM, missing `window-stream`, hibernated VM,
+Window-profile VM (`NeedsStreamProfile`, without restarting it automatically),
+waiting for login, Stream/start failures, timeout, invalid install target, busy
+or helper-off install or a full queue. Once the VM is `live`,
+`request_app_open` queues a `launch` job on the VM's app job service and
+`request_app_install` validates busy state, package helper and live session and
+defers staging to the next app tick (`DeferredInstall`); asynchronous launch
+and install failures also raise the tray badge. The current tray stack has no
+native notification API, so attention is a red dot on the tray icon plus an
+`Action needed` tooltip suffix; opening the window clears it.
 
-**Apps page and view controls.** The Apps page (`ui/screens/apps/mod.rs` and
-`tiles.rs`) is a pure view over `Studio` backed by `Studio.apps`
-(`AppsUiState`), the Apps message handlers in `actions/update/apps.rs`
-(`Domain::Apps`) and the shared decision table in `state/view_choice.rs`
-(persist on a stopped VM, switch live on an attached Stream session, or ask for
-a restart when the running profile differs). It shows the Stream status card,
-the Window / App windows / Mac mode control, gate cards in priority order (no
-capability, Window-profile start/switch, VM stopped, session inactive, waiting
-for login, Stream failed, agent/window feed not reporting) and the app library
-shell: search, skeleton/empty/search-empty/failure states, app tiles with
-state badges and disabled placeholder actions. The display-profile restart
-confirmation is `Modal::ViewSwitchRestart`; Settings adds the **App windows**
-card (preferred view, `headless_max_res`, capability row) and the **Power**
-card (idle pause, delay, wake-on-input note) in
-`ui/screens/settings/stream.rs`. The library's Refresh/Install handlers report
-"not connected" without calling the guest and the library list stays idle
-(loading skeleton) until the host app registry and bridge job service are
-wired, which is the next integration step.
+**Apps page and view controls.** The Apps page (`ui/screens/apps/mod.rs`,
+`tiles.rs`, `modals.rs`) is a pure view over `Studio` backed by
+`Studio.apps` (`apps_state.rs`: pending jobs, deferred waits/installs, install
+modal, confirmation and running apps), the Apps message handlers in
+`actions/update/apps.rs` (`Domain::Apps`) and the shared decision table in
+`state/view_choice.rs` (persist on a stopped VM, switch live on an attached
+Stream session, or ask for a restart when the running profile differs). It
+shows the Stream status card, the Window / App windows / Mac mode control,
+gate cards in priority order (no capability, Window-profile start/switch, VM
+stopped, session inactive, waiting for login, Stream failed, agent/window feed
+not reporting) and the real app library: search, loading/empty/search-empty/
+failure states, registry tiles with cached PNG icons or placeholders, version,
+Running/Installing/Failed badges, window count, inline errors, Open/Show/
+Uninstall actions, install and uninstall dialogs, progress banners and toasts.
+The display-profile restart confirmation is `Modal::ViewSwitchRestart`;
+Settings adds the **App windows** card (preferred view, `headless_max_res`,
+capability row, package-helper toggle) and the **Power** card (idle pause,
+delay, wake-on-input note) in `ui/screens/settings/stream.rs`, and the
+**Shortcuts and file types** card in `ui/screens/settings/shortcuts.rs`
+(backed by `state/shortcuts_state.rs` and
+`actions/update/apps/shortcuts.rs`, confirmation overlay
+`screens::settings::shortcuts_overlay`). `Studio.shortcuts` holds the host
+integration summary/loading/confirm state; the Host integration card continues
+to list the same manifest entries and cleanup removes the owned app entries.
 
 **Runtime and lifecycle.** `vms/<name>/runtime/` holds the ephemeral
 `stream.endpoint`, `stream.password`, `session.view` and `vnc.sock` described
@@ -404,9 +508,12 @@ mux), the `/windows` feed and the per-VM drag relay. One session slot exists per
 launcher process; a second VM is refused until the first session stops.
 `stream start`, `view`, `status`, `pause` and `resume` are CLI commands answered
 by the running launcher over the single-instance pipe (without a launcher only
-`stream status` runs, from disk state); the `--launch-app` flow is ticked from
-`Message::Tick` while active and reuses the same VM start and session attach
-path. `vm start`/`restart` select the Stream
+`stream status` runs, from disk state); the `--launch-app`/`--install-app` flow
+is ticked from `Message::Tick` while active and reuses the same VM start and
+session attach path, while `app` CLI commands and pipe `install_app` are
+handled by the app pipe handlers. Starting a bridge session clears stale
+`.apps-inbox` directories older than 24 hours; stopping a VM resets the app job
+service, clears the VM's inbox and forgets its pending UI jobs. `vm start`/`restart` select the Stream
 profile when `default_view_mode` says so, and `vm stop`/`force-stop`/`restart`/
 `delete`, the liveness watchdog and `Message::Exit` shut the session down
 first. Exiting the launcher stops the engine, mux and bridge but leaves the VM
@@ -455,7 +562,7 @@ The GUI uses iced HEAD (`0.15.0-dev`, git pin `82c1e9e`) with `vello-cpu` as the
 Stateful `Component` is deprecated in iced, so the launcher does not build its own widgets. Instead:
 
 - Every screen is a pure function `fn(&Studio, &Theme) -> Element<'_, Message, Theme>`; there is no per-screen state and no `update` inside the UI.
-- All mutable state lives in `Studio` (defined with `Message` in `state.rs`; startup and boot sequence in `boot/`). `update` (`actions/update/mod.rs`) only routes a `Message` to its domain handler (`actions/update/<domain>` modules, one scenario per function), mapping it to a new state plus a `Task<Message>`, which keeps the reducer testable without a window. `Studio` keeps only shell-level fields at the top level (portable root, stage, catalog selection, pending action, status/toasts/logs, cached `vm_config`); each domain's fields live in a named sub-state struct in `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`, `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`, `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`, `apps`, `launch_app`), so the macOS installer flow (`installer`) and engine-bundle installs (`engine_install`) stay visibly separate, and the unattended-install panel (`autoinstall`, a view over the worker registry/checkpoint) and the data-folder migration card (`data_migrate`) each own their state instead of growing loose flags on `Studio`. The Apps page (`ui/screens/apps/`) renders `Studio.apps` and the Stream session status, while the `--launch-app` flow keeps its active request, queue, dedup memory and tray attention flag in `Studio.launch_app`. The autoupdate candidate likewise has a single source of truth: it rides inside `UpdateState` — including `Failed`, which keeps it for Retry — instead of a mirrored field on `Studio`. The engine update offer (`engine_update`) similarly carries its candidate inside `EngineUpdateState` (`Available`/`ReadyToApply`), plus the channel subscription and the extra fetched catalogs used only for evaluation.
+- All mutable state lives in `Studio` (defined with `Message` in `state.rs`; startup and boot sequence in `boot/`). `update` (`actions/update/mod.rs`) only routes a `Message` to its domain handler (`actions/update/<domain>` modules, one scenario per function), mapping it to a new state plus a `Task<Message>`, which keeps the reducer testable without a window. `Studio` keeps only shell-level fields at the top level (portable root, stage, catalog selection, pending action, status/toasts/logs, cached `vm_config`); each domain's fields live in a named sub-state struct in `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`, `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`, `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`, `shortcuts`, `apps`, `launch_app`), so the macOS installer flow (`installer`) and engine-bundle installs (`engine_install`) stay visibly separate, and the unattended-install panel (`autoinstall`, a view over the worker registry/checkpoint) and the data-folder migration card (`data_migrate`) each own their state instead of growing loose flags on `Studio`. The Apps page (`ui/screens/apps/`) renders `Studio.apps` and the Stream session status, the Settings shortcuts card renders `Studio.shortcuts` from host-mutation probes and manifest records, while the `--launch-app`/`--install-app` flow keeps its active request, queue, dedup memory and tray attention flag in `Studio.launch_app`. The autoupdate candidate likewise has a single source of truth: it rides inside `UpdateState` — including `Failed`, which keeps it for Retry — instead of a mirrored field on `Studio`. The engine update offer (`engine_update`) similarly carries its candidate inside `EngineUpdateState` (`Available`/`ReadyToApply`), plus the channel subscription and the extra fetched catalogs used only for evaluation.
 - Reuse comes from plain functions in `ui/widgets.rs` (for example `field`), `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, icon actions) and `ui/telemetry.rs` (resource meters), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under damage tracking.
 - Colors and typography come from the shadcn tokens via `ui/theme.rs`, and spacing/size numbers from `ui/tokens.rs`, so light and dark modes share one layout. The shared element alias `Ui` lives in the leaf module `ui/element.rs`, so screens do not depend on the `ui` parent module to name the renderer type.
 

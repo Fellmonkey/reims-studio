@@ -16,10 +16,10 @@ Stream profiles needs a stop and start.
 
 | Area | Status |
 |---|---|
-| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. |
+| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer. |
 | Linux x86-64 host | Preview implementation. Native presentation backends are implemented and selected from the session environment: Wayland when `WAYLAND_DISPLAY` names a session (`xdg_toplevel` surfaces, `FocusLive` geometry policy) or X11 when only `DISPLAY` is set (MIT-SHM surfaces with a `PutImage` fallback, `Mirror` geometry policy). Live verification on real Linux desktops is still pending. |
-| UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards and the app library shell; Settings has **App windows** and **Power** cards; profile changes that need a restart are confirmed in a dialog. |
-| Guest app management | **Partly implemented; host wiring pending.** The guest bridge and guest agent implement allowlisted app jobs (`/apps/*`, `/apps/root/*`) and the root package helper, but the launcher does not attach the job service or an app registry yet. The Apps page library therefore stays in its loading skeleton, Refresh and Install report that the service is not connected, tile actions are disabled, and `--launch-app` ends with a "not wired" notice without opening the app. |
+| UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards, and the live app library with icons, install/uninstall dialogs and progress banners; Settings has **App windows** (including the package helper toggle), **Power** and **Shortcuts and file types** cards; profile changes that need a restart are confirmed in a dialog. |
+| Guest app management | **Wired end to end.** The launcher attaches a fresh app-job service to every bridge session, owns the per-VM app registry (`runtime/apps.json`) and icon cache, and drives the Apps page, `--launch-app`, `--install-app` and the `app` CLI commands through guest `list_apps`, `launch`, `install`, `uninstall`, `raise_window` and root `install_pkg` jobs. Apps under `/System/Applications` and related system roots are listed read-only; `.pkg` installs need the opt-in package helper. Live checks on Windows covered `app sync`/`app list`, `.app` install, open (including a system app) and uninstall; real `.dmg`/`.pkg` installs, the package helper flow, host shortcuts/file associations and Linux shortcuts still need live verification. |
 | MCP tools | **Planned.** No MCP tools for the Stream profile or the guest window feed exist yet. |
 
 ## Requirements
@@ -43,11 +43,18 @@ Stream profiles needs a stop and start.
   streamed window (Mac mode is the easiest) and the session moves to `live` by
   itself.
 - **A running Reims Studio instance.** `stream start`, `stream view`,
-  `stream pause`, `stream resume` and `--launch-app` are answered by the running
-  launcher over the single-instance pipe, because that process owns the Stream
-  session. `stream status` also works without the launcher and reads the
-  on-disk state. With no running instance, `--launch-app` starts one hidden in
-  the tray with the launch pending.
+  `stream pause`, `stream resume`, `--launch-app`, `--install-app` and the
+  GUI-backed `app` CLI commands (`install`, `open`, `remove`, `sync`) are
+  answered by the running launcher over the single-instance pipe, because that
+  process owns the Stream session and the app pipeline. `stream status` and
+  `app list` also work without the launcher (reading the on-disk state). With
+  no running instance, `--launch-app` and `--install-app` start one hidden in
+  the tray with the request pending.
+- **Package helper for `.pkg` installs (opt-in).** Installing a `.pkg` runs
+  Apple's installer as root through the guest package helper inside the
+  guest-tools root daemon. It is off by default and enabled with the
+  **Package helper** toggle in **Settings → App windows**; `.dmg` and `.app`
+  installs do not need it.
 - **A host presentation backend.** Windows always uses the Win32 backend.
   Linux chooses from the session environment: a non-empty `WAYLAND_DISPLAY`
   selects the Wayland backend (even when `DISPLAY` is also set for XWayland);
@@ -73,7 +80,8 @@ Stream profiles needs a stop and start.
 ## Command line
 
 All commands take `--vm <name>` to pick the VM (the default VM otherwise) and
-the global `--portable <dir>` option where needed.
+the global `--portable <dir>` option where needed. `--vm` is also accepted by
+every `--cli` command and by `--mcp`; it is not treated as a GUI-only flag.
 
 ```bash
 reims-studio --cli stream start app_windows --vm macos-tahoe
@@ -111,37 +119,67 @@ cleans the runtime files again; a presentation backend that cannot start (for
 example Linux without `WAYLAND_DISPLAY`/`DISPLAY`) fails attach, stops the VM
 and cleans the runtime files.
 
-## Launching an app (`--launch-app`) and tray attention
+### App commands
+
+`app list` reads the host registry from disk and works without a running
+launcher. The other four commands are answered by the running launcher over
+the single-instance pipe and start asynchronous work; without a launcher they
+fail with `needs the running launcher instance: open Reims Studio first`.
+Without `--vm` the `app` commands use the `default` VM (unlike `--install-app`
+and the pipe `install_app` request, which default to the active VM).
+
+| Command | Behavior |
+|---|---|
+| `app list [--json] [--vm <name>]` | Lists the app registry recorded in `vms/<name>/runtime/apps.json` without contacting the guest. JSON reports `vm`, `guest_arch`, `updated_at_ms`, `count` and each app's `bundle`, `name`, `version`, `path`, `arch`, `managed` and `icon`. `managed: false` covers apps mirrored from the guest, including read-only system apps. |
+| `app install <path> [--vm <name>]` | Installs a `.dmg`/`.pkg` file or `.app` bundle into the guest through the same flow as `--install-app` and `--install-app`'s pipe request `install_app`. A relative path is resolved against the current directory and must exist; an invalid path is a usage error (exit 2). |
+| `app open <bundle\|path> [--vm <name>]` | Opens an app in App windows through the same launch flow as `--launch-app` (bundle identifier or guest-side absolute `.app` path). An invalid target is a usage error (exit 2). |
+| `app remove <bundle> --yes [--vm <name>]` | Uninstalls a managed app. Without `--yes` it refuses with exit code 2 and JSON `error`/`dry_run: true`; with `--yes` the app must be `managed` in the registry and no mutation job may be running. System apps are never removable. |
+| `app sync [--vm <name>]` | Refreshes the app list from the guest through the running launcher (requires a live Stream session and the app job service). Takes no arguments. |
+
+The top-level `--install-app <path> [--vm <name>]` GUI form is described
+below.
+
+## Launching and installing apps (`--launch-app`, `--install-app`) and tray attention
 
 `--launch-app <target>` asks a running Reims Studio to open an app in a VM's
 App windows. `<target>` is either a bundle identifier (`com.apple.Safari`, up
 to 128 bytes) or an absolute `.app` path (`/Applications/Safari.app`, up to
-1024 bytes, no control characters). `--vm <name>` picks the VM folder; without
-it the active VM is used.
+1024 bytes, no control characters); the guest accepts bundle ids and guest-side
+POSIX paths. `--install-app <path>` asks it to install a host `.dmg`/`.pkg`
+file or `.app` folder; the path may be relative (resolved against the current
+directory) or absolute, must exist and be a regular `.dmg`/`.pkg` file or a
+`.app` directory (symlinks, control characters and paths over 4096 bytes are
+refused with exit code 2). `--vm <name>` picks the VM folder; without it the
+active VM is used.
 
 ```bash
 reims-studio --launch-app com.apple.Safari
 reims-studio --launch-app /Applications/Notes.app --vm macos-tahoe
+reims-studio --install-app "D:\Downloads\Tools.dmg" --vm macos-tahoe
+reims-studio --install-app ./TestApp.app
 reims-studio --tray --portable "D:\ReimsStudio"
 ```
 
 - `--tray` is the hidden tray start, the same as `--background`; a second
   `--background`/`--tray` launch against a running instance exits silently
-  without focusing it. `--launch-app` implies a hidden tray start (if the tray
-  is unavailable the window stays visible on the Apps page).
+  without focusing it. `--launch-app` and `--install-app` imply a hidden tray
+  start (if the tray is unavailable the window stays visible on the Apps
+  page).
 - `--portable <dir>` on these GUI launches selects the portable folder before
   the portable root or pipe endpoint is resolved, so the request reaches the
   instance for that folder.
-- `--launch-app` cannot be combined with `--start-vm`; `--vm` requires
-  `--launch-app`; repeated `--launch-app`, `--vm` or `--portable` and the GUI
-  flags mixed with `--cli`/`--mcp`/`--check`/`--e2e`/`--help` are usage errors.
-- With a running instance, the launcher sends a protocol-v4 `launch_app`
-  request over the single-instance pipe and exits without starting the UI: it
-  prints `Opening <target> in VM <vm>` and exits 0 when accepted, or prints the
-  refusal and exits 1 (code 2 for a missing or invalid target, code 1 for an
-  unknown VM). Older v1–v3 pipe requests still decode unchanged.
+- `--launch-app` and `--install-app` cannot be combined with each other or
+  with `--start-vm`; `--vm` requires one of them; repeated `--launch-app`,
+  `--install-app`, `--vm` or `--portable` and the GUI flags mixed with
+  `--cli`/`--mcp`/`--check`/`--e2e`/`--help` are usage errors.
+- With a running instance, the launcher sends a protocol-v4 pipe request and
+  exits without starting the UI: `launch_app` (target) prints
+  `Opening <target> in VM <vm>` and `install_app` (installer path in `args`)
+  prints `Installing <name> in VM <vm>`; both exit 0 when accepted, or print
+  the refusal and exit 1 (code 2 for a missing or invalid target/path, code 1
+  for an unknown VM). Older v1–v3 pipe requests still decode unchanged.
 - With no running instance, the launcher starts hidden in the tray with the
-  launch pending.
+  launch or install pending; the Apps page is selected for an install.
 
 The pending flow is one active request with a small queue behind it:
 
@@ -153,24 +191,35 @@ The pending flow is one active request with a small queue behind it:
 | VM running in the Window profile (no Stream session in this launcher) | `stream-launch-needs-stream-profile` notice and log line, tray attention badge, window opened on the Apps page for the active VM; the VM is never restarted silently. |
 | VM stopped | Starts the VM in the Stream profile in App windows for this request only (`vm.toml` is unchanged), attaches the session and waits for `live`. |
 | Stream session running in Mac mode | Switches the live view to App windows, then waits for `live`. |
-| Stream session live in App windows | Hands the launch to the app service. |
+| Stream session live in App windows | Hands the request to the app service: queues a `launch` job for open, or stages the installer in the guest share inbox and queues `install`/`install_pkg` for install. |
 | Stream session paused | Wakes the session once, then waits for `live`. |
 | Stream session still starting, connecting, syncing, waking or waiting for a fresh window feed | Waits until `live`, bounded by a 240 s budget for the whole flow. |
 | Guest sits at the macOS login screen (`waiting_for_login` / no Aqua session) | Failure notice and log line, tray attention badge; the window is not opened (a cold start with no tray stays visible on the Apps page). |
-| Other Stream failure, start failure, timeout, or more than four queued launches | Failure notice (`stream-launch-*` key) and log line, tray attention badge. |
-| Same VM and target already active or queued, or submitted within 3 s | Duplicate is ignored; no second job is started. |
+| Other Stream failure, start failure, timeout, or more than four queued requests | Failure notice (`stream-launch-*`/`stream-install-*` key) and log line, tray attention badge. |
+| Same VM and open/install target already active or queued, or submitted within 3 s | Duplicate is ignored; no second job is started. Open and install requests are deduplicated separately. |
+| Install request while the VM already runs an install/uninstall/refresh job, or `.pkg` with the package helper off | Refused before staging (`apps-install-busy` or `apps-install-pkg-helper-off` notice, log line, tray badge); no guest job starts. |
 
-The actual guest launch is behind a narrow hand-off that is not connected in
-this build: once the VM is `live` in App windows, the launcher reports
-`stream-launch-app-not-wired` in the status line and log and does not send
-anything to the guest. Wiring the app service replaces that hand-off without
-changing the flow.
+Once the VM is `live` in App windows, `--launch-app` submits a `launch` job to
+the VM's guest app job service (bundle identifier or guest-side absolute `.app`
+path); a missing app or a failed launch is reported asynchronously with
+`stream-launch-app-not-found` or `stream-launch-app-failed`, a log line and the
+tray badge. `--install-app` validates the VM, busy state, package helper and
+live session, stages the installer on the next app tick and runs the same
+`install`/`install_pkg` job pipeline as the Apps page: the Apps page shows the
+progress banner and placeholder tile, success shows a toast and refreshes the
+registry, and failures show a localized notice (`stream-install-invalid`,
+`stream-install-failed`, `apps-install-busy`,
+`apps-install-pkg-helper-off` or the mapped `apps-error-*` key), a log line and
+the tray badge. Packaging validation is separate: a host Windows-style `.app`
+path passed to `--launch-app`/`app open` is accepted by the request parser but
+rejected by the guest launch job; use a bundle identifier or a guest path such
+as `/Applications/Notes.app`.
 
 There are no native tray notification popups in the current tray stack, so
 outcomes that need the user set a red dot badge on the tray icon and append
 `Action needed` to the tooltip, in addition to the localized status notice and
 log line. Opening the launcher window clears the badge. Successful hand-offs
-and the temporary "not wired" result do not raise the badge.
+do not raise the badge.
 
 ## Apps page and Settings
 
@@ -185,6 +234,9 @@ operates on the active VM:
   transitional phases, framebuffer size, fps, window count, idle-pause hint,
   localized error and notice lines, and lifecycle actions appropriate to the
   state (**Pause now**, **Resume**, **Retry**, **Stop VM**, **Restart VM**).
+  Opening the Apps page on a live session, or the session becoming live,
+  starts one automatic `list_apps` refresh for the active VM; **Refresh**
+  runs the same job on demand.
 - **View control**: the three-way **Window / App windows / Mac mode** selector
   with a tooltip for each view, a restart hint with **Restart now…** when the
   saved preference differs from the running profile, a paused note and a Mac
@@ -206,25 +258,66 @@ operates on the active VM:
 - **App library**: client-side search over app name and bundle identifier with
   a visible count, a six-tile loading skeleton in a 1–4 column grid (column
   breakpoints at 640/802/994 px), empty-library and empty-search states,
-  load-failure state, and app tiles with icon or placeholder, name, version,
-  Running / Installing / Failed badges, open-window count, inline error with
-  **Dismiss**, and **Open** / **Show** / **Uninstall…** buttons. The app
-  registry is not connected yet: the list stays in its loading skeleton, tile
-  actions are disabled with a "service not connected" tooltip, **Refresh**
-  reports `apps-refresh-not-connected`, and **Install…** opens a native file
-  picker filtered to `.dmg` and `.pkg` and then reports
-  `apps-install-not-connected` without sending the file to the VM. The empty,
-  search, error and tile states are ready for the registry wiring.
+  load-failure state, and app tiles from the host registry
+  (`vms/<vm>/runtime/apps.json`) with the cached 256×256 PNG icon or a
+  placeholder, name, version, Running / Installing / Failed badges,
+  open-window count, inline error with **Dismiss**, and **Open** / **Show** /
+  **Uninstall…** buttons. **Show** appears for a running app with a reported
+  window; **Uninstall…** appears only for apps installed through Reims Studio
+  (`managed: true`). Apps mirrored from the guest — including read-only system
+  apps under `/System/Applications` — have no **Uninstall** button. Running
+  state and open-window counts come from the `/windows` feed. A refresh reads
+  the guest list with 256×256 icons in chunks of up to 48 (`list_apps` with
+  icon follow-ups when truncated), merges it into the registry, updates the
+  tiles and prunes unused icons. Success shows a refreshed toast on a manual
+  refresh; failure sets the error banner and, when no data was loaded yet, a
+  failed list state.
+- **Install and uninstall**: **Install…** opens the install dialog with a
+  native `.dmg`/`.pkg` file picker and a `.app` folder picker. The dialog
+  explains `.dmg`/`.app` installs and, for `.pkg`, shows the package-helper
+  notice with a shortcut to **Settings → App windows**; **Install** is disabled
+  without a selection or when the helper is off for a `.pkg`. Staging copies
+  the file or folder into the VM share's `.apps-inbox/<uuid>/<name>` (see
+  *Runtime files*), submits `install` (user channel) or `install_pkg` (root
+  channel), shows a progress banner and placeholder tile (with the
+  administrator-rights note for `.pkg`), and cleans the staged copy on every
+  outcome. Errors map the guest error codes to `apps-error-*` messages (with
+  the package-helper callout for the helper-off refusal). **Uninstall…** asks
+  for confirmation and submits `uninstall` only for a `managed` registry entry
+  whose path is under `/Applications` or `~/Applications`; on success or a
+  guest `NotFound` the entry and its icons are removed. Owned host shortcuts
+  for the uninstalled app are retired as well.
 - **Settings → App windows** card: preferred view at start (three-way tabs),
   maximum headless resolution (`1280×720`, `1600×900`, `1920×1080`,
   `2560×1440`, `3840×2160`, or a saved non-standard value), a running-profile
-  restart hint, and the engine's `window-stream` capability row. Changes save
-  immediately into `vm.toml` (`default_view_mode`, `headless_max_res`) and are
-  validated before writing.
+  restart hint, the engine's `window-stream` capability row, and the
+  **Package helper** toggle (**Allow .pkg installs as administrator in the
+  guest**) with its explanation and on/off status. The helper is off by
+  default; enabling it writes `pkg_helper=1` into the guest-tools root
+  configuration (and re-stages the guest-tools payload on a running bridge so
+  the root daemon reconciles it), disabling writes `pkg_helper=0`. Changes
+  save immediately into `vm.toml` (`default_view_mode`, `headless_max_res`,
+  `pkg_helper`) and are validated before writing.
 - **Settings → Power** card: the idle pause toggle, idle delay (`1`, `5`, `10`,
   `30` or `60` minutes, or a saved value), a disabled always-on wake-on-input
   row with its explanation, and a scope note. Changes save immediately into
   the `[power]` table of `vm.toml`.
+- **Settings → Shortcuts and file types** card (Windows and Linux): status
+  badge and summary, **Refresh**, per-app shortcut rows from the registry with
+  state badge, conflict/error reason and **Create shortcut** / **Remove**
+  (manifest-only records are marked as not installed in this VM), and
+  **Repair** / **Remove all** actions with a confirmation dialog. Windows
+  exposes **Start menu shortcuts for installed apps**, **Associate .dmg and
+  .pkg with Reims Studio**, and **Add "Install in Reims Studio" for .app
+  folders** (the file-types and `.app`-verb toggles reflect the same
+  association record and switch together; the note explains that `.app` is a
+  folder matched by name in the classic Explorer menu and registered together
+  with `.dmg`/`.pkg`). Linux exposes **Desktop entries for installed apps**
+  and **Open .dmg and .pkg files with Reims Studio** plus a note that AppImage
+  and Nix-wrapper runs target that wrapper. Unsupported hosts show an
+  unavailable note instead of controls. Shortcut and association records are
+  owned by `host-mutations.json`: foreign or stale records are refused and
+  never removed, and **Host integration** cleanup removes the owned ones.
 
 All new UI strings are localized in all seven locales and follow the existing
 RTL rules. The cards show an explanatory line instead of controls when no VM
@@ -263,12 +356,23 @@ Windows the portable folder's ACL protects them.
 | `stream.password` | Per-launch 8-character ASCII alphanumeric VNC password, no newline. | Rewritten on every Stream start; removed on stop. |
 | `session.view` | Current view, `app_windows` or `mac_mode`. | Rewritten on view switch; removed on stop. |
 | `vnc.sock` | QEMU VNC AF_UNIX socket inside the runtime folder, or `<temp>/reims-stream/<hash>.sock` when the path would exceed the `sun_path` limit. | Removed on prepare/start, stop and cleanup. |
-| `apps.json`, `app-icons/` | Reserved for the guest app library and icon cache; the launcher does not write them yet. | Preserved across stops and runtime cleanup. |
+| `apps.json` | Host app registry v1 written atomically owner-only: `schema_version`, `updated_at_ms`, `guest_arch`, and `apps[]` with `bundle`, `name`, `path`, `version`, `arch`, `icon`, `source` (`listed` or `installed`), `managed` and `installed_at_ms`. A corrupt or foreign-schema file loads as empty; invalid records are dropped. | Preserved across stops and runtime cleanup; merged on every refresh, install and uninstall. |
+| `runtime/app-icons/<sha>.png` | Cached 256×256 PNG app icons (validated signature/IHDR, 8-bit RGB or RGBA, at most 64 KiB) referenced by `icon` as `app-icons/<sha>.png`. Unreferenced files are pruned after every registry save. | Preserved across stops; pruned with the registry. |
+| `vms/<name>/app-icons/<bundle>.ico` (beside `runtime/`) | Pure-Rust PNG-in-ICO wrapper around the cached PNG for each app, in the engine's default `icon_dir`; used by Windows Start menu shortcuts and available to the engine. | Preserved across stops; pruned when the app or icon is dropped. |
+
+Installer staging lives under the VM's guest-facing share root in
+`<share>/.apps-inbox/<uuid-v4>/<name>` (per-VM `share/<vm>/` for additional
+VMs): the file or `.app` tree is copied through a `.part` sibling with atomic
+rename, streamed SHA-256, a 32 GiB size cap, 100,000-entry and depth-64 limits
+for `.app`, symlink/escape checks, and a free-space check of twice the size plus
+1 GiB. The stage directory is removed after success or failure, stale
+`<uuid>` directories older than 24 hours are cleared when a bridge session
+starts, and the whole inbox is cleared when the VM stops.
 
 `cleanup_stream_runtime` removes `stream.endpoint`, `stream.password`,
 `session.view` and the VNC socket (including a published socket path) on
 `vm stop`, force-stop, restart, delete, launcher exit and failed starts; it
-leaves `apps.json` and `app-icons/` alone.
+leaves `apps.json` and both icon caches alone.
 
 ## Behavior
 
@@ -374,20 +478,51 @@ for the staged items and reports `dropped` or `cancelled` back. The drag-in
 relay, clipboard staging and drop rules are the same as in
 [ARCHITECTURE.md](ARCHITECTURE.md#drag-and-drop).
 
-### Guest app service
+### Guest app service and host app pipeline
 
-The guest bridge and guest agent carry the guest side of app management: two
-in-memory job channels (`/apps/poll|result` for the signed-in Aqua-session
-agent and `/apps/root/poll|result` for the root tools daemon), an allowlisted
-operation set (`list_apps`, `launch`, `install`, `uninstall`, `raise_window`,
-`resize_window`, `shrink_preflight`, `shrink`; root-only `install_pkg`), a
-Mach-O/FAT architecture parser, `.apps-inbox` staging validation and an opt-in
-root package helper (`pkg_helper=1` in the root tools conf). The launcher
-does not attach this service to its bridge sessions or own an app registry yet:
-in the shipped launcher the routes answer `503` until the app wiring lands, the
-Apps page library stays on its skeleton, and the `--launch-app` hand-off
-reports `stream-launch-app-not-wired`. The wire contract is in
-[BRIDGE.md](BRIDGE.md#guest-app-jobs-apps-and-appsroot).
+App management runs end to end between the launcher, the guest bridge and the
+guest agent:
+
+- **Bridge job service.** Every launcher bridge session (GUI, CLI headless
+  bridge and the `--serve-bridge` daemon) attaches a fresh in-memory
+  `AppsJobService` with two independent channels: `/apps/poll|result` for the
+  signed-in Aqua-session agent and `/apps/root/poll|result` for the root tools
+  daemon. Jobs are allowlisted (`list_apps`, `launch`, `install`, `uninstall`,
+  `raise_window`, `resize_window`, `shrink_preflight`, `shrink`; root-only
+  `install_pkg`), strictly validated, lease-redelivered and idempotent, with
+  the caps and error codes in
+  [BRIDGE.md](BRIDGE.md#guest-app-jobs-apps-and-appsroot). Stopping a VM resets
+  the service, clears the VM's `.apps-inbox` and forgets pending UI jobs.
+- **Host registry and icons.** `vms/<vm>/runtime/apps.json` mirrors the guest
+  list, records launcher-installed apps (`managed: true`, `source: installed`),
+  and is the single source for the Apps page and the shortcuts card. PNG icons
+  are cached under `runtime/app-icons/` and wrapped PNG-in-ICO under
+  `vms/<vm>/app-icons/`. Installs staged by the launcher live in the guest
+  share `.apps-inbox/<uuid>/<name>` and are cleaned on completion, at bridge
+  start (older than 24 hours) and at VM stop.
+- **Guest operations.** `list_apps` scans `/Applications`, `~/Applications`
+  and the read-only system roots `/System/Applications`,
+  `/System/Applications/Utilities` and
+  `/System/Cryptexes/App/System/Applications` (one nested directory level,
+  never inside a `.app`), deduplicating by bundle id and path in the order
+  `/Applications` → `~/Applications` → system roots. System apps are mirrored
+  with `managed: false`; they can be launched, opened and given host
+  shortcuts, but installs and uninstalls are limited to `/Applications` and
+  `~/Applications`. Uninstalling a system bundle returns `InvalidPath` with
+  `detail.path`, the host path validators accept system roots read-only, and
+  a forged `managed` system record is dropped when the registry loads.
+  `.dmg`/`.app` installs run as the signed-in user (with `hdiutil`, `ditto`
+  and ad-hoc signing); `.pkg` installs go through the root channel only when
+  the package helper is enabled (`pkg_helper=1` in the root guest-tools
+  configuration, written by the launcher from `VmConfig.pkg_helper` and the
+  **Settings → App windows** toggle).
+- **Actions.** Refresh/list, install (`.dmg`/`.pkg`/`.app`), open
+  (`launch` by bundle id), show (`raise_window` by pid/window id), uninstall
+  (only for managed entries) and shortcut management are driven from the Apps
+  page and the CLI. One install/uninstall/refresh job is active per VM at a
+  time; `launch` and `raise_window` are queued in order through the service.
+  Running state and window ids come from the `/windows` feed. `--launch-app`
+  and `--install-app` (and the `app` CLI commands) use the same pipeline.
 
 ### Session lifecycle
 
@@ -425,19 +560,46 @@ reports `stream-launch-app-not-wired`. The wire contract is in
   icons come from the compositor's `.desktop` mapping rather than `SetIcon`.
   X11 uses MIT-SHM 1.2+ with a core `PutImage` fallback, a 1-bit core cursor,
   a fixed `WM_CLASS`, no window icon, and no INCR/`XdndProxy` drag support.
-- **Guest app management is not wired to the launcher yet.** The guest-side
-  job service and agent worker exist, but the launcher does not attach the
-  bridge job service or maintain an app registry: the Apps page library shows
-  its loading skeleton, **Install…**, **Refresh** and tile actions are
-  placeholders, `--launch-app` reports `stream-launch-app-not-wired`, and
-  `apps.json` / `app-icons/` stay reserved. `VmConfig.pkg_helper` exists and
-  defaults off; the root conf `pkg_helper=1` opt-in is not written by the
-  launcher yet.
+- **App management live coverage.** Windows live checks covered `app sync`/
+  `app list`, installing a `.app` bundle, opening an app (including a system
+  app) and uninstalling a managed app against a signed-in guest. Real `.dmg`
+  and `.pkg` installations, the package-helper `.pkg` flow, Windows Start
+  menu/Explorer/HKCU shortcut and association behavior, and Linux GNOME/
+  `xdg-mime` shortcuts and associations are exercised by unit and platform
+  tests only and still need live verification. One calculator launch by bundle
+  id did not create a host window during the smoke run; whether that is app
+  behavior was not confirmed.
+- **App management limits.** Installs and uninstalls only manage bundles under
+  `/Applications` and `~/Applications`; system apps are read-only (launch/open
+  and shortcuts are allowed, uninstall returns `InvalidPath` with
+  `detail.path`). `.pkg` installs need the opt-in package helper (off by
+  default; the outdated-guest-tools warning key is not shown yet). Staging is
+  capped at 32 GiB, 100,000 entries and depth 64 with a free-space margin of
+  twice the size plus 1 GiB; there is no cancel of an in-flight staging or job
+  (the staged copy is cleaned on completion or VM stop). On Windows internal
+  `.app` symlinks are expanded while Unix keeps them. A host-path `.app`
+  target in Windows form (`C:\...`) is rejected asynchronously by the guest
+  launch job; use a bundle id or a guest path. For a non-active `--vm` only the
+  registry, notice, log and tray badge update; the active Apps page shows no
+  progress.
+- **Shortcut and file-association limits.** Host shortcuts and `.dmg`/`.pkg`
+  associations are owned manifest entries: foreign defaults and modified
+  records are refused and never removed, and **Remove all** removes only owned
+  entries. Windows registers per-user `HKCU\Software\Classes` only (the `.app`
+  verb appears in the classic Explorer context menu, on Windows 11 under
+  **Show more options**; `UserChoice` can keep a user's explicit default).
+  Linux refuses to replace an existing default handler, requires
+  `xdg-mime` and `update-mime-database`, does not restore a previous handler,
+  and a PNG icon switch from installed to external requires removing the
+  shortcut first. When an icon is missing the shortcut still works with the
+  platform fallback icon (Windows `.lnk` default, Linux generic icon); a later
+  **Repair** picks up an icon that appeared. AppImage and Nix-wrapper launches
+  target the wrapper/AppImage path; cross-OS manifest records are
+  shown as unavailable and left for their platform.
 - **No MCP tools** for Stream or guest apps yet.
-- **UI limits.** The Apps page is bound to the active VM; the app-grid states
-  for a populated library are ready but unfed; the display-profile conflict
-  dialog for a suspend snapshot captured under the other profile is not
-  implemented (the mismatch is reported only when resuming).
+- **UI limits.** The Apps page is bound to the active VM; the display-profile
+  conflict dialog for a suspend snapshot captured under the other profile is
+  not implemented (the mismatch is reported only when resuming).
 - **One Stream session per launcher**; no adoption of a running Stream VM after
   a launcher restart.
 - **No auto-login**: sign in through Mac mode or a streamed window after a cold
