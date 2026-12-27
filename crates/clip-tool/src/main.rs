@@ -164,9 +164,18 @@ fn prefers_x11(daemon_child: bool, x_server_reachable: bool) -> bool {
 fn dispatch_tool(parsed: &ParsedArgs) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        if prefers_x11(is_daemon_child(), x11::reachable()) {
-            return x11::run(parsed);
+        let daemon_child = is_daemon_child();
+        // Keep the probe connection alive across the X11 operation: closing
+        // the last client connection resets a bare Xvfb, and the serving
+        // child spawned for a write could otherwise be reset while it
+        // connects.
+        let probe = if daemon_child { None } else { x11::probe() };
+        if prefers_x11(daemon_child, probe.is_some()) {
+            let code = x11::run(parsed);
+            drop(probe);
+            return code;
         }
+        drop(probe);
         if let Some((tool, args, path)) = wayland_tool(parsed) {
             match exec_wayland_tool(&path, &args) {
                 Ok(code) => return code,

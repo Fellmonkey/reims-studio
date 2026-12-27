@@ -23,6 +23,7 @@ All notable changes to Reims Studio are recorded here. The format follows
 ### Fixed
 
 - ARM engine builds: the bundle collector no longer expects a standalone `reims-restore` binary (upstream `reims-restore` is a library linked into `reims-ctl`, which now receives arm64 IPSW restore directly), so the `Build engines (ARM)` workflow builds and publishes ARM bundles again.
+- Linux X11 clipboard helper: the X11 preference probe keeps its X11 connection open across the operation, so closing the only client connection to a bare Xvfb no longer resets the server between the probe and the serving child (intermittent `ConnectionReset`/`ConnectionRefused` in the X11 clipboard tests and CI).
 
 ## [0.6.6] - 2026-12-27
 

@@ -111,12 +111,15 @@ pub(super) fn create_window(
     Ok(window)
 }
 
-/// Whether `$DISPLAY`'s X server accepts a connection (X11 or XWayland).
-/// The native X11 backend is preferred whenever it does: reading a Wayland
-/// selection through `wl-paste` maps a helper window that steals focus on
-/// GNOME Wayland, while XWayland bridges the selection without any window.
-pub(super) fn reachable() -> bool {
-    RustConnection::connect(None).is_ok()
+/// Probes `$DISPLAY` and returns the live connection when an X server (X11
+/// or XWayland) accepts it. The caller keeps it open across the operation:
+/// closing the only X client connection resets a bare X server (Xvfb), and
+/// a serving child connecting during that reset can fail with
+/// `ConnectionReset` or `ConnectionRefused`.
+pub(super) fn probe() -> Option<RustConnection> {
+    RustConnection::connect(None)
+        .ok()
+        .map(|(conn, _screen)| conn)
 }
 
 /// Connects to `$DISPLAY` and creates the owner/requestor window.

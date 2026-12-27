@@ -19,12 +19,11 @@ use crate::args::{Mode, ParsedArgs};
 #[cfg(target_os = "linux")]
 use crate::wayland::is_daemon_child;
 
-/// Whether an X server `$DISPLAY` names accepts a connection; the native
-/// backend is then preferred even under Wayland (XWayland bridges the
-/// selection without mapping a focus-stealing helper window).
+/// Probes `$DISPLAY` for a reachable X server; the returned connection must be
+/// kept alive until the X11 operation ends (see [`conn::probe`]).
 #[cfg(target_os = "linux")]
-pub(crate) fn reachable() -> bool {
-    conn::reachable()
+pub(crate) fn probe() -> Option<x11rb::rust_connection::RustConnection> {
+    conn::probe()
 }
 
 /// Entry point for the X11 backend; maps the result to exit codes.
