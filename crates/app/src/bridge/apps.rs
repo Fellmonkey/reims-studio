@@ -175,6 +175,20 @@ pub(crate) fn resize_window_args(
     })
 }
 
+/// Builds the synchronous focus-activation handler that enqueues the guest
+/// `raise_window` job on the user channel without waiting for its result.
+pub(crate) fn raise_window_handler(
+    service: AppsJobService,
+) -> crate::stream_engine::engine::RaiseWindowHandler {
+    std::sync::Arc::new(move |pid, window_id| {
+        let _ = AppsJobClient::new(service.clone()).submit(
+            AppsChannel::User,
+            AppOp::RaiseWindow,
+            raise_window_args(pid, Some(window_id)),
+        );
+    })
+}
+
 /// Client over one shared [`AppsJobService`].
 #[derive(Debug, Clone)]
 pub(crate) struct AppsJobClient {
@@ -592,5 +606,15 @@ mod tests {
         let polled = service.poll_ready(AppsChannel::Root).expect("root job");
         assert_eq!(polled.id, root.id);
         assert_eq!(polled.op, AppOp::InstallPkg);
+    }
+
+    #[test]
+    fn focus_raise_handler_enqueues_raise_window_on_user_channel() {
+        let service = AppsJobService::new();
+        let handler = raise_window_handler(service.clone());
+        handler(412, 42);
+        let polled = service.poll_ready(AppsChannel::User).expect("raise job");
+        assert_eq!(polled.op, AppOp::RaiseWindow);
+        assert_eq!(polled.args, json!({"pid": 412, "window_id": 42}));
     }
 }

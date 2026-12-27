@@ -92,7 +92,10 @@ struct CacheEntry {
 /// sequence number arrives for the same stack generation, copying their pixels
 /// into the clean frame at that moment. A stack change invalidates all pending
 /// regions but keeps `clean`; geometry changes, `invalidate`, eviction and TTL
-/// free the whole entry.
+/// free the whole entry. Damage regions are subtracted from `clean` and
+/// pending captures through [`OcclusionCache::invalidate_region`], and
+/// [`OcclusionCache::invalidate_pending`] drops pending captures after a
+/// cover/geometry change.
 #[derive(Debug)]
 pub struct OcclusionCache {
     limits: CacheLimits,
@@ -136,6 +139,17 @@ impl OcclusionCache {
             entry.pending.clear();
         }
         true
+    }
+
+    /// Drops every pending capture batch without touching confirmed `clean`
+    /// regions. Used when the stack composition is unchanged by id but a
+    /// window moved, resized or changed visibility, so captures sampled before
+    /// the list update could contain pixels of another window.
+    pub fn invalidate_pending(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        for entry in self.entries.values_mut() {
+            entry.pending.clear();
+        }
     }
 
     /// Current stack generation (incremented on every observed stack change).
@@ -372,6 +386,51 @@ impl OcclusionCache {
         if let Some(entry) = self.entries.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
         }
+    }
+
+    /// Subtracts `damage` (master coordinates) from every cached window's
+    /// confirmed `clean` region and from every pending capture batch.
+    ///
+    /// Pixels that may have changed on screen can therefore never be served
+    /// from the cache until a later capture and confirmation. Subtracting is
+    /// exact while the remainder fits the region budget and under-approximates
+    /// (drops excess pieces) otherwise, so it never keeps a damaged pixel.
+    pub fn invalidate_region(&mut self, damage: &DamageRegion) {
+        if damage.is_empty() {
+            return;
+        }
+        for entry in self.entries.values_mut() {
+            let mut clean = entry.clean.clone();
+            for &rect in damage.rects() {
+                if clean.is_empty() {
+                    break;
+                }
+                clean = clean.subtract(rect);
+            }
+            entry.clean = clean;
+            let mut kept = Vec::with_capacity(entry.pending.len());
+            for mut batch in std::mem::take(&mut entry.pending) {
+                for &rect in damage.rects() {
+                    if batch.region.is_empty() {
+                        break;
+                    }
+                    batch.region = batch.region.subtract(rect);
+                }
+                if !batch.region.is_empty() {
+                    kept.push(batch);
+                }
+            }
+            entry.pending = kept;
+        }
+    }
+
+    /// Shared confirmed frame for window `id`, for present backends that need
+    /// to blit cached pixels (`BlitSource::Window`) alongside the master frame.
+    #[must_use]
+    pub fn frame(&self, id: u32) -> Option<Arc<Mutex<FrameBuffer>>> {
+        self.entries
+            .get(&id)
+            .map(|entry| Arc::clone(&entry.clean_buf))
     }
 
     /// Region known to contain only window `id`'s own confirmed pixels, or

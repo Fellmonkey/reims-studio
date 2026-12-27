@@ -381,6 +381,14 @@ pub(crate) fn apply_effect(status: &mut StreamStatus, effect: &EngineEffect) -> 
             "stream: {}: surface {surface} geometry changed by user",
             status.vm
         ))],
+        EngineEffect::RaiseWindow {
+            surface,
+            pid,
+            window_id,
+        } => vec![EffectOutcome::Log(format!(
+            "stream: {}: surface {surface} activated guest window {window_id} (pid {pid})",
+            status.vm
+        ))],
         EngineEffect::TypeText { text } => {
             if text.is_empty() {
                 Vec::new()

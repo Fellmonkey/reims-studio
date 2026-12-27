@@ -38,8 +38,9 @@ pub use reims_stream::session_sm::{
 pub use reims_stream::types::StreamView;
 
 pub use types::{
-    EngineCommand, EngineEffect, GuestDragHandler, KeymapConfig, RfbEndpoint, RfbTarget,
-    StreamEngineConfig, StreamEngineError, convert_host_drag_event, drag_sink_from_handler,
+    EngineCommand, EngineEffect, GuestDragHandler, KeymapConfig, RaiseWindowHandler, RfbEndpoint,
+    RfbTarget, StreamEngineConfig, StreamEngineError, convert_host_drag_event,
+    drag_sink_from_handler,
 };
 pub(crate) use window_feed::BridgeWindowSource;
 pub use window_feed::{

@@ -3,5 +3,6 @@
 mod flow;
 mod harness;
 mod input;
+mod occlusion;
 mod pause;
 mod presentation;

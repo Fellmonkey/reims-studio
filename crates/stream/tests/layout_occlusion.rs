@@ -475,6 +475,112 @@ fn pending_len_sums_pending_rectangles() {
     assert!(!clean.contains_point(8, 8));
 }
 
+#[test]
+fn damage_region_is_subtracted_from_clean_and_pending() {
+    let mut cache = cache();
+    cache.observe_stack(&[1], 0);
+    let master = fill_master(6, 24, 20);
+    let frame = Rect::new(4, 4, 10, 8);
+    let full_region = DamageRegion::from_rect(frame);
+    cache.capture(1, frame, &full_region, &master, 1, 10);
+    assert_eq!(cache.confirm(2, 20), vec![1]);
+
+    let mut damage = DamageRegion::empty();
+    damage.add(Rect::new(6, 6, 3, 3));
+    damage.add(Rect::new(4, 4, 1, 1));
+    cache.invalidate_region(&damage);
+    let clean = cache.clean_region(1).expect("cached");
+    assert!(!clean.contains_point(7, 7));
+    assert!(!clean.contains_point(4, 4));
+    assert!(clean.contains_point(5, 5));
+    assert!(clean.contains_point(13, 11));
+    let (_, ops) = cache.fill_ops(1, &full_region, (4, 4), 40).expect("cached");
+    for op in &ops {
+        for y in 0..op.src.h {
+            for x in 0..op.src.w {
+                let master_x = 4 + op.src.x + x;
+                let master_y = 4 + op.src.y + y;
+                assert!(
+                    !damage.contains_point(master_x, master_y),
+                    "damaged pixel must not be returned by fill_ops"
+                );
+            }
+        }
+    }
+
+    // Pending captures lose damaged pixels too and cannot promote them.
+    cache.capture(1, frame, &full_region, &master, 3, 30);
+    assert_eq!(cache.pending_len(1), 1);
+    cache.invalidate_region(&damage);
+    assert_eq!(cache.confirm(4, 40), vec![1]);
+    let clean = cache.clean_region(1).expect("cached");
+    for rect in damage.rects() {
+        let mut y = rect.y;
+        while y < rect.bottom() {
+            let mut x = rect.x;
+            while x < rect.right() {
+                assert!(!clean.contains_point(x, y));
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}
+
+#[test]
+fn pending_invalidation_drops_unconfirmed_captures_but_keeps_clean() {
+    let mut cache = OcclusionCache::new(CacheLimits::default());
+    cache.observe_stack(&[1], 0);
+    let master_a = fill_master(3, 24, 20);
+    let master_b = fill_master(15, 24, 20);
+    let frame = Rect::new(4, 4, 8, 6);
+    let region = DamageRegion::from_rect(frame);
+    cache.capture(1, frame, &region, &master_a, 1, 10);
+    assert_eq!(cache.confirm(2, 20), vec![1]);
+    let clean_before = cache.clean_region(1).expect("cached").clone();
+
+    // A geometry/cover change with the same id list drops pending only.
+    cache.capture(1, frame, &region, &master_b, 3, 30);
+    assert_eq!(cache.pending_len(1), 1);
+    let generation = cache.generation();
+    cache.invalidate_pending();
+    assert!(cache.generation() > generation);
+    assert_eq!(cache.pending_len(1), 0);
+    assert_eq!(cache.clean_region(1).unwrap(), &clean_before);
+    assert!(cache.confirm(4, 40).is_empty());
+    let (frame_buf, _) = cache.fill_ops(1, &region, (4, 4), 32).unwrap();
+    let pixels = frame_buf.lock().unwrap();
+    assert_eq!(frame_pixel(&pixels, 0, 0), pattern(3, 4, 4));
+}
+
+#[test]
+fn damage_inside_pending_batch_prevents_promotion() {
+    let mut cache = cache();
+    cache.observe_stack(&[1], 0);
+    let master = fill_master(12, 24, 20);
+    let frame = Rect::new(2, 2, 8, 6);
+    let full_region = DamageRegion::from_rect(frame);
+    cache.capture(1, frame, &full_region, &master, 1, 10);
+    let damage = DamageRegion::from_rect(Rect::new(4, 4, 2, 2));
+    cache.invalidate_region(&damage);
+    assert!(cache.pending_len(1) >= 1);
+    assert_eq!(cache.confirm(2, 20), vec![1]);
+    let clean = cache.clean_region(1).expect("cached");
+    assert!(!clean.contains_point(4, 4));
+    assert!(!clean.contains_point(5, 5));
+    assert!(clean.contains_point(6, 6));
+    assert!(clean.contains_point(2, 2));
+    assert!(clean.contains_point(9, 7));
+
+    let mut whole = OcclusionCache::new(CacheLimits::default());
+    whole.observe_stack(&[1], 0);
+    whole.capture(1, frame, &full_region, &master, 1, 10);
+    whole.invalidate_region(&full_region);
+    assert_eq!(whole.pending_len(1), 0);
+    assert!(whole.confirm(2, 20).is_empty());
+    assert!(whole.clean_region(1).unwrap().is_empty());
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Observe(u8, u64),

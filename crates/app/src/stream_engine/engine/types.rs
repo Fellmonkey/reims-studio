@@ -98,6 +98,11 @@ impl RfbTarget {
     }
 }
 
+/// Synchronous request to raise a guest window when a host surface gains
+/// focus (submitted as the guest `raise_window` job without moving the guest
+/// pointer).
+pub type RaiseWindowHandler = Arc<dyn Fn(i32, u32) + Send + Sync>;
+
 /// Callback receiving converted guest-bridge drag-in events from the
 /// Surface Host Thread.
 ///
@@ -133,6 +138,9 @@ pub struct StreamEngineConfig {
     pub icon_dir: Option<PathBuf>,
     /// Optional waker invoked after a new UI snapshot is published.
     pub snapshot_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional synchronous `raise_window` request handler for focus
+    /// activation.
+    pub raise_handler: Option<RaiseWindowHandler>,
 }
 
 impl fmt::Debug for StreamEngineConfig {
@@ -151,6 +159,7 @@ impl fmt::Debug for StreamEngineConfig {
             .field("power", &self.power)
             .field("icon_dir", &self.icon_dir)
             .field("has_snapshot_waker", &self.snapshot_waker.is_some())
+            .field("has_raise_handler", &self.raise_handler.is_some())
             .finish()
     }
 }
@@ -180,6 +189,7 @@ impl StreamEngineConfig {
             power: None,
             icon_dir: None,
             snapshot_waker: None,
+            raise_handler: None,
         }
     }
 
@@ -229,6 +239,13 @@ impl StreamEngineConfig {
     #[must_use]
     pub fn with_snapshot_waker(mut self, waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.snapshot_waker = Some(waker);
+        self
+    }
+
+    /// Sets the synchronous focus-activation raise handler.
+    #[must_use]
+    pub fn with_raise_handler(mut self, handler: RaiseWindowHandler) -> Self {
+        self.raise_handler = Some(handler);
         self
     }
 }
@@ -341,6 +358,16 @@ pub enum EngineEffect {
     GeometryChangedByUser {
         /// Affected surface.
         surface: SurfaceId,
+    },
+    /// A focused App surface asked the guest to raise its window without
+    /// moving the guest pointer (`raise_window` job).
+    RaiseWindow {
+        /// Focused host surface.
+        surface: SurfaceId,
+        /// Owning guest process id.
+        pid: i32,
+        /// Guest window id (`CGWindowID`).
+        window_id: u32,
     },
     /// Unicode/text fallback input that must be posted to the local bridge
     /// `POST /input/type` endpoint.

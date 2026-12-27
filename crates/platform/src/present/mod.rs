@@ -232,6 +232,12 @@ pub enum PresentEvent {
         /// New content origin y in host logical pixels.
         y: i32,
     },
+    /// A host-driven resize interaction ended; the engine should reconcile
+    /// the host window with the guest bounds after they settle.
+    GeometrySettled {
+        /// Surface whose interaction ended.
+        surface: SurfaceId,
+    },
     /// A host drag-out finished.
     DragOutFinished {
         /// Request identifier from [`DragOutRequest::request_id`].

@@ -18,8 +18,9 @@ use reims_stream::types::{
 };
 
 use crate::stream_engine::engine::{
-    EngineEffect, GuestDragHandler, RfbEndpoint, RfbTarget, StreamEngine, StreamEngineConfig,
-    StreamEngineHandle, StreamUiSnapshot, WindowFeedSender, window_feed_channel,
+    EngineEffect, GuestDragHandler, RaiseWindowHandler, RfbEndpoint, RfbTarget, StreamEngine,
+    StreamEngineConfig, StreamEngineHandle, StreamUiSnapshot, WindowFeedSender,
+    window_feed_channel,
 };
 use crate::stream_engine::qmp_mux::QmpMux;
 
@@ -795,6 +796,7 @@ pub(crate) struct Setup {
     pub(crate) password: Option<String>,
     pub(crate) drag_handler: Option<GuestDragHandler>,
     pub(crate) reject_set_password: bool,
+    pub(crate) raise_handler: Option<RaiseWindowHandler>,
 }
 
 impl Default for Setup {
@@ -805,6 +807,7 @@ impl Default for Setup {
             password: Some(String::from(PASSWORD)),
             drag_handler: None,
             reject_set_password: false,
+            raise_handler: None,
         }
     }
 }
@@ -852,6 +855,9 @@ impl Rig {
                 .with_icon_dir(icon_dir);
         if let Some(handler) = setup.drag_handler {
             config = config.with_drag_handler(handler);
+        }
+        if let Some(handler) = setup.raise_handler {
+            config = config.with_raise_handler(handler);
         }
         let (backend, backend_handle) = fake_backend();
         let mux = QmpMux::spawn(qmp.socket()).expect("spawn QMP mux");

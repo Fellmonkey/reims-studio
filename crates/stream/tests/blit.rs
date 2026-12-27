@@ -209,7 +209,10 @@ fn expose_adds_visible_ops_and_sets_clears() {
     assert_eq!(plan.len(), 1);
     let entry = &plan[0];
     assert_eq!(entry.surface, bottom);
-    assert!(entry.clears);
+    assert!(
+        !entry.clears,
+        "a partial expose must not clear pixels the plan does not cover"
+    );
     assert_eq!(entry.ops.len(), 3);
     let visible = visible_fb_region(&layout, bottom);
     assert_eq!(visible.area(), 100 * 70 - 80 * 50);
@@ -227,6 +230,28 @@ fn expose_adds_visible_ops_and_sets_clears() {
             }
         }
     }
+    // A cache fill covering the occluded rest makes the frame complete, so
+    // the exposed surface may be cleared before the ops are applied.
+    let fill = DamageRegion::from_rect(rect(20, 20, 100, 70));
+    let complete = plan_blits(
+        &layout,
+        &DamageRegion::empty(),
+        (200, 100),
+        &sizes,
+        &expose,
+        &[(bottom, &fill)],
+    );
+    let entry = complete
+        .iter()
+        .find(|entry| entry.surface == bottom)
+        .expect("bottom surface");
+    assert!(entry.clears);
+    assert!(
+        entry
+            .ops
+            .iter()
+            .any(|op| op.source == BlitSource::Window(bottom))
+    );
     // Unknown surface ids in expose are ignored.
     let plan = plan_blits(
         &layout,

@@ -24,6 +24,7 @@ use super::super::PresentFault;
 use super::super::mapping;
 use super::drop::SurfaceDrop;
 use super::host::HostState;
+use super::resize;
 use super::system;
 use super::window::Window;
 
@@ -182,6 +183,15 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         offset_logical,
         last_target_phys: Some(physical),
         in_move: false,
+        sizing_edge: None,
+        resize_start_guest: None,
+        resize_start_host: None,
+        resize_pointer_down: false,
+        resize_last_guest: None,
+        resize_guard_until: None,
+        app_resize_transition: false,
+        paint_anchor_right: false,
+        paint_anchor_bottom: false,
         rounded,
         owned: Vec::new(),
         client_phys: (client_w, client_h),
@@ -359,9 +369,11 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
     if target_phys.w > 0 && target_phys.h > 0 {
         // SAFETY: `raw` is live; field reads are copied out immediately.
         let (last_target, in_move) = unsafe { ((*raw).last_target_phys, (*raw).in_move) };
+        // SAFETY: `raw` is live and only this thread touches it.
+        let guarded = unsafe { resize::reconcile_guard_active(&*raw) };
         // SAFETY: `hwnd` is live; IsIconic has no pointer preconditions.
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
-        if last_target != Some(target_phys) && !iconic && !in_move {
+        if last_target != Some(target_phys) && !iconic && !in_move && !guarded {
             let outer = system::outer_rect_for_content(
                 target_phys,
                 style,
@@ -391,6 +403,10 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
                 (*raw).suppress_user_events = previous_suppress;
                 (*raw).last_target_phys = Some(target_phys);
                 (*raw).applied_logical_origin = (target_logical.x, target_logical.y);
+                (*raw).app_resize_transition = false;
+                (*raw).paint_anchor_right = false;
+                (*raw).paint_anchor_bottom = false;
+                (*raw).resize_guard_until = None;
             }
             refresh_client_phys(raw);
             if rounded {

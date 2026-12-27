@@ -22,20 +22,20 @@ use windows::Win32::Graphics::Gdi::{
     PatBlt, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    DragDetect, GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    DragDetect, GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, HTCAPTION, HTCLIENT, HTMAXBUTTON,
-    HTMINBUTTON, IsIconic, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    HTMINBUTTON, IsIconic, IsZoomed, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
     WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
     WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::super::mapping;
@@ -43,6 +43,7 @@ use super::super::{HostInputEvent, PointerButton, PresentEvent, PresentedRect};
 use super::drop::SurfaceDrop;
 use super::input;
 use super::input::WM_MOUSELEAVE;
+use super::resize;
 use super::system;
 
 /// A top-down 32bpp BGRX DIBSection selected into a memory DC.
@@ -116,6 +117,10 @@ impl Dib {
         self.stride
     }
 
+    pub(super) fn hdc(&self) -> HDC {
+        self.hdc
+    }
+
     /// Mutable view of the DIB pixel memory; the exclusive borrow prevents
     /// aliasing.
     pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
@@ -162,6 +167,24 @@ pub(super) struct Window {
     pub(super) last_target_phys: Option<Rect>,
     /// True while Windows owns a modal move/size loop for this window.
     pub(super) in_move: bool,
+    /// Edge or corner currently being resized from the host border.
+    pub(super) sizing_edge: Option<resize::ResizeEdge>,
+    /// Guest window rectangle (display points) when the resize began.
+    pub(super) resize_start_guest: Option<Rect>,
+    /// Host logical window rectangle when the resize began.
+    pub(super) resize_start_host: Option<Rect>,
+    /// Whether the synthetic guest pointer is held for this resize.
+    pub(super) resize_pointer_down: bool,
+    /// Last guest point sent to the synthetic resize drag.
+    pub(super) resize_last_guest: Option<(f64, f64)>,
+    /// Reconciliation guard deadline after a host resize ends.
+    pub(super) resize_guard_until: Option<std::time::Instant>,
+    /// App window is being resized or awaits post-resize reconciliation.
+    pub(super) app_resize_transition: bool,
+    /// Paint the old frame anchored to the right edge while resizing.
+    pub(super) paint_anchor_right: bool,
+    /// Paint the old frame anchored to the bottom edge while resizing.
+    pub(super) paint_anchor_bottom: bool,
     /// Borderless rounded surface (DWM attributes and window region).
     pub(super) rounded: bool,
     /// Owned sheet/popup windows that move with this window.
@@ -373,45 +396,61 @@ unsafe fn paint(win: &mut Window, hwnd: HWND) {
             let client_w = u32::try_from(width).unwrap_or(0);
             let client_h = u32::try_from(height).unwrap_or(0);
             let dib_dims = win.dib.as_ref().map(|dib| (dib.width(), dib.height()));
-            match paint_mode(dib_dims, client_w, client_h) {
-                PaintMode::BitBlt => {
-                    if let Some(dib) = win.dib.as_ref() {
-                        // SAFETY: `hdc` is the paint DC; the DIB memory DC
-                        // holds a selected bitmap matching the client size.
-                        let _ = unsafe {
-                            BitBlt(hdc, 0, 0, width, height, Some(dib.hdc), 0, 0, SRCCOPY)
-                        };
-                    }
-                }
-                PaintMode::StretchBlt => {
-                    if let Some(dib) = win.dib.as_ref() {
-                        // SAFETY: `hdc` is the paint DC; the DIB memory DC
-                        // holds a selected bitmap of the dimensions read from
-                        // `dib`.
-                        unsafe {
-                            let _ = SetStretchBltMode(hdc, HALFTONE);
-                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                            let dib_w = i32::try_from(dib.width()).unwrap_or(i32::MAX);
-                            let dib_h = i32::try_from(dib.height()).unwrap_or(i32::MAX);
-                            let _ = StretchBlt(
-                                hdc,
-                                0,
-                                0,
-                                width,
-                                height,
-                                Some(dib.hdc),
-                                0,
-                                0,
-                                dib_w,
-                                dib_h,
-                                SRCCOPY,
-                            );
+            let mode = paint_mode(dib_dims, client_w, client_h);
+            if win.is_app()
+                && win.app_resize_transition
+                && mode == PaintMode::StretchBlt
+                && let Some(dib) = win.dib.as_ref()
+            {
+                resize::paint_anchored(
+                    hdc,
+                    dib,
+                    client_w,
+                    client_h,
+                    win.paint_anchor_right,
+                    win.paint_anchor_bottom,
+                );
+            } else {
+                match mode {
+                    PaintMode::BitBlt => {
+                        if let Some(dib) = win.dib.as_ref() {
+                            // SAFETY: `hdc` is the paint DC; the DIB memory DC
+                            // holds a selected bitmap matching the client size.
+                            let _ = unsafe {
+                                BitBlt(hdc, 0, 0, width, height, Some(dib.hdc), 0, 0, SRCCOPY)
+                            };
                         }
                     }
-                }
-                PaintMode::Clear => {
-                    // SAFETY: `hdc` is valid and BLACKNESS needs no GDI object.
-                    let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
+                    PaintMode::StretchBlt => {
+                        if let Some(dib) = win.dib.as_ref() {
+                            // SAFETY: `hdc` is the paint DC; the DIB memory DC
+                            // holds a selected bitmap of the dimensions read from
+                            // `dib`.
+                            unsafe {
+                                let _ = SetStretchBltMode(hdc, HALFTONE);
+                                let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                                let dib_w = i32::try_from(dib.width()).unwrap_or(i32::MAX);
+                                let dib_h = i32::try_from(dib.height()).unwrap_or(i32::MAX);
+                                let _ = StretchBlt(
+                                    hdc,
+                                    0,
+                                    0,
+                                    width,
+                                    height,
+                                    Some(dib.hdc),
+                                    0,
+                                    0,
+                                    dib_w,
+                                    dib_h,
+                                    SRCCOPY,
+                                );
+                            }
+                        }
+                    }
+                    PaintMode::Clear => {
+                        // SAFETY: `hdc` is valid and BLACKNESS needs no GDI object.
+                        let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
+                    }
                 }
             }
         }
@@ -452,6 +491,9 @@ fn handle_size(win: &mut Window, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     win.applied_logical_size = (logical_w, logical_h);
+    if win.sizing_edge.is_some() {
+        return;
+    }
     win.emit(PresentEvent::ResizedByUser {
         surface: win.surface,
         w: logical_w,
@@ -511,6 +553,11 @@ fn move_owned_windows(win: &mut Window, dx: i32, dy: i32) {
 
 fn handle_move(win: &mut Window, hwnd: HWND) {
     if win.suppress_user_events {
+        return;
+    }
+    // Edge resizing from the left/top moves the window; the per-window offset
+    // stays fixed while the guest window catches up to the same edges.
+    if win.sizing_edge.is_some() {
         return;
     }
     // SAFETY: `hwnd` is live; minimized windows have stale move geometry.
@@ -650,6 +697,27 @@ fn handle_nc_lbutton_down(
         return None;
     }
     let hit = mapping::low_word(wparam.0);
+    if let Some(edge) = resize::edge_from_hit(hit) {
+        let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        if !maximized && resize::begin_resize(win, hwnd, edge) {
+            // SAFETY: `hwnd` is live; releasing capture and sending SC_SIZE
+            // starts the native size loop for this borderless popup.
+            let _ = unsafe { ReleaseCapture() };
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SYSCOMMAND,
+                    Some(WPARAM(resize::sc_size_command(edge))),
+                    Some(lparam),
+                );
+            }
+            if win.sizing_edge.is_some() {
+                resize::cancel_resize(win);
+            }
+            return Some(LRESULT(0));
+        }
+        return Some(LRESULT(0));
+    }
     if hit == HTMINBUTTON {
         // SAFETY: `hwnd` is a live window; minimizing is handled by the host
         // taskbar and never forwarded to the guest.
@@ -657,7 +725,9 @@ fn handle_nc_lbutton_down(
         return Some(LRESULT(0));
     }
     if hit == HTMAXBUTTON {
-        forward_screen_click(win, hwnd, lparam, PointerButton::Left, 2);
+        // Option-click on the green button performs a zoom/fill inside the
+        // current desktop instead of entering a macOS fullscreen Space.
+        let _ = resize::emit_zoom_option_click(win, win.surface);
         return Some(LRESULT(0));
     }
     if hit == HTCAPTION {
@@ -745,8 +815,14 @@ unsafe fn handle_message(
             win.in_move = true;
             LRESULT(0)
         }
+        WM_SIZING => {
+            resize::handle_sizing(win, lparam);
+            // SAFETY: forwards the sizing message to the default procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_EXITSIZEMOVE => {
             win.in_move = false;
+            resize::finish_resize(win);
             LRESULT(0)
         }
         WM_NCHITTEST => {
@@ -758,6 +834,15 @@ unsafe fn handle_message(
                     && h > 0
                     && let Some((client_x, client_y)) = client_point_from_screen(hwnd, lparam)
                 {
+                    // SAFETY: `hwnd` is live; IsZoomed has no pointer
+                    // preconditions.
+                    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+                    if !maximized
+                        && let Some(edge) =
+                            resize::edge_resize_hit(client_x, client_y, w, h, win.host_scale)
+                    {
+                        return LRESULT(isize::try_from(resize::hit_code(edge)).unwrap_or(0));
+                    }
                     let (guest_x, guest_y) =
                         client_to_guest_local(client_x, client_y, (w, h), placement.visible_rect);
                     let hit = match app_titlebar_hit(guest_x, guest_y) {
@@ -818,7 +903,16 @@ unsafe fn handle_message(
         }
         WM_SETCURSOR => {
             let packed = usize::try_from(lparam.0).unwrap_or(0);
-            if mapping::low_word(packed) == HTCLIENT {
+            let hit = mapping::low_word(packed);
+            if win.is_app()
+                && let Some(kind) = resize::resize_cursor_for_hit(hit)
+                && let Some(cursor) = resize::load_cursor(kind)
+            {
+                // SAFETY: sets a shared system cursor loaded above.
+                let _ = unsafe { SetCursor(Some(cursor)) };
+                return LRESULT(1);
+            }
+            if hit == HTCLIENT {
                 let cursor = if win.cursor.0.is_null() {
                     None
                 } else {

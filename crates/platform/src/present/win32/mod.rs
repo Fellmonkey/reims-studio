@@ -24,6 +24,7 @@ use super::{DragSink, PresentChannels, PresentCommand, PresentError};
 mod drop;
 mod host;
 mod input;
+mod resize;
 mod surface;
 mod system;
 mod window;

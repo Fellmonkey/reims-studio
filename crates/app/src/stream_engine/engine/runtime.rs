@@ -12,17 +12,21 @@ use reims_platform::present::{
     SurfacePlacement,
 };
 use reims_stream::damage::DamageRegion;
-use reims_stream::layout::{Layout, SurfaceLimits, SurfaceRegistry, WindowTree};
+use reims_stream::layout::{
+    CacheLimits, Layout, OcclusionCache, SurfaceLimits, SurfaceRegistry, WindowTree,
+};
 use reims_stream::rfb::SharedFrame;
 use reims_stream::session_sm::{
     IdlePower, PowerConfig, SessionEvent, SessionMachine, SessionPhase, StreamUiSnapshot,
 };
-use reims_stream::types::{FrameBuffer, Size, StreamView, SurfaceId, WindowEvent, WindowSnapshot};
+use reims_stream::types::{
+    FrameBuffer, Rect, Size, StreamView, SurfaceId, WindowEvent, WindowSnapshot,
+};
 
 use super::input_router::InputRouter;
 use super::rfb_io::{RfbCommand, RfbNotice};
 use super::session::PendingReply;
-use super::types::{EngineCommand, EngineEffect, StreamEngineConfig};
+use super::types::{EngineCommand, EngineEffect, RaiseWindowHandler, StreamEngineConfig};
 use super::window_feed::WindowSource;
 
 /// Maximum engine loop wait between timer ticks.
@@ -48,14 +52,6 @@ pub(super) struct PendingGeometry {
     pub(super) target: SurfacePlacement,
     pub(super) changed_at_ms: u64,
     pub(super) fresh_damage: bool,
-}
-
-/// Synthetic titlebar activation click scheduled when a surface gains host
-/// focus without a forwarded click.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PendingFocusActivation {
-    pub(super) surface: SurfaceId,
-    pub(super) due_ms: u64,
 }
 
 /// Input item buffered while the session is paused or waking.
@@ -143,6 +139,11 @@ pub(super) struct Engine {
     pub(super) geometry_immediate: bool,
     pub(super) presented_placements: Vec<SurfacePlacement>,
     pub(super) last_stack_ids: Vec<u32>,
+    pub(super) last_stack_geometry: Vec<(u32, bool, Rect)>,
+    pub(super) occlusion: OcclusionCache,
+    pub(super) list_epoch: u64,
+    pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
+    pub(super) force_present: bool,
     pub(super) damage: DamageRegion,
     pub(super) frame_dirty: bool,
     pub(super) redraw_all: bool,
@@ -156,7 +157,7 @@ pub(super) struct Engine {
     pub(super) visible_surfaces: BTreeSet<SurfaceId>,
     pub(super) surfaces_visible: bool,
     pub(super) focused_surface: Option<SurfaceId>,
-    pub(super) focus_activation: Option<PendingFocusActivation>,
+    pub(super) raise_handler: Option<RaiseWindowHandler>,
     pub(super) input: InputRouter,
     pub(super) pending_input: VecDeque<PendingInput>,
     pub(super) last_input_ms: Option<u64>,
@@ -246,6 +247,11 @@ impl Engine {
             geometry_immediate: false,
             presented_placements: Vec::new(),
             last_stack_ids: Vec::new(),
+            last_stack_geometry: Vec::new(),
+            occlusion: OcclusionCache::new(CacheLimits::default()),
+            list_epoch: 0,
+            resize_reconcile: BTreeMap::new(),
+            force_present: false,
             damage: DamageRegion::empty(),
             frame_dirty: false,
             redraw_all: false,
@@ -259,7 +265,7 @@ impl Engine {
             visible_surfaces: BTreeSet::new(),
             surfaces_visible: false,
             focused_surface: None,
-            focus_activation: None,
+            raise_handler: config.raise_handler,
             input: InputRouter::new(config.keymap),
             pending_input: VecDeque::new(),
             last_input_ms: None,
@@ -330,7 +336,6 @@ impl Engine {
         self.poll_qmp_ready(now);
         self.poll_password(now);
         self.poll_lifecycle_replies(now);
-        self.advance_focus_activation(now);
         self.drain_input_batches(now);
         self.feed_session(SessionEvent::Tick { now_ms: now }, now);
         self.check_windows_stale(now);
@@ -444,7 +449,10 @@ impl Engine {
         self.pending_geometry.clear();
         self.presented_placements.clear();
         self.last_stack_ids.clear();
-        self.focus_activation = None;
+        self.last_stack_geometry.clear();
+        self.occlusion = OcclusionCache::new(CacheLimits::default());
+        self.resize_reconcile.clear();
+        self.force_present = false;
         self.damage = DamageRegion::empty();
         self.pending_input.clear();
         self.frame = Arc::new(Mutex::new(FrameBuffer::new(0, 0)));
