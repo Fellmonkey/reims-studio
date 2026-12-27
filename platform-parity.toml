@@ -44,7 +44,10 @@ schema = 1
 # clip-tool deliberately gates every pure item in targets.rs together (its
 # serving loop is Linux-only) instead of silencing dead code, and tests
 # them on every host; the gate is the module policy, not hidden logic.
-"crates/clip-tool" = 8
+# 8 -> 10 (2026-12-27): the X11 reachability probe and the Linux dispatch
+# predicate that prefers X11/XWayland over wl-paste are platform-bound pure
+# helpers, tested on Linux and (for the predicate) on every host.
+"crates/clip-tool" = 10
 "crates/engine-mgr" = 1
 "crates/guest-agent" = 14
 "crates/packetbridge" = 10
