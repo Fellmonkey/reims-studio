@@ -16,7 +16,7 @@ Stream profiles needs a stop and start.
 
 | Area | Status |
 |---|---|
-| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer. |
+| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with native caption-band dragging, per-window offsets and traffic-light handling; focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; the borderless/1:1 presentation, native drag and clipboard changes still need live verification. |
 | Linux x86-64 host | Preview implementation. Native presentation backends are implemented and selected from the session environment: Wayland when `WAYLAND_DISPLAY` names a session (`xdg_toplevel` surfaces, `FocusLive` geometry policy) or X11 when only `DISPLAY` is set (MIT-SHM surfaces with a `PutImage` fallback, `Mirror` geometry policy). Live verification on real Linux desktops is still pending. |
 | UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards, and the live app library with icons, install/uninstall dialogs and progress banners; Settings has **App windows** (including the package helper toggle), **Power** and **Shortcuts and file types** cards; profile changes that need a restart are confirmed in a dialog. |
 | Guest app management | **Wired end to end.** The launcher attaches a fresh app-job service to every bridge session, owns the per-VM app registry (`runtime/apps.json`) and icon cache, and drives the Apps page, `--launch-app`, `--install-app` and the `app` CLI commands through guest `list_apps`, `launch`, `install`, `uninstall`, `raise_window` and root `install_pkg` jobs. Apps under `/System/Applications` and related system roots are listed read-only; `.pkg` installs need the opt-in package helper. Live checks on Windows covered `app sync`/`app list`, `.app` install, open (including a system app) and uninstall; real `.dmg`/`.pkg` installs, the package helper flow, host shortcuts/file associations and Linux shortcuts still need live verification. |
@@ -386,9 +386,16 @@ leaves `apps.json` and both icon caches alone.
   the login screen before a user signs in.
 - A view switch reconfigures the presented surfaces in place without
   restarting QEMU, resetting the QMP multiplexer or reconnecting RFB.
-- On Windows and Linux X11 (`Mirror` geometry policy), host geometry comes from
-  the primary monitor's work area; the desktop is mirrored to host logical
-  pixels (fit scaling), and surfaces follow the guest's window stacking order.
+- On Windows (`Native` geometry policy), App windows map guest points
+  one-to-one to host logical pixels relative to the primary work area with no
+  fit shrink. Each App window is a borderless top-level window with a rounded
+  corner region and the guest's own title bar and traffic lights as its only
+  chrome; title, icon, taskbar, Alt-Tab and relaunch identity are unchanged,
+  and sheets/popups are borderless owned windows. Mac mode keeps the fit
+  transform, and surfaces follow the guest's window stacking order.
+- On Linux X11 (`Mirror` geometry policy), host geometry comes from the
+  primary monitor's work area; the desktop is mirrored to host logical pixels
+  (fit scaling), and surfaces follow the guest's window stacking order.
 - On Linux Wayland (`FocusLive` geometry policy) the compositor owns window
   placement and stacking: there are no global coordinates, and Host windows are
   `xdg_toplevel` surfaces with no host-drawn frame. Dragging an app window is
@@ -397,11 +404,27 @@ leaves `apps.json` and both icon caches alone.
   strip. Mac mode, popups and the menu bar strip have no host drag/resize zone
   (compositor shortcuts such as Super+drag may move them). Focus and raise use
   the compositor's activation protocol when it is available.
-- Closing a streamed app window with the window close button sends a
-  best-effort Cmd+W to the guest for application windows; the surface stays
-  until the guest's window list no longer contains it. Hiding or minimizing
-  the launcher window does not stop the Stream engine or its surfaces; exiting
-  the launcher does (see *Session lifecycle*).
+- On Windows App windows, hit testing is done in guest window points:
+  traffic-light circles sit at close (16, 14), minimize (35, 14) and zoom
+  (55, 14). The red close button and everything left of 76 pt forward input to
+  the guest; the yellow minimize button minimizes the host window to the
+  taskbar; the green zoom button forwards a double-click to the guest title
+  bar, which zooms the guest window instead of entering macOS fullscreen. The
+  top title band (guest y < 28 pt, x >= 76 pt) is a caption: a drag there runs
+  the Windows move loop, while a click without drag, a double-click and
+  right/middle clicks are forwarded to the guest. The initial position is
+  clamped into the primary work area; afterwards a window can be dragged
+  anywhere, including other monitors. A host move is kept as a per-surface
+  offset: the guest window does not move, sheets and popups follow their
+  owner's offset, guest layout updates keep the offset and closing the window
+  resets it. Host edge-resize is not supported on Windows; resize from the
+  guest window's own edges.
+- Closing a streamed app window through the host (taskbar Close, Alt+F4) sends
+  a best-effort Cmd+W to the guest for application windows; the guest's red
+  traffic-light close button is forwarded to the guest itself. The surface
+  stays until the guest's window list no longer contains it. Hiding or
+  minimizing the launcher window does not stop the Stream engine or its
+  surfaces; exiting the launcher does (see *Session lifecycle*).
 
 ### Input and keymap
 
@@ -410,11 +433,18 @@ leaves `apps.json` and both icon caches alone.
   preview commands (see [ARCHITECTURE.md](ARCHITECTURE.md#stream-display-profile-and-host-application-windows)).
 - The base modifier mapping follows the four `[keymap]` rows of `vm.toml`
   (`ctrl`, `alt`, `super_key`, `shift` mapped to Ctrl, Alt, Meta, Shift or
-  None). The smart modifier policy is currently fixed to the default: host Ctrl
-  acts as guest Cmd outside terminal applications, while known terminal
-  bundles keep Ctrl. Custom smart settings and terminal lists are not exposed
-  in Settings yet, and per-VM `[[keymap.bindings]]` plus the CLI `--keymap`
-  override are not applied to streamed windows yet.
+  None). The smart modifier policy is currently fixed to the default and is
+  chosen from the focused host surface's application bundle (falling back to
+  the guest frontmost app when the surface has no bundle): host Ctrl acts as
+  guest Cmd outside terminal applications, while known terminal bundles keep
+  raw Ctrl. Focusing an App window activates the guest window with a synthetic
+  title-bar click after 40 ms (cancelled by a click forwarded to the same
+  surface, clamped to window and display, skipped for hidden windows smaller
+  than 80×28 pt) so keys typed right after switching reach that window; a key
+  arriving earlier flushes the activation click first. Custom smart settings
+  and terminal lists are not exposed in Settings yet, and per-VM
+  `[[keymap.bindings]]` plus the CLI `--keymap` override are not applied to
+  streamed windows yet.
 - Unicode text that the QMP key path cannot express is posted to the guest
   bridge's `POST /input/type` route (64 KiB limit) for the existing staged
   paste path.
@@ -477,6 +507,39 @@ version 5 on X11, `wl_data_source` on Wayland): the engine starts the host drag
 for the staged items and reports `dropped` or `cancelled` back. The drag-in
 relay, clipboard staging and drop rules are the same as in
 [ARCHITECTURE.md](ARCHITECTURE.md#drag-and-drop).
+
+### Clipboard sync
+
+- The per-VM `[clipboard]` policy controls sync direction and kinds; text is
+  on by default, files and images are opt-in.
+- Host capture retries a transiently busy or unreadable clipboard on the next
+  tick without advancing the captured clipboard sequence; a settled absent
+  format or empty read advances it. Typed file/image capture distinguishes an
+  absent format (new sequence committed) from a busy clipboard (old sequence
+  kept for retry), and stale text guards are cleared after a typed payload so
+  text equal to an older copy is posted again.
+- Guest files/image retries are bounded (three attempts with tick backoff) and
+  end with a staged-fallback notice, so a stuck payload no longer blocks
+  host-to-guest text with 409 conflicts. Repeated guest long-poll errors and
+  post conflicts back off with a cap. Host text echoed back before its post
+  reply is not written to the host clipboard again; sequence probes and capture
+  rounds occupy separate slots with their own generations, so stale answers
+  are ignored. Clipboard state resets when the active mirror changes, and a
+  guest payload skipped by policy is offered again once the policy allows its
+  kind.
+- On Windows the clipboard lock is held only to copy raw bytes: formats are
+  prechecked before opening, and DIB/PNG and file-list decoding runs after
+  closing, reducing contention with other applications.
+- In the guest the agent compares incoming host text with the actual
+  pasteboard, writes its applied-id marker only after a confirmed apply or
+  match, keeps a fresh guest copy whose upload failed and skips the host apply
+  for that tick, detects file payloads (paths or file-url/native file-list
+  types) even when files and images uploads are disabled so paths never upload
+  as text, and re-evaluates text size eligibility every tick.
+- Limits: clipboard sync follows the active mirror only (a non-active VM's
+  bridge clipboard contour is not synchronized), files and images are read in
+  separate platform calls, and an exotic file source that advertises neither
+  paths nor the standard file types cannot be distinguished from text.
 
 ### Guest app service and host app pipeline
 
@@ -639,18 +702,37 @@ guest agent:
   boot.
 - **Suspend and hibernation are unavailable** in the Stream profile; only the
   live App windows ↔ Mac mode switch is supported.
-- **Resizing or moving a streamed window is not mirrored back to the guest**:
-  host surfaces follow guest-reported bounds and a host-side user move/resize
-  is logged; bidirectional window resize is planned. On Windows, closing a
-  streamed app window is best-effort Cmd+W.
+- **Windows App window limits.** Native dragging moves only the host window
+  (a per-surface offset not reported to the guest): the guest window stays at
+  its position, Mission Control and guest snaps still show the guest position,
+  and a later guest geometry change moves the host window by the guest delta
+  from where it was dragged; closing the window resets the offset. There is no
+  host edge-resize (resize from the guest window's own edges), and the green
+  button zooms the guest window with a forwarded double-click instead of
+  entering macOS fullscreen. Rounded corners use a window region without
+  anti-aliasing or pixel alpha. Pixels are 1:1 in host logical pixels at 100%
+  DPI; on HiDPI the host scales the window, a guest framebuffer density other
+  than 1 differs in density, and host geometry is still taken once for the
+  primary monitor, so dragging to a monitor with a different DPI can produce
+  scale or offset mismatches until per-monitor DPI handling lands. The 40 ms
+  synthetic title-bar focus click can still fire an extra click if an OS focus
+  event arrives more than 40 ms apart from its own click. Closing a streamed
+  app window through the host is best-effort Cmd+W. Live verification of the
+  borderless 1:1 surfaces, native drag and multi-monitor placement, focus
+  activation and clipboard contention changes is still pending.
+- **Clipboard limits.** Clipboard sync follows the active mirror only (a
+  non-active VM's bridge clipboard contour is not synchronized); files and
+  images are read in separate platform calls; a copied file under a text-only
+  policy shows one rejection notice; an exotic file source without paths or
+  standard file types cannot be told apart from text.
 - **No native tray notifications**: `--launch-app` outcomes that need attention
   use the tray red-dot badge, tooltip suffix, status notice and log line
   instead of an OS notification.
 - `headless_max_res` is accepted, validated and editable in Settings
   (640..=5120 by 360..=2160, default 1920x1080), but the launcher does not pass
   a per-start headless size override yet.
-- Custom smart-modifier settings, terminal bundles, per-VM key bindings and the
-  CLI `--keymap` override are not applied to streamed windows yet.
+- Custom smart-modifier settings and terminal lists, per-VM key bindings and
+  the CLI `--keymap` override are not applied to streamed windows yet.
 - Window titles require Screen Recording permission in the guest; without it
   windows are labeled by application name.
 - **Best-effort launch hand-off on other VMs.** `--vm <name>` can start and
