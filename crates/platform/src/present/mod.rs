@@ -31,8 +31,12 @@ mod tests;
 #[cfg(any(target_os = "linux", test))]
 mod x11;
 
+mod wayland;
+
 #[cfg(windows)]
 mod win32;
+
+pub use wayland::WaylandBackend;
 
 /// The host window system a backend targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
