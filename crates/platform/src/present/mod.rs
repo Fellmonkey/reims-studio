@@ -28,6 +28,8 @@ mod drop_target;
 mod mapping;
 #[cfg(test)]
 mod tests;
+#[cfg(any(target_os = "linux", test))]
+mod x11;
 
 #[cfg(windows)]
 mod win32;
@@ -359,6 +361,58 @@ impl PresentBackend for Win32Backend {
             let _ = (host, drag);
             Err(PresentError::Unsupported {
                 kind: PresentKind::Win32,
+            })
+        }
+    }
+}
+
+/// X11 presentation backend.
+///
+/// On Linux it owns a Surface Host Thread with a dedicated X11 connection,
+/// MIT-SHM (falling back to `PutImage`) pixel buffers and XDND version 5
+/// drag-in and drag-out. On other hosts [`PresentBackend::start`] returns
+/// [`PresentError::Unsupported`].
+#[derive(Debug, Default)]
+pub struct X11Backend {
+    started: bool,
+}
+
+impl X11Backend {
+    /// Creates an unstarted X11 backend.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PresentBackend for X11Backend {
+    fn kind(&self) -> PresentKind {
+        PresentKind::X11
+    }
+
+    fn policy(&self) -> GeometryPolicy {
+        GeometryPolicy::Mirror
+    }
+
+    fn start(
+        &mut self,
+        host: HostGeometry,
+        drag: DragSink,
+    ) -> Result<PresentChannels, PresentError> {
+        if self.started {
+            return Err(PresentError::AlreadyStarted);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let channels = x11::start(host, drag)?;
+            self.started = true;
+            Ok(channels)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (host, drag);
+            Err(PresentError::Unsupported {
+                kind: PresentKind::X11,
             })
         }
     }
