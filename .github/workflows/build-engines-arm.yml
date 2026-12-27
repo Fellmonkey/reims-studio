@@ -66,12 +66,12 @@ env:
   VGPU_REF: ${{ vars.VGPU_REF || '2d9abe049b8c4fc7717fabd8cb6893d875b9c7b1' }}
   QEMU_REF: ${{ vars.QEMU_REF || '91ce80c21e447543ae4002243cdcbb3dea89b646' }}
   # The ARM host builds one QEMU target, so there is no Windows QEMU pin here.
-  # master/development build the Fellmonkey device-snapshot forks; patched
-  # keeps the steelbrain pins.
+  # master/development build the Fellmonkey engine forks; patched keeps the
+  # steelbrain pins.
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
-  QEMU_REPO_DEVELOPMENT: https://github.com/steelbrain/qemu-reims-vgpu.git
-  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || 'cb995b897491b810535a4f637ed2f495fbdcf17d' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'cb715e98d789477d58aaf8c825466f86ceaa88ab' }}
+  QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
+  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '562e53aefe5a2410e6f3db37afa53bb048c9f14f' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'abda115eac03b325df306ad7ba1151ce3d801a9c' }}
   NIGHTLY: nightly-2026-11-03
 
 jobs:
