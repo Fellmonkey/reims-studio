@@ -975,6 +975,25 @@ impl BridgeClient {
         response.ensure_success()
     }
 
+    /// Posts one `wingeom` v2 NDJSON line (`POST /windows`): the bridge
+    /// validates the envelope and answers `204`, or `400`/`409`/`413` for a
+    /// malformed, out-of-order or oversized line. Fast poster timeouts
+    /// (connect 2 s, total 3 s) and no retries: the helper's next line or
+    /// its periodic keyframe snapshot supersedes a lost delta.
+    pub async fn post_windows(&self, body: &str) -> Result<(), ExchangeError> {
+        let response = self
+            .request_timed(
+                "POST",
+                "/windows",
+                body.as_bytes(),
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                FAST_TOTAL_TIMEOUT,
+            )
+            .await?;
+        response.ensure_success()
+    }
+
     /// Drains the queued guest-typing texts (`GET /input/drain`): one
     /// base64 line per queued text, empty body when the queue is
     /// empty (the shell `bridge_download_fast` fetch: connect 2 s,
