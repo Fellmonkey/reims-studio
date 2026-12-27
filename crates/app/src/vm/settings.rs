@@ -18,8 +18,8 @@ use crate::constants;
 use crate::fsutil;
 use reims_core::contracts::Resolution;
 use reims_core::prelude::{
-    DiskBus, DiskCache, DiskKind, GraphicsMode, GuestForward, KeymapConfig, NetworkMode, Validate,
-    VmConfig, effective_network_config,
+    DefaultViewMode, DiskBus, DiskCache, DiskKind, GraphicsMode, GuestForward, KeymapConfig,
+    NetworkMode, Validate, VmConfig, effective_network_config,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -525,6 +525,53 @@ pub(crate) fn set_vm_autoinstall(
 pub(crate) fn set_vm_resolution(studio: &mut Studio, resolution: Resolution) -> AppResult<()> {
     update_saved_config(studio, |config| {
         config.resolution = resolution;
+    })
+}
+
+/// Replaces the VM's preferred view at start and saves it (validated with the
+/// whole config; scheduler/start code re-reads it from `vm.toml`). Applies at
+/// the next start, or live when the caller also switches the active Stream
+/// session.
+pub(crate) fn set_vm_default_view_mode(
+    studio: &mut Studio,
+    mode: DefaultViewMode,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.default_view_mode = mode;
+    })
+}
+
+/// Replaces the maximum headless display resolution for Stream and saves it
+/// (validated with the whole config: width 640..=5120, height 360..=2160).
+/// Applies at the next start.
+pub(crate) fn set_vm_headless_max_res(
+    studio: &mut Studio,
+    resolution: Resolution,
+) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.headless_max_res = Some(resolution);
+    })
+}
+
+/// Toggles idle auto-pause in the VM's stored power policy, keeping the other
+/// power fields, and saves the validated config. Applies when the Stream
+/// session starts.
+pub(crate) fn set_vm_idle_pause(studio: &mut Studio, enabled: bool) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        let mut power = config.power.clone().unwrap_or_default();
+        power.idle_pause = enabled;
+        config.power = Some(power);
+    })
+}
+
+/// Replaces the idle delay before auto-pause (seconds, validated by the
+/// contract range) and saves the validated config. Applies when the Stream
+/// session starts.
+pub(crate) fn set_vm_idle_pause_delay(studio: &mut Studio, seconds: u32) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        let mut power = config.power.clone().unwrap_or_default();
+        power.idle_pause_delay_secs = seconds;
+        config.power = Some(power);
     })
 }
 

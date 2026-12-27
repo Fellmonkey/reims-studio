@@ -227,6 +227,21 @@ fn every_message() -> Vec<Message> {
             vm: String::from("macos-tahoe"),
             result: Ok(()),
         },
+        Message::SetStreamView(reims_core::prelude::StreamView::AppWindows),
+        Message::SetVmDefaultViewMode(reims_core::prelude::DefaultViewMode::AppWindows),
+        Message::AskViewSwitchRestart(reims_core::prelude::DefaultViewMode::AppWindows),
+        Message::CancelViewSwitchRestart,
+        Message::ConfirmViewSwitchRestart(reims_core::prelude::DefaultViewMode::AppWindows),
+        Message::AppsStartInStream,
+        Message::StreamPause,
+        Message::StreamResume,
+        Message::AppsQueryChanged(String::from("safari")),
+        Message::AppsRefresh,
+        Message::AppsPickInstaller,
+        Message::AppsDismissError(String::from("com.example.app")),
+        Message::SetVmHeadlessRes(String::from("1920x1080")),
+        Message::SetVmIdlePause(true),
+        Message::SetVmIdlePauseDelay(300),
         Message::CreateArmVm,
         Message::ToggleAutoInstall(true),
         Message::ToggleAutoInstallSla(true),
@@ -761,6 +776,21 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ConfirmHostIntegrationCleanup
         | Message::HostIntegrationCleaned { .. } => Domain::HostIntegration,
         Message::PipeCommand(_) | Message::PipeCommandFinished { .. } => Domain::Pipe,
+        Message::SetStreamView(_)
+        | Message::SetVmDefaultViewMode(_)
+        | Message::AskViewSwitchRestart(_)
+        | Message::CancelViewSwitchRestart
+        | Message::ConfirmViewSwitchRestart(_)
+        | Message::AppsStartInStream
+        | Message::StreamPause
+        | Message::StreamResume
+        | Message::AppsQueryChanged(_)
+        | Message::AppsRefresh
+        | Message::AppsPickInstaller
+        | Message::AppsDismissError(_)
+        | Message::SetVmHeadlessRes(_)
+        | Message::SetVmIdlePause(_)
+        | Message::SetVmIdlePauseDelay(_) => Domain::Apps,
     }
 }
 
@@ -785,6 +815,7 @@ fn every_message_has_a_handler() {
         Domain::Vms,
         Domain::DataMigrate,
         Domain::HostIntegration,
+        Domain::Apps,
         Domain::Pipe,
     ] {
         assert!(

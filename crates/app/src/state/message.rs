@@ -12,6 +12,7 @@ use crate::snapshot;
 use crate::suspend;
 use crate::update_check;
 use reims_core::prelude::Channel;
+use reims_core::prelude::DefaultViewMode;
 use reims_core::prelude::DiskBus;
 use reims_core::prelude::DiskCache;
 use reims_core::prelude::EngineRelease;
@@ -19,6 +20,7 @@ use reims_core::prelude::GraphicsMode;
 use reims_core::prelude::KeymapPreset;
 use reims_core::prelude::ModTarget;
 use reims_core::prelude::NetworkMode;
+use reims_core::prelude::StreamView;
 use reims_core::prelude::VmConfig;
 use reims_platform::HostMetrics;
 use shadcn_iced::prelude::Mode;
@@ -381,6 +383,39 @@ pub(crate) enum Message {
         /// Outcome of the background action.
         result: Result<(), String>,
     },
+    /// Switch the Stream view of the active VM (App windows / Mac mode) and
+    /// record it as the preferred view when the VM is or starts in Stream.
+    SetStreamView(StreamView),
+    /// Pick the preferred view mode at start (Window / App windows / Mac mode).
+    SetVmDefaultViewMode(DefaultViewMode),
+    /// Ask to confirm restarting the running VM to switch the display profile.
+    AskViewSwitchRestart(DefaultViewMode),
+    /// Dismiss the display-profile restart confirmation.
+    CancelViewSwitchRestart,
+    /// Restart the VM in the confirmed target display profile.
+    ConfirmViewSwitchRestart(DefaultViewMode),
+    /// Start the stopped VM in the Stream profile and remember it.
+    AppsStartInStream,
+    /// Pause the active Stream session with QMP stop.
+    StreamPause,
+    /// Resume the paused active Stream session with QMP cont.
+    StreamResume,
+    /// App library search text changed.
+    AppsQueryChanged(String),
+    /// Reload the app list from the guest (placeholder until the app service
+    /// is connected).
+    AppsRefresh,
+    /// Pick an installer file to install into the guest.
+    AppsPickInstaller,
+    /// Dismiss the inline failure on one app tile.
+    AppsDismissError(String),
+    /// Choose the maximum headless display resolution for Stream
+    /// (`WIDTHxHEIGHT`).
+    SetVmHeadlessRes(String),
+    /// Toggle idle auto-pause for Stream sessions.
+    SetVmIdlePause(bool),
+    /// Set the idle delay before auto-pause, in seconds.
+    SetVmIdlePauseDelay(u32),
     /// A pipe command finished on its worker: apply its GUI state effects
     /// and send the response back to the waiting connection.
     PipeCommandFinished {

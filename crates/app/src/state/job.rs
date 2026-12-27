@@ -83,6 +83,8 @@ pub(crate) enum Page {
     Dashboard,
     /// Every VM under `vms/`: cards with status, actions and images.
     Vms,
+    /// App library and Stream session status for the active VM.
+    Apps,
     /// Engine builds and the active bundle.
     Engine,
     /// Advanced settings.
@@ -101,6 +103,7 @@ impl Page {
             Self::Setup(_) => "page-setup",
             Self::Dashboard => "page-dashboard",
             Self::Vms => "page-vms",
+            Self::Apps => "page-apps",
             Self::Engine => "page-engine",
             Self::Settings => "page-settings",
             Self::About => "page-about",

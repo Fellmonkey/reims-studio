@@ -37,6 +37,15 @@ use crate::ui::element::Ui;
 use crate::ui::update_card::update_card_overlay;
 use crate::{Message, Modal, Studio};
 
+/// Whether the active engine bundle advertises `capability` in its manifest
+/// (the cached query used by views and click handlers; never hits the disk
+/// once the manifest identity is unchanged).
+pub(crate) fn engine_supports(studio: &Studio, capability: &str) -> bool {
+    studio.engine_id().is_some_and(|engine_id| {
+        engine_cache::has_capability(&studio.portable_root, engine_id, capability)
+    })
+}
+
 /// Renders the whole window.
 pub fn view(studio: &Studio) -> Ui<'_> {
     let theme = &studio.theme.theme;
@@ -44,6 +53,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         Page::Setup(step) => screens::setup::view(studio, theme, step),
         Page::Dashboard => shell::frame(studio, theme, screens::dashboard::view(studio, theme)),
         Page::Vms => shell::frame(studio, theme, screens::vms::view(studio, theme)),
+        Page::Apps => shell::frame(studio, theme, screens::apps::view(studio, theme)),
         Page::Engine => shell::frame(studio, theme, screens::engine::view(studio, theme)),
         Page::Settings => shell::frame(studio, theme, screens::settings::view(studio, theme)),
         Page::About => shell::frame(studio, theme, screens::about::view(studio, theme)),
@@ -61,6 +71,9 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         Some(Modal::FixHelp { help }) => fix_help(page, studio, theme, help),
         Some(Modal::LargeLogCopy) => large_log_copy(page, studio, theme),
         Some(Modal::DiagnosticsExport) => screens::diagnostics_dialog::view(page, studio, theme),
+        Some(Modal::ViewSwitchRestart { target }) => {
+            screens::apps::restart_profile_dialog(page, studio, theme, target)
+        }
     };
     let modal = update_card_overlay(modal, studio, theme);
     let modal = github_star::overlay(modal, studio, theme);

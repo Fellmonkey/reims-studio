@@ -2033,4 +2033,175 @@ act-host-integration-nothing = لا يوجد ما يمكن تنظيفه.
 act-host-integration-cleaned = تم تنظيف تكامل النظام: أُزيل { $removed }، تم تجاوز { $skipped }، كان غائبًا { $already_absent }.
 act-host-integration-cleaned-with-failures = اكتمل تنظيف تكامل النظام مع أخطاء: أُزيل { $removed }، تم تجاوز { $skipped }، فشل { $failed }.
 act-host-integration-cleaned-log = تم تنظيف تكامل النظام: أُزيل { $removed }، تم تجاوز { $skipped }، كان غائبًا { $already_absent }
+# --- Apps page and Stream views ---
+page-apps = التطبيقات
+apps-title = مكتبة التطبيقات
+apps-subtitle = ثبّت التطبيقات وافتحها في هذه الآلة الافتراضية.
+apps-refresh = تحديث
+apps-refresh-tooltip = إعادة تحميل قائمة التطبيقات من الضيف
+apps-install = تثبيت…
+apps-install-tooltip = تثبيت ملف .dmg أو .pkg أو حزمة .app في الضيف
+apps-install-title = تثبيت تطبيق
+apps-install-busy = هناك مهمة تطبيق أخرى قيد التنفيذ. أعد المحاولة بعد انتهائها.
+apps-install-not-connected = تم اختيار { $file }، لكن تثبيت التطبيقات في الضيف غير متصل بعد. لم يُرسل شيء إلى الآلة الافتراضية.
+apps-refresh-not-connected = إعادة تحميل التطبيقات من الضيف غير متصلة بعد.
+apps-refresh-failed = تعذّر تحديث التطبيقات: { $error }
+apps-actions-not-connected = يتوفر فتح التطبيقات وإدارتها بعد اتصال خدمة تطبيقات الضيف.
+apps-count =
+    { $count ->
+        [zero] { $count } تطبيق
+        [one] { $count } تطبيق
+        [two] { $count } تطبيقان
+        [few] { $count } تطبيقات
+        [many] { $count } تطبيقًا
+       *[other] { $count } تطبيق
+    }
+apps-search-placeholder = البحث في التطبيقات
+apps-search-empty = لا توجد تطبيقات تطابق «{ $query }».
+apps-search-clear = مسح البحث
+apps-empty-title = لم يتم العثور على تطبيقات
+apps-empty-body = لم يتم العثور على تطبيقات في /Applications أو ~/Applications. ثبّت تطبيقًا بزر «تثبيت…» أو تحقق من تحديث أدوات الضيف.
+apps-loading = جارٍ تحميل التطبيقات من الضيف…
+apps-badge-running = قيد التشغيل
+apps-badge-installing = جارٍ التثبيت…
+apps-badge-failed = فشل
+apps-action-open = فتح
+apps-action-show = إظهار
+apps-action-uninstall = إزالة…
+apps-tile-window-count =
+    { $count ->
+        [zero] { $count } نافذة
+        [one] { $count } نافذة
+        [two] { $count } نافذتان
+        [few] { $count } نوافذ
+        [many] { $count } نافذة
+       *[other] { $count } نافذة
+    }
+apps-tile-installing-name = جارٍ تثبيت { $name }…
+apps-tile-removing-name = جارٍ إزالة { $name }…
+apps-error-inline = { $error }
+apps-dismiss-error = إغلاق
+apps-view-label = العرض
+apps-view-window-tooltip = استخدام نافذة المحرك الكلاسيكية لعرض شاشة macOS
+apps-view-app-windows-tooltip = تظهر كل نافذة تطبيق ضيف كنافذة مستقلة على المضيف
+apps-view-mac-mode-tooltip = عرض سطح مكتب macOS كاملًا في نافذة واحدة
+apps-gate-no-capability-title = هذا المحرك لا يدعم نوافذ التطبيقات
+apps-gate-no-capability-body = حزمة المحرك المثبتة لا تعلن قدرة window-stream. ثبّت محركًا أحدث لاستخدام App windows.
+apps-gate-open-engine = فتح المحركات
+apps-gate-start-stream-title = البدء في Stream
+apps-gate-start-stream-body = تستخدم هذه الآلة الافتراضية ملف Window. بدؤها في Stream يتيح App windows ويحفظ Stream كعرض مفضل.
+apps-gate-start-stream = البدء في Stream
+apps-gate-needs-stream-title = يحتاج App windows إلى ملف العرض Stream
+apps-gate-needs-stream-body = هذه الآلة الافتراضية تعمل بملف Window. التبديل إلى Stream يعيد تشغيل الآلة الافتراضية.
+apps-gate-switch-stream = التبديل إلى Stream…
+apps-gate-vm-stopped-title = الآلة الافتراضية ليست قيد التشغيل
+apps-gate-vm-stopped-body = ابدأ الآلة الافتراضية في Stream لفتح التطبيقات وإدارتها.
+apps-gate-session-title = App windows غير متصل
+apps-gate-session-body = هذه الآلة الافتراضية تعمل دون جلسة نوافذ تطبيقات. أعد تشغيلها لربط جلسة.
+apps-gate-login-title = بانتظار تسجيل الدخول إلى macOS
+apps-gate-login-body = يحتاج App windows إلى مستخدم macOS مسجّل الدخول، وهذه الآلة على شاشة تسجيل الدخول. انتقل إلى Mac mode لتسجيل الدخول مرة واحدة أو فعّل تسجيل الدخول التلقائي.
+apps-gate-login-auto-note = تفعيل التجهيز تسجيل الدخول التلقائي؛ لهذه الآلة سجّل الدخول مرة واحدة في Mac mode.
+apps-gate-stream-failed-title = تدفق العرض غير متصل
+apps-gate-stream-failed-body = أعد تشغيل الآلة الافتراضية لبدء تدفق العرض مرة أخرى.
+apps-gate-agent-title = وكيل الضيف لا يستجيب
+apps-gate-agent-body = تأكد من اكتمال إقلاع الآلة الافتراضية وتفعيل أدوات الضيف وتحديث وكيل الضيف، ثم اضغط تحديث.
+apps-gate-paused-note = الآلة الافتراضية متوقفة مؤقتًا. فتح تطبيق أو الضغط على تحديث يوقظها.
+apps-gate-mac-mode-note = أنت في Mac mode. انتقل إلى App windows لرؤية كل تطبيق كنافذة مضيف منفصلة.
+view-profile-label = ملف العرض
+view-profile-window = Window
+view-profile-stream = Stream
+view-preferred-label = العرض المفضل عند البدء
+view-preferred-window = Window
+view-preferred-app-windows = App windows
+view-preferred-mac-mode = Mac mode
+view-pref-saved = تم حفظ العرض المفضل
+view-pref-saved-log = تم حفظ العرض المفضل في vm.toml: { $mode }
+view-preferred-note-running = تم الحفظ. سيُطبَّق ملف العرض الجديد في المرة القادمة التي تبدأ فيها الآلة الافتراضية.
+view-preferred-restart-now = إعادة التشغيل الآن…
+view-restart-required = أعد تشغيل الآلة الافتراضية لتطبيق ملف العرض الجديد.
+view-switch-restart-title = إعادة التشغيل لتبديل ملف العرض؟
+view-switch-restart-body = التبديل بين Window و Stream يعيد تشغيل الآلة الافتراضية. تُغلق التطبيقات قيد التشغيل. يبقى القرص والملفات.
+view-switch-restart-to-stream = إعادة التشغيل في Stream
+view-switch-restart-to-window = إعادة التشغيل في Window
+view-mode-switched-app-windows = تم التبديل إلى App windows
+view-mode-switched-mac-mode = تم التبديل إلى Mac mode
+stream-status-session = جلسة App windows
+stream-status-stopped = متوقف
+stream-status-connecting = جارٍ الاتصال…
+stream-status-connected = متصل
+stream-status-paused = متوقف مؤقتًا
+stream-status-paused-idle = متوقف مؤقتًا (خمول)
+stream-status-waking = جارٍ الاستيقاظ…
+stream-status-hibernating = جارٍ الإسبات…
+stream-status-hibernated = في الإسبات
+stream-status-reconnecting = جارٍ إعادة الاتصال…
+stream-status-stale-windows = قائمة النوافذ قديمة
+stream-status-waiting-login = بانتظار تسجيل الدخول إلى macOS
+stream-status-failed = فشل تدفق العرض
+stream-status-stopping = جارٍ الإيقاف…
+stream-status-fps = { $fps } إطار/ث
+stream-status-windows =
+    { $count ->
+        [zero] { $count } نافذة
+        [one] { $count } نافذة
+        [two] { $count } نافذتان
+        [few] { $count } نوافذ
+        [many] { $count } نافذة
+       *[other] { $count } نافذة
+    }
+stream-step-starting = جارٍ بدء الآلة الافتراضية…
+stream-step-connecting = جارٍ الاتصال بتدفق العرض…
+stream-step-syncing = بانتظار الإطار الأول…
+stream-step-hibernating = جارٍ حفظ ذاكرة الآلة الافتراضية على القرص…
+stream-step-resuming = جارٍ استعادة ذاكرة الآلة الافتراضية…
+stream-step-waiting-login = بانتظار تسجيل الدخول إلى macOS…
+stream-status-manual-pause = إيقاف مؤقت الآن
+stream-status-resume = استئناف
+stream-pause-tooltip = إيقاف الضيف مؤقتًا عبر QMP stop؛ يستيقظ عند الإدخال
+stream-retry = إعادة المحاولة
+stream-switch-mac-login = التبديل إلى Mac mode
+stream-capability-supported = مدعومة
+stream-capability-absent = غير مدعومة
+stream-notice-no-aqua-session = macOS على شاشة تسجيل الدخول. يحتاج App windows إلى مستخدم مسجّل الدخول؛ انتقل إلى Mac mode لتسجيل الدخول أو فعّل تسجيل الدخول التلقائي.
+stream-notice-aqua-session-ready = تم تسجيل الدخول؛ نوافذ التطبيقات متاحة
+stream-notice-paused-idle = تم إيقاف الآلة الافتراضية مؤقتًا بعد خمول دون نوافذ تطبيقات.
+stream-notice-reconnecting = فُقد تدفق العرض؛ جارٍ إعادة الاتصال…
+stream-notice-reconnected = تمت إعادة اتصال تدفق العرض
+stream-notice-windows-stale = توقف الضيف عن إرسال قائمة نوافذه.
+stream-notice-windows-fresh = قائمة النوافذ تُحدَّث مجددًا.
+stream-notice-hibernating = جارٍ إسبات الآلة الافتراضية…
+stream-notice-hibernated = الآلة الافتراضية في الإسبات
+stream-notice-wake-by-input = انقر على نافذة تطبيق لإيقاظ الآلة الافتراضية.
+stream-notice-resumed = تم استئناف الآلة الافتراضية
+power-paused-idle-hint = متوقف مؤقتًا بعد { $minutes } دقيقة دون نوافذ تطبيقات
+stream-error-no-capability = لا يستطيع هذا المحرك تشغيل ملف Stream (قدرة window-stream غير متوفرة).
+stream-error-vnc-auth = تعذّر على تدفق العرض المصادقة مع الآلة الافتراضية.
+stream-error-vnc-protocol = فشل بروتوكول تدفق العرض.
+stream-error-vnc-connect = تعذّر الاتصال بتدفق عرض الآلة الافتراضية.
+stream-error-qmp = فشل الاتصال بمراقب الآلة الافتراضية.
+stream-error-engine-start = تعذّر بدء الآلة الافتراضية في وضع Stream.
+stream-error-timeout = لم يصبح تدفق العرض جاهزًا في الوقت المحدد.
+stream-error-notice = تدفق نوافذ التطبيقات: { $error }
+set-stream-eyebrow = العرض
+set-stream-title = App windows
+set-stream-no-vm = أنشئ آلة افتراضية لتحرير إعدادات نوافذ التطبيقات.
+set-stream-headless-res = الحد الأقصى لدقة headless
+set-stream-headless-res-note = الحد الأعلى لعرض macOS في Stream. الدقات الأعلى تستهلك معالجًا وذاكرة أكثر. يُطبَّق عند البدء التالي.
+set-stream-headless-res-option = { $width } × { $height }
+set-stream-capability = قدرة المحرك window-stream: { $state }
+act-stream-saved = تم حفظ إعدادات نوافذ التطبيقات
+act-stream-saved-log = تم حفظ إعدادات نوافذ التطبيقات في vm.toml.
+act-stream-save-failed = لم يتم حفظ إعدادات نوافذ التطبيقات: { $error }
+set-power-eyebrow = الخمول والطاقة
+set-power-title = الطاقة
+set-power-idle-pause = الإيقاف المؤقت عند الخمول
+set-power-idle-pause-note = يوقف الضيف مؤقتًا عند عدم وجود نوافذ تطبيقات مفتوحة أو إدخال أو مهام تطبيقات نشطة. يُطبَّق في عرض App windows فقط.
+set-power-delay = الإيقاف المؤقت بعد
+set-power-delay-option = { $minutes } دقيقة
+set-power-wake = الاستيقاظ عند الإدخال
+set-power-wake-note = النقر أو الكتابة في نافذة تطبيق يستأنف الآلة المتوقفة مؤقتًا. هذا مفعّل دائمًا.
+set-power-scope-note = الإيقاف المؤقت عند الخمول يُطبَّق في عرض App windows فقط؛ Mac mode لا يوقف تلقائيًا أبدًا.
+set-power-saved = تم حفظ إعدادات الطاقة
+set-power-saved-log = تم حفظ إعدادات الطاقة في vm.toml.
+set-power-save-failed = لم يتم حفظ إعدادات الطاقة: { $error }
 act-host-integration-cleaned-with-failures-log = اكتمل تنظيف تكامل النظام مع أخطاء: أُزيل { $removed }، تم تجاوز { $skipped }، فشل { $failed }

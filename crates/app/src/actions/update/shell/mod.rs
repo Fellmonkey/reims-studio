@@ -80,7 +80,8 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             let dashboard = matches!(stage, Stage::Dashboard);
             let vms = matches!(stage, Stage::Vms);
             let settings = matches!(stage, Stage::Settings);
-            if dashboard {
+            let apps = matches!(stage, Stage::Apps);
+            if dashboard || apps {
                 studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
             }
             studio.stage = stage;

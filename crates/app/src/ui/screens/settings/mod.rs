@@ -32,6 +32,7 @@ mod appearance;
 mod data_folder;
 mod host_integration;
 mod keymap;
+mod stream;
 mod vm_cards;
 mod vm_editors;
 
@@ -54,6 +55,8 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (5.0, engine_summary(studio, theme)),
                 (12.0, host_checks(studio, theme)),
                 (8.0, host_tuning(studio, theme)),
+                (10.0, stream::stream_card(studio, theme)),
+                (9.0, stream::power_card(studio, theme)),
                 (9.0, data_folder::ports(studio, theme)),
                 (4.0, data_folder::maintenance(studio, theme)),
                 (7.0, data_folder::data_folder_card(studio, theme)),
