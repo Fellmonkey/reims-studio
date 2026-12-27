@@ -158,5 +158,7 @@ pub(super) fn revert(
                 *attach_uplink,
             ))
         }
+        MutationSpec::AppShortcut { .. } => super::app_shortcut::revert(spec, record),
+        MutationSpec::AppFileAssociations { .. } => super::app_associations::revert(spec, record),
     }
 }

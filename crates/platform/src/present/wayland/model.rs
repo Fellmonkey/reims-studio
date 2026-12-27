@@ -54,35 +54,16 @@ pub fn initial_title(surface: SurfaceId, app: &str) -> String {
     source.chars().take(MAX_TITLE_CHARS).collect()
 }
 
-/// Keeps only characters valid in a desktop file id (ASCII alphanumerics,
-/// `.`, `-` and `_`), replacing any other run with a single `-`.
-#[must_use]
-pub fn sanitize_app_id_part(raw: &str) -> String {
-    let mut out = String::new();
-    let mut pending_dash = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-            if pending_dash && !out.is_empty() {
-                out.push('-');
-            }
-            pending_dash = false;
-            out.push(ch);
-        } else {
-            pending_dash = true;
-        }
-        if out.len() >= 128 {
-            break;
-        }
-    }
-    out
-}
+#[cfg(test)]
+pub use crate::app_identity::sanitize_app_id_part;
 
 /// Builds the Wayland `app_id` for a surface.
 ///
-/// Per-application windows use `reims-<sanitized bundle>` (the base name of
-/// `reims-<sanitized bundle>.desktop`); windows without a bundle fall back to
-/// `reims-app-<sanitized app>` and finally `reims-app`. Synthetic surfaces use
-/// `reims-mac-mode` and `reims-menubar`.
+/// Per-application windows use the shared [`crate::app_identity::desktop_app_id`]
+/// (`reims-<sanitized bundle>`, the base name of the application's desktop
+/// entry); windows without a bundle fall back to `reims-app-<sanitized app>`
+/// and finally `reims-app`. Synthetic surfaces use `reims-mac-mode` and
+/// `reims-menubar`.
 #[must_use]
 pub fn app_id_for(surface: SurfaceId, bundle: &str, app: &str) -> String {
     if surface == MAC_DESKTOP_SURFACE_ID {
@@ -91,15 +72,7 @@ pub fn app_id_for(surface: SurfaceId, bundle: &str, app: &str) -> String {
     if surface == MENUBAR_SURFACE_ID {
         return String::from("reims-menubar");
     }
-    let bundle_part = sanitize_app_id_part(bundle);
-    if !bundle_part.is_empty() {
-        return format!("reims-{bundle_part}");
-    }
-    let app_part = sanitize_app_id_part(app);
-    if !app_part.is_empty() {
-        return format!("reims-app-{app_part}");
-    }
-    String::from("reims-app")
+    crate::app_identity::desktop_app_id(Some(bundle), Some(app))
 }
 
 /// Clamps a logical surface size to compositor-suggested bounds, keeping each

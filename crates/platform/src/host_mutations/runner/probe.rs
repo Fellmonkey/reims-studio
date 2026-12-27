@@ -434,6 +434,12 @@ pub(super) fn probe(spec: &MutationSpec, record: Option<&HostMutationRecord>) ->
     if matches!(spec, MutationSpec::Autostart { .. }) {
         return autostart::probe(spec, record);
     }
+    if matches!(spec, MutationSpec::AppShortcut { .. }) {
+        return super::app_shortcut::probe(spec, record);
+    }
+    if matches!(spec, MutationSpec::AppFileAssociations { .. }) {
+        return super::app_associations::probe(spec, record);
+    }
     if cfg!(windows) {
         probe_windows(spec, record)
     } else if cfg!(target_os = "linux") {

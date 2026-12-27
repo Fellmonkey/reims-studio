@@ -48,6 +48,17 @@ fn all_specs(root: &std::path::Path) -> Vec<MutationSpec> {
             attach_tap: true,
             tap_up: true,
         },
+        MutationSpec::AppShortcut {
+            bundle_id: String::from("com.apple.Safari"),
+            app_name: String::from("Safari"),
+            launcher_exe: root.join("reims-studio.exe"),
+            icon_path: root.join("icons").join("safari.png"),
+            install_icon: true,
+        },
+        MutationSpec::AppFileAssociations {
+            launcher_exe: root.join("reims-studio.exe"),
+            install_args: vec![String::from("--install-app")],
+        },
     ]
 }
 
@@ -70,7 +81,12 @@ fn local_runner_support_matrix_matches_host_platform() {
     for spec in all_specs(root.path()) {
         let expected = if windows_only(&spec) {
             cfg!(windows)
-        } else if matches!(spec, MutationSpec::Autostart { .. }) {
+        } else if matches!(
+            spec,
+            MutationSpec::Autostart { .. }
+                | MutationSpec::AppShortcut { .. }
+                | MutationSpec::AppFileAssociations { .. }
+        ) {
             cfg!(windows) || cfg!(target_os = "linux")
         } else {
             cfg!(target_os = "linux")

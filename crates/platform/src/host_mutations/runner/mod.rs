@@ -1,5 +1,7 @@
 //! Local host-mutation runner backed by the platform's bounded process helpers.
 
+mod app_associations;
+mod app_shortcut;
 mod apply;
 mod autostart;
 pub(crate) mod exec;
@@ -62,6 +64,19 @@ impl HostRunner for LocalRunner {
             | MutationSpec::RawDisks { .. }
             | MutationSpec::BridgePrepare
             | MutationSpec::LinuxTap { .. } => cfg!(target_os = "linux"),
+            MutationSpec::AppShortcut {
+                launcher_exe,
+                icon_path,
+                ..
+            } => {
+                (cfg!(windows) || cfg!(target_os = "linux"))
+                    && !looks_like_other_platform_path(launcher_exe)
+                    && !looks_like_other_platform_path(icon_path)
+            }
+            MutationSpec::AppFileAssociations { launcher_exe, .. } => {
+                (cfg!(windows) || cfg!(target_os = "linux"))
+                    && !looks_like_other_platform_path(launcher_exe)
+            }
         }
     }
 

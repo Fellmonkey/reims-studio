@@ -193,5 +193,7 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
             }
             Ok(RunnerEvidence::default())
         }
+        MutationSpec::AppShortcut { .. } => super::app_shortcut::apply(spec),
+        MutationSpec::AppFileAssociations { .. } => super::app_associations::apply(spec),
     }
 }

@@ -43,6 +43,17 @@ fn valid_specs(root: &std::path::Path) -> Vec<MutationSpec> {
             attach_tap: true,
             tap_up: true,
         },
+        MutationSpec::AppShortcut {
+            bundle_id: String::from("com.apple.Safari"),
+            app_name: String::from("Safari"),
+            launcher_exe: root.join("reims-studio.exe"),
+            icon_path: root.join("icons").join("safari.png"),
+            install_icon: true,
+        },
+        MutationSpec::AppFileAssociations {
+            launcher_exe: root.join("reims-studio.exe"),
+            install_args: vec![String::from("--install-app")],
+        },
     ]
 }
 
@@ -94,6 +105,23 @@ fn manifest_roundtrip_private_permissions_and_atomic_rewrite() {
     assert_eq!(value["mutations"][0]["id"], json!("autostart"));
     assert_eq!(value["mutations"][0]["spec"]["type"], json!("autostart"));
     assert_eq!(value["mutations"][13]["spec"]["type"], json!("linux-tap"));
+    assert_eq!(
+        value["mutations"][14]["spec"]["type"],
+        json!("app-shortcut")
+    );
+    assert_eq!(
+        value["mutations"][15]["spec"]["type"],
+        json!("app-file-associations")
+    );
+    assert_eq!(
+        value["mutations"][14]["spec"]["bundle_id"],
+        json!("com.apple.Safari")
+    );
+    assert_eq!(value["mutations"][14]["spec"]["install_icon"], json!(true));
+    assert_eq!(
+        value["mutations"][15]["spec"]["install_args"],
+        json!(["--install-app"])
+    );
 
     for spec in &specs {
         fake.set_probe(spec, super::HostProbe::Owned);
@@ -280,6 +308,141 @@ fn manifest_decodes_autostart_paths_from_either_platform() {
         let manifest = super::manifest::Manifest::load(&path).expect("cross-platform path decodes");
         assert_eq!(manifest.mutations.len(), 1);
         assert_eq!(manifest.mutations[0].id, "autostart");
+    }
+}
+
+#[test]
+fn manifest_decodes_app_integration_paths_from_either_platform() {
+    let root = temp_root();
+    let path = root.path().join("host-mutations.json");
+    for (launcher, icon) in [
+        (
+            r"C:\Users\A\Reims Studio\reims-studio.exe",
+            r"C:\Users\A\Reims Studio\icons\safari.ico",
+        ),
+        (
+            "/home/a/Reims Studio/reims-studio",
+            "/home/a/Reims Studio/icons/safari.png",
+        ),
+    ] {
+        let value = json!({
+            "version": 1,
+            "mutations": [
+                {
+                    "id": "app-shortcut:com.apple.Safari",
+                    "spec": {
+                        "type": "app-shortcut",
+                        "bundle_id": "com.apple.Safari",
+                        "app_name": "Safari",
+                        "launcher_exe": launcher,
+                        "icon_path": icon,
+                        "install_icon": true,
+                    },
+                    "applied_at": 10,
+                    "fingerprint": "desktop=abc",
+                    "previous": null,
+                    "last_error": null,
+                },
+                {
+                    "id": "app-file-associations",
+                    "spec": {
+                        "type": "app-file-associations",
+                        "launcher_exe": launcher,
+                        "install_args": ["--install-app"],
+                    },
+                    "applied_at": 11,
+                    "fingerprint": null,
+                    "previous": null,
+                    "last_error": null,
+                },
+            ],
+            "journal": [],
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).expect("encode")).expect("write");
+        let manifest =
+            super::manifest::Manifest::load(&path).expect("cross-platform app entries decode");
+        assert_eq!(manifest.mutations.len(), 2);
+        assert_eq!(manifest.mutations[0].id, "app-shortcut:com.apple.Safari");
+        assert_eq!(manifest.mutations[1].id, "app-file-associations");
+    }
+}
+
+#[test]
+fn manifest_rejects_invalid_app_integration_specs() {
+    let root = temp_root();
+    let path = root.path().join("host-mutations.json");
+    let cases = [
+        json!({
+            "type": "app-shortcut",
+            "bundle_id": "../evil",
+            "app_name": "Evil",
+            "launcher_exe": r"C:\Reims\reims-studio.exe",
+            "icon_path": r"C:\Reims\evil.ico",
+            "install_icon": false,
+        }),
+        json!({
+            "type": "app-shortcut",
+            "bundle_id": "com.apple.Safari",
+            "app_name": "Bad\nName",
+            "launcher_exe": r"C:\Reims\reims-studio.exe",
+            "icon_path": r"C:\Reims\safari.ico",
+            "install_icon": false,
+        }),
+        json!({
+            "type": "app-shortcut",
+            "bundle_id": "com.apple.Safari",
+            "app_name": "Safari",
+            "launcher_exe": "relative/reims-studio.exe",
+            "icon_path": r"C:\Reims\safari.ico",
+            "install_icon": false,
+        }),
+        json!({
+            "type": "app-shortcut",
+            "bundle_id": "com.apple.Safari",
+            "app_name": "Safari",
+            "launcher_exe": r"C:\Reims\reims-studio.exe",
+            "icon_path": r"C:\Reims\safari.exe",
+            "install_icon": false,
+        }),
+        json!({
+            "type": "app-file-associations",
+            "launcher_exe": "/reims/reims-studio",
+            "install_args": [1],
+        }),
+        json!({
+            "type": "app-file-associations",
+            "launcher_exe": r"C:\Reims\..\evil.exe",
+            "install_args": [],
+        }),
+    ];
+    for spec in cases {
+        let id = if spec["type"] == "app-shortcut" {
+            format!(
+                "app-shortcut:{}",
+                spec["bundle_id"].as_str().expect("bundle id string")
+            )
+        } else {
+            String::from("app-file-associations")
+        };
+        let value = json!({
+            "version": 1,
+            "mutations": [{
+                "id": id,
+                "spec": spec,
+                "applied_at": 10,
+                "fingerprint": null,
+                "previous": null,
+                "last_error": null,
+            }],
+            "journal": [],
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).expect("encode")).expect("write");
+        let error = super::manifest::Manifest::load(&path)
+            .expect_err("invalid app integration spec is rejected");
+        assert!(
+            format!("{error:?}").contains("ManifestInvalid"),
+            "{error:?}"
+        );
     }
 }
 

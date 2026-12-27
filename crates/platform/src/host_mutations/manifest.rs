@@ -221,6 +221,28 @@ fn spec_to_value(spec: &MutationSpec) -> Value {
             "attach_tap": attach_tap,
             "tap_up": tap_up,
         }),
+        MutationSpec::AppShortcut {
+            bundle_id,
+            app_name,
+            launcher_exe,
+            icon_path,
+            install_icon,
+        } => json!({
+            "type": "app-shortcut",
+            "bundle_id": bundle_id,
+            "app_name": app_name,
+            "launcher_exe": path_text(launcher_exe),
+            "icon_path": path_text(icon_path),
+            "install_icon": install_icon,
+        }),
+        MutationSpec::AppFileAssociations {
+            launcher_exe,
+            install_args,
+        } => json!({
+            "type": "app-file-associations",
+            "launcher_exe": path_text(launcher_exe),
+            "install_args": install_args,
+        }),
     }
 }
 
@@ -418,13 +440,40 @@ fn decode_spec(value: &Value) -> Result<MutationSpec, String> {
                 tap_up: get_bool(object, "tap_up", "spec")?,
             }
         }
+        "app-shortcut" => {
+            check_spec_fields(
+                object,
+                &[
+                    "type",
+                    "bundle_id",
+                    "app_name",
+                    "launcher_exe",
+                    "icon_path",
+                    "install_icon",
+                ],
+            )?;
+            MutationSpec::AppShortcut {
+                bundle_id: get_string(object, "bundle_id", "spec")?,
+                app_name: get_string(object, "app_name", "spec")?,
+                launcher_exe: PathBuf::from(get_string(object, "launcher_exe", "spec")?),
+                icon_path: PathBuf::from(get_string(object, "icon_path", "spec")?),
+                install_icon: get_bool(object, "install_icon", "spec")?,
+            }
+        }
+        "app-file-associations" => {
+            check_spec_fields(object, &["type", "launcher_exe", "install_args"])?;
+            MutationSpec::AppFileAssociations {
+                launcher_exe: PathBuf::from(get_string(object, "launcher_exe", "spec")?),
+                install_args: get_string_array(object, "install_args", "spec")?,
+            }
+        }
         other => return Err(format!("unknown mutation type {other:?}")),
     };
-    // Autostart paths are platform-shaped: a portable folder moved to the
-    // other OS still has to decode the recorded entry so cleanup can report
-    // it as maintained by the other platform instead of rejecting the whole
-    // manifest. The path-shape check for the live platform lives in the
-    // runner's support check.
+    // Paths stored in the manifest are platform-shaped: a portable folder
+    // moved to the other OS still has to decode the recorded entry so cleanup
+    // can report it as maintained by the other platform instead of rejecting
+    // the whole manifest. The path-shape check for the live platform lives in
+    // the runner's support check.
     let validation = match &spec {
         MutationSpec::Autostart { exe, workdir } => {
             if exe.as_os_str().is_empty() || workdir.as_os_str().is_empty() {
@@ -435,7 +484,7 @@ fn decode_spec(value: &Value) -> Result<MutationSpec, String> {
                 Ok(())
             }
         }
-        _ => spec.validate(),
+        _ => spec.validate_stored(),
     };
     validation.map_err(|message| format!("invalid mutation spec: {message}"))?;
     Ok(spec)
@@ -477,6 +526,25 @@ fn get_opt_string(
         Some(Value::String(text)) => Ok(Some(text.clone())),
         _ => Err(format!("{what}.{key} must be a string or null")),
     }
+}
+
+fn get_string_array(
+    object: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Vec<String>, String> {
+    let items = object
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{what}.{key} must be an array"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{what}.{key} must contain only strings"))
+        })
+        .collect()
 }
 
 fn get_u64(object: &Map<String, Value>, key: &str, what: &str) -> Result<u64, String> {
