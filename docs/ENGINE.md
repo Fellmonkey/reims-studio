@@ -20,20 +20,23 @@ set the variable to move a pin without editing the workflow.
 | `VGPU_REF` | `reims-vgpu` commit (40-hex SHA) or branch | pinned SHA in `build-engines.yml` |
 | `QEMU_REF` | QEMU fork commit used for the Linux bundle | pinned SHA |
 | `QEMU_REF_WINDOWS` | QEMU fork commit used for the Windows bundle (the `rebase-2` branch enables WHPX) | pinned SHA |
-| `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the development channel builds instead of `VGPU_REF` | Fellmonkey fork `feat/device-snapshot` head |
-| `QEMU_REF_DEVELOPMENT` | QEMU commit the development channel builds instead of `QEMU_REF`/`QEMU_REF_WINDOWS` | Fellmonkey fork `feat/device-snapshot-vmstate` head |
+| `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the development channel builds instead of `VGPU_REF` | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
+| `QEMU_REF_DEVELOPMENT` | QEMU commit the development channel builds instead of `QEMU_REF`/`QEMU_REF_WINDOWS` | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
 
-The master and development channels depart from the steelbrain pins in
-exactly one way: they build the Fellmonkey device-snapshot forks (library
-snapshot API plus the QEMU VMState/WHPX suspend support; currently the
-Fellmonkey `reims-vgpu` fork — upstream master plus the gated
-capture-replay metal2vulkan pin and rt capture restore — with the merged
-steelbrain QEMU) so suspend ships in the default channel while the
-upstream PRs are in review (steelbrain/reims-vgpu#230,
-steelbrain/reims-vgpu#236, steelbrain/qemu-reims-vgpu#30;
-steelbrain/metal2vulkan#32/#33 merged). Patched keeps the pins above.
-When the gated capture surface lands upstream, drop the fork-pointing
-steps and restore the steelbrain pins as the defaults.
+The master and development channels build the Fellmonkey engine forks
+instead of the steelbrain pins above: `reims-vgpu` `feat/window-stream`
+(upstream master plus the Windows pool suspend gate, the
+`REIMS_VGPU_HEADLESS_MODE` per-start headless size override, and the
+Fellmonkey `metal2vulkan` fork synced with upstream `327c7c22eb` for the
+NVIDIA capture-replay driver-bug row) and `qemu-reims-vgpu`
+`feat/window-stream` (upstream `steelbrain/reims-vgpu-v11.2.0` plus the VNC
+refresh latency patch and 1 ms USB keyboard polling). The master/development
+`win64` and `linux64` bundles therefore ship suspend and the Stream display
+profile (`window-stream`). `patched` keeps the steelbrain pins above. When
+these changes land upstream, drop the fork-pointing steps and restore the
+steelbrain pins as the defaults. Both workflows keep the same pin block;
+update `build-engines.yml` and `build-engines-arm.yml` together when a fork
+pin moves.
 
 Manifest `capabilities` by channel and target (the launcher reads the
 installed bundle's `manifest.json`; the published index does not carry
@@ -41,8 +44,8 @@ this list):
 
 | Channel | `win64` | `linux64` | `win32-native-aio` |
 |---|---|---|---|
-| `master` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` | — (not emitted) |
-| `development` | `host-drop`, `vm-suspend` | `host-drop`, `vm-suspend` | — (not emitted) |
+| `master` | `host-drop`, `vm-suspend`, `window-stream` | `host-drop`, `vm-suspend`, `window-stream` | — (not emitted) |
+| `development` | `host-drop`, `vm-suspend`, `window-stream` | `host-drop`, `vm-suspend`, `window-stream` | — (not emitted) |
 | `patched` | `host-drop` | `host-drop` | — (not emitted) |
 
 - `host-drop` is the launcher-facing capability name for live host drag-in: the
@@ -108,6 +111,16 @@ this list):
   `vm-suspend` finding reports only the probe's preconditions (capability
   advertised, GPU probed, no `METAL2VULKAN_CAPTURE_REPLAY` override); the
   probe at start is what decides.
+- `window-stream` declares the Stream display profile: a headless
+  `reims-vgpu` display with a per-start size override
+  (`REIMS_VGPU_HEADLESS_MODE=<width>x<height>`) driving QEMU VNC on the
+  `display=gfx` head, with low-latency VNC refresh (dirty frames wake the
+  refresh at once and the idle interval is capped at 100 ms), 1 ms USB
+  keyboard polling, and the QEMU keymaps packaged under
+  `share/qemu/keymaps/` so `-vnc` starts without an extra `-L`. Only the
+  `master` and `development` x64 bundles (`win64`, `linux64`) advertise it;
+  `patched` keeps the steelbrain pins and does not, and ARM beta bundles
+  keep `vm-suspend` only until the Stream path is verified on ARM hardware.
 - `win32-native-aio` is **not emitted by any leg of `build-engines.yml`
   today** (the table above is the operator fact, not a plan). The
   launcher gates on it: on Windows, a VM whose `disk_cache` is anything
@@ -122,15 +135,18 @@ this list):
   capability is Windows-only vocabulary.
 
 Plumbing: for master/development, `point-snapshot-forks` writes
-`ENGINE_CAPABILITIES=vm-suspend` to `$GITHUB_ENV`; each manifest step in
-`build-engines.yml` then unions `host-drop` onto it
+`ENGINE_CAPABILITIES=vm-suspend window-stream` to `$GITHUB_ENV` on the x64
+workflow and `ENGINE_CAPABILITIES=vm-suspend` on the ARM workflow (its calls
+omit the `window-stream` input); each manifest step in `build-engines.yml`
+then unions `host-drop` onto it
 (`${ENGINE_CAPABILITIES:+$ENGINE_CAPABILITIES }host-drop`), and
 `generate-manifest.sh` splits the result into repeated `--capability`
 flags for `make_manifest.py`, which deduplicates and sorts. On `patched`
 the variable is unset, so the union is `host-drop` alone. A manifest step
 must never set `ENGINE_CAPABILITIES` in its own `env:` — a step env entry
-shadows `$GITHUB_ENV` and silently dropped `vm-suspend` from every
-master/development manifest, leaving `host-drop` as the only capability.
+shadows `$GITHUB_ENV` and silently dropped the channel capabilities from
+every master/development manifest, leaving `host-drop` as the only
+capability.
 
 Always prefer a 40-character SHA. A branch name is accepted, but the workflow
 then stores the resolved SHA in `build-state.json` for the next changelog range.
@@ -253,9 +269,9 @@ Triggers, jobs and artifacts:
   binary) - no `reims-util`, no OVMF (arm64 VMs boot through the
   `reims-ctl`/Ambrosia restore path). The manifest is
   generated with `ENGINE_PREFIX=linux_aarch64`, `OS_NAME=linux` and
-  `ARCH=aarch64` (so it carries `"arch": "aarch64"`) and the channel's usual
-  capabilities plus the literal `arm-beta` marker that flags the bundle
-  as untested.
+  `ARCH=aarch64` (so it carries `"arch": "aarch64"`) with `host-drop`, the
+  `arm-beta` marker that flags the bundle as untested, and `vm-suspend` on
+  `master`/`development`; ARM bundles do not advertise `window-stream`.
 - The archive is `linux_aarch64-<channel>-<build-id>.tar.zst`; the workflow
   artifacts are `arm-engine-linux_aarch64-<channel>` and
   `arm-engine-build-state`.
@@ -423,7 +439,10 @@ no longer be published as `patched`. Both platforms run the same step.
 
 The Windows WHPX fixes (throwaway-partition TSC probe, `WHvResetPartition`
 guard) came from upstream `steelbrain/reims-vgpu-rebase-2` and are pinned via
-`QEMU_REF_WINDOWS`; the queue is currently empty.
+`QEMU_REF_WINDOWS`; the queue is currently empty. The VNC refresh latency and
+1 ms USB keyboard polling changes for master/development live in the pinned
+`qemu-reims-vgpu` `feat/window-stream` fork branch rather than `patches/`, so
+the queue stays empty and the QEMU pin records them.
 
 ## Upstream mutations in CI
 
@@ -479,7 +498,7 @@ export GITHUB_OUTPUT="$(mktemp)"
 export VIDEO_PROP=video-disable        # optional, from collect-bundle's output
 export BINARY_SUFFIX=""                # ".exe" on Windows, empty on Linux
 export QEMU_REF_WINDOWS=<sha>
-export ENGINE_CAPABILITIES="host-drop" # add vm-suspend only for a snapshot-fork checkout (master/development in CI)
+export ENGINE_CAPABILITIES="host-drop" # add vm-suspend window-stream for a fork checkout (master/development x64 in CI)
 
 bash scripts/ci/clone-upstream.sh
 # install the distro packages listed in .github/workflows/build-engines.yml
