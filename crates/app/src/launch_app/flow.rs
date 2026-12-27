@@ -24,6 +24,93 @@ const MAX_QUEUED: usize = 4;
 const MAX_TARGET_BYTES: usize = 1024;
 /// Length cap for a bundle identifier.
 const MAX_BUNDLE_BYTES: usize = 128;
+/// Length cap for a host installer path in an install intent.
+const MAX_INSTALL_PATH_BYTES: usize = 4096;
+
+/// One install request: the local installer path and the optional VM folder
+/// name (`None` targets the active VM at dispatch time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallIntent {
+    /// VM folder name, or the active VM when omitted.
+    pub(crate) vm: Option<String>,
+    /// Absolute host path of a `.dmg`/`.pkg` file or `.app` bundle.
+    pub(crate) path: String,
+}
+
+/// One app-flow request: opening an installed app or installing a host file
+/// into the guest. Both share the same VM readiness state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// Open an app by bundle id or guest `.app` path.
+    Open(LaunchIntent),
+    /// Install a host `.dmg`/`.pkg`/`.app` into the guest.
+    Install(InstallIntent),
+}
+
+impl RequestKind {
+    /// Optional VM folder name carried by the request.
+    pub(crate) fn vm(&self) -> Option<&str> {
+        match self {
+            Self::Open(intent) => intent.vm.as_deref(),
+            Self::Install(intent) => intent.vm.as_deref(),
+        }
+    }
+
+    /// Request target text: app target or installer path.
+    pub(crate) fn target(&self) -> &str {
+        match self {
+            Self::Open(intent) => &intent.target,
+            Self::Install(intent) => &intent.path,
+        }
+    }
+
+    /// Copy of the request pinned to `vm`.
+    pub(super) fn with_vm(&self, vm: &str) -> Self {
+        match self {
+            Self::Open(intent) => Self::Open(LaunchIntent {
+                vm: Some(vm.to_owned()),
+                target: intent.target.clone(),
+            }),
+            Self::Install(intent) => Self::Install(InstallIntent {
+                vm: Some(vm.to_owned()),
+                path: intent.path.clone(),
+            }),
+        }
+    }
+
+    /// Dedup key distinguishing an open and an install of the same text.
+    fn dedup_key(&self) -> String {
+        match self {
+            Self::Open(intent) => format!("open:{}", intent.target),
+            Self::Install(intent) => format!("install:{}", intent.path),
+        }
+    }
+}
+
+/// Validates an install intent from the command line or pipe: the path must
+/// be absolute, non-empty, at most 4096 bytes and control-free, and `--vm`
+/// must be a safe folder name.
+pub(crate) fn validate_install_intent(
+    path: &str,
+    vm: Option<&str>,
+) -> Result<InstallIntent, String> {
+    if !validate_install_target(path) {
+        return Err(format!(
+            "installer path must be an absolute path without control characters: {path}"
+        ));
+    }
+    if let Some(vm) = vm
+        && !reims_core::contracts::is_safe_name(vm)
+    {
+        return Err(String::from(
+            "--vm requires a VM folder name (a safe single path component)",
+        ));
+    }
+    Ok(InstallIntent {
+        vm: vm.map(str::to_owned),
+        path: path.to_owned(),
+    })
+}
 
 /// One launch request: the target app and the optional VM folder name
 /// (`None` targets the active VM at dispatch time).
@@ -87,6 +174,16 @@ pub(crate) fn validate_target(raw: &str) -> bool {
     parse_target(raw).is_ok()
 }
 
+/// Whether `path` is a valid host installer path shape for an install
+/// intent: absolute, non-empty, bounded and control-free. Filesystem checks
+/// happen at the command/pipe boundary and in staging.
+pub(crate) fn validate_install_target(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_INSTALL_PATH_BYTES
+        && !path.chars().any(char::is_control)
+        && Path::new(path).is_absolute()
+}
+
 /// Validates a whole [`LaunchIntent`] from the command line: the target
 /// must be a bundle id or absolute `.app` path and `--vm`, when present,
 /// must be a safe single path component.
@@ -141,6 +238,18 @@ pub(crate) enum LaunchFailure {
         /// The rejected target text.
         target: String,
     },
+    /// The installer path is not an absolute host path.
+    InvalidInstall {
+        /// The rejected installer path text.
+        path: String,
+    },
+    /// The app-job layer refused the install request before staging.
+    Install {
+        /// Installer path the request named.
+        path: String,
+        /// Refusal detail (short code or message).
+        detail: String,
+    },
     /// The engine manifest lacks the `window-stream` capability.
     NoCapability,
     /// The VM is hibernated and cannot wake into the Stream profile.
@@ -186,6 +295,14 @@ pub(crate) enum LaunchOutcome {
         vm: String,
         /// Target app.
         target: String,
+    },
+    /// Install staging was accepted; progress continues through the app
+    /// install job pipeline.
+    InstallSubmitted {
+        /// Target VM folder name.
+        vm: String,
+        /// Installer path.
+        path: String,
     },
     /// The app registry is not connected yet (temporary stub state).
     NotWired {
@@ -241,10 +358,19 @@ pub(crate) struct LaunchFacts {
 /// Inputs the state machine reacts to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchEvent {
-    /// A new request arrived with the facts of its target VM.
+    /// A new launch request arrived with the facts of its target VM.
     Request {
         /// The request (with the VM resolved to a folder name).
         intent: LaunchIntent,
+        /// Facts of the target VM at arrival.
+        facts: LaunchFacts,
+        /// Injected clock reading.
+        now: Instant,
+    },
+    /// A new install request arrived with the facts of its target VM.
+    InstallRequest {
+        /// The request (with the VM resolved to a folder name).
+        intent: InstallIntent,
         /// Facts of the target VM at arrival.
         facts: LaunchFacts,
         /// Injected clock reading.
@@ -298,6 +424,17 @@ pub(crate) enum LaunchEvent {
         /// Injected clock reading.
         now: Instant,
     },
+    /// The install staging hand-off answered.
+    InstallSubmitted {
+        /// Target VM folder name.
+        vm: String,
+        /// Installer path.
+        path: String,
+        /// Hand-off result.
+        result: LaunchSinkResult,
+        /// Injected clock reading.
+        now: Instant,
+    },
 }
 
 /// Side effects the reducer must carry out for one event.
@@ -325,10 +462,18 @@ pub(crate) enum LaunchEffect {
         /// Target app.
         target: String,
     },
+    /// Hand the install to the app-job layer (staging starts on the next
+    /// app tick).
+    SubmitInstall {
+        /// Target VM folder name.
+        vm: String,
+        /// Installer path.
+        path: String,
+    },
     /// Terminal outcome: apply notification/log/tray side effects.
     Finished(LaunchOutcome),
     /// Start the next queued request (the reducer rebuilds fresh facts).
-    Pump(LaunchIntent),
+    Pump(RequestKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,19 +489,20 @@ enum FlowStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Flow {
     vm: String,
-    target: String,
+    request: RequestKind,
     deadline: Instant,
     stage: FlowStage,
     view_switched: bool,
     wake_requested: bool,
 }
 
-/// `--launch-app` state kept on [`crate::Studio`]: at most one active flow, a small
-/// bounded queue behind it, the dedup memory and the tray attention flag.
+/// `--launch-app`/`--install-app` state kept on [`crate::Studio`]: at most
+/// one active flow, a small bounded queue behind it, the dedup memory and the
+/// tray attention flag.
 #[derive(Debug, Default)]
 pub(crate) struct LaunchAppState {
     flow: Option<Flow>,
-    pub(super) queue: VecDeque<LaunchIntent>,
+    pub(super) queue: VecDeque<RequestKind>,
     pub(super) last_submit: Option<(String, String, Instant)>,
     attention: bool,
 }
@@ -390,12 +536,12 @@ impl LaunchAppState {
         self.attention = true;
     }
 
-    fn recently_submitted(&self, vm: &str, target: &str, now: Instant) -> bool {
+    fn recently_submitted(&self, vm: &str, key: &str, now: Instant) -> bool {
         self.last_submit
             .as_ref()
-            .is_some_and(|(last_vm, last_target, at)| {
+            .is_some_and(|(last_vm, last_key, at)| {
                 last_vm == vm
-                    && last_target == target
+                    && last_key == key
                     && now.saturating_duration_since(*at) < DEDUP_WINDOW
             })
     }
@@ -409,6 +555,7 @@ impl LaunchAppState {
             | LaunchOutcome::NeedsStreamProfile { .. }
             | LaunchOutcome::LoginRequired { .. } => self.attention = true,
             LaunchOutcome::Submitted { .. }
+            | LaunchOutcome::InstallSubmitted { .. }
             | LaunchOutcome::NotWired { .. }
             | LaunchOutcome::Duplicate { .. } => {}
         }
@@ -425,7 +572,6 @@ impl LaunchAppState {
             return Vec::new();
         };
         let vm = flow.vm.clone();
-        let target = flow.target.clone();
         if now >= flow.deadline {
             return self.finish(LaunchOutcome::Failed(LaunchFailure::Timeout { vm }), now);
         }
@@ -456,8 +602,18 @@ impl LaunchAppState {
         match facts.phase {
             SessionPhase::Live => {
                 flow.stage = FlowStage::Submitting;
-                self.last_submit = Some((vm.clone(), target.clone(), now));
-                vec![LaunchEffect::Submit { vm, target }]
+                let request = flow.request.clone();
+                self.last_submit = Some((vm.clone(), request.dedup_key(), now));
+                match request {
+                    RequestKind::Open(intent) => vec![LaunchEffect::Submit {
+                        vm,
+                        target: intent.target,
+                    }],
+                    RequestKind::Install(intent) => vec![LaunchEffect::SubmitInstall {
+                        vm,
+                        path: intent.path,
+                    }],
+                }
             }
             SessionPhase::Paused { .. } if !flow.wake_requested => {
                 flow.wake_requested = true;
@@ -487,69 +643,83 @@ impl LaunchAppState {
         }
     }
 
+    /// Shared request admission for launch and install flows.
+    fn handle_request(
+        &mut self,
+        request: RequestKind,
+        facts: LaunchFacts,
+        now: Instant,
+    ) -> Vec<LaunchEffect> {
+        let vm = request.vm().unwrap_or_default().to_owned();
+        let key = request.dedup_key();
+        if let Some(flow) = &self.flow {
+            if flow.vm == vm && flow.request.dedup_key() == key {
+                return Vec::new();
+            }
+            if self
+                .queue
+                .iter()
+                .any(|queued| queued.vm() == Some(vm.as_str()) && queued.dedup_key() == key)
+            {
+                return Vec::new();
+            }
+            if self.queue.len() >= MAX_QUEUED {
+                return vec![LaunchEffect::Finished(LaunchOutcome::Failed(
+                    LaunchFailure::Busy,
+                ))];
+            }
+            self.queue.push_back(request);
+            return Vec::new();
+        }
+        if self.recently_submitted(&vm, &key, now) {
+            return self.finish(
+                LaunchOutcome::Duplicate {
+                    vm,
+                    target: request.target().to_owned(),
+                },
+                now,
+            );
+        }
+        if !facts.vm_exists {
+            return self.finish(LaunchOutcome::Failed(LaunchFailure::UnknownVm { vm }), now);
+        }
+        if !facts.capability {
+            return self.finish(LaunchOutcome::Failed(LaunchFailure::NoCapability), now);
+        }
+        if facts.suspended && !facts.vm_running {
+            return self.finish(LaunchOutcome::Failed(LaunchFailure::Hibernated { vm }), now);
+        }
+        if facts.vm_running && !facts.stream_attached {
+            return self.finish(LaunchOutcome::NeedsStreamProfile { vm }, now);
+        }
+        self.flow = Some(Flow {
+            vm: vm.clone(),
+            request: request.with_vm(&vm),
+            deadline: now + FLOW_TIMEOUT,
+            stage: if facts.vm_running {
+                FlowStage::WaitingLive
+            } else {
+                FlowStage::StartingVm
+            },
+            view_switched: false,
+            wake_requested: false,
+        });
+        if facts.vm_running {
+            self.evaluate_waiting(&facts, now)
+        } else {
+            vec![LaunchEffect::StartStreamVm { vm }]
+        }
+    }
+
     /// Processes one event and returns the effects the reducer must carry
     /// out, in order.
     pub(crate) fn step(&mut self, event: LaunchEvent) -> Vec<LaunchEffect> {
         match event {
             LaunchEvent::Request { intent, facts, now } => {
-                let vm = intent.vm.clone().unwrap_or_default();
-                if let Some(flow) = &self.flow {
-                    if flow.vm == vm && flow.target == intent.target {
-                        return Vec::new();
-                    }
-                    if self.queue.iter().any(|queued| {
-                        queued.vm.as_deref() == Some(vm.as_str()) && queued.target == intent.target
-                    }) {
-                        return Vec::new();
-                    }
-                    if self.queue.len() >= MAX_QUEUED {
-                        return vec![LaunchEffect::Finished(LaunchOutcome::Failed(
-                            LaunchFailure::Busy,
-                        ))];
-                    }
-                    self.queue.push_back(intent);
-                    return Vec::new();
-                }
-                if self.recently_submitted(&vm, &intent.target, now) {
-                    return self.finish(
-                        LaunchOutcome::Duplicate {
-                            vm,
-                            target: intent.target,
-                        },
-                        now,
-                    );
-                }
-                if !facts.vm_exists {
-                    return self
-                        .finish(LaunchOutcome::Failed(LaunchFailure::UnknownVm { vm }), now);
-                }
-                if !facts.capability {
-                    return self.finish(LaunchOutcome::Failed(LaunchFailure::NoCapability), now);
-                }
-                if facts.suspended && !facts.vm_running {
-                    return self
-                        .finish(LaunchOutcome::Failed(LaunchFailure::Hibernated { vm }), now);
-                }
-                if facts.vm_running && !facts.stream_attached {
-                    return self.finish(LaunchOutcome::NeedsStreamProfile { vm }, now);
-                }
-                self.flow = Some(Flow {
-                    vm: vm.clone(),
-                    target: intent.target,
-                    deadline: now + FLOW_TIMEOUT,
-                    stage: if facts.vm_running {
-                        FlowStage::WaitingLive
-                    } else {
-                        FlowStage::StartingVm
-                    },
-                    view_switched: false,
-                    wake_requested: false,
-                });
-                if facts.vm_running {
-                    self.evaluate_waiting(&facts, now)
-                } else {
-                    vec![LaunchEffect::StartStreamVm { vm }]
-                }
+                self.handle_request(RequestKind::Open(intent), facts, now)
+            }
+            LaunchEvent::InstallRequest { intent, facts, now } => {
+                self.handle_request(RequestKind::Install(intent), facts, now)
             }
             LaunchEvent::VmStarted { vm, result, now } => {
                 let matches = self
@@ -617,7 +787,12 @@ impl LaunchAppState {
                 now,
             } => {
                 let matches = self.flow.as_ref().is_some_and(|flow| {
-                    flow.vm == vm && flow.target == target && flow.stage == FlowStage::Submitting
+                    flow.vm == vm
+                        && matches!(
+                            &flow.request,
+                            RequestKind::Open(intent) if intent.target == target
+                        )
+                        && flow.stage == FlowStage::Submitting
                 });
                 if !matches {
                     return Vec::new();
@@ -627,6 +802,35 @@ impl LaunchAppState {
                     LaunchSinkResult::NotWired => LaunchOutcome::NotWired { vm, target },
                     LaunchSinkResult::Failed(detail) => {
                         LaunchOutcome::Failed(LaunchFailure::App { target, detail })
+                    }
+                };
+                self.finish(outcome, now)
+            }
+            LaunchEvent::InstallSubmitted {
+                vm,
+                path,
+                result,
+                now,
+            } => {
+                let matches = self.flow.as_ref().is_some_and(|flow| {
+                    flow.vm == vm
+                        && matches!(
+                            &flow.request,
+                            RequestKind::Install(intent) if intent.path == path
+                        )
+                        && flow.stage == FlowStage::Submitting
+                });
+                if !matches {
+                    return Vec::new();
+                }
+                let outcome = match result {
+                    LaunchSinkResult::Accepted => LaunchOutcome::InstallSubmitted { vm, path },
+                    LaunchSinkResult::NotWired => LaunchOutcome::Failed(LaunchFailure::Install {
+                        path,
+                        detail: String::from("NotWired"),
+                    }),
+                    LaunchSinkResult::Failed(detail) => {
+                        LaunchOutcome::Failed(LaunchFailure::Install { path, detail })
                     }
                 };
                 self.finish(outcome, now)

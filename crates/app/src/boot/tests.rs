@@ -18,6 +18,7 @@ fn gui(hidden: bool, start_vm: bool) -> BootArgs {
         start_hidden: hidden,
         start_vm_once: start_vm,
         launch_app: None,
+        install_app: None,
         portable: None,
     })
 }
@@ -64,6 +65,7 @@ fn parses_launch_app_with_optional_vm() {
                 vm: None,
                 target: String::from("com.apple.Safari"),
             }),
+            install_app: None,
             portable: None,
         })
     );
@@ -84,6 +86,7 @@ fn parses_launch_app_with_optional_vm() {
                 vm: Some(String::from("macos-tahoe")),
                 target: String::from("com.apple.Safari"),
             }),
+            install_app: None,
             portable: None,
         })
     );
@@ -105,9 +108,86 @@ fn parses_launch_app_with_optional_vm() {
                 vm: Some(String::from("macos-tahoe")),
                 target: String::from("/Applications/Safari.app"),
             }),
+            install_app: None,
             portable: Some(std::path::PathBuf::from("D:/Reims")),
         })
     );
+}
+
+/// `--install-app` takes an existing installer file or `.app` directory, an
+/// optional `--vm`, implies a hidden start and rejects conflicts.
+#[test]
+fn parses_install_app_path_and_rejects_bad_values() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let dmg = directory.path().join("Foo.dmg");
+    std::fs::write(&dmg, b"dmg").expect("dmg");
+    let app = directory.path().join("Baz.app");
+    std::fs::create_dir_all(&app).expect("app dir");
+    let dmg_text = dmg.to_string_lossy().into_owned();
+    let app_text = app.to_string_lossy().into_owned();
+
+    let parsed =
+        parse_boot_args(&words(&["--install-app", &dmg_text])).expect("absolute dmg parses");
+    assert_eq!(
+        parsed,
+        BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: false,
+            launch_app: None,
+            install_app: Some(crate::launch_app::InstallIntent {
+                vm: None,
+                path: dmg_text.clone(),
+            }),
+            portable: None,
+        })
+    );
+    let inline = parse_boot_args(&words(&[
+        "--tray",
+        &format!("--install-app={app_text}"),
+        "--vm",
+        "macos-tahoe",
+    ]))
+    .expect("inline app bundle parses");
+    assert_eq!(
+        inline,
+        BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: false,
+            launch_app: None,
+            install_app: Some(crate::launch_app::InstallIntent {
+                vm: Some(String::from("macos-tahoe")),
+                path: app_text,
+            }),
+            portable: None,
+        })
+    );
+
+    let missing = directory.path().join("missing.dmg");
+    let missing_text = missing.to_string_lossy().into_owned();
+    let text_file = directory.path().join("notes.txt");
+    std::fs::write(&text_file, b"text").expect("txt");
+    let text_text = text_file.to_string_lossy().into_owned();
+    for args in [
+        words(&["--install-app"]),
+        words(&["--install-app="]),
+        words(&["--install-app", &missing_text]),
+        words(&["--install-app", &text_text]),
+        words(&["--install-app", &dmg_text, "--start-vm"]),
+        words(&[
+            "--install-app",
+            &dmg_text,
+            "--launch-app",
+            "com.apple.Safari",
+        ]),
+        words(&["--install-app", &dmg_text, "--install-app", &dmg_text]),
+        words(&["--install-app", &dmg_text, "--vm", "../escape"]),
+        words(&["--install-app", &dmg_text, "--cli", "vm", "start"]),
+    ] {
+        assert!(
+            parse_boot_args(&args).is_err(),
+            "{args:?} must be a usage error"
+        );
+    }
 }
 
 /// Conflicting, incomplete and malformed GUI options are usage errors.

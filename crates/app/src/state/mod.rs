@@ -6,14 +6,15 @@ mod host_integration;
 mod job;
 mod message;
 mod setup;
+mod shortcuts_state;
 mod ui_state;
 mod view_choice;
 mod vm_state;
 
 pub(crate) use apps_state::{
-    AppFailure, AppJobView, AppTile, AppTileState, AppsUiState, DeferredWait, InstallKind,
-    InstallModal, InstallSelection, PendingJob, PendingJobKind, RunningApp, filtered_tiles,
-    tile_state,
+    AppFailure, AppJobView, AppTile, AppTileState, AppsUiState, DeferredInstall, DeferredWait,
+    InstallKind, InstallModal, InstallSelection, PendingJob, PendingJobKind, RunningApp,
+    filtered_tiles, tile_state,
 };
 pub(crate) use bridge_state::{BridgeExit, BridgeSession, VmBridgeSession};
 pub(crate) use host_integration::HostIntegrationUiState;
@@ -22,6 +23,7 @@ pub(crate) use message::Message;
 pub(crate) use setup::{
     CatalogState, Diagnosis, Field, InstallerKind, InstallerState, KeyMod, VmCreateJob,
 };
+pub(crate) use shortcuts_state::{ShortcutAction, ShortcutActionOutcome, ShortcutsUiState};
 #[cfg(test)]
 pub(crate) use ui_state::GithubStarPhase;
 pub(crate) use ui_state::{
@@ -121,6 +123,8 @@ pub(crate) struct Studio {
     /// `--launch-app` orchestrator: active flow, queue, dedup and tray
     /// attention flag.
     pub(crate) launch_app: crate::launch_app::LaunchAppState,
+    /// Settings "Shortcuts and file types" card state.
+    pub(crate) shortcuts: ShortcutsUiState,
 }
 
 /// The single blocking overlay the launcher can show.

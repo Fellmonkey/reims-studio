@@ -10,6 +10,7 @@ use crate::{Message, Studio};
 
 pub(crate) mod apps;
 pub(crate) use apps::enqueue_launch_target;
+pub(crate) use apps::start_external_install;
 mod autoinstall;
 mod autoupdate;
 mod bridge;
@@ -493,8 +494,21 @@ fn domain(message: &Message) -> Domain {
         | Message::SetVmHeadlessRes(_)
         | Message::SetVmIdlePause(_)
         | Message::SetVmIdlePauseDelay(_)
-        | Message::SetVmPkgHelper(_) => Domain::Apps,
-        Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } => Domain::LaunchApp,
+        | Message::SetVmPkgHelper(_)
+        | Message::RefreshShortcuts
+        | Message::ShortcutsLoaded(_)
+        | Message::ShortcutsSetShortcuts(_)
+        | Message::ShortcutsSetAppShortcut { .. }
+        | Message::ShortcutsSetAssociations(_)
+        | Message::ShortcutsAskRemoveAll
+        | Message::ShortcutsRemoveAllCancel
+        | Message::ShortcutsRemoveAllConfirm
+        | Message::ShortcutsRepair
+        | Message::ShortcutsActionDone { .. }
+        | Message::AppsShortcutRetired { .. } => Domain::Apps,
+        Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } | Message::InstallApp(_) => {
+            Domain::LaunchApp
+        }
     }
 }
 

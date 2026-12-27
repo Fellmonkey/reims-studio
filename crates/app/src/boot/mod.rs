@@ -50,6 +50,9 @@ pub(crate) struct GuiFlags {
     pub(crate) start_vm_once: bool,
     /// Pending app launch from `--launch-app <target> [--vm <name>]`.
     pub(crate) launch_app: Option<crate::launch_app::LaunchIntent>,
+    /// Pending app install from `--install-app <path> [--vm <name>]` (file
+    /// associations and the install CLI/pipe path).
+    pub(crate) install_app: Option<crate::launch_app::InstallIntent>,
     /// Explicit portable folder (`--portable <dir>`), applied as the
     /// portable-root environment variable before anything reads it.
     pub(crate) portable: Option<std::path::PathBuf>,
@@ -62,8 +65,9 @@ pub(crate) struct GuiFlags {
 fn is_gui_word(arg: &str) -> bool {
     matches!(
         arg,
-        "--background" | "--tray" | "--start-vm" | "--launch-app" | "--vm"
+        "--background" | "--tray" | "--start-vm" | "--launch-app" | "--install-app" | "--vm"
     ) || arg.starts_with("--launch-app=")
+        || arg.starts_with("--install-app=")
         || arg.starts_with("--vm=")
 }
 
@@ -102,6 +106,7 @@ fn gui_option_value(
 fn parse_gui_args(args: &[String]) -> Result<GuiFlags, String> {
     let mut flags = GuiFlags::default();
     let mut target: Option<String> = None;
+    let mut installer: Option<String> = None;
     let mut vm: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
@@ -115,6 +120,12 @@ fn parse_gui_args(args: &[String]) -> Result<GuiFlags, String> {
             let value = gui_option_value(args, &mut index, inline, "--launch-app")?;
             if target.replace(value).is_some() {
                 return Err(String::from("--launch-app given more than once"));
+            }
+        } else if arg == "--install-app" || arg.starts_with("--install-app=") {
+            let inline = arg.strip_prefix("--install-app=");
+            let value = gui_option_value(args, &mut index, inline, "--install-app")?;
+            if installer.replace(value).is_some() {
+                return Err(String::from("--install-app given more than once"));
             }
         } else if arg == "--vm" || arg.starts_with("--vm=") {
             let inline = arg.strip_prefix("--vm=");
@@ -137,20 +148,39 @@ fn parse_gui_args(args: &[String]) -> Result<GuiFlags, String> {
         }
         index += 1;
     }
-    match target {
-        Some(target) => {
-            if flags.start_vm_once {
-                return Err(String::from(
-                    "--launch-app cannot be combined with --start-vm",
-                ));
-            }
-            flags.launch_app = Some(crate::launch_app::validate_intent(&target, vm.as_deref())?);
-            flags.start_hidden = true;
+    if target.is_some() && installer.is_some() {
+        return Err(String::from(
+            "--launch-app cannot be combined with --install-app",
+        ));
+    }
+    if let Some(target) = target {
+        if flags.start_vm_once {
+            return Err(String::from(
+                "--launch-app cannot be combined with --start-vm",
+            ));
         }
-        None if vm.is_some() => {
-            return Err(String::from("--vm requires --launch-app <target>"));
+        flags.launch_app = Some(crate::launch_app::validate_intent(&target, vm.as_deref())?);
+        flags.start_hidden = true;
+    } else if let Some(path) = installer {
+        if flags.start_vm_once {
+            return Err(String::from(
+                "--install-app cannot be combined with --start-vm",
+            ));
         }
-        None => {}
+        let installer = crate::app_integration::resolve_installer_path(&path)
+            .map_err(|error| format!("--install-app: {error}"))?;
+        let Some(path_text) = installer.path.to_str() else {
+            return Err(String::from("--install-app: path is not valid UTF-8"));
+        };
+        flags.install_app = Some(crate::launch_app::validate_install_intent(
+            path_text,
+            vm.as_deref(),
+        )?);
+        flags.start_hidden = true;
+    } else if vm.is_some() {
+        return Err(String::from(
+            "--vm requires --launch-app <target> or --install-app <path>",
+        ));
     }
     Ok(flags)
 }
@@ -201,7 +231,7 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
             )
         }) {
             return Err(format!(
-                "{other} cannot be combined with --background/--tray/--launch-app/--start-vm"
+                "{other} cannot be combined with --background/--tray/--launch-app/--install-app/--start-vm"
             ));
         }
         return parse_gui_args(args).map(BootArgs::Gui);
@@ -260,7 +290,7 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
 }
 
 /// Top-level usage line shared by `--help` and usage errors.
-const USAGE: &str = "Usage: reims-studio [--background | --tray | --launch-app <target> [--vm <name>]] [--start-vm] [--portable <dir>] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]";
+const USAGE: &str = "Usage: reims-studio [--background | --tray | --launch-app <target> | --install-app <path> [--vm <name>]] [--start-vm] [--portable <dir>] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]";
 
 fn print_usage() {
     println!("{USAGE}");
@@ -272,7 +302,12 @@ fn print_usage() {
     println!("           App windows; implies a hidden tray start, hands the request");
     println!("           to a running instance over the single-instance pipe (exit 0");
     println!("           accepted, 1 refused) or starts hidden with a pending launch");
-    println!("  --vm <name>   VM folder for --launch-app (default: active VM)");
+    println!("  --install-app <path> [--vm <name>]");
+    println!("           install a .dmg/.pkg file or .app bundle in the VM through");
+    println!("           App windows; implies a hidden tray start, hands the request");
+    println!("           to a running instance over the single-instance pipe, or");
+    println!("           starts hidden with a pending install (used by file types)");
+    println!("  --vm <name>   VM folder for --launch-app/--install-app (default: active VM)");
     println!("  --portable <dir>");
     println!("           use this portable folder for the GUI launch/pipe lookup");
     println!("  --start-vm    start (or resume) the VM once after opening; against a");
@@ -369,27 +404,18 @@ pub fn run() -> iced::Result {
             // A plain second launch asks the instance to come forward. A
             // `--background`/`--tray` (or `--start-vm`) launch pings it and
             // exits silently when one answers.
-            if let Some(intent) = &flags.launch_app {
-                match crate::launch_app::send_to_existing(&root, intent) {
+            let pipe_attempt = if let Some(intent) = &flags.launch_app {
+                Some(crate::launch_app::send_to_existing(&root, intent))
+            } else {
+                flags
+                    .install_app
+                    .as_ref()
+                    .map(|intent| crate::launch_app::send_install_to_existing(&root, intent))
+            };
+            if let Some(attempt) = pipe_attempt {
+                match attempt {
                     crate::pipe_proto::PipeAttempt::Answered(response) => {
-                        console::attach_for_cli();
-                        if response.ok {
-                            if let Some(line) = response.human.or_else(|| {
-                                response
-                                    .data
-                                    .as_ref()
-                                    .and_then(|data| data.get("message"))
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                            }) {
-                                println!("{line}");
-                            }
-                            return Ok(());
-                        }
-                        if let Some(error) = response.error {
-                            eprintln!("{error}");
-                        }
-                        std::process::exit(1);
+                        return finish_pipe_reply(response);
                     }
                     crate::pipe_proto::PipeAttempt::NoInstance => {}
                     crate::pipe_proto::PipeAttempt::Failed(reason) => {
@@ -408,6 +434,29 @@ pub fn run() -> iced::Result {
             launch_gui(flags)
         }
     }
+}
+
+/// Prints the reply of a pipe-handled `--launch-app`/`--install-app` request:
+/// `Ok` with exit 0 when accepted, else prints the error and exits 1.
+fn finish_pipe_reply(response: crate::pipe_proto::Response) -> iced::Result {
+    console::attach_for_cli();
+    if response.ok {
+        if let Some(line) = response.human.or_else(|| {
+            response
+                .data
+                .as_ref()
+                .and_then(|data| data.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        }) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    if let Some(error) = response.error {
+        eprintln!("{error}");
+    }
+    std::process::exit(1);
 }
 
 pub(crate) fn headless(mode: &str, check: cli::Mode) -> iced::Result {

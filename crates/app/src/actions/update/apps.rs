@@ -19,8 +19,11 @@ use crate::{Message, Studio};
 
 mod install;
 mod jobs;
+pub(super) mod pipe;
 mod problem;
+mod shortcuts;
 
+pub(crate) use install::start_external_install;
 pub(crate) use jobs::enqueue_launch_target;
 
 /// Per-tick Apps phase: registry load, running-app sync and deferred waits.
@@ -127,6 +130,17 @@ pub(super) fn on_apps(studio: &mut Studio, message: Message) -> Task<Message> {
             announce_stream_save(studio, result);
             Task::none()
         }
+        Message::RefreshShortcuts
+        | Message::ShortcutsLoaded(_)
+        | Message::ShortcutsSetShortcuts(_)
+        | Message::ShortcutsSetAppShortcut { .. }
+        | Message::ShortcutsSetAssociations(_)
+        | Message::ShortcutsAskRemoveAll
+        | Message::ShortcutsRemoveAllCancel
+        | Message::ShortcutsRemoveAllConfirm
+        | Message::ShortcutsRepair
+        | Message::ShortcutsActionDone { .. }
+        | Message::AppsShortcutRetired { .. } => shortcuts::on_message(studio, message),
         _ => Task::none(),
     }
 }

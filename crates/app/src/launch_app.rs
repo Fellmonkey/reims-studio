@@ -13,7 +13,8 @@
 pub(crate) mod flow;
 
 pub(crate) use flow::{
-    LaunchAppState, LaunchIntent, LaunchSinkResult, validate_intent, validate_target,
+    InstallIntent, LaunchAppState, LaunchIntent, LaunchSinkResult, RequestKind,
+    validate_install_intent, validate_install_target, validate_intent, validate_target,
 };
 use flow::{LaunchEffect, LaunchEvent, LaunchFacts, LaunchFailure, LaunchOutcome};
 
@@ -39,6 +40,13 @@ pub(crate) fn send_to_existing(root: &Path, intent: &LaunchIntent) -> PipeAttemp
     try_request(root, &request)
 }
 
+/// Sends an install request to the instance already serving `root`.
+pub(crate) fn send_install_to_existing(root: &Path, intent: &InstallIntent) -> PipeAttempt {
+    let mut request = Request::new(&["install_app"], vec![intent.path.clone()], false, false);
+    request.vm = intent.vm.clone();
+    try_request(root, &request)
+}
+
 /// The narrow hand-off for the actual guest launch.
 ///
 /// The orchestrator calls this once the target VM is live in App windows
@@ -48,6 +56,17 @@ pub(crate) fn send_to_existing(root: &Path, intent: &LaunchIntent) -> PipeAttemp
 /// through [`report_app_open_failure`].
 pub(crate) fn request_app_open(studio: &mut Studio, vm: &str, target: &str) -> LaunchSinkResult {
     match crate::actions::enqueue_launch_target(studio, vm, target) {
+        Ok(()) => LaunchSinkResult::Accepted,
+        Err(detail) => LaunchSinkResult::Failed(detail),
+    }
+}
+
+/// The narrow hand-off for a guest install: once the target VM is live in
+/// App windows, queues the local installer staging; the Apps tick spawns the
+/// staging worker and the existing install job pipeline reports progress and
+/// failures.
+pub(crate) fn request_app_install(studio: &mut Studio, vm: &str, path: &str) -> LaunchSinkResult {
+    match crate::actions::start_external_install(studio, vm, path) {
         Ok(()) => LaunchSinkResult::Accepted,
         Err(detail) => LaunchSinkResult::Failed(detail),
     }
@@ -134,6 +153,35 @@ pub(crate) fn start(studio: &mut Studio, intent: LaunchIntent) -> Task<Message> 
     )
 }
 
+/// Resolves the requested VM name (`None` = active VM) and starts one
+/// install request through the same VM readiness flow as `--launch-app`.
+pub(crate) fn start_install(studio: &mut Studio, intent: InstallIntent) -> Task<Message> {
+    let now = Instant::now();
+    if !validate_install_target(&intent.path) {
+        let outcome = LaunchOutcome::Failed(LaunchFailure::InvalidInstall { path: intent.path });
+        return apply_outcome(studio, outcome);
+    }
+    let vm = intent.vm.clone().unwrap_or_else(|| studio.vm.name.clone());
+    if !reims_core::contracts::is_safe_name(&vm) {
+        let outcome = LaunchOutcome::Failed(LaunchFailure::UnknownVm { vm });
+        return apply_outcome(studio, outcome);
+    }
+    let resolved = InstallIntent {
+        vm: Some(vm.clone()),
+        path: intent.path,
+    };
+    let facts = facts_for(studio, &vm);
+    run_event(
+        studio,
+        LaunchEvent::InstallRequest {
+            intent: resolved,
+            facts,
+            now,
+        },
+        now,
+    )
+}
+
 /// Polls the active flow against fresh facts (called from the tick).
 pub(crate) fn tick(studio: &mut Studio) -> Task<Message> {
     let Some(vm) = studio.launch_app.active_vm().map(str::to_owned) else {
@@ -149,6 +197,7 @@ pub(crate) fn on_message(studio: &mut Studio, message: Message) -> Task<Message>
     let now = Instant::now();
     match message {
         Message::LaunchApp(intent) => start(studio, intent),
+        Message::InstallApp(intent) => start_install(studio, intent),
         Message::LaunchAppVmStarted { vm, result } => {
             let mut tasks = Vec::new();
             let result = match result {
@@ -222,21 +271,32 @@ fn run_event(studio: &mut Studio, event: LaunchEvent, now: Instant) -> Task<Mess
                         now,
                     });
                 }
+                LaunchEffect::SubmitInstall { vm, path } => {
+                    let result = request_app_install(studio, &vm, &path);
+                    pending.push_back(LaunchEvent::InstallSubmitted {
+                        vm,
+                        path,
+                        result,
+                        now,
+                    });
+                }
                 LaunchEffect::Finished(outcome) => {
                     tasks.push(apply_outcome(studio, outcome));
                 }
-                LaunchEffect::Pump(intent) => {
-                    let vm = intent.vm.clone().unwrap_or_else(|| studio.vm.name.clone());
-                    let resolved = LaunchIntent {
-                        vm: Some(vm.clone()),
-                        target: intent.target,
-                    };
+                LaunchEffect::Pump(request) => {
+                    let vm = request
+                        .vm()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| studio.vm.name.clone());
+                    let resolved = request.with_vm(&vm);
                     let facts = facts_for(studio, &vm);
-                    pending.push_back(LaunchEvent::Request {
-                        intent: resolved,
-                        facts,
-                        now,
-                    });
+                    let event = match resolved {
+                        RequestKind::Open(intent) => LaunchEvent::Request { intent, facts, now },
+                        RequestKind::Install(intent) => {
+                            LaunchEvent::InstallRequest { intent, facts, now }
+                        }
+                    };
+                    pending.push_back(event);
                 }
             }
         }
@@ -314,6 +374,10 @@ fn apply_outcome(studio: &mut Studio, outcome: LaunchOutcome) -> Task<Message> {
     match outcome {
         LaunchOutcome::Submitted { vm, target } => {
             studio.push_log(format!("launch-app: submitted {target} for VM {vm}"));
+            Task::none()
+        }
+        LaunchOutcome::InstallSubmitted { vm, path } => {
+            studio.push_log(format!("install-app: accepted {path} for VM {vm}"));
             Task::none()
         }
         LaunchOutcome::NotWired { vm, target } => {
@@ -417,6 +481,33 @@ fn apply_failure(studio: &mut Studio, failure: LaunchFailure) {
                 [("target", NoticeArg::text(target))],
             ),
         ),
+        LaunchFailure::InvalidInstall { path } => apply_failure_notice(
+            studio,
+            NoticeText::key_args(
+                "stream-install-invalid",
+                [("target", NoticeArg::text(path))],
+            ),
+        ),
+        LaunchFailure::Install { path, detail } => {
+            let notice = match detail.as_str() {
+                "Busy" => NoticeText::key("apps-install-busy"),
+                "PkgHelperOff" => NoticeText::key("apps-install-pkg-helper-off"),
+                other => NoticeText::key_args(
+                    "stream-install-failed",
+                    [
+                        ("target", NoticeArg::text(path)),
+                        (
+                            "error",
+                            NoticeArg::text(localize_detail(
+                                studio,
+                                other.strip_prefix("Failed: ").unwrap_or(other),
+                            )),
+                        ),
+                    ],
+                ),
+            };
+            apply_failure_notice(studio, notice);
+        }
         LaunchFailure::UnknownVm { vm } => apply_failure_notice(
             studio,
             NoticeText::key_args("stream-launch-vm-not-found", [("vm", NoticeArg::text(vm))]),
@@ -449,6 +540,19 @@ fn apply_failure(studio: &mut Studio, failure: LaunchFailure) {
     }
 }
 
+/// Logs and raises the tray attention badge for an externally requested
+/// install/remove failure whose error notice the Apps layer already showed.
+pub(crate) fn report_external_app_failure(studio: &mut Studio, vm: &str, inner: NoticeText) {
+    let inner_line = inner.resolve(&studio.locale.translator);
+    let title = studio.locale.tr("tray-notify-launch-failed-title");
+    let body = studio.locale.tr_args(
+        "tray-notify-launch-failed-body",
+        &make_args([("error", str_arg(&inner_line))]),
+    );
+    studio.push_log(format!("{title}: apps: {vm}: {body}"));
+    studio.launch_app.raise_attention();
+}
+
 fn apply_failure_notice(studio: &mut Studio, inner: NoticeText) {
     let inner_line = inner.resolve(&studio.locale.translator);
     let title = studio.locale.tr("tray-notify-launch-failed-title");
@@ -461,5 +565,7 @@ fn apply_failure_notice(studio: &mut Studio, inner: NoticeText) {
     studio.launch_app.raise_attention();
 }
 
+#[cfg(test)]
+mod install_tests;
 #[cfg(test)]
 mod tests;

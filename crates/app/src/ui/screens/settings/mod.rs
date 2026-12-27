@@ -32,6 +32,7 @@ mod appearance;
 mod data_folder;
 mod host_integration;
 mod keymap;
+mod shortcuts;
 mod stream;
 mod vm_cards;
 mod vm_editors;
@@ -40,6 +41,7 @@ mod vm_editors;
 mod tests;
 
 pub(crate) use keymap::keymap_card;
+pub(crate) use shortcuts::shortcuts_overlay;
 pub(crate) use vm_cards::{clipboard_card, display_card, vm_card};
 
 /// Renders the settings screen.
@@ -57,6 +59,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (8.0, host_tuning(studio, theme)),
                 (10.0, stream::stream_card(studio, theme)),
                 (9.0, stream::power_card(studio, theme)),
+                (9.0, shortcuts::shortcuts_card(studio, theme)),
                 (9.0, data_folder::ports(studio, theme)),
                 (4.0, data_folder::maintenance(studio, theme)),
                 (7.0, data_folder::data_folder_card(studio, theme)),
