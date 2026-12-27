@@ -34,6 +34,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 - WebDAV advertises DAV classes 1 and 2 in its OPTIONS, PROPFIND and LOCK responses, so macOS `mount_webdav` mounts `~/ReimsShare` read-write instead of read-only (COPY/MOVE remain unimplemented and LOCK/UNLOCK stay the exclusive depth-infinity subset).
 - QMP screen capture (CLI `shot`, dashboard preview and tray screenshot) waits for the asynchronously written PPM after `screendump` replies, fixing `no screen dump: No such file or directory` under software Vulkan (`lavapipe`).
 - CLI help and coordinate usage errors for `click`, `mouse` and `drag` now state that coordinates are QEMU tablet units `0..32767`, not pixels.
+- Linux clipboard sync on Wayland and XWayland: the bundled `reims-clip-tool` now uses its native X11/XWayland backend whenever `$DISPLAY` is reachable and delegates to `wl-copy`/`wl-paste` only on a pure Wayland session without an X server; on GNOME Wayland this stops the `wl-clipboard` helper window from stealing keyboard focus on every clipboard poll (which also cancelled guest drag-outs), and clipboard sync keeps working both ways.
+- Host drag-in on Linux X11/Wayland: a guest `no-press` (missed source-panel press) now retries with a fresh panel and lifted button up to three times, a QMP-busy drag start defers instead of aborting, and QMP-busy drop release, cancel and button release wait up to three seconds for the socket; the panel settle wait is 200 ms. Docs describe the engine's native X11/Wayland drag-in and drag-out targets.
 
 ## [0.6.5] - 2026-12-26
 
