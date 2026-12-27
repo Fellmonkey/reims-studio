@@ -14,7 +14,7 @@ use reims_stream::types::{Rect, SurfaceId};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, ICON_BIG, ICON_SMALL, SW_HIDE, SW_SHOWNOACTIVATE,
+    CreateWindowExW, DestroyWindow, ICON_BIG, ICON_SMALL, IsIconic, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
     WM_SETICON,
 };
@@ -38,28 +38,56 @@ fn placement_logical_rect(placement: &SurfacePlacement) -> Option<Rect> {
     }
 }
 
-fn physical_content_rect(placement: &SurfacePlacement, scale: f32) -> Option<Rect> {
-    let logical = placement_logical_rect(placement)?;
-    let physical = mapping::logical_rect_to_physical(logical, scale);
-    if physical.w <= 0 || physical.h <= 0 {
-        return None;
+/// Chooses an offset that keeps `desired` inside `work_area`: windows smaller
+/// than the work area are clamped fully inside, oversized windows align their
+/// top-left corner with the work-area origin.
+pub(super) fn clamp_offset(desired: Rect, work_area: Rect) -> (i32, i32) {
+    if work_area.w <= 0 || work_area.h <= 0 {
+        return (0, 0);
     }
-    Some(physical)
+    let x = if desired.w >= work_area.w {
+        work_area.x
+    } else {
+        desired
+            .x
+            .clamp(work_area.x, work_area.right().saturating_sub(desired.w))
+    };
+    let y = if desired.h >= work_area.h {
+        work_area.y
+    } else {
+        desired
+            .y
+            .clamp(work_area.y, work_area.bottom().saturating_sub(desired.h))
+    };
+    (x.saturating_sub(desired.x), y.saturating_sub(desired.y))
 }
 
-fn current_content_physical(hwnd: HWND) -> Option<Rect> {
-    let mut rect = RECT::default();
-    // SAFETY: `hwnd` is live and `rect` is a valid RECT output.
-    unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect) }.ok()?;
-    let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
-    // SAFETY: `hwnd` is live and `origin` is a valid POINT.
-    let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin) };
-    Some(Rect::new(
-        origin.x,
-        origin.y,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-    ))
+fn translated(rect: Rect, offset: (i32, i32)) -> Rect {
+    Rect::new(
+        rect.x.saturating_add(offset.0),
+        rect.y.saturating_add(offset.1),
+        rect.w,
+        rect.h,
+    )
+}
+
+fn owner_offset(state: &HostState, role: &WindowRole) -> (i32, i32) {
+    match role {
+        WindowRole::Sheet { owner, .. } | WindowRole::Popup { owner, .. } => {
+            state.windows.get(owner).map_or((0, 0), |&raw| {
+                // SAFETY: every pointer in `state.windows` is a live Window.
+                unsafe { (*raw).offset_logical }
+            })
+        }
+        _ => (0, 0),
+    }
+}
+
+fn rounded_role(role: &WindowRole) -> bool {
+    matches!(
+        role,
+        WindowRole::App | WindowRole::Sheet { .. } | WindowRole::Popup { .. }
+    )
 }
 
 fn refresh_client_phys(raw: *mut Window) {
@@ -113,14 +141,31 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
     } else {
         None
     };
-    let physical = physical_content_rect(placement, scale).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
+    let desired_logical =
+        placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
+    let offset_logical = match &placement.role {
+        WindowRole::App => clamp_offset(desired_logical, state.work_area),
+        _ => (0, 0),
+    };
+    let initial_offset = match &placement.role {
+        WindowRole::App => offset_logical,
+        WindowRole::Sheet { .. } | WindowRole::Popup { .. } => owner_offset(state, &placement.role),
+        _ => (0, 0),
+    };
+    let target_logical = translated(desired_logical, initial_offset);
+    let target_phys = mapping::logical_rect_to_physical(target_logical, scale);
+    let physical = if target_phys.w > 0 && target_phys.h > 0 {
+        target_phys
+    } else {
+        Rect::new(0, 0, 1, 1)
+    };
     let outer =
         system::outer_rect_for_content(physical, style, ex_style, mapping::dpi_for_scale(scale));
-    let logical = placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
     let title = mapping::initial_title(placement.surface, &placement.key.app);
     let client_w = u32::try_from(physical.w).unwrap_or(0);
     let client_h = u32::try_from(physical.h).unwrap_or(0);
     let events = state.events.clone();
+    let rounded = rounded_role(&placement.role);
     let window = Box::new(Window {
         surface: placement.surface,
         hwnd: HWND(std::ptr::null_mut()),
@@ -128,12 +173,17 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         ex_style,
         focusable: placement.focusable,
         placement: Some(placement.clone()),
-        applied_logical_rect: Some(logical),
         applied_logical_size: (
-            u32::try_from(logical.w).unwrap_or(0),
-            u32::try_from(logical.h).unwrap_or(0),
+            u32::try_from(desired_logical.w).unwrap_or(0),
+            u32::try_from(desired_logical.h).unwrap_or(0),
         ),
-        applied_logical_origin: (logical.x, logical.y),
+        applied_logical_origin: (target_logical.x, target_logical.y),
+        desired_logical: Some(desired_logical),
+        offset_logical,
+        last_target_phys: Some(physical),
+        in_move: false,
+        rounded,
+        owned: Vec::new(),
         client_phys: (client_w, client_h),
         presented: placement.visible_rect,
         title: title.clone(),
@@ -196,6 +246,24 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         (*raw).suppress_user_events = false;
     }
     refresh_client_phys(raw);
+    if rounded {
+        system::apply_borderless_dwm_attributes(hwnd);
+        system::apply_rounded_region(hwnd, scale, client_w, client_h);
+    }
+    if matches!(
+        placement.role,
+        WindowRole::Sheet { .. } | WindowRole::Popup { .. }
+    ) && let Some(owner) = match &placement.role {
+        WindowRole::Sheet { owner, .. } | WindowRole::Popup { owner, .. } => Some(*owner),
+        _ => None,
+    } && let Some(&owner_raw) = state.windows.get(&owner)
+    {
+        // SAFETY: both allocations are live and owned by this host thread;
+        // the child is removed from the owner's list before being destroyed.
+        unsafe {
+            (*owner_raw).owned.push(raw);
+        }
+    }
     let fb = placement.fb_rect;
     if let (Ok(width), Ok(height)) = (u32::try_from(fb.w), u32::try_from(fb.h))
         && width > 0
@@ -254,19 +322,48 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
     let scale = mapping::sanitize_scale(state.host_scale);
     // SAFETY: `raw` is a live Window owned by `state.windows`; only this
     // thread touches it and no reference is held across Win32 calls.
-    let (hwnd, style, ex_style) = unsafe { ((*raw).hwnd, (*raw).style, (*raw).ex_style) };
+    let (hwnd, style, ex_style, previous_suppress) = unsafe {
+        (
+            (*raw).hwnd,
+            (*raw).style,
+            (*raw).ex_style,
+            (*raw).suppress_user_events,
+        )
+    };
+    let desired_logical =
+        placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
+    let offset = match &placement.role {
+        WindowRole::App => {
+            // SAFETY: `raw` is live; only this thread mutates the offset.
+            unsafe { (*raw).offset_logical }
+        }
+        WindowRole::Sheet { .. } | WindowRole::Popup { .. } => owner_offset(state, &placement.role),
+        _ => (0, 0),
+    };
+    let target_logical = translated(desired_logical, offset);
+    let target_phys = mapping::logical_rect_to_physical(target_logical, scale);
+    let rounded = rounded_role(&placement.role);
+    // SAFETY: `raw` is live; fields are only mutated on this thread.
     unsafe {
         (*raw).placement = Some(placement.clone());
         (*raw).focusable = placement.focusable;
         (*raw).presented = placement.visible_rect;
         (*raw).host_scale = scale;
+        (*raw).desired_logical = Some(desired_logical);
+        (*raw).rounded = rounded;
+        (*raw).applied_logical_size = (
+            u32::try_from(desired_logical.w).unwrap_or(0),
+            u32::try_from(desired_logical.h).unwrap_or(0),
+        );
     }
-    let logical = placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
-    if let Some(physical) = physical_content_rect(placement, scale) {
-        let current = current_content_physical(hwnd);
-        if current != Some(physical) {
+    if target_phys.w > 0 && target_phys.h > 0 {
+        // SAFETY: `raw` is live; field reads are copied out immediately.
+        let (last_target, in_move) = unsafe { ((*raw).last_target_phys, (*raw).in_move) };
+        // SAFETY: `hwnd` is live; IsIconic has no pointer preconditions.
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        if last_target != Some(target_phys) && !iconic && !in_move {
             let outer = system::outer_rect_for_content(
-                physical,
+                target_phys,
                 style,
                 ex_style,
                 mapping::dpi_for_scale(scale),
@@ -291,19 +388,16 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
             };
             // SAFETY: `raw` is live and only this thread mutates it.
             unsafe {
-                (*raw).suppress_user_events = false;
+                (*raw).suppress_user_events = previous_suppress;
+                (*raw).last_target_phys = Some(target_phys);
+                (*raw).applied_logical_origin = (target_logical.x, target_logical.y);
             }
             refresh_client_phys(raw);
+            if rounded {
+                let (client_w, client_h) = unsafe { (*raw).client_phys };
+                system::apply_rounded_region(hwnd, scale, client_w, client_h);
+            }
         }
-    }
-    // SAFETY: `raw` is live and only this thread mutates it.
-    unsafe {
-        (*raw).applied_logical_rect = Some(logical);
-        (*raw).applied_logical_origin = (logical.x, logical.y);
-        (*raw).applied_logical_size = (
-            u32::try_from(logical.w).unwrap_or(0),
-            u32::try_from(logical.h).unwrap_or(0),
-        );
     }
     let fb = placement.fb_rect;
     if let (Ok(width), Ok(height)) = (u32::try_from(fb.w), u32::try_from(fb.h))
@@ -398,6 +492,25 @@ pub(super) fn destroy_surface(state: &mut HostState, surface: SurfaceId) {
     }
     state.last_z_order.retain(|entry| *entry != surface);
     state.drop_enabled.remove(&surface);
+    // SAFETY: `raw` is still a live Window allocation; detach it from its
+    // owner's list before reclaiming it.
+    let owner = unsafe {
+        (*raw)
+            .placement
+            .as_ref()
+            .and_then(|placement| match placement.role {
+                WindowRole::Sheet { owner, .. } | WindowRole::Popup { owner, .. } => Some(owner),
+                _ => None,
+            })
+    };
+    if let Some(owner) = owner
+        && let Some(&owner_raw) = state.windows.get(&owner)
+    {
+        // SAFETY: the owner is a live Window owned by this host thread.
+        unsafe {
+            (*owner_raw).owned.retain(|entry| *entry != raw);
+        }
+    }
     // SAFETY: the window is destroyed and no message can reference `raw`
     // anymore; the allocation is reclaimed here.
     drop(unsafe { Box::from_raw(raw) });
@@ -531,5 +644,39 @@ pub(super) fn set_icon(raw: *mut Window, icon: Option<&Path>) {
     }
     if let Some(old) = old_small {
         system::destroy_icon(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_offset_keeps_windows_inside_the_work_area() {
+        let work = Rect::new(0, 0, 1920, 1032);
+        // Already inside: no offset.
+        assert_eq!(clamp_offset(Rect::new(100, 50, 603, 505), work), (0, 0));
+        // Below the taskbar and past the right edge: shifted up/left.
+        assert_eq!(
+            clamp_offset(Rect::new(1500, 900, 600, 400), work),
+            (-180, -268)
+        );
+        // Off the top-left: shifted right/down.
+        assert_eq!(clamp_offset(Rect::new(-40, -30, 200, 100), work), (40, 30));
+        // Oversized windows align their top-left corner with the work area.
+        assert_eq!(
+            clamp_offset(Rect::new(100, 80, 2200, 1200), work),
+            (-100, -80)
+        );
+    }
+
+    #[test]
+    fn clamp_offset_honors_a_non_zero_work_origin() {
+        let work = Rect::new(60, 40, 800, 600);
+        assert_eq!(clamp_offset(Rect::new(0, 0, 200, 100), work), (60, 40));
+        assert_eq!(
+            clamp_offset(Rect::new(900, 700, 200, 100), work),
+            (-240, -160)
+        );
     }
 }

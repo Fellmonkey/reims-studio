@@ -101,6 +101,12 @@ pub(super) fn start(host: HostGeometry, drag: DragSink) -> Result<PresentChannel
     })
 }
 
+/// Adds one command to the pending queue without dropping incremental
+/// `Present` commands.
+pub(super) fn enqueue_command(pending: &mut VecDeque<PresentCommand>, command: PresentCommand) {
+    pending.push_back(command);
+}
+
 fn forward_commands(
     commands: Receiver<PresentCommand>,
     queue: Arc<CommandQueue>,
@@ -112,14 +118,7 @@ fn forward_commands(
             Ok(command) => {
                 let shutdown = matches!(command, PresentCommand::Shutdown);
                 let mut pending = reims_core::sync::lock_unpoisoned(&queue.queue);
-                if pending.len() >= 64
-                    && let Some(index) = pending
-                        .iter()
-                        .position(|queued| matches!(queued, PresentCommand::Present { .. }))
-                {
-                    pending.remove(index);
-                }
-                pending.push_back(command);
+                enqueue_command(&mut pending, command);
                 drop(pending);
                 // SAFETY: `thread_id` belongs to the live Surface Host
                 // Thread whose message queue exists; failure means it already
@@ -188,4 +187,146 @@ fn run_surface_thread(
     // SAFETY: balances the successful OleInitialize in this thread after all
     // windows and OLE drop targets have been destroyed.
     unsafe { OleUninitialize() };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use reims_stream::blit::{BlitOp, BlitSource, FrameSet, SurfaceBlits};
+    use reims_stream::rfb::SharedFrame;
+    use reims_stream::types::{FrameBuffer, Rect, StreamView};
+
+    use super::super::{CursorCommand, PresentCommand, PresentPlan};
+    use super::host::apply_ops_to_buffer;
+    use super::{CommandQueue, enqueue_command};
+
+    fn master_frame() -> SharedFrame {
+        let mut frame = FrameBuffer::new(4, 2);
+        for y in 0..2_u16 {
+            for x in 0..4_u16 {
+                let offset = (usize::from(y) * 16) + (usize::from(x) * 4);
+                let value = if x < 2 { 0x11 } else { 0x22 };
+                frame.pixels_mut()[offset..offset + 4].fill(value);
+            }
+        }
+        Arc::new(Mutex::new(frame))
+    }
+
+    fn incremental_plan(revision: u64, src_x: i32, dst_x: u32) -> PresentPlan {
+        let op = BlitOp {
+            source: BlitSource::Master,
+            src_offset: usize::try_from(src_x).unwrap() * 4,
+            src_stride: 16,
+            src: Rect::new(src_x, 0, 2, 2),
+            dst_x,
+            dst_y: 0,
+            dst_stride: 16,
+            rows: 2,
+            row_bytes: 8,
+            corners: None,
+        };
+        PresentPlan {
+            revision,
+            view: StreamView::AppWindows,
+            placements: Vec::new(),
+            blits: vec![SurfaceBlits {
+                surface: 100,
+                ops: vec![op],
+                clears: false,
+            }],
+            cursor: CursorCommand::Reset,
+            focus_hint: None,
+        }
+    }
+
+    #[test]
+    fn queue_keeps_every_incremental_present_even_past_its_capacity() {
+        let mut pending = std::collections::VecDeque::new();
+        for _ in 0..70 {
+            enqueue_command(
+                &mut pending,
+                PresentCommand::SetCursor(CursorCommand::Reset),
+            );
+        }
+        let shared = master_frame();
+        let first = incremental_plan(1, 0, 0);
+        let second = incremental_plan(2, 2, 2);
+        enqueue_command(
+            &mut pending,
+            PresentCommand::Present {
+                plan: first.clone(),
+                frames: FrameSet::new(Arc::clone(&shared), Vec::new()),
+            },
+        );
+        enqueue_command(
+            &mut pending,
+            PresentCommand::Present {
+                plan: second.clone(),
+                frames: FrameSet::new(Arc::clone(&shared), Vec::new()),
+            },
+        );
+        let presents: Vec<PresentPlan> = pending
+            .into_iter()
+            .filter_map(|command| match command {
+                PresentCommand::Present { plan, .. } => Some(plan),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(presents, vec![first, second]);
+    }
+
+    #[test]
+    fn two_consecutive_incremental_presents_both_reach_the_dib() {
+        let shared = master_frame();
+        let frames = FrameSet::new(Arc::clone(&shared), Vec::new());
+        let first = incremental_plan(1, 0, 0);
+        let second = incremental_plan(2, 2, 2);
+        let queue = CommandQueue::new();
+        {
+            let mut pending = queue.queue.lock().unwrap();
+            enqueue_command(
+                &mut pending,
+                PresentCommand::Present {
+                    plan: first,
+                    frames: frames.clone(),
+                },
+            );
+            enqueue_command(
+                &mut pending,
+                PresentCommand::Present {
+                    plan: second,
+                    frames: frames.clone(),
+                },
+            );
+        }
+        // Apply both plans in dequeue order to one DIB-like buffer.
+        let mut dib = vec![0_u8; 4 * 2 * 4];
+        let mut applied = Vec::new();
+        while let Some(command) = {
+            let mut pending = queue.queue.lock().unwrap();
+            pending.pop_front()
+        } {
+            if let PresentCommand::Present { plan, frames } = command {
+                for blits in &plan.blits {
+                    let dirty = apply_ops_to_buffer(&mut dib, 16, &blits.ops, &frames);
+                    assert!(!dirty.is_empty());
+                    applied.push(plan.revision);
+                }
+            }
+        }
+        assert_eq!(applied, vec![1, 2]);
+        // First write covers columns 0..2 with 0x11; second covers columns
+        // 2..4 with 0x22. Neither incremental present is lost.
+        for row in 0..2_usize {
+            for x in 0..2_usize {
+                let offset = row * 16 + x * 4;
+                assert_eq!(dib[offset], 0x11);
+            }
+            for x in 2..4_usize {
+                let offset = row * 16 + x * 4;
+                assert_eq!(dib[offset], 0x22);
+            }
+        }
+    }
 }

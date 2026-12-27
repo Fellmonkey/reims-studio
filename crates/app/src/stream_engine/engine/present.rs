@@ -11,19 +11,18 @@ use reims_platform::present::{
 use reims_stream::blit::{FrameSet, plan_blits};
 use reims_stream::damage::DamageRegion;
 use reims_stream::keymap::ModifierContext;
-use reims_stream::layout::{LayoutSolver, SurfaceLifecycle, WindowTree, visible_fb_region};
+use reims_stream::layout::{Layout, LayoutSolver, SurfaceLifecycle, WindowTree};
 use reims_stream::session_sm::{FailureReason, SessionEvent, SessionPhase};
-use reims_stream::types::{
-    MAC_DESKTOP_SURFACE_ID, MENUBAR_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent,
-};
+use reims_stream::types::{MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent};
 
 use super::rfb_io::{RfbFailure, RfbNotice};
-use super::runtime::{Engine, lock_frame};
+use super::runtime::{Engine, PendingGeometry, lock_frame};
 use super::types::EngineEffect;
 use super::window_feed::WindowUpdate;
 
-/// First application surface id (`app_surface_id(0) + 1`).
-const FIRST_APP_SURFACE_ID: u64 = 1_u64 << 32;
+/// Guest-driven geometry changes wait this long for bounds to settle before
+/// the host surface placement is updated.
+const GEOMETRY_SETTLE_MS: u64 = 100;
 
 impl Engine {
     /// Polls the configured window source and applies all pending updates.
@@ -52,7 +51,6 @@ impl Engine {
         {
             let seq = snapshot.seq;
             self.window_snapshot = Some(snapshot);
-            self.last_snapshot_seq = seq;
             self.last_activate = None;
             snapshot_seq = Some(seq);
         }
@@ -64,11 +62,11 @@ impl Engine {
         }
         if let Some(seq) = snapshot_seq {
             self.rebuild_tree(now);
+            self.frame_dirty = true;
             if was_stale {
                 self.feed_session(SessionEvent::WindowsFresh, now);
             }
             self.feed_session(SessionEvent::WindowsSnapshot { seq, at_ms: now }, now);
-            self.mark_redraw_all();
         } else {
             if was_stale {
                 self.feed_session(SessionEvent::WindowsFresh, now);
@@ -105,14 +103,15 @@ impl Engine {
             .filter(|node| node.key.window_id != 0)
             .map(|node| node.key.window_id)
             .collect();
-        let stack_changed = self.occlusion.observe_stack(&ordered_ids, now);
-        if let Some(snapshot) = &snapshot {
-            self.occlusion.confirm(snapshot.seq, now);
+        let stack_changed = self.last_stack_ids != ordered_ids;
+        if stack_changed {
+            self.last_stack_ids = ordered_ids;
         }
         self.tree = tree;
         self.update_display_command();
         self.update_modifier_context();
         if stack_changed {
+            self.geometry_immediate = true;
             self.mark_redraw_all();
         }
     }
@@ -132,7 +131,7 @@ impl Engine {
                     if self.visible_surfaces.remove(&surface) {
                         self.present_send(PresentCommand::HideSurface(surface));
                     }
-                    self.invalidate_surface_occlusion(surface);
+                    self.forget_surface_geometry(surface);
                 }
                 SurfaceLifecycle::Close(surface) => {
                     self.present_send(PresentCommand::CloseSurface(surface));
@@ -142,19 +141,24 @@ impl Engine {
                     self.icons.remove(&surface);
                     if self.focused_surface == Some(surface) {
                         self.focused_surface = None;
+                        self.update_modifier_context();
                     }
-                    self.invalidate_surface_occlusion(surface);
+                    if self
+                        .focus_activation
+                        .is_some_and(|pending| pending.surface == surface)
+                    {
+                        self.focus_activation = None;
+                    }
+                    self.forget_surface_geometry(surface);
                 }
                 SurfaceLifecycle::Update(_state) => {}
             }
         }
     }
 
-    fn invalidate_surface_occlusion(&mut self, surface: SurfaceId) {
-        if let Some(window_id) = surface_window_id(surface) {
-            self.occlusion.invalidate(window_id);
-            self.surface_geometry.remove(&window_id);
-        }
+    pub(super) fn forget_surface_geometry(&mut self, surface: SurfaceId) {
+        self.settled_placements.remove(&surface);
+        self.pending_geometry.remove(&surface);
     }
 
     fn update_display_command(&mut self) {
@@ -181,7 +185,12 @@ impl Engine {
     }
 
     pub(super) fn update_modifier_context(&mut self) {
-        let bundle = self.front_app().map(|front| front.bundle);
+        let focused_bundle = self
+            .focused_surface
+            .and_then(|surface| self.tree.node(surface))
+            .map(|node| node.key.bundle.clone())
+            .filter(|bundle| !bundle.is_empty());
+        let bundle = focused_bundle.or_else(|| self.front_app().map(|front| front.bundle));
         self.input.set_context(ModifierContext {
             bundle,
             is_terminal: false,
@@ -209,6 +218,8 @@ impl Engine {
             return;
         }
         self.view = view;
+        self.geometry_immediate = true;
+        self.focus_activation = None;
         self.rebuild_tree(now);
         self.mark_redraw_all();
         self.snapshot_dirty = true;
@@ -307,6 +318,16 @@ impl Engine {
         };
         let frame_rect = Rect::new(0, 0, i32::from(fb_w), i32::from(fb_h));
         let covers_frame = !frame_rect.is_empty() && region_covers_frame(&region, frame_rect);
+        for pending in self.pending_geometry.values_mut() {
+            if full
+                || region
+                    .rects()
+                    .iter()
+                    .any(|rect| !rect.intersection(pending.target.fb_rect).is_empty())
+            {
+                pending.fresh_damage = true;
+            }
+        }
         self.damage.union_assign(&region);
         if full && !frame_rect.is_empty() {
             self.damage.add(frame_rect);
@@ -401,6 +422,95 @@ impl Engine {
         }
     }
 
+    /// Marks the frame dirty once a held geometry change is ready to apply.
+    pub(super) fn advance_geometry_settle(&mut self, now: u64) {
+        let ready = self.pending_geometry.values().any(|pending| {
+            now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS || pending.fresh_damage
+        });
+        if ready {
+            self.frame_dirty = true;
+        }
+    }
+
+    /// Applies guest-driven placement changes to `layout`, holding existing
+    /// surfaces on their previous placement until the bounds have been stable
+    /// for [`GEOMETRY_SETTLE_MS`] or fresh frame damage arrived for the new
+    /// rectangle. New surfaces, stack changes, view switches and reconfigures
+    /// apply immediately. Returns the newly applied surfaces whose geometry
+    /// changed and therefore need an expose.
+    fn reconcile_geometry(&mut self, layout: &mut Layout, now: u64) -> Vec<(SurfaceId, Rect)> {
+        let mut exposed = Vec::new();
+        if self.view != StreamView::AppWindows {
+            self.settled_placements.clear();
+            self.pending_geometry.clear();
+            self.geometry_immediate = false;
+            return exposed;
+        }
+        let new_placements = layout.placements.clone();
+        let live: BTreeSet<SurfaceId> = new_placements.iter().map(|p| p.surface).collect();
+        self.settled_placements
+            .retain(|surface, _| live.contains(surface));
+        self.pending_geometry
+            .retain(|surface, _| live.contains(surface));
+        if self.geometry_immediate {
+            self.geometry_immediate = false;
+            self.pending_geometry.clear();
+            self.settled_placements = new_placements
+                .iter()
+                .map(|placement| (placement.surface, placement.clone()))
+                .collect();
+            return exposed;
+        }
+        let mut applied = Vec::with_capacity(new_placements.len());
+        for placement in new_placements {
+            let surface = placement.surface;
+            let Some(previous) = self.settled_placements.get(&surface).cloned() else {
+                self.settled_placements.insert(surface, placement.clone());
+                self.pending_geometry.remove(&surface);
+                if !placement.fb_rect.is_empty() {
+                    exposed.push((surface, placement.fb_rect));
+                }
+                applied.push(placement);
+                continue;
+            };
+            if previous == placement {
+                self.pending_geometry.remove(&surface);
+                applied.push(placement);
+                continue;
+            }
+            let entry = self
+                .pending_geometry
+                .entry(surface)
+                .or_insert_with(|| PendingGeometry {
+                    target: placement.clone(),
+                    changed_at_ms: now,
+                    fresh_damage: false,
+                });
+            if entry.target != placement {
+                entry.target = placement.clone();
+                entry.changed_at_ms = now;
+                entry.fresh_damage = false;
+            }
+            let ready =
+                now.saturating_sub(entry.changed_at_ms) >= GEOMETRY_SETTLE_MS || entry.fresh_damage;
+            if ready {
+                self.settled_placements.insert(surface, placement.clone());
+                self.pending_geometry.remove(&surface);
+                if previous.fb_rect != placement.fb_rect
+                    || previous.visible_rect != placement.visible_rect
+                    || previous.geometry != placement.geometry
+                {
+                    exposed.push((surface, placement.fb_rect));
+                }
+                applied.push(placement);
+            } else {
+                applied.push(previous);
+            }
+        }
+        layout.placements = applied;
+        exposed
+    }
+
     /// Builds and sends one presentation plan when the frame is dirty.
     pub(super) fn maybe_present(&mut self, now: u64) {
         if !self.frame_dirty || !self.output_enabled() {
@@ -413,10 +523,6 @@ impl Engine {
         if fb_w == 0 || fb_h == 0 {
             return;
         }
-        let snapshot_seq = self
-            .window_snapshot
-            .as_ref()
-            .map_or(self.last_snapshot_seq, |snapshot| snapshot.seq);
         let mut tree = self.tree.clone();
         if tree.display_points.w == 0 || tree.display_points.h == 0 {
             tree.display_points = Size {
@@ -425,7 +531,7 @@ impl Engine {
             };
         }
         self.update_display_command();
-        let layout = LayoutSolver::solve(
+        let mut layout = LayoutSolver::solve(
             &tree,
             &self.registry,
             self.policy,
@@ -436,6 +542,7 @@ impl Engine {
         if layout.display_points.w == 0 || layout.display_points.h == 0 {
             return;
         }
+        let geometry_exposed = self.reconcile_geometry(&mut layout, now);
         let mut damage = std::mem::take(&mut self.damage);
         let mut expose: Vec<(SurfaceId, Rect)> = Vec::new();
         if self.redraw_all {
@@ -452,40 +559,26 @@ impl Engine {
             }
             self.redraw_all = false;
         }
-        if damage.is_empty() && expose.is_empty() {
-            self.damage = damage;
-            self.frame_dirty = false;
-            self.layout = Some(layout);
-            return;
+        for (surface, rect) in geometry_exposed {
+            if !rect.is_empty() && !expose.iter().any(|(planned, _)| *planned == surface) {
+                expose.push((surface, rect));
+            }
         }
         let mut plan_placements = layout.placements.clone();
         if let Some(mac) = &layout.mac_desktop {
             plan_placements.push(mac.clone());
         }
-        let mut cache_fills: Vec<(SurfaceId, DamageRegion)> = Vec::new();
-        let mut cache_buffers = Vec::new();
-        for placement in &layout.placements {
-            let Some(window_id) = surface_window_id(placement.surface) else {
-                continue;
-            };
-            if self.surface_geometry.insert(window_id, placement.fb_rect) != Some(placement.fb_rect)
-            {
-                self.occlusion.invalidate(window_id);
+        let geometry_changed = plan_placements != self.presented_placements;
+        if damage.is_empty() && expose.is_empty() && !geometry_changed {
+            self.damage = damage;
+            self.frame_dirty = false;
+            self.layout = Some(layout);
+            for placement in &plan_placements {
+                self.apply_surface_identity(placement);
+                self.ensure_drop_target(placement.surface);
             }
-            if let Some(clean) = self
-                .occlusion
-                .clean_region(window_id)
-                .filter(|region| !region.is_empty())
-                && let Some((buffer, _ops)) = self.occlusion.fill_ops(window_id, clean, (0, 0), 0)
-            {
-                cache_fills.push((placement.surface, clean.clone()));
-                cache_buffers.push((placement.surface, buffer));
-            }
+            return;
         }
-        let cache_refs: Vec<(SurfaceId, &DamageRegion)> = cache_fills
-            .iter()
-            .map(|(surface, region)| (*surface, region))
-            .collect();
         let plan_dims: Vec<(SurfaceId, (u32, u32))> = plan_placements
             .iter()
             .map(|placement| {
@@ -500,35 +593,7 @@ impl Engine {
                 .find(|(id, _)| *id == surface)
                 .map(|(_, dims)| *dims)
         };
-        let blits = plan_blits(
-            &layout,
-            &damage,
-            (fb_w, fb_h),
-            &dst_size_of,
-            &expose,
-            &cache_refs,
-        );
-        {
-            let frame = Arc::clone(&self.frame);
-            let master = lock_frame(&frame);
-            for placement in &layout.placements {
-                let Some(window_id) = surface_window_id(placement.surface) else {
-                    continue;
-                };
-                let visible = visible_fb_region(&layout, placement.surface);
-                if visible.is_empty() {
-                    continue;
-                }
-                self.occlusion.capture(
-                    window_id,
-                    placement.fb_rect,
-                    &visible,
-                    &master,
-                    snapshot_seq,
-                    now,
-                );
-            }
-        }
+        let blits = plan_blits(&layout, &damage, (fb_w, fb_h), &dst_size_of, &expose, &[]);
         self.plan_revision = self.plan_revision.saturating_add(1);
         let plan = PresentPlan {
             revision: self.plan_revision,
@@ -538,7 +603,7 @@ impl Engine {
             cursor: self.cursor.clone(),
             focus_hint: self.pending_focus_hint.take(),
         };
-        let frames = FrameSet::new(Arc::clone(&self.frame), cache_buffers);
+        let frames = FrameSet::new(Arc::clone(&self.frame), Vec::new());
         if self
             .present_tx
             .send(PresentCommand::Present { plan, frames })
@@ -548,6 +613,7 @@ impl Engine {
                 message: String::from("present backend is not accepting commands"),
             });
         }
+        self.presented_placements = plan_placements.clone();
         self.after_present(&plan_placements);
         self.layout = Some(layout);
         self.damage = DamageRegion::empty();
@@ -643,17 +709,6 @@ fn region_covers_frame(region: &DamageRegion, frame: Rect) -> bool {
         area = area.saturating_add(clipped.area());
     }
     bounds == frame && area >= frame.area()
-}
-
-fn surface_window_id(surface: SurfaceId) -> Option<u32> {
-    if surface == MENUBAR_SURFACE_ID || surface == MAC_DESKTOP_SURFACE_ID {
-        return None;
-    }
-    if surface < FIRST_APP_SURFACE_ID {
-        return None;
-    }
-    let low = u32::try_from(surface & u64::from(u32::MAX)).ok()?;
-    (low != 0).then_some(low)
 }
 
 fn icon_path_for(dir: &Path, bundle: &str) -> Option<PathBuf> {

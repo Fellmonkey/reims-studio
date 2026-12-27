@@ -322,6 +322,13 @@ fn cursor_command_equality_distinguishes_set_and_reset() {
     );
 }
 
+#[test]
+fn backends_report_their_geometry_policies() {
+    assert_eq!(Win32Backend::new().policy(), GeometryPolicy::Native);
+    assert_eq!(X11Backend::new().policy(), GeometryPolicy::Mirror);
+    assert_eq!(WaylandBackend::new().policy(), GeometryPolicy::FocusLive);
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "needs a real Windows desktop session with a message-pump window station"]

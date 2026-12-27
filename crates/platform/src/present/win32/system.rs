@@ -14,18 +14,18 @@ use reims_stream::rfb::CursorImage;
 use reims_stream::types::Rect;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, RECT, TRUE,
+    ERROR_CLASS_ALREADY_EXISTS, FreeLibrary, GetLastError, HINSTANCE, HWND, RECT, TRUE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, HBITMAP, HBRUSH, HGDIOBJ, RGBQUAD, ScreenToClient,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, CreateRoundRectRgn,
+    DIB_RGB_COLORS, DeleteObject, HBITMAP, HBRUSH, HGDIOBJ, RGBQUAD, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
     PKEY_AppUserModel_RelaunchDisplayNameResource,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -35,12 +35,12 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON,
-    ICONINFO, IDC_ARROW, IMAGE_ICON, LR_LOADFROMFILE, LoadCursorW, LoadImageW, RegisterClassExW,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    ICONINFO, IDC_ARROW, IMAGE_ICON, IsZoomed, LR_LOADFROMFILE, LoadCursorW, LoadImageW,
+    RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
 
 use super::super::cursor;
 use super::super::mapping;
@@ -122,9 +122,10 @@ pub(super) fn register_window_class() -> Result<(), String> {
     }
 }
 
-/// Window styles for a placement role: normal top-level windows for apps and
-/// the Mac-mode desktop, owned popups for sheets and popups, and a
-/// non-activating tool window for the menu bar.
+/// Window styles for a placement role: borderless top-level windows for
+/// apps, owned borderless popups for sheets and popups, a non-activating tool
+/// window for the menu bar, and the classic framed window for the Mac-mode
+/// desktop.
 pub(super) fn window_styles(
     role: &WindowRole,
     show_in_taskbar: bool,
@@ -140,16 +141,118 @@ pub(super) fn window_styles(
         ex |= WS_EX_NOACTIVATE;
     }
     match role {
-        WindowRole::Sheet { .. } => (
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-            ex | WS_EX_TOOLWINDOW,
-            true,
-        ),
-        WindowRole::Popup { .. } => (WS_POPUP | WS_THICKFRAME, ex | WS_EX_TOOLWINDOW, true),
+        WindowRole::App => {
+            // Borderless top-level window: the guest draws its own titlebar,
+            // so no caption or resizing frame is added. `WS_MINIMIZEBOX` and
+            // `WS_SYSMENU` keep taskbar minimize/restore and close working.
+            (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, ex, false)
+        }
+        WindowRole::Sheet { .. } | WindowRole::Popup { .. } => {
+            (WS_POPUP, ex | WS_EX_TOOLWINDOW, true)
+        }
         WindowRole::MenuBar { .. } => (WS_POPUP, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, false),
-        WindowRole::App | WindowRole::Desktop | WindowRole::Dock | WindowRole::System => {
+        WindowRole::Desktop | WindowRole::Dock | WindowRole::System => {
             (WS_OVERLAPPEDWINDOW, ex, false)
         }
+    }
+}
+
+/// DWM window attributes that turn off rounded corners and border color on a
+/// borderless surface so its own pixels define the shape.
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+
+fn dwm_set_window_attribute(hwnd: HWND, attribute: u32, value: *const c_void, size: u32) {
+    let library_name = to_wide("dwmapi.dll");
+    let proc_name = b"DwmSetWindowAttribute\0";
+    // SAFETY: the library name is NUL-terminated and points to a literal in
+    // this module; the dynamic lookup fails gracefully when DWM is unavailable.
+    let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(library_name.as_ptr())) }) else {
+        return;
+    };
+    // SAFETY: `module` is a live module handle and `proc_name` is a
+    // NUL-terminated ASCII name.
+    if let Some(procedure) = unsafe { GetProcAddress(module, PCSTR(proc_name.as_ptr())) } {
+        // SAFETY: the procedure address was resolved from dwmapi.dll and has
+        // the documented `DwmSetWindowAttribute` signature.
+        let setter: DwmSetWindowAttributeFn = unsafe { std::mem::transmute_copy(&procedure) };
+        // SAFETY: `hwnd` is a live window and `value`/`size` describe the
+        // attribute buffer for the duration of the call.
+        let _ = unsafe { setter(hwnd, attribute, value, size) };
+    }
+    // SAFETY: balances the LoadLibraryW call above.
+    let _ = unsafe { FreeLibrary(module) };
+}
+
+/// Applies the best-effort DWM borderless attributes to a rounded surface.
+pub(super) fn apply_borderless_dwm_attributes(hwnd: HWND) {
+    let corner = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    dwm_set_window_attribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        std::ptr::from_ref(&corner).cast::<c_void>(),
+        u32::try_from(size_of_val(&corner)).unwrap_or(4),
+    );
+    dwm_set_window_attribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        std::ptr::from_ref(&border).cast::<c_void>(),
+        u32::try_from(size_of_val(&border)).unwrap_or(4),
+    );
+}
+
+/// Radius of the rounded host region in logical pixels.
+const REGION_RADIUS_DIP: i32 = 10;
+
+/// Clips a borderless surface window to a rounded rectangle of `width x
+/// height` physical client pixels, or clears the region when the window is
+/// maximized or too small. The system owns the region after a successful
+/// `SetWindowRgn`.
+pub(super) fn apply_rounded_region(hwnd: HWND, scale: f32, width: u32, height: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: `hwnd` is a live window; IsZoomed has no pointer preconditions.
+    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    if zoomed || width < 2 || height < 2 {
+        // SAFETY: clearing the window region is valid for any live window.
+        let _ = unsafe { SetWindowRgn(hwnd, None, true) };
+        return;
+    }
+    let diameter = mapping::logical_to_physical(REGION_RADIUS_DIP, mapping::sanitize_scale(scale))
+        .saturating_mul(2);
+    let Ok(width_i) = i32::try_from(width) else {
+        return;
+    };
+    let Ok(height_i) = i32::try_from(height) else {
+        return;
+    };
+    // SAFETY: CreateRoundRectRgn allocates a GDI region from plain integer
+    // coordinates; the region is null-checked before use.
+    let region = unsafe {
+        CreateRoundRectRgn(
+            0,
+            0,
+            width_i.saturating_add(1),
+            height_i.saturating_add(1),
+            diameter,
+            diameter,
+        )
+    };
+    if region.0.is_null() {
+        return;
+    }
+    // SAFETY: `hwnd` is live and `region` is a valid region handle; on success
+    // the system owns the region, otherwise it is deleted below.
+    let result = unsafe { SetWindowRgn(hwnd, Some(region), true) };
+    if result == 0 {
+        // SAFETY: SetWindowRgn failed, so this module still owns `region`.
+        let _ = unsafe { DeleteObject(HGDIOBJ(region.0)) };
     }
 }
 
@@ -371,4 +474,99 @@ pub(super) fn screen_to_client(hwnd: HWND, screen_x: i32, screen_y: i32) -> Opti
         return None;
     }
     Some((f64::from(point.x), f64::from(point.y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_THICKFRAME, WS_VISIBLE};
+
+    fn has_style(style: WINDOW_STYLE, flag: WINDOW_STYLE) -> bool {
+        (style.0 & flag.0) == flag.0
+    }
+
+    fn has_ex_style(style: WINDOW_EX_STYLE, flag: WINDOW_EX_STYLE) -> bool {
+        (style.0 & flag.0) == flag.0
+    }
+
+    #[test]
+    fn app_windows_are_borderless_and_desktop_keeps_its_frame() {
+        let (app, app_ex, owned) = window_styles(&WindowRole::App, true, true);
+        assert!(!owned);
+        assert!(has_style(app, WS_POPUP));
+        assert!(has_style(app, WS_SYSMENU));
+        assert!(has_style(app, WS_MINIMIZEBOX));
+        assert!(!has_style(app, WS_CAPTION));
+        assert!(!has_style(app, WS_THICKFRAME));
+        assert!(!has_style(app, WS_OVERLAPPEDWINDOW));
+        assert!(has_ex_style(app_ex, WS_EX_APPWINDOW));
+        assert!(!has_ex_style(app_ex, WS_EX_TOOLWINDOW));
+
+        let (sheet, sheet_ex, sheet_owned) = window_styles(
+            &WindowRole::Sheet {
+                owner: 1,
+                owner_pid: 2,
+            },
+            false,
+            true,
+        );
+        assert!(sheet_owned);
+        assert_eq!(sheet, WS_POPUP);
+        assert!(has_ex_style(sheet_ex, WS_EX_TOOLWINDOW));
+        let (popup, _, popup_owned) = window_styles(
+            &WindowRole::Popup {
+                owner: 1,
+                owner_pid: 2,
+            },
+            false,
+            true,
+        );
+        assert!(popup_owned);
+        assert_eq!(popup, WS_POPUP);
+
+        let (menu, menu_ex, menu_owned) = window_styles(
+            &WindowRole::MenuBar {
+                front_pid: 1,
+                bundle: String::new(),
+                app: String::new(),
+            },
+            false,
+            false,
+        );
+        assert!(!menu_owned);
+        assert_eq!(menu, WS_POPUP);
+        assert!(has_ex_style(menu_ex, WS_EX_NOACTIVATE));
+
+        let (desktop, desktop_ex, desktop_owned) = window_styles(&WindowRole::Desktop, true, true);
+        assert!(!desktop_owned);
+        assert_eq!(desktop, WS_OVERLAPPEDWINDOW);
+        assert!(has_ex_style(desktop_ex, WS_EX_APPWINDOW));
+    }
+
+    #[test]
+    fn borderless_outer_rect_equals_content_rect() {
+        let content = Rect::new(10, 20, 300, 200);
+        let (app, app_ex, _) = window_styles(&WindowRole::App, true, true);
+        assert_eq!(outer_rect_for_content(content, app, app_ex, 96), content);
+        assert_eq!(outer_rect_for_content(content, app, app_ex, 144), content);
+        for role in [
+            WindowRole::Sheet {
+                owner: 1,
+                owner_pid: 2,
+            },
+            WindowRole::Popup {
+                owner: 1,
+                owner_pid: 2,
+            },
+        ] {
+            let (style, ex, _) = window_styles(&role, false, true);
+            assert_eq!(outer_rect_for_content(content, style, ex, 96), content);
+        }
+    }
+
+    #[test]
+    fn app_style_does_not_turn_on_visibility_or_other_frames() {
+        let (style, _, _) = window_styles(&WindowRole::App, true, true);
+        assert!(!has_style(style, WS_VISIBLE));
+    }
 }

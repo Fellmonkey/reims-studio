@@ -266,21 +266,14 @@ fn closed_resize_moved_fault_and_drag_out_events_are_reported() {
         ))
         .is_some()
     );
-    let resized_plan = rig
-        .backend
-        .wait_present(T, |plan| plan.revision > initial_revision)
-        .expect("present after resize");
-    let placed = placement(&resized_plan, surface).expect("placement");
+    std::thread::sleep(Duration::from_millis(80));
     assert_eq!(
-        placed.visible_rect,
-        Rect::new(100, 80, 400, 300),
-        "guest bounds are reapplied without resize emulation"
-    );
-    assert!(
-        resized_plan
-            .blits
-            .iter()
-            .any(|blits| blits.surface == surface && !blits.ops.is_empty())
+        rig.backend
+            .last_present()
+            .expect("initial present")
+            .revision,
+        initial_revision,
+        "user resize must not trigger a redraw or Present"
     );
 
     assert!(rig.backend.send_event(PresentEvent::MovedByUser {
@@ -295,14 +288,22 @@ fn closed_resize_moved_fault_and_drag_out_events_are_reported() {
         ))
         .is_some()
     );
-    let moved_plan = rig
-        .backend
-        .wait_present(T, |plan| plan.revision > resized_plan.revision)
-        .expect("present after move");
+    std::thread::sleep(Duration::from_millis(80));
     assert_eq!(
-        placement(&moved_plan, surface)
-            .expect("placement")
-            .visible_rect,
+        rig.backend
+            .last_present()
+            .expect("initial present")
+            .revision,
+        initial_revision,
+        "user move must not trigger a redraw or Present"
+    );
+    assert_eq!(
+        placement(
+            &rig.backend.last_present().expect("initial present"),
+            surface
+        )
+        .expect("placement")
+        .visible_rect,
         Rect::new(100, 80, 400, 300)
     );
 

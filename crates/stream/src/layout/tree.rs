@@ -35,6 +35,10 @@ const MENUBAR_LAYER: i32 = 25;
 pub enum GeometryPolicy {
     /// Win32/X11: each surface is a positioned host window inside the host work area.
     Mirror,
+    /// Win32 app windows: guest points map one-to-one to host logical pixels
+    /// relative to the work-area origin (no fit scaling or centering). The
+    /// Mac-mode desktop keeps the fit transform of [`Self::Mirror`].
+    Native,
     /// Wayland: no global coordinates; surfaces are compositor-managed toplevels.
     FocusLive,
 }

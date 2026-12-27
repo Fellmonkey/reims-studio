@@ -65,6 +65,7 @@ impl Engine {
             SessionPhase::Live => {
                 self.idle_power.on_resumed(now);
                 self.flush_pending_inputs();
+                self.mark_redraw_all();
             }
             SessionPhase::Failed { reason } => {
                 self.emit(EngineEffect::Failed { reason });
