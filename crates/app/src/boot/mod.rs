@@ -65,14 +65,15 @@ pub(crate) struct GuiFlags {
 fn is_gui_word(arg: &str) -> bool {
     matches!(
         arg,
-        "--background" | "--tray" | "--start-vm" | "--launch-app" | "--install-app" | "--vm"
+        "--background" | "--tray" | "--start-vm" | "--launch-app" | "--install-app"
     ) || arg.starts_with("--launch-app=")
         || arg.starts_with("--install-app=")
-        || arg.starts_with("--vm=")
 }
 
 /// Whether the command line selects the GUI parser: a GUI-only word
 /// anywhere, or a leading `--portable` (the GUI form of the root override).
+/// `--vm` is a value option shared with headless commands, so the GUI parser
+/// only sees it when a GUI-only word already selected this path.
 fn wants_gui_parse(args: &[String]) -> bool {
     args.iter().any(|arg| is_gui_word(arg))
         || args

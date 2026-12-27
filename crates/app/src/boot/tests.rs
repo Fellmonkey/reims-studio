@@ -489,3 +489,17 @@ fn parse_serve_bridge_boot_args() {
         .is_err()
     );
 }
+
+#[test]
+fn headless_commands_keep_their_own_vm_and_flag_words() {
+    let cli = words(&["--cli", "stream", "status", "--vm", "macos-tahoe", "--json"]);
+    assert_eq!(parse_boot_args(&cli), Ok(BootArgs::Cli(cli[1..].to_vec())));
+    let install = words(&["--cli", "app", "install", "demo.dmg", "--vm", "macos-tahoe"]);
+    assert_eq!(
+        parse_boot_args(&install),
+        Ok(BootArgs::Cli(install[1..].to_vec()))
+    );
+    let mcp = words(&["--mcp", "--vm", "macos-tahoe"]);
+    assert_eq!(parse_boot_args(&mcp), Ok(BootArgs::Mcp(mcp[1..].to_vec())));
+    assert!(parse_boot_args(&words(&["--background", "--cli", "version"])).is_err());
+}
