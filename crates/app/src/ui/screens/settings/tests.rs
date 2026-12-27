@@ -196,6 +196,25 @@ fn graphics_options_offer_only_the_modes_the_engine_accepts() {
 }
 
 #[test]
+fn stream_and_power_cards_render_with_and_without_a_vm() {
+    use reims_core::prelude::VmConfig;
+
+    let (_root, mut studio) = crate::test_support::test_studio();
+    let theme = studio.theme.theme.clone();
+    // Without a saved VM the cards show the explanation instead of controls.
+    let _ = super::stream::stream_card(&studio, &theme);
+    let _ = super::stream::power_card(&studio, &theme);
+    let name = studio.vm.name.clone();
+    studio.vm_config = Some(VmConfig::new(name));
+    let _ = super::stream::stream_card(&studio, &theme);
+    let _ = super::stream::power_card(&studio, &theme);
+    studio.vm.launched = true;
+    studio.locale.pin(Locale::from_tag("ar").expect("arabic"));
+    let _ = super::stream::stream_card(&studio, &theme);
+    let _ = super::stream::power_card(&studio, &theme);
+}
+
+#[test]
 fn host_integration_status_labels_and_tones_cover_every_status() {
     use super::host_integration::{status_key, status_tone};
     use crate::ui::theme::Tone;

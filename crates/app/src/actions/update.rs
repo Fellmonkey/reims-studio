@@ -8,6 +8,7 @@ use iced::Task;
 use crate::ui::theme::Notice;
 use crate::{Message, Studio};
 
+mod apps;
 mod autoinstall;
 mod autoupdate;
 mod bridge;
@@ -59,6 +60,8 @@ enum Domain {
     HostIntegration,
     /// Single-instance pipe requests and their worker completions.
     Pipe,
+    /// Apps page, Stream view controls and app-window defaults.
+    Apps,
 }
 
 /// Routes one message to its domain handler.
@@ -76,6 +79,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::DataMigrate => datamigrate::on_datamigrate(studio, message),
         Domain::HostIntegration => host_integration::on_host_integration(studio, message),
         Domain::Pipe => pipe::on_pipe(studio, message),
+        Domain::Apps => apps::on_apps(studio, message),
     }
 }
 
@@ -458,6 +462,21 @@ fn domain(message: &Message) -> Domain {
         | Message::ConfirmHostIntegrationCleanup
         | Message::HostIntegrationCleaned { .. } => Domain::HostIntegration,
         Message::PipeCommand(_) | Message::PipeCommandFinished { .. } => Domain::Pipe,
+        Message::SetStreamView(_)
+        | Message::SetVmDefaultViewMode(_)
+        | Message::AskViewSwitchRestart(_)
+        | Message::CancelViewSwitchRestart
+        | Message::ConfirmViewSwitchRestart(_)
+        | Message::AppsStartInStream
+        | Message::StreamPause
+        | Message::StreamResume
+        | Message::AppsQueryChanged(_)
+        | Message::AppsRefresh
+        | Message::AppsPickInstaller
+        | Message::AppsDismissError(_)
+        | Message::SetVmHeadlessRes(_)
+        | Message::SetVmIdlePause(_)
+        | Message::SetVmIdlePauseDelay(_) => Domain::Apps,
     }
 }
 

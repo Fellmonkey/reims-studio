@@ -1,13 +1,18 @@
 //! Core application state: the studio model, setup steps, messages and related types.
 
+mod apps_state;
 mod bridge_state;
 mod host_integration;
 mod job;
 mod message;
 mod setup;
 mod ui_state;
+mod view_choice;
 mod vm_state;
 
+#[cfg(test)]
+pub(crate) use apps_state::AppFailure;
+pub(crate) use apps_state::{AppTile, AppTileState, AppsUiState, filtered_tiles, tile_state};
 pub(crate) use bridge_state::{BridgeExit, BridgeSession, VmBridgeSession};
 pub(crate) use host_integration::HostIntegrationUiState;
 pub(crate) use job::{ActionFeedback, ActionKind, ActionResult, Job, Load, Page, SetupStep, Stage};
@@ -23,6 +28,10 @@ pub(crate) use ui_state::{
     LocaleState, LogUiState, MetricsState, PendingFrontmostPaste, PipeUiState, ThemeState,
     TrayState, UpdateUiState,
 };
+pub(crate) use view_choice::{
+    RunningProfile, ViewChoiceOutcome, mode_for_view, preferred_mode_key, profile_key,
+    restart_hint_needed, running_profile, selected_view, view_choice_outcome, view_switched_key,
+};
 pub(crate) use vm_state::{
     AutoinstallUiState, DiskImportState, DiskImportUiState, EngineInstallState, InstallerUiState,
     PendingResizeView, PreviewState, SnapshotConfirm, SnapshotUiState, SuspendUiState,
@@ -34,6 +43,7 @@ use crate::HelpEntry;
 use crate::ui::theme::{Notice, NoticeArg, NoticeText, Tone};
 use crate::ui::toast::Store;
 use reims_core::prelude::Channel;
+use reims_core::prelude::DefaultViewMode;
 use reims_core::prelude::EngineRelease;
 use reims_core::prelude::LogBuffer;
 use reims_core::prelude::VmConfig;
@@ -104,6 +114,8 @@ pub(crate) struct Studio {
     pub(crate) github_star: GithubStarUiState,
     /// Active Stream session (Stream display profile) and last status.
     pub(crate) stream: crate::stream_session::StreamUiState,
+    /// App library screen: list, icons, search and per-app activity.
+    pub(crate) apps: AppsUiState,
 }
 
 /// The single blocking overlay the launcher can show.
@@ -123,6 +135,11 @@ pub(crate) enum Modal {
     /// attach the archive; the payload lives in
     /// `LogUiState::diagnostics_dialog`.
     DiagnosticsExport,
+    /// Confirmation before a display-profile switch restarts the running VM.
+    ViewSwitchRestart {
+        /// Preferred view mode the switch applies after the restart.
+        target: DefaultViewMode,
+    },
 }
 
 /// The engine release currently selected in the catalog, if any.

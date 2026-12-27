@@ -1952,4 +1952,169 @@ act-host-integration-nothing = Очищать нечего.
 act-host-integration-cleaned = Интеграция с системой очищена: удалено { $removed }, пропущено { $skipped }, уже отсутствовало { $already_absent }.
 act-host-integration-cleaned-with-failures = Очистка интеграции с системой завершилась с ошибками: удалено { $removed }, пропущено { $skipped }, ошибок { $failed }.
 act-host-integration-cleaned-log = интеграция с системой очищена: удалено { $removed }, пропущено { $skipped }, уже отсутствовало { $already_absent }
+# --- Apps page and Stream views ---
+page-apps = Приложения
+apps-title = Библиотека приложений
+apps-subtitle = Устанавливайте приложения и открывайте их в этой виртуальной машине.
+apps-refresh = Обновить
+apps-refresh-tooltip = Перезагрузить список приложений из гостя
+apps-install = Установить…
+apps-install-tooltip = Установить в гостя .dmg, .pkg или .app
+apps-install-title = Установка приложения
+apps-install-busy = Ещё одна операция с приложением выполняется. Попробуйте, когда она завершится.
+apps-install-not-connected = Файл { $file } выбран, но установка приложений в госте ещё не подключена. В виртуальную машину ничего не отправлено.
+apps-refresh-not-connected = Перезагрузка списка приложений из гостя ещё не подключена.
+apps-refresh-failed = Не удалось обновить список приложений: { $error }
+apps-actions-not-connected = Открытие приложений и управление ими станут доступны после подключения гостевой службы приложений.
+apps-count =
+    { $count ->
+        [one] { $count } приложение
+        [few] { $count } приложения
+        [many] { $count } приложений
+       *[other] { $count } приложений
+    }
+apps-search-placeholder = Поиск приложений
+apps-search-empty = Нет приложений по запросу «{ $query }».
+apps-search-clear = Очистить поиск
+apps-empty-title = Приложения не найдены
+apps-empty-body = В /Applications и ~/Applications приложений нет. Установите приложение кнопкой «Установить…» или проверьте актуальность guest tools.
+apps-loading = Загрузка приложений из гостя…
+apps-badge-running = Запущено
+apps-badge-installing = Установка…
+apps-badge-failed = Ошибка
+apps-action-open = Открыть
+apps-action-show = Показать
+apps-action-uninstall = Удалить…
+apps-tile-window-count =
+    { $count ->
+        [one] { $count } окно
+        [few] { $count } окна
+        [many] { $count } окон
+       *[other] { $count } окон
+    }
+apps-tile-installing-name = Установка { $name }…
+apps-tile-removing-name = Удаление { $name }…
+apps-error-inline = { $error }
+apps-dismiss-error = Скрыть
+apps-view-label = Вид
+apps-view-window-tooltip = Классическое окно движка с экраном macOS
+apps-view-app-windows-tooltip = Каждое окно гостевого приложения открывается своим окном на хосте
+apps-view-mac-mode-tooltip = Весь рабочий стол macOS в одном окне
+apps-gate-no-capability-title = Движок не поддерживает окна приложений
+apps-gate-no-capability-body = Установленный пакет движка не заявляет возможность window-stream. Установите более новый движок, чтобы использовать App windows.
+apps-gate-open-engine = Открыть движки
+apps-gate-start-stream-title = Запуск в Stream
+apps-gate-start-stream-body = Эта ВМ использует профиль Window. Запуск в Stream включает App windows и сохраняет Stream как предпочтительный вид.
+apps-gate-start-stream = Запустить в Stream
+apps-gate-needs-stream-title = Для App windows нужен профиль Stream
+apps-gate-needs-stream-body = ВМ запущена в профиле Window. Переключение на Stream перезапустит виртуальную машину.
+apps-gate-switch-stream = Переключить на Stream…
+apps-gate-vm-stopped-title = Виртуальная машина не запущена
+apps-gate-vm-stopped-body = Запустите ВМ в Stream, чтобы открывать приложения и управлять ими.
+apps-gate-session-title = App windows не подключены
+apps-gate-session-body = Виртуальная машина запущена без сеанса окон приложений. Перезапустите её, чтобы подключить сеанс.
+apps-gate-login-title = Ожидание входа в macOS
+apps-gate-login-body = Для App windows нужен вошедший пользователь macOS, а ВМ находится на экране входа. Переключитесь в Mac mode и войдите один раз или настройте автоматический вход при подготовке ВМ.
+apps-gate-login-auto-note = Подготовка ВМ включает автоматический вход; для этой ВМ войдите один раз в Mac mode.
+apps-gate-stream-failed-title = Поток дисплея не подключён
+apps-gate-stream-failed-body = Перезапустите виртуальную машину, чтобы снова запустить поток дисплея.
+apps-gate-agent-title = Гостевой агент не отвечает
+apps-gate-agent-body = Убедитесь, что ВМ завершила загрузку, guest tools включены, а гостевой агент актуален. Затем нажмите «Обновить».
+apps-gate-paused-note = ВМ на паузе. Открытие приложения или «Обновить» разбудит её.
+apps-gate-mac-mode-note = Вы в Mac mode. Переключитесь в App windows, чтобы видеть каждое приложение отдельным окном хоста.
+view-profile-label = Профиль отображения
+view-profile-window = Window
+view-profile-stream = Stream
+view-preferred-label = Предпочтительный вид при запуске
+view-preferred-window = Window
+view-preferred-app-windows = App windows
+view-preferred-mac-mode = Mac mode
+view-pref-saved = Предпочтительный вид сохранён
+view-pref-saved-log = Предпочтительный вид сохранён в vm.toml: { $mode }
+view-preferred-note-running = Сохранено. Новый профиль отображения применится при следующем запуске ВМ.
+view-preferred-restart-now = Перезапустить…
+view-restart-required = Перезапустите ВМ, чтобы применить новый профиль отображения.
+view-switch-restart-title = Перезапустить для смены профиля отображения?
+view-switch-restart-body = Переключение между Window и Stream перезапускает виртуальную машину. Запущенные приложения закроются. Диск и файлы сохранятся.
+view-switch-restart-to-stream = Перезапустить в Stream
+view-switch-restart-to-window = Перезапустить в Window
+view-mode-switched-app-windows = Включён вид App windows
+view-mode-switched-mac-mode = Включён вид Mac mode
+stream-status-session = Сеанс App windows
+stream-status-stopped = Остановлено
+stream-status-connecting = Подключение…
+stream-status-connected = Подключено
+stream-status-paused = Пауза
+stream-status-paused-idle = Пауза (простой)
+stream-status-waking = Пробуждение…
+stream-status-hibernating = Гибернация…
+stream-status-hibernated = В гибернации
+stream-status-reconnecting = Переподключение…
+stream-status-stale-windows = Список окон устарел
+stream-status-waiting-login = Ожидание входа в macOS
+stream-status-failed = Поток дисплея завершился с ошибкой
+stream-status-stopping = Остановка…
+stream-status-fps = { $fps } кадр/с
+stream-status-windows =
+    { $count ->
+        [one] { $count } окно
+        [few] { $count } окна
+        [many] { $count } окон
+       *[other] { $count } окон
+    }
+stream-step-starting = Запуск ВМ…
+stream-step-connecting = Подключение к потоку дисплея…
+stream-step-syncing = Ожидание первого кадра…
+stream-step-hibernating = Сохранение памяти ВМ на диск…
+stream-step-resuming = Восстановление памяти ВМ…
+stream-step-waiting-login = Ожидание входа в macOS…
+stream-status-manual-pause = Приостановить
+stream-status-resume = Продолжить
+stream-pause-tooltip = Приостановить гостя командой QMP stop; пробуждается при вводе
+stream-retry = Повторить
+stream-switch-mac-login = Переключиться на Mac mode
+stream-capability-supported = поддерживается
+stream-capability-absent = не поддерживается
+stream-notice-no-aqua-session = macOS на экране входа. Для App windows нужен вошедший пользователь; переключитесь в Mac mode для входа или включите автоматический вход.
+stream-notice-aqua-session-ready = Вход выполнен; окна приложений доступны
+stream-notice-paused-idle = ВМ приостановлена после простоя без окон приложений.
+stream-notice-reconnecting = Поток дисплея потерян; переподключение…
+stream-notice-reconnected = Поток дисплея восстановлен
+stream-notice-windows-stale = Гость перестал присылать список окон.
+stream-notice-windows-fresh = Список окон снова обновляется.
+stream-notice-hibernating = Гибернация ВМ…
+stream-notice-hibernated = ВМ переведена в гибернацию
+stream-notice-wake-by-input = Щёлкните по окну приложения, чтобы разбудить ВМ.
+stream-notice-resumed = ВМ возобновлена
+power-paused-idle-hint = Пауза после { $minutes } мин без окон приложений
+stream-error-no-capability = Этот движок не может запустить профиль Stream (нет возможности window-stream).
+stream-error-vnc-auth = Потоку дисплея не удалось аутентифицироваться в ВМ.
+stream-error-vnc-protocol = Ошибка протокола потока дисплея.
+stream-error-vnc-connect = Не удалось подключиться к потоку дисплея ВМ.
+stream-error-qmp = Не удалось подключиться к монитору ВМ.
+stream-error-engine-start = Не удалось запустить ВМ в режиме Stream.
+stream-error-timeout = Поток дисплея не стал готов вовремя.
+stream-error-notice = Поток окон приложений: { $error }
+set-stream-eyebrow = Дисплей
+set-stream-title = App windows
+set-stream-no-vm = Создайте виртуальную машину, чтобы изменить настройки окон приложений.
+set-stream-headless-res = Максимальное разрешение headless
+set-stream-headless-res-note = Верхний предел разрешения экрана macOS в Stream. Большие разрешения требуют больше процессора и памяти. Применяется при следующем запуске.
+set-stream-headless-res-option = { $width } × { $height }
+set-stream-capability = Возможность движка window-stream: { $state }
+act-stream-saved = Настройки окон приложений сохранены
+act-stream-saved-log = Настройки окон приложений сохранены в vm.toml.
+act-stream-save-failed = Настройки окон приложений не сохранены: { $error }
+set-power-eyebrow = Простой и питание
+set-power-title = Питание
+set-power-idle-pause = Приостанавливать при простое
+set-power-idle-pause-note = Приостанавливает гостя, когда нет открытых окон приложений, ввода и активных задач приложений. Действует только в виде App windows.
+set-power-delay = Пауза через
+set-power-delay-option = { $minutes } мин
+set-power-wake = Пробуждение при вводе
+set-power-wake-note = Щелчок или ввод в окне приложения возобновляет ВМ с паузы. Это всегда включено.
+set-power-scope-note = Пауза при простое действует только в виде App windows; в Mac mode автоматической паузы нет.
+set-power-saved = Настройки питания сохранены
+set-power-saved-log = Настройки питания сохранены в vm.toml.
+set-power-save-failed = Настройки питания не сохранены: { $error }
 act-host-integration-cleaned-with-failures-log = очистка интеграции с системой завершилась с ошибками: удалено { $removed }, пропущено { $skipped }, ошибок { $failed }

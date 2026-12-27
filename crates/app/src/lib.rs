@@ -123,13 +123,6 @@ pub(crate) use state::{
     Page, PendingResizeView, SetupStep, SnapshotConfirm, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
     VmConfirm, VmCreateJob, finish_action, selected,
 };
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "consumed by the Stream display profile start flow"
-    )
-)]
 pub(crate) use vm::engine_supports_window_stream;
 #[cfg(test)]
 pub(crate) use vm::kexts_in_order;
@@ -138,12 +131,14 @@ pub(crate) use vm::{
     adopted_vm_started_at_with, apply_host_settings_sync, count_windowed_vms, create_vm,
     engine_ready, engine_supports_host_drag, engine_supports_suspend, load_vm_config, provision_vm,
     read_vm_config, render_command, restart_vm_sync, resume_vm_sync, set_vm_audio,
-    set_vm_autoinstall, set_vm_clipboard_policy, set_vm_disk_bus, set_vm_disk_cache,
-    set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings, set_vm_dns_config,
-    set_vm_forwards, set_vm_graphics, set_vm_keymap, set_vm_mac, set_vm_network, set_vm_raw_disk,
-    set_vm_resolution, set_vm_settings, set_vm_shared_folders, set_vm_sizing, set_vm_usb_devices,
-    set_vm_verbose, start_disk_import_task, start_vm_sync, start_vm_task, suspend_expectation,
-    tool_version, vm_create_job, vm_is_running, vm_qmp_socket, vm_start_job_for_entry,
+    set_vm_autoinstall, set_vm_clipboard_policy, set_vm_default_view_mode, set_vm_disk_bus,
+    set_vm_disk_cache, set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings,
+    set_vm_dns_config, set_vm_forwards, set_vm_graphics, set_vm_headless_max_res,
+    set_vm_idle_pause, set_vm_idle_pause_delay, set_vm_keymap, set_vm_mac, set_vm_network,
+    set_vm_raw_disk, set_vm_resolution, set_vm_settings, set_vm_shared_folders, set_vm_sizing,
+    set_vm_usb_devices, set_vm_verbose, start_disk_import_task, start_vm_sync, start_vm_task,
+    suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
+    vm_start_job_for_entry,
 };
 pub(crate) use vm_clone::clone_vm_sync;
 pub(crate) use vm_delete::{VmDeleteError, VmDeleteOutcome, delete_vm_sync};

@@ -41,7 +41,7 @@ enum NavBadge {
 
 /// Rail contents, in render order. Setup is deliberately absent: rerunning it
 /// is a maintenance action and lives on the Settings page.
-const NAV: [NavItem; 5] = [
+const NAV: [NavItem; 6] = [
     NavItem {
         label_key: "page-dashboard",
         icon: "house",
@@ -55,6 +55,13 @@ const NAV: [NavItem; 5] = [
         page: Some(Page::Vms),
         action: Message::Stage(Page::Vms),
         badge: NavBadge::VmCount,
+    },
+    NavItem {
+        label_key: "page-apps",
+        icon: "layout-grid",
+        page: Some(Page::Apps),
+        action: Message::Stage(Page::Apps),
+        badge: NavBadge::None,
     },
     NavItem {
         label_key: "page-engine",
@@ -309,6 +316,7 @@ mod tests {
         for page in [
             Page::Dashboard,
             Page::Vms,
+            Page::Apps,
             Page::Engine,
             Page::Settings,
             Page::About,
@@ -328,6 +336,7 @@ mod tests {
         let titles = [
             Page::Dashboard.title(&tr),
             Page::Vms.title(&tr),
+            Page::Apps.title(&tr),
             Page::Engine.title(&tr),
             Page::Settings.title(&tr),
             Page::About.title(&tr),
