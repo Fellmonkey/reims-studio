@@ -20,6 +20,8 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+## [0.6.6] - 2026-12-27
+
 ### Fixed
 
 - Per-VM share and staging isolation: every VM beyond the legacy first VM gets `<portable>/share/<vm>` and `<portable>/drag-out/<vm>` (`REIMS_VGPU_WINDOW_DRAG_OUT_DIR`), with its own portal upload batches and drag-in staging; shared-folder mounts overlapping `<portable>/share` are refused. Editing another VM's clipboard switch over the pipe now retunes that VM's live bridge handle immediately, and the QMP socket ownership latch is keyed per VM so a suspend on one VM never blocks input on another.

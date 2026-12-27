@@ -1,6 +1,6 @@
 [package]
 name = "reims-clip-tool"
-version = "0.6.5"
+version = "0.6.6"
 description = "Bundled clipboard helper for Reims Studio (X11/XWayland-native, pure-Wayland-delegating)"
 edition.workspace = true
 rust-version.workspace = true
