@@ -14,6 +14,7 @@ mod clipboard;
 mod frontmost;
 mod guest;
 
+pub(crate) use clipboard::refresh_forbidden_skip;
 pub(crate) use frontmost::{FrontmostPasteAction, frontmost_paste_action, paste_chord_keys};
 
 /// Which group module owns a bridge message.
@@ -35,6 +36,7 @@ fn group(message: &Message) -> Option<BridgeGroup> {
     Some(match message {
         Message::HostClipboardRead(_)
         | Message::HostTypedClipboard(_)
+        | Message::HostClipboardSequence(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
         | Message::GuestTextWritten { .. }

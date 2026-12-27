@@ -1,8 +1,8 @@
 use super::{
     ClipboardWrite, FilesDelivery, GuestTypedClipboard, HostClipboard, HostTypedCapture,
-    absolutize_paths, capture_files_with_cap, cleanup_clipboard_guest_at_start,
-    cleanup_stale_payload_dirs, expected_files_fingerprint, guest_typed_clipboard,
-    method_for_capture, post_typed_clipboard, typed_payload_json,
+    PlatformHostClipboard, absolutize_paths, capture_files_with_cap, capture_typed_clipboard_with,
+    cleanup_clipboard_guest_at_start, cleanup_stale_payload_dirs, expected_files_fingerprint,
+    guest_typed_clipboard, method_for_capture, post_typed_clipboard, typed_payload_json,
 };
 use crate::bridge::drag_out::DRAG_OUT_TEST_LOCK;
 use reims_core::prelude::ClipboardPolicy;
@@ -157,6 +157,52 @@ fn capture_files_and_expected_fingerprint_follow_the_policy_cap() {
     assert_eq!(
         expected_files_fingerprint(&[big], default_cap + 1),
         format!("big.bin:{}", default_cap + 1)
+    );
+}
+
+/// The typed capture's busy-versus-absent table: an unavailable clipboard
+/// keeps the previous sequence so the next tick retries, while an absent
+/// format settles at the new sequence.
+#[test]
+fn typed_capture_keeps_the_old_sequence_when_busy_and_commits_absent_formats() {
+    use reims_platform::ClipboardRead;
+
+    let policy = ClipboardPolicy {
+        sync_files: true,
+        sync_images: true,
+        ..ClipboardPolicy::default()
+    };
+    let last = 4;
+    let run = |files: ClipboardRead<Vec<PathBuf>>, image: ClipboardRead<Vec<u8>>| {
+        capture_typed_clipboard_with(
+            last,
+            &policy,
+            || 10,
+            move || files.clone(),
+            move || image.clone(),
+        )
+    };
+    assert_eq!(
+        run(ClipboardRead::Absent, ClipboardRead::Absent),
+        HostTypedCapture::Unchanged(10),
+        "both formats absent: the new sequence is settled"
+    );
+    assert_eq!(
+        run(ClipboardRead::Unavailable, ClipboardRead::Absent),
+        HostTypedCapture::Unchanged(last),
+        "a busy files read keeps the old sequence for a retry"
+    );
+    assert_eq!(
+        run(ClipboardRead::Absent, ClipboardRead::Unavailable),
+        HostTypedCapture::Unchanged(last),
+        "a busy image read keeps the old sequence for a retry"
+    );
+    assert_eq!(
+        run(ClipboardRead::Absent, ClipboardRead::Present(vec![1, 2, 3])),
+        HostTypedCapture::Image {
+            sequence: 10,
+            png: vec![1, 2, 3],
+        }
     );
 }
 
@@ -889,5 +935,55 @@ async fn a_failed_host_write_keeps_the_image_for_retry() {
         "an applied write advances the applied id"
     );
     assert_eq!(studio.bridge.clipboard_guest_since, id);
+    server.abort();
+}
+
+/// A payload the bridge returns after a change observed during the wait
+/// must be delivered even when a bridge restart made its id collide with
+/// the stale `since` cursor (200 + changed_during_wait): the worker has no
+/// `id == since` guard for text anymore.
+#[tokio::test]
+async fn a_changed_during_wait_text_payload_is_delivered_at_a_colliding_since() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (port, server) = spawn_bridge(directory.path()).await;
+    let root = directory.path().to_path_buf();
+    let poll = tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || {
+            guest_typed_clipboard(
+                port,
+                BRIDGE_TOKEN,
+                &root,
+                &|| None,
+                "",
+                1,
+                &files_policy(),
+                &PlatformHostClipboard,
+            )
+        })
+        .await
+        .expect("poll task")
+        .expect("guest poll")
+    });
+    // Let the longpoll subscribe before the guest's text lands as id 1.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::task::spawn_blocking(move || {
+        crate::http::loopback_agent(std::time::Duration::from_secs(2))
+            .post(&format!("http://127.0.0.1:{port}/clipboard"))
+            .header("Authorization", format!("Bearer {BRIDGE_TOKEN}"))
+            .send("late guest text")
+            .map(|_| ())
+            .expect("guest text post");
+    })
+    .await
+    .expect("post task");
+    let outcome = poll.await.expect("poll join");
+    assert_eq!(
+        outcome,
+        GuestTypedClipboard::Text {
+            id: 1,
+            text: String::from("late guest text"),
+        },
+        "the changed-during-wait payload is delivered despite id == since"
+    );
     server.abort();
 }

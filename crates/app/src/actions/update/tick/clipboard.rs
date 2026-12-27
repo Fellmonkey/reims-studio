@@ -4,6 +4,7 @@ use iced::{Task, clipboard};
 
 use super::super::bridge::{
     FrontmostPasteAction, bridge_credentials, frontmost_paste_action, paste_chord_keys,
+    refresh_forbidden_skip,
 };
 use crate::{Message, Studio, guest_network_task, guest_paste_pending_task, vm_qmp_socket};
 
@@ -27,9 +28,20 @@ pub(super) fn tick_clipboard_contours(
     // round entirely while it is unchanged; elsewhere (the probe spawns
     // the clip-tool helper) the round keeps a one-second cadence.
     let clipboard_policy = crate::current_clipboard_policy(studio);
+    // A policy change re-arms the host capture probe so a newly allowed
+    // kind can pick up what is already on the clipboard, and a guest
+    // payload skipped as forbidden is re-offered once its kind is allowed.
+    if studio.bridge.clipboard_host_policy_seen != clipboard_policy {
+        studio.bridge.clipboard_host_policy_seen = clipboard_policy;
+        studio.bridge.clipboard_probe_sequence = 0;
+    }
+    let _ = refresh_forbidden_skip(studio, &clipboard_policy);
     if studio.vm.launched
         && studio.bridge.healthy
         && !studio.bridge.clipboard_capture_pending
+        && !studio.bridge.clipboard_probe_pending
+        && !studio.bridge.clipboard_guest_write_pending
+        && studio.ticks >= studio.bridge.clipboard_host_retry_tick
         && clipboard_policy.allows_any_host_to_guest()
     {
         #[cfg(windows)]
@@ -50,21 +62,33 @@ pub(super) fn tick_clipboard_contours(
         #[cfg(not(windows))]
         let due = studio.ticks.is_multiple_of((periodic / 2).max(1));
         if due {
+            studio.bridge.clipboard_capture_generation =
+                studio.bridge.clipboard_capture_generation.wrapping_add(1);
+            let generation = studio.bridge.clipboard_capture_generation;
             studio.bridge.clipboard_capture_pending = true;
-            tasks.push(
-                clipboard::read_text().map(|result| {
-                    Message::HostClipboardRead(result.ok().map(|text| (*text).clone()))
-                }),
-            );
+            studio.bridge.clipboard_pending_text = None;
+            tasks.push(clipboard::read_text().map(move |result| {
+                let result = match result {
+                    Ok(text) => Ok(Some((*text).clone())),
+                    Err(clipboard::Error::ContentNotAvailable) => Ok(None),
+                    Err(error) => Err(format!("{error:?}")),
+                };
+                Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+                    generation,
+                    result,
+                })
+            }));
         }
     }
     // Guest-to-host contour: one longpoll in flight while the policy
     // lets some kind travel guest-to-host. The tick (re)starts it only
-    // when none is in flight; a `304` answer restarts it immediately
-    // from the GuestTypedClipboard handler instead.
+    // when none is in flight and the guest-write/error backoff elapsed;
+    // a `304` answer restarts it immediately from the handler instead.
     if studio.vm.launched
         && studio.bridge.healthy
         && !studio.bridge.clipboard_guest_pending
+        && !studio.bridge.clipboard_guest_write_pending
+        && studio.ticks >= studio.bridge.clipboard_guest_retry_tick
         && clipboard_policy.allows_any_guest_to_host()
         && let Some((port, token)) = bridge_credentials(studio)
     {
@@ -236,6 +260,7 @@ mod tests {
         studio.vm.launched = true;
         studio.bridge.healthy = true;
         studio.form.clipboard = policy;
+        studio.bridge.clipboard_host_policy_seen = policy;
         studio.form.bridge_port = String::from("18777");
         studio.bridge.token = String::from("tick-test-token");
         studio.ticks = 4;
@@ -437,6 +462,111 @@ mod tests {
                 "a changed sequence starts exactly one capture"
             );
         }
+    }
+
+    /// A transient host clipboard read failure must not commit the probed
+    /// OS sequence: the very next tick retries the read even though the
+    /// Windows sequence is unchanged, so a busy clipboard does not lose the
+    /// copy until the next clipboard change.
+    #[test]
+    fn a_transient_host_text_read_failure_retries_on_the_next_tick() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::HostToGuest,
+            ..ClipboardPolicy::default()
+        };
+        let mut studio = ready_studio(directory.path(), policy);
+        let mut tasks = Vec::new();
+        tick_clipboard_contours(&mut studio, &mut tasks, 8);
+        assert_eq!(
+            tasks.iter().map(|task| task.units()).sum::<usize>(),
+            1,
+            "the changed clipboard starts one host read"
+        );
+        assert!(studio.bridge.clipboard_capture_pending);
+        let generation = studio.bridge.clipboard_capture_generation;
+        let _ = crate::update(
+            &mut studio,
+            crate::Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+                generation,
+                result: Err(String::from("ClipboardOccupied")),
+            }),
+        );
+        assert!(!studio.bridge.clipboard_capture_pending);
+        assert_eq!(
+            studio.bridge.clipboard_probe_sequence, 0,
+            "a busy read must not commit the probed sequence"
+        );
+        let mut tasks = Vec::new();
+        tick_clipboard_contours(&mut studio, &mut tasks, 8);
+        assert_eq!(
+            tasks.iter().map(|task| task.units()).sum::<usize>(),
+            1,
+            "the next tick retries the read although the OS sequence is unchanged"
+        );
+        assert!(studio.bridge.clipboard_capture_pending);
+    }
+
+    /// A settled "no text content" read commits the probed sequence and
+    /// closes the capture round without a retry.
+    #[test]
+    fn a_settled_no_text_read_commits_the_sequence() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::HostToGuest,
+            ..ClipboardPolicy::default()
+        };
+        let mut studio = ready_studio(directory.path(), policy);
+        let mut tasks = Vec::new();
+        tick_clipboard_contours(&mut studio, &mut tasks, 8);
+        let observed = studio.bridge.clipboard_probe_sequence;
+        let generation = studio.bridge.clipboard_capture_generation;
+        let _ = crate::update(
+            &mut studio,
+            crate::Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+                generation,
+                result: Ok(None),
+            }),
+        );
+        assert!(!studio.bridge.clipboard_capture_pending);
+        assert_eq!(studio.bridge.clipboard_pending_text, None);
+        assert_eq!(
+            studio.bridge.clipboard_probe_sequence, observed,
+            "an absent text format commits (keeps) the probed sequence"
+        );
+    }
+
+    /// The contour gates respect the probe, guest-write and backoff slots:
+    /// a probe or guest write blocks the host capture, and a guest wait
+    /// never blocks the host contour (and vice versa for the backoffs).
+    #[test]
+    fn clipboard_contours_respect_probe_write_and_backoff_slots() {
+        let open = ClipboardPolicy::default();
+        assert_eq!(
+            row(open, |studio| studio.bridge.clipboard_probe_pending = true),
+            started(1, false, true),
+            "a probe holds the host capture contour but not the guest longpoll"
+        );
+        assert_eq!(
+            row(open, |studio| studio.bridge.clipboard_guest_write_pending =
+                true),
+            started(0, false, false),
+            "an in-flight guest write holds both contours"
+        );
+        assert_eq!(
+            row(open, |studio| {
+                studio.bridge.clipboard_host_retry_tick = 5;
+            }),
+            started(1, false, true),
+            "a host post backoff parks only the host contour"
+        );
+        assert_eq!(
+            row(open, |studio| {
+                studio.bridge.clipboard_guest_retry_tick = 5;
+            }),
+            started(1, true, false),
+            "a guest longpoll backoff parks only the guest contour"
+        );
     }
 
     /// The staged-paste poll never starts while a frontmost send holds the

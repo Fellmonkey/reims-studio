@@ -374,6 +374,7 @@ fn domain(message: &Message) -> Domain {
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::HostTypedClipboard(_)
+        | Message::HostClipboardSequence(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
         | Message::GuestTextWritten { .. }

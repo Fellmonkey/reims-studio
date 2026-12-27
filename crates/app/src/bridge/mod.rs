@@ -58,6 +58,102 @@ use crate::{Message, Studio};
 use iced::Task;
 use std::path::Path;
 
+/// Why a host clipboard POST failed: the bridge's HTTP status when the
+/// loopback answered (so the update handler can tell a causal 409 from a
+/// transport failure without parsing text) plus the localized message the
+/// log renders. Never carries clipboard content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClipboardPostError {
+    /// Bridge HTTP status when the loopback bridge answered, `None` for a
+    /// transport/task failure before a response arrived.
+    pub(crate) status: Option<u16>,
+    /// Localized, content-free failure text.
+    pub(crate) message: String,
+}
+
+impl ClipboardPostError {
+    /// Whether the bridge refused the post as a stale cross-origin write
+    /// (the current slot payload is newer than the host's seen-id).
+    pub(crate) fn is_stale_conflict(&self) -> bool {
+        self.status == Some(409)
+    }
+}
+
+impl std::fmt::Display for ClipboardPostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Classifies one failed loopback post: a status reply keeps its code so
+/// the handler can back off a causal 409 differently from a transport
+/// failure, and the localized error text never carries clipboard content.
+pub(crate) fn clipboard_post_failure(
+    error: &ureq::Error,
+    locale: crate::i18n::Locale,
+) -> ClipboardPostError {
+    let status = match error {
+        ureq::Error::StatusCode(code) => Some(*code),
+        _ => None,
+    };
+    // Only a failed post needs the bundle.
+    let message = crate::i18n::Translator::new(locale).format_args(
+        "clip-write-failed",
+        Some(&crate::i18n::make_args([(
+            "error",
+            crate::i18n::owned_arg(error.to_string()),
+        )])),
+    );
+    ClipboardPostError { status, message }
+}
+
+/// Host clipboard text-read answer for the host-to-guest capture round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostClipboardReadAnswer {
+    /// Capture-round generation the read belongs to.
+    pub(crate) generation: u64,
+    /// `Ok(Some(text))` text, `Ok(None)` settled no-text (commit the
+    /// sequence), `Err` busy/unreadable (retry without committing).
+    pub(crate) result: Result<Option<String>, String>,
+}
+
+/// Host text post answer for the host-to-guest capture round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostTextPosted {
+    /// Capture-round generation the post belongs to.
+    pub(crate) generation: u64,
+    /// Accepted text or the structured post failure.
+    pub(crate) result: Result<String, ClipboardPostError>,
+}
+
+/// Typed host capture answer for the host-to-guest capture round.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HostTypedCaptureAnswer {
+    /// Capture-round generation the capture belongs to.
+    pub(crate) generation: u64,
+    /// What the typed capture found.
+    pub(crate) capture: clipboard_sync::HostTypedCapture,
+}
+
+/// Typed host post answer for the host-to-guest capture round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostTypedPosted {
+    /// Capture-round generation the post belongs to.
+    pub(crate) generation: u64,
+    /// Posted `(fingerprint, sequence)` or the structured post failure.
+    pub(crate) result: Result<(String, u32), ClipboardPostError>,
+}
+
+/// Guest-write sequence probe answer: stamps the typed-capture sequence
+/// without touching the capture slot or pending text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostSequenceProbe {
+    /// Probe generation the answer belongs to.
+    pub(crate) generation: u64,
+    /// Clipboard sequence observed after our own guest-to-host write.
+    pub(crate) sequence: u32,
+}
+
 /// File name of the persistent host-drag token inside a VM's launcher
 /// folder (`vms/<name>/`), beside `bridge.token`.
 pub(crate) const HOST_DRAG_TOKEN_FILE: &str = "host-drag.token";
@@ -256,6 +352,38 @@ pub(crate) fn start_bridge(studio: &mut Studio) -> Task<Message> {
     sessions::start_for_vm(studio, &name, true)
 }
 
+/// Clears every clipboard-sync guard and pending slot without touching
+/// the generation counters: generation counters stay monotonic so a late
+/// answer minted for an older session/VM can never match a new one.
+/// Called from the session reset and when the active bridge mirror moves
+/// to another VM/session.
+pub(crate) fn reset_clipboard_sync_state(studio: &mut Studio) {
+    studio.bridge.clipboard_local.clear();
+    studio.bridge.clipboard_remote.clear();
+    studio.bridge.clipboard_capture_pending = false;
+    studio.bridge.clipboard_probe_pending = false;
+    studio.bridge.clipboard_guest_write_pending = false;
+    studio.bridge.clipboard_guest_pending = false;
+    studio.bridge.clipboard_guest_since = 0;
+    studio.bridge.clipboard_probe_sequence = 0;
+    studio.bridge.clipboard_stats = None;
+    studio.bridge.clipboard_stats_pending = false;
+    studio.bridge.clipboard_sequence = 0;
+    studio.bridge.clipboard_applied_id = 0;
+    studio.bridge.clipboard_text_retry = None;
+    studio.bridge.clipboard_guest_typed_retry = None;
+    studio.bridge.clipboard_guest_failures = 0;
+    studio.bridge.clipboard_guest_retry_tick = 0;
+    studio.bridge.clipboard_host_failures = 0;
+    studio.bridge.clipboard_host_retry_tick = 0;
+    studio.bridge.clipboard_capture_failures = 0;
+    studio.bridge.clipboard_expected_host_text = None;
+    studio.bridge.clipboard_forbidden_skip = None;
+    studio.bridge.clipboard_host_policy_seen = reims_core::prelude::ClipboardPolicy::default();
+    studio.bridge.clipboard_posted_fingerprint.clear();
+    studio.bridge.clipboard_pending_text = None;
+}
+
 /// Clears the per-session clipboard/paste echo-guard state. Called when
 /// the bridge stops or exits so a restarted bridge never replays stale
 /// guards (sequences, applied ids, pending pastes) into the new session.
@@ -264,19 +392,9 @@ pub(crate) fn reset_bridge_session(studio: &mut Studio) {
     studio.bridge.served_bootstrap_host = None;
     studio.bridge.served_token = None;
     studio.bridge.guest_tools_handle = None;
-    studio.bridge.clipboard_capture_pending = false;
-    studio.bridge.clipboard_guest_pending = false;
-    studio.bridge.clipboard_guest_since = 0;
-    studio.bridge.clipboard_probe_sequence = 0;
-    studio.bridge.clipboard_stats = None;
-    studio.bridge.clipboard_stats_pending = false;
+    reset_clipboard_sync_state(studio);
     studio.bridge.network_pending = false;
     studio.bridge.active_window_pending = false;
-    studio.bridge.clipboard_sequence = 0;
-    studio.bridge.clipboard_applied_id = 0;
-    studio.bridge.clipboard_text_retry = None;
-    studio.bridge.clipboard_posted_fingerprint.clear();
-    studio.bridge.clipboard_pending_text = None;
     studio.bridge.paste_fetch_pending = false;
     studio.bridge.paste_sending = false;
     studio.bridge.paste_handled_seq = 0;
@@ -380,6 +498,22 @@ mod reset_tests {
         studio.bridge.clipboard_text_retry = Some((17, 2));
         studio.bridge.clipboard_posted_fingerprint = String::from("notes.txt:5");
         studio.bridge.clipboard_pending_text = Some(String::from("deferred"));
+        studio.bridge.clipboard_local = String::from("local-text");
+        studio.bridge.clipboard_remote = String::from("remote-text");
+        studio.bridge.clipboard_probe_pending = true;
+        studio.bridge.clipboard_guest_write_pending = true;
+        studio.bridge.clipboard_expected_host_text = Some(String::from("pending-post"));
+        studio.bridge.clipboard_guest_typed_retry = Some((17, 2));
+        studio.bridge.clipboard_guest_failures = 3;
+        studio.bridge.clipboard_guest_retry_tick = 99;
+        studio.bridge.clipboard_host_failures = 4;
+        studio.bridge.clipboard_host_retry_tick = 88;
+        studio.bridge.clipboard_capture_failures = 2;
+        studio.bridge.clipboard_forbidden_skip = Some((17, reims_core::prelude::ClipKind::Files));
+        studio.bridge.clipboard_host_policy_seen = reims_core::prelude::ClipboardPolicy {
+            sync_files: true,
+            ..reims_core::prelude::ClipboardPolicy::default()
+        };
         studio.bridge.paste_fetch_pending = true;
         studio.bridge.paste_sending = true;
         studio.bridge.paste_handled_seq = 19;
@@ -427,6 +561,26 @@ mod reset_tests {
         );
         assert!(studio.bridge.clipboard_posted_fingerprint.is_empty());
         assert_eq!(studio.bridge.clipboard_pending_text, None);
+        assert!(studio.bridge.clipboard_local.is_empty());
+        assert!(studio.bridge.clipboard_remote.is_empty());
+        assert!(!studio.bridge.clipboard_probe_pending);
+        assert!(!studio.bridge.clipboard_guest_write_pending);
+        assert_eq!(studio.bridge.clipboard_expected_host_text, None);
+        assert_eq!(studio.bridge.clipboard_guest_typed_retry, None);
+        assert_eq!(studio.bridge.clipboard_guest_failures, 0);
+        assert_eq!(studio.bridge.clipboard_guest_retry_tick, 0);
+        assert_eq!(studio.bridge.clipboard_host_failures, 0);
+        assert_eq!(studio.bridge.clipboard_host_retry_tick, 0);
+        assert_eq!(studio.bridge.clipboard_capture_failures, 0);
+        assert_eq!(studio.bridge.clipboard_forbidden_skip, None);
+        assert_eq!(
+            studio.bridge.clipboard_host_policy_seen,
+            reims_core::prelude::ClipboardPolicy::default()
+        );
+        // Generations stay monotonic across a reset so a late task from
+        // the old session cannot match the new session's generation.
+        assert_eq!(studio.bridge.clipboard_capture_generation, 0);
+        assert_eq!(studio.bridge.clipboard_probe_generation, 0);
         assert!(!studio.bridge.paste_fetch_pending);
         assert!(!studio.bridge.paste_sending);
         assert_eq!(studio.bridge.paste_handled_seq, 0);

@@ -263,8 +263,18 @@ pub(crate) fn active_drag_in_relay(studio: &Studio) -> Option<reims_guest_bridge
 }
 
 /// Mirrors `vm_name`'s registry entry onto the active dashboard fields.
-/// Called only when `vm_name == studio.vm.name`.
+/// Called only when `vm_name == studio.vm.name`. Moving the mirror to a
+/// different session resets the clipboard guards so ids and sequences from
+/// the previous bridge never leak into the new one.
 pub(crate) fn sync_active_mirror(studio: &mut Studio, vm_name: &str) {
+    let switched = studio
+        .bridge
+        .vms
+        .get(vm_name)
+        .is_some_and(|entry| entry.session != studio.bridge.session);
+    if switched {
+        crate::bridge::reset_clipboard_sync_state(studio);
+    }
     let Some(entry) = studio.bridge.vms.get(vm_name) else {
         return;
     };

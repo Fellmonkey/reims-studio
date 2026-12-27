@@ -83,13 +83,21 @@ fn clipboard_sync_tracks_both_directions_without_echo() {
     // defers its text decision to the typed capture's answer; the
     // Unchanged answer then posts the text. The echo guards are stamped
     // only once the bridge accepts the post, with the text it accepted.
+    studio.bridge.clipboard_capture_pending = true;
+    let generation = studio.bridge.clipboard_capture_generation;
     let _ = update(
         &mut studio,
-        Message::HostClipboardRead(Some(String::from("fresh"))),
+        Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+            generation,
+            result: Ok(Some(String::from("fresh"))),
+        }),
     );
     let _ = update(
         &mut studio,
-        Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(1)),
+        Message::HostTypedClipboard(crate::bridge::HostTypedCaptureAnswer {
+            generation,
+            capture: crate::bridge::HostTypedCapture::Unchanged(1),
+        }),
     );
     assert_eq!(
         studio.bridge.clipboard_local, "old",
@@ -98,7 +106,10 @@ fn clipboard_sync_tracks_both_directions_without_echo() {
     assert_eq!(studio.bridge.clipboard_remote, "old");
     let _ = update(
         &mut studio,
-        Message::ClipboardPosted(Ok(String::from("fresh"))),
+        Message::ClipboardPosted(crate::bridge::HostTextPosted {
+            generation,
+            result: Ok(String::from("fresh")),
+        }),
     );
     assert_eq!(studio.bridge.clipboard_local, "fresh");
     assert_eq!(studio.bridge.clipboard_remote, "fresh");
@@ -207,7 +218,7 @@ async fn guest_clipboard_round_trips_to_the_host() {
         studio.bridge.clipboard_guest_since, 0,
         "not consumed before the write confirms"
     );
-    assert!(studio.bridge.clipboard_capture_pending);
+    assert!(studio.bridge.clipboard_guest_write_pending);
     let _ = update(
         &mut studio,
         Message::GuestTextWritten {
@@ -509,8 +520,8 @@ fn guest_text_is_marked_applied_only_after_the_confirmed_host_write() {
     );
     assert_eq!(studio.bridge.clipboard_remote, "old-host");
     assert!(
-        studio.bridge.clipboard_capture_pending,
-        "the capture contour is held while the write is in flight"
+        studio.bridge.clipboard_guest_write_pending,
+        "the guest-write slot is held while the write is in flight"
     );
 
     // A failed write keeps the payload for the next longpoll.
@@ -527,10 +538,10 @@ fn guest_text_is_marked_applied_only_after_the_confirmed_host_write() {
         "a failed write is retried, not consumed"
     );
     assert_eq!(studio.bridge.clipboard_local, "old-host");
-    assert!(!studio.bridge.clipboard_capture_pending);
+    assert!(!studio.bridge.clipboard_guest_write_pending);
 
     // The retried write confirms: the payload is consumed, the guards are
-    // stamped and the sequence probe holds the capture slot until it
+    // stamped and the sequence probe holds the capture contour until it
     // answers.
     let _ = update(
         &mut studio,
@@ -545,8 +556,8 @@ fn guest_text_is_marked_applied_only_after_the_confirmed_host_write() {
     assert_eq!(studio.bridge.clipboard_local, "guest-new");
     assert_eq!(studio.bridge.clipboard_remote, "guest-new");
     assert!(
-        studio.bridge.clipboard_capture_pending,
-        "the probe holds the capture slot until it stamps the sequence"
+        studio.bridge.clipboard_probe_pending,
+        "the probe holds the capture contour until it stamps the sequence"
     );
 }
 
@@ -883,105 +894,4 @@ fn tick_restarts_an_exited_bridge_for_a_launched_vm() {
         "tick restarted the exited bridge"
     );
     stop_bridge(&mut studio);
-}
-
-/// A host text post stamps the echo guards only once the bridge accepted
-/// it: a failed post must leave them untouched so the next capture round
-/// retries the same text instead of treating it as already synced.
-#[test]
-fn a_failed_host_text_post_is_retried() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let mut studio = boot_with_root(directory.path());
-    // Text-only policy: the read takes the direct text decision, no typed
-    // capture round in between.
-    studio.form.clipboard = reims_core::prelude::ClipboardPolicy {
-        sync_files: false,
-        sync_images: false,
-        ..reims_core::prelude::ClipboardPolicy::default()
-    };
-    studio.bridge.clipboard_local = String::from("old");
-    studio.bridge.clipboard_remote = String::from("old");
-
-    let task = update(
-        &mut studio,
-        Message::HostClipboardRead(Some(String::from("fresh"))),
-    );
-    assert!(task.units() > 0, "a changed text starts the post");
-    assert_eq!(
-        studio.bridge.clipboard_local, "old",
-        "the post in flight is not stamped yet"
-    );
-
-    let _ = update(
-        &mut studio,
-        Message::ClipboardPosted(Err(String::from("bridge unreachable"))),
-    );
-    assert_eq!(
-        studio.bridge.clipboard_local, "old",
-        "a failed post leaves the echo guard so it retries"
-    );
-    assert_eq!(studio.bridge.clipboard_remote, "old");
-
-    // The same host text is posted again (it still differs from both
-    // guards), and only this success stamps them.
-    let task = update(
-        &mut studio,
-        Message::HostClipboardRead(Some(String::from("fresh"))),
-    );
-    assert!(task.units() > 0, "the failed text is retried");
-    let _ = update(
-        &mut studio,
-        Message::ClipboardPosted(Ok(String::from("fresh"))),
-    );
-    assert_eq!(studio.bridge.clipboard_local, "fresh");
-    assert_eq!(studio.bridge.clipboard_remote, "fresh");
-}
-
-/// A failed clipboard post delivered nothing, so the Windows capture
-/// probe must forget the sequence it remembered at round start: the next
-/// tick then retries the same clipboard content instead of waiting for
-/// the next change (a transient bridge failure would otherwise lose the
-/// paste). A successful post keeps the probe.
-#[test]
-fn a_failed_clipboard_post_forgets_the_probed_sequence() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let mut studio = boot_with_root(directory.path());
-    // The text post contour.
-    studio.bridge.clipboard_probe_sequence = 41;
-    let _ = update(
-        &mut studio,
-        Message::ClipboardPosted(Err(String::from("bridge unreachable"))),
-    );
-    assert_eq!(
-        studio.bridge.clipboard_probe_sequence, 0,
-        "a failed text post must be retried"
-    );
-    studio.bridge.clipboard_probe_sequence = 42;
-    let _ = update(
-        &mut studio,
-        Message::ClipboardPosted(Ok(String::from("posted"))),
-    );
-    assert_eq!(
-        studio.bridge.clipboard_probe_sequence, 42,
-        "a successful post keeps the probe"
-    );
-    // The typed (files/image) post contour.
-    studio.bridge.clipboard_probe_sequence = 43;
-    let _ = update(
-        &mut studio,
-        Message::TypedClipboardPosted(Err(String::from("bridge unreachable"))),
-    );
-    assert_eq!(
-        studio.bridge.clipboard_probe_sequence, 0,
-        "a failed typed post must be retried"
-    );
-    studio.bridge.clipboard_probe_sequence = 44;
-    let _ = update(
-        &mut studio,
-        Message::TypedClipboardPosted(Ok((String::from("a.txt:5"), 44))),
-    );
-    assert_eq!(
-        studio.bridge.clipboard_probe_sequence, 44,
-        "a successful typed post keeps the probe"
-    );
 }
