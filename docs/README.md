@@ -4,8 +4,9 @@ These documents describe **the product and the finished result**. They are publi
 
 | Document | Purpose |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Product architecture: components, channels, portable layout, runtime model, Doctor/diagnostics, UI layer, host requirements |
-| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, capture hub (TAP-Windows/Npcap) vs Linux TAP/`reimsbr0`, sockets, wired-only rule |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Product architecture: components, channels, portable layout, runtime model, Stream display profile/App windows, Doctor/diagnostics, UI layer, host requirements |
+| [APP-MODE.md](APP-MODE.md) | App windows and Stream mode: status, requirements, CLI, `default_view_mode`, runtime files, pause/resume, power, limitations |
+| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, capture hub (TAP-Windows/Npcap) vs Linux TAP/`reimsbr0`, sockets, wired-only rule, guest window feed (`/windows`) |
 | [ENGINE.md](ENGINE.md) | Engine factory: repository variables, channels and tags, targets, triggers, local reproduction, patch queue, `build-state.json` |
 | [RESULT.md](RESULT.md) | Delivered result: release artifacts, first-run flow, guarantees, limitations, acceptance criteria |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | User-facing troubleshooting: Doctor findings, layer isolation, Recovery checklist, reporting |
@@ -21,6 +22,10 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 |---|---|
 | Engine channels, `patched` and `patches/` | ARCHITECTURE.md, "Engines and channels"; ENGINE.md |
 | Engine build, variables, tags, local runs | ENGINE.md |
+| Stream display profile, App windows / Mac mode, `stream` CLI, `default_view_mode`, `[power]` | APP-MODE.md; ARCHITECTURE.md, "Stream display profile and host application windows"; TROUBLESHOOTING.md |
+| Stream runtime files (`vms/<name>/runtime/`) | ARCHITECTURE.md, "Portable layout"; APP-MODE.md; TROUBLESHOOTING.md |
+| Guest window feed (`POST`/`GET /windows`, staleness) and legacy `/active-window` | BRIDGE.md, "Guest window feed (`/windows`)"; ARCHITECTURE.md, "Stream display profile and host application windows"; APP-MODE.md |
+| Engine capability `window-stream` and keymap packaging | ENGINE.md, "Manifest capabilities"; APP-MODE.md; README.md |
 | Portable flags (`ui_booting.flag`, `setup_done.flag`) | ARCHITECTURE.md, "Portable layout"; README.md |
 | Host mutations and host integration cleanup (manifest, statuses, CLI, Settings card) | ARCHITECTURE.md, "Host mutations (host integration)"; README.md; TROUBLESHOOTING.md; UI_STYLE.md; BRIDGE.md |
 | GPU selection (`gpu_select`) | ARCHITECTURE.md, "GPU selection"; TROUBLESHOOTING.md |

@@ -5,6 +5,8 @@ Reims Studio is a host launcher plus CI-built engine bundles. The launcher never
 ```text
 Reims Studio (host)
 ├── Launcher / GUI          — setup, VM wizard, engine channels, debug panel
+├── Stream engine           — headless VM display over RFB + native host
+│                             application windows (Windows host; Linux backends planned)
 ├── Platform adapter        — host checks, process control, VM command generation
 ├── Host mutations          — owner-only manifest/journal and cleanup of
 │                             persistent host-side changes
@@ -30,7 +32,7 @@ The process boundary isolates the launcher from upstream changes.
 
 ## Engines and channels
 
-Engines are immutable bundles published on GitHub Releases. Each bundle has a `manifest.json` with checksums, source revisions, ROM filename, an optional video-disable property, VA-API driver, supported macOS range, an ABI version and an optional `capabilities` list (`host-drop` for live host drag-in, `vm-suspend`, and `win32-native-aio`; see [ENGINE.md](ENGINE.md) for the per-channel sets). The launcher reads this manifest instead of hardcoding names.
+Engines are immutable bundles published on GitHub Releases. Each bundle has a `manifest.json` with checksums, source revisions, ROM filename, an optional video-disable property, VA-API driver, supported macOS range, an ABI version and an optional `capabilities` list (`host-drop` for live host drag-in, `vm-suspend`, `window-stream`, and `win32-native-aio`; see [ENGINE.md](ENGINE.md) for the per-channel sets). The launcher reads this manifest instead of hardcoding names.
 
 `win32-native-aio` is the capability a Windows bundle needs before a VM may register with a non-Default `disk_cache` (`cache=` on the system disk): registration refuses any other cache mode on Windows when the bundle does not advertise it. No build-engine leg currently emits the capability (see [ENGINE.md](ENGINE.md)), so on Windows every non-Default `disk_cache` is refused at registration today; the gate is in place for the day a Windows leg unions it in.
 
@@ -94,8 +96,14 @@ ReimsStudio/
     │                                 provision lifecycle markers (staged = awaiting
     │                                 first boot, wipe = a wipe could not finish,
     │                                 ready = boot-ok serial marker observed)
-    └── .reims-mcp-session.json     MCP session-clone marker (ownership authority
-                                      for `session_delete`; absent on normal VMs)
+    ├── .reims-mcp-session.json     MCP session-clone marker (ownership authority
+    │                                 for `session_delete`; absent on normal VMs)
+    └── runtime/                    Stream profile ephemeral state (created on Stream start)
+        ├── stream.endpoint         published VNC endpoint line (unix:<path>)
+        ├── stream.password         per-launch VNC password (owner-only, removed on stop)
+        ├── session.view            current Stream view (app_windows | mac_mode)
+        ├── vnc.sock                QEMU VNC AF_UNIX socket (or temp-dir fallback for long paths)
+        └── apps.json, app-icons/   reserved for the planned guest app library; survive stop
 ```
 
 There is no `portable.flag`: portability comes from every path being relative to the launcher, plus UTF-8 names and the `longPathAware` manifest. The portable root resolves as `REIMS_PORTABLE_DIR` when set, else the binary's own directory when a `settings.toml`, `engines/` or `vms/` beside it marks a portable root (so a Linux menu launch starting in `$HOME` still finds the bundle beside the binary), else the current directory; `REIMS_PORTABLE_DIR` (or `Path=` in the .desktop entry) still overrides it explicitly.
@@ -152,7 +160,7 @@ Safe Mode (`vmware-svga`, 1080p maximum) isolates boot-chain faults. `lavapipe` 
 
 VM processes are owned by `reims-ctl` from the engine bundle: the launcher starts, stops and inspects a VM through that CLI and keeps no process supervisor of its own. It does keep three pieces of long-lived session state around the QMP client (`qmp.rs`, shared by preview, suspend/resume and input): a **registry of open packetbridge sessions** keyed by VM name (bridge handles plus the Linux TAP this session created must outlive the start worker thread and die with the VM — stop paths close through it, and a launcher crash leaves a running VM's main-bridge chardevs without a carrier until the next start reopens them); the **elevated Linux TAP preparation** at bridge start (one bounded `pkexec`/`sudo` `ip` sequence when the plan is not already satisfied — see [BRIDGE.md](BRIDGE.md); the shared bridge and TAP state are recorded through `reims_platform::host_mutations`); and the **autoinstall worker registry**, whose threads live in the GUI process (checkpointed in `autoinstall.json`, adopted by the tick) — which is why `vm autoinstall start|resume` require a launched GUI while a direct headless `--cli` refuses.
 
-The guest bridge is an authenticated HTTP portal on loopback, reachable from the guest through the SLIRP gateway `10.0.2.2` in NAT mode, or through the management NIC's `guestfwd` rule in bridge/off modes (that SLIRP subnet's host alias `10.222.0.2` is reached on-link; see [BRIDGE.md](BRIDGE.md)). It runs inside the launcher process and serves file transfer and bidirectional clipboard sync: the host clipboard is polled and pushed to the bridge, and bridge updates are written back to the host clipboard. The dashboard badge reports a loopback health probe, not merely VM state. The same portal serves the shared folder over WebDAV (advertises DAV classes 1 and 2 at `/dav` — class 2 is required for macOS `mount_webdav` to mount read-write — with PROPFIND/GET/PUT/MKCOL/DELETE plus LOCK/UNLOCK as an exclusive depth-infinity subset, no COPY/MOVE, with the bridge token as Bearer or Basic credential; locks are real — a locked path rejects writes that do not present the lock token) which the guest agent mounts at `~/ReimsShare` — through an fd-3 credential descriptor (`mount_webdav -S -a 3`: the token travels as the descriptor password, never in the URL, and no tty is needed) behind a canonical symlink that flips to a locally synced directory when a watchdog probe finds the mount unresponsive, so one stable path always resolves; additional named folders from `shared_folders` in `vm.toml` are served under `/davf/<id>/` (read-only folders reject writes) and mounted beside it at `~/ReimsShare-<id>` from a manifest the bridge generates from its own mounted folders (never from a guest-writable file), with the same symlink treatment. Each VM beyond the legacy first VM gets `<portable>/share/<vm>` as its guest-facing root; files picked from the dashboard's file dialog are copied into the active VM's `share/incoming`; the copy is bounded (256 entries, 2 GiB per file, 4 GiB total), skips symlinks instead of following them, and renames into place so the guest never sees a partial file. With files/images enabled in the clipboard policy (`[clipboard]` in vm.toml, derived from the legacy `clipboard_files` flag when absent), clipboard files and PNG images sync in the allowed directions through typed `/clipboard.json` payloads with size caps and applied-receipts; the touch points are `reims_platform::clipboard` on the host (Windows OS clipboard, images published as both `CF_DIB` and a registered PNG format; on Linux the bundled `reims-clip-tool` helper beside the launcher (it serves X11 and XWayland natively and delegates to `wl-copy`/`wl-paste` only on pure Wayland without a reachable X server; the platform goes through the helper alone, so system tools are used only inside that delegation), and only when the helper is absent or fails are guest files staged to `clipboard-guest/<id>/`) and the agent's pasteboard watch in the guest, which reads and writes the pasteboard through AppKit (`NSPasteboard`/`NSURL`/`NSData`/`NSImage`) — the classic AppleScript clipboard idioms (`«class PNGf»`, `set clipboard to POSIX file`) do not compile or are rejected on current macOS. Echo guards (host sequence numbers, posted-payload fingerprints, applied ids) keep a payload from bouncing. Unicode text the QMP key path cannot express queues through `/input/type` and is inserted by the guest agent (`/input/drain`) via a staged-paste handshake: the agent snapshots the pasteboard, stages the text with stealth markers (transient/autogenerated/concealed types), asks the launcher over `/input/paste` to press Cmd+V through QMP, holds briefly, then restores the snapshot if nobody copied meanwhile — no Accessibility grant needed (the legacy System Events keystroke remains only as a fallback). The agent also reports its frontmost app and, when a small compiled helper is present, the full on-screen window list to `/active-window`; the bridge stores the latest report and serves it at `GET /active-window`, and the launcher polls it (every 8 ticks while the VM runs) so the dashboard shows the guest's frontmost app and window count in its Network section — a frontmost-app change also lands in the launcher log. WebDAV uploads stream to a temporary file and are renamed into place, capped at 2 GiB. Where the kernel WebDAV mount cannot work headlessly (current macOS `webdavfs` rejects the token-carrying URL and its fallback needs an interactive `/dev/tty` password), the agent falls back to HTTP manifest sync: it pulls `/dav-manifest/<id>`, downloads and uploads changed files over `/dav/` against an mtime+size state file, counts conflicts in its network report instead of overwriting silently, and runs the pass in the background under a `flock` on `sync.lock` in the agent state directory (the mount tick uses `mount.lock` the same way): the lock dies with its holder process, so a crashed agent never strands it. The guest agent also reports its interface addresses and default gateway to the bridge (`/network`) on every mount-tick cycle; the dashboard shows the last report. Separately, the VM config may forward host ports into the guest (`forwards` in `vm.toml`, three wizard presets by default off): registration passes them to `reims-ctl create --forward`, which renders them as `hostfwd`s on the same user netdev — a guest service becomes reachable from the host's network (or, on loopback, from this host alone) with no second network card and no host-side tap, bridge or driver. A registration whose saved forwards differ from the config's is stale and is recreated, as is one whose MAC would change: re-registration preserves the MAC the previous registration gave the VM. The dashboard's Network section edits the forwards of the existing VM (saving the config, applying at the next start); forwards bound to every interface are the only ones that can make a firewall prompt for QEMU, loopback forwards never do. DNS control rides the same portal: the bridge answers the guest's DNS questions at `POST /dns-query` (bridge-token gated, `application/dns-message`) from the host resolver policy (`dns` in `vm.toml`: off / system / DoH with configured upstreams), and a guest-side proxy daemon (`guest-agent --dns-proxy`, a separate root LaunchDaemon on 127.0.0.1:53) forwards the guest's lookups to it once `apply-dns.sh` (staged into the share) points the guest resolver there; `disable-dns.sh` removes it again. The dashboard network card reports the proxy's state (pending / active / stale / still-active-after-off / off badges derived from the agent's report) and offers copyable apply/disable commands — the mode itself is edited there, not in Settings.
+The guest bridge is an authenticated HTTP portal on loopback, reachable from the guest through the SLIRP gateway `10.0.2.2` in NAT mode, or through the management NIC's `guestfwd` rule in bridge/off modes (that SLIRP subnet's host alias `10.222.0.2` is reached on-link; see [BRIDGE.md](BRIDGE.md)). It runs inside the launcher process and serves file transfer and bidirectional clipboard sync: the host clipboard is polled and pushed to the bridge, and bridge updates are written back to the host clipboard. The dashboard badge reports a loopback health probe, not merely VM state. The same portal serves the shared folder over WebDAV (advertises DAV classes 1 and 2 at `/dav` — class 2 is required for macOS `mount_webdav` to mount read-write — with PROPFIND/GET/PUT/MKCOL/DELETE plus LOCK/UNLOCK as an exclusive depth-infinity subset, no COPY/MOVE, with the bridge token as Bearer or Basic credential; locks are real — a locked path rejects writes that do not present the lock token) which the guest agent mounts at `~/ReimsShare` — through an fd-3 credential descriptor (`mount_webdav -S -a 3`: the token travels as the descriptor password, never in the URL, and no tty is needed) behind a canonical symlink that flips to a locally synced directory when a watchdog probe finds the mount unresponsive, so one stable path always resolves; additional named folders from `shared_folders` in `vm.toml` are served under `/davf/<id>/` (read-only folders reject writes) and mounted beside it at `~/ReimsShare-<id>` from a manifest the bridge generates from its own mounted folders (never from a guest-writable file), with the same symlink treatment. Each VM beyond the legacy first VM gets `<portable>/share/<vm>` as its guest-facing root; files picked from the dashboard's file dialog are copied into the active VM's `share/incoming`; the copy is bounded (256 entries, 2 GiB per file, 4 GiB total), skips symlinks instead of following them, and renames into place so the guest never sees a partial file. With files/images enabled in the clipboard policy (`[clipboard]` in vm.toml, derived from the legacy `clipboard_files` flag when absent), clipboard files and PNG images sync in the allowed directions through typed `/clipboard.json` payloads with size caps and applied-receipts; the touch points are `reims_platform::clipboard` on the host (Windows OS clipboard, images published as both `CF_DIB` and a registered PNG format; on Linux the bundled `reims-clip-tool` helper beside the launcher (it serves X11 and XWayland natively and delegates to `wl-copy`/`wl-paste` only on pure Wayland without a reachable X server; the platform goes through the helper alone, so system tools are used only inside that delegation), and only when the helper is absent or fails are guest files staged to `clipboard-guest/<id>/`) and the agent's pasteboard watch in the guest, which reads and writes the pasteboard through AppKit (`NSPasteboard`/`NSURL`/`NSData`/`NSImage`) — the classic AppleScript clipboard idioms (`«class PNGf»`, `set clipboard to POSIX file`) do not compile or are rejected on current macOS. Echo guards (host sequence numbers, posted-payload fingerprints, applied ids) keep a payload from bouncing. Unicode text the QMP key path cannot express queues through `/input/type` and is inserted by the guest agent (`/input/drain`) via a staged-paste handshake: the agent snapshots the pasteboard, stages the text with stealth markers (transient/autogenerated/concealed types), asks the launcher over `/input/paste` to press Cmd+V through QMP, holds briefly, then restores the snapshot if nobody copied meanwhile — no Accessibility grant needed (the legacy System Events keystroke remains only as a fallback). The agent also reports its frontmost app and, when a small compiled helper is present, the full on-screen window list to `/active-window`; the bridge stores the latest report and serves it at `GET /active-window`, and the launcher polls it (every 8 ticks while the VM runs) so the dashboard shows the guest's frontmost app and window count in its Network section — a frontmost-app change also lands in the launcher log. The same helper's v2 stream posts window snapshots, deltas, heartbeats and events to `POST /windows`; the bridge merges that feed (3-second staleness) and serves `GET /windows`, and the Stream engine watches it in-process (see "Stream display profile and host application windows"). WebDAV uploads stream to a temporary file and are renamed into place, capped at 2 GiB. Where the kernel WebDAV mount cannot work headlessly (current macOS `webdavfs` rejects the token-carrying URL and its fallback needs an interactive `/dev/tty` password), the agent falls back to HTTP manifest sync: it pulls `/dav-manifest/<id>`, downloads and uploads changed files over `/dav/` against an mtime+size state file, counts conflicts in its network report instead of overwriting silently, and runs the pass in the background under a `flock` on `sync.lock` in the agent state directory (the mount tick uses `mount.lock` the same way): the lock dies with its holder process, so a crashed agent never strands it. The guest agent also reports its interface addresses and default gateway to the bridge (`/network`) on every mount-tick cycle; the dashboard shows the last report. Separately, the VM config may forward host ports into the guest (`forwards` in `vm.toml`, three wizard presets by default off): registration passes them to `reims-ctl create --forward`, which renders them as `hostfwd`s on the same user netdev — a guest service becomes reachable from the host's network (or, on loopback, from this host alone) with no second network card and no host-side tap, bridge or driver. A registration whose saved forwards differ from the config's is stale and is recreated, as is one whose MAC would change: re-registration preserves the MAC the previous registration gave the VM. The dashboard's Network section edits the forwards of the existing VM (saving the config, applying at the next start); forwards bound to every interface are the only ones that can make a firewall prompt for QEMU, loopback forwards never do. DNS control rides the same portal: the bridge answers the guest's DNS questions at `POST /dns-query` (bridge-token gated, `application/dns-message`) from the host resolver policy (`dns` in `vm.toml`: off / system / DoH with configured upstreams), and a guest-side proxy daemon (`guest-agent --dns-proxy`, a separate root LaunchDaemon on 127.0.0.1:53) forwards the guest's lookups to it once `apply-dns.sh` (staged into the share) points the guest resolver there; `disable-dns.sh` removes it again. The dashboard network card reports the proxy's state (pending / active / stale / still-active-after-off / off badges derived from the agent's report) and offers copyable apply/disable commands — the mode itself is edited there, not in Settings.
 
 ### Drag and drop
 
@@ -176,6 +184,127 @@ Booleans accept `1/0`, `true/false`, `yes/no`, `on/off`. The panel is placed on 
 ### GPU selection
 
 `gpu_select` in `settings.toml` accepts `VID:DID` (for example `10de:2204`). When set, the launcher enables `VkLayer_reims_gpu_select` for QEMU, points `VK_ADD_LAYER_PATH` at the engine's `bin/` and passes `REIMS_GPU_SELECT`. Empty means the host default. The layer is skipped in Safe Mode.
+
+## Stream display profile and host application windows
+
+The **Stream** display profile runs the same VM and the same `disk.qcow2` as the
+default **Window** profile but takes a different display path: `reims-ctl start --headless`
+starts QEMU without an engine window, VNC on the `display=gfx` head
+is exposed on an AF_UNIX socket (`vms/<name>/runtime/vnc.sock`, with a
+temp-dir fallback when the path exceeds `sun_path`) protected by a per-launch
+password, and the launcher reads the framebuffer over RFB and presents native
+host surfaces. **App windows** shows one host surface per visible guest
+application window (plus the menu bar strip and owned sheet/popup surfaces);
+**Mac mode** shows the whole guest desktop in one surface. `default_view_mode`
+in `vm.toml` (`window` default, `app_windows` or `mac_mode`) stores the
+preference for the next start; `stream start [app_windows|mac_mode]` overrides
+it for one start without rewriting `vm.toml`. Inside Stream, App windows and
+Mac mode switch in place with no QEMU restart and no RFB reconnect; changing
+between the Window and Stream profiles needs a stop and start. The start gate
+is the `window-stream` manifest capability plus the probed `reims-ctl start`
+flags (`--headless`, `--extra-args`, `--env`); there is no silent fallback to
+the Window profile. Suspend records carry `display_profile` (`window` or
+`stream`; a record without the field reads as `window`), and resuming a
+snapshot under the other profile is refused (`SuspendResumeRefusal::ProfileMismatch`,
+"suspend snapshot was captured in <stored> profile; the VM is
+configured for <current>"); App windows and Mac mode share the Stream profile.
+Suspend itself is refused while a Stream session is active (the GUI notice
+`act-stream-suspend-refused`, the pipe/CLI refusal "cannot suspend VM <vm>
+while its Stream session is active; stop the VM first"), and hibernation is
+disabled (`hibernate_after_ms = None`, unsupported/unverified).
+
+`crates/app/src/stream_engine` owns one Stream session per launcher process
+(the GUI process, or the pipe server inside it). The `reims-stream-engine` OS
+thread runs the session state machine (`reims-stream::session_sm`), window
+tree/layout (`WindowTree`, `SurfaceRegistry`, `OcclusionCache`, `LayoutSolver`)
+and blits into the shared master frame, publishes `StreamUiSnapshot` at 2–4 Hz
+and batches host input; the `reims-stream-rfb` thread owns the blocking RFB 3.8
+connection and shared framebuffer; the `reims-qmp-mux` actor owns the VM's
+single QMP socket; the platform `PresentBackend` owns the Surface Host Thread;
+the bridge's `/windows` feed is read in-process as a latest-wins watch view.
+
+**QMP multiplexer.** One `QmpMuxHandle` per VM serialises every command on the
+single QMP connection. The queues are `Input` (queue 64, overflow
+evicts the oldest movable absolute-pointer or wheel batch only — key and
+button events including key-up/button-up are never evicted), `Control`
+(queue 32, drop-new with `QmpBusy`, except lifecycle `stop`/`cont`
+which bypass the cap and get an 8 s timeout instead of the 3 s command
+timeout) and `Preview` (capacity 1, latest-wins with `Evicted`).
+The actor always takes Input while non-empty, then Control, then Preview, with
+one waiting Control admitted after 16 consecutive Input commands; a timeout,
+protocol error or disconnect closes the connection, fails the in-flight
+command without resending it and reconnects with backoff. Legacy QMP callers
+(shared `qmp::with_qmp_session` — CLI input, drag-in coordinator, typing,
+paste, autoinstall, preview `screendump`) are routed through the active mux
+registered for that socket path: `screendump` at Preview, everything else at
+Control; success payloads, QMP error objects and the `QmpBusy` message keep
+their shapes, and `socket_owned_for` returns false while a mux owns the socket
+so preview capture is not skipped. Long-lived `connect_unix` users (suspend
+migration, `vm status` queries, `qmp_quit`) stay direct and are not routed.
+
+**Presentation backend.** `reims_platform::present::PresentBackend` owns one
+Surface Host Thread; `kind()` names the host window system, `policy()` the
+geometry policy and `start(HostGeometry, DragSink)` returns command and event
+channels. `PresentCommand` carries `Present { plan, frames }` (placements
+front-to-back, per-surface blits read through `FrameSet`, cursor, focus hint),
+surface show/hide/close/focus/raise, `SetDropTarget`, `StartDragOut`,
+`Reconfigure`, `SetDisplay`/`SetTitle`/`SetIcon` and `Shutdown`;
+`PresentEvent` returns host input, focus/blur, close requests, user resize and
+move, drag-out results and faults. `GeometryPolicy::Mirror` (Win32, X11)
+places each guest window rectangle in host logical pixels with fit scaling and
+keeps sheets/popups ordered above their owners; `GeometryPolicy::FocusLive`
+(Wayland) keeps compositor-managed geometry and stacking and never uses global
+coordinates. Win32 is implemented: one thread with a Win32 message pump, GDI
+32bpp top-down DIBSection surfaces, per-monitor DPI awareness, AUMID/title/ICO
+icon identity, OLE drop target and cursor handling, and drag-out through
+`drag_files`. The Wayland and X11 backends are planned/in progress: on
+non-Windows hosts `backend_for_host()` returns an `UnsupportedBackend` naming
+Wayland or X11 and `start` fails with `PresentError::Unsupported`, so a Stream
+session cannot start there yet.
+
+**Guest window feed.** `wingeom` v2 prints NDJSON (`hello`, `snap`, `delta`,
+`hb`, and NSWorkspace `activate`/`launch`/`terminate`/`space` events) from the
+user Aqua session; the guest agent validates the envelopes and posts each line
+to the bridge's `POST /windows` with the bridge bearer token. The bridge's
+`WindowsFeed` (256 KiB body cap) merges snapshots and deltas into one
+normalized snapshot with ordered ids, ignores duplicate sequences and asks for
+a fresh snapshot on a gap or a new helper instance; staleness is measured from
+the last accepted message of any kind and expires after 3 s (`GET /windows`
+returns `stale`, `age_ms`, `revision` and the merged snapshot). The legacy
+`/active-window` route remains for the dashboard's frontmost app and window
+count. Guest app management (`/apps/*` jobs, app registry, app library) is
+planned and not implemented yet; `runtime/apps.json` and `runtime/app-icons/`
+are reserved paths that survive stops.
+
+**Runtime and lifecycle.** `vms/<name>/runtime/` holds the ephemeral
+`stream.endpoint`, `stream.password`, `session.view` and `vnc.sock` described
+in *Portable layout*. `start_vm_stream` prepares the folder, publishes the
+endpoint, installs the VNC password through QMP `set_password` (never argv) and
+runs `reims-ctl start --headless` with `--extra-args` set to
+`-vnc <endpoint>,password=on,display=gfx -set drive.disk.detect-zeroes=on`;
+`StreamSession` then owns the engine, the QMP mux (registered as the active
+mux), the `/windows` feed and the per-VM drag relay. One session slot exists per
+launcher process; a second VM is refused until the first session stops.
+`stream start`, `view`, `status`, `pause` and `resume` are CLI commands answered
+by the running launcher over the single-instance pipe (without a launcher only
+`stream status` runs, from disk state); `vm start`/`restart` select the Stream
+profile when `default_view_mode` says so, and `vm stop`/`force-stop`/`restart`/
+`delete`, the liveness watchdog and `Message::Exit` shut the session down
+first. Exiting the launcher stops the engine, mux and bridge but leaves the VM
+process running; boot/tick adoption only reattaches bridges, so a running
+Stream VM is not reattached after a restart and `stream start` refuses it until
+the VM is stopped. Pause sends QMP `stop`, disables RFB requests and buffers
+input (input wakes the guest); resume sends `cont`, immediately issues a
+non-incremental full refresh (`request_full_refresh_now`) and returns to live
+only after a full frame plus a fresh window-feed signal (a heartbeat counts
+without a newer snapshot sequence). Guest-aware idle pause comes from
+`VmConfig.power` (`idle_pause`, `idle_pause_delay_secs` converted to
+milliseconds, `wake_on_input`; defaults on, 300 s, on): it pauses only when no
+app windows are visible, no recent guest input, no running jobs, no
+installer/provision/migration activity, no active audio and the view is not
+Mac mode. Drag-in on a streamed surface reuses the native drop target →
+`DragSink` → `DragInRelay` path and drag-out reuses the existing exchange and
+host drag files. The full user-facing contract is [APP-MODE.md](APP-MODE.md).
 
 ## Diagnostics and safety
 

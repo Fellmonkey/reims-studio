@@ -20,8 +20,8 @@ set the variable to move a pin without editing the workflow.
 | `VGPU_REF` | `reims-vgpu` commit (40-hex SHA) or branch | pinned SHA in `build-engines.yml` |
 | `QEMU_REF` | QEMU fork commit used for the Linux bundle | pinned SHA |
 | `QEMU_REF_WINDOWS` | QEMU fork commit used for the Windows bundle (the `rebase-2` branch enables WHPX) | pinned SHA |
-| `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the development channel builds instead of `VGPU_REF` | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
-| `QEMU_REF_DEVELOPMENT` | QEMU commit the development channel builds instead of `QEMU_REF`/`QEMU_REF_WINDOWS` | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
+| `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the master and development channels build instead of `VGPU_REF` | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
+| `QEMU_REF_DEVELOPMENT` | QEMU commit the master and development channels build instead of `QEMU_REF`/`QEMU_REF_WINDOWS` (used for both the Windows and Linux legs) | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
 
 The master and development channels build the Fellmonkey engine forks
 instead of the steelbrain pins above: `reims-vgpu` `feat/window-stream`
