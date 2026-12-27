@@ -2,6 +2,10 @@
 
 use std::path::PathBuf;
 
+use crate::app_identity::desktop_app_id;
+
+use super::app_integration::associations;
+use super::app_integration::shortcut;
 use super::commands::{self, validated_interface_name, validated_username};
 use super::constants::{
     BRIDGE_NAME, DISK_UDEV_FILE, KVM_IGNORE_MSRS_MODPROBE, KVM_IGNORE_MSRS_MODPROBE_FILE,
@@ -82,6 +86,30 @@ pub enum MutationSpec {
         /// Bring the TAP up.
         tap_up: bool,
     },
+    /// Per-application host shortcut (Start menu `.lnk` on Windows, XDG
+    /// `.desktop` entry and optional hicolor icon copy on Linux).
+    AppShortcut {
+        /// macOS bundle identifier launched with `--launch-app`.
+        bundle_id: String,
+        /// Application display name.
+        app_name: String,
+        /// Absolute launcher executable path.
+        launcher_exe: PathBuf,
+        /// Absolute icon path (`.png` or `.ico`), normally inside the
+        /// portable folder.
+        icon_path: PathBuf,
+        /// On Linux also install the icon into the hicolor theme directory;
+        /// ignored on Windows.
+        install_icon: bool,
+    },
+    /// Per-user file associations for `.dmg`/`.pkg` installers (and the
+    /// `.app` folder context-menu verb on Windows).
+    AppFileAssociations {
+        /// Absolute launcher executable path.
+        launcher_exe: PathBuf,
+        /// Launcher argument tokens placed before the file path.
+        install_args: Vec<String>,
+    },
 }
 
 impl MutationSpec {
@@ -103,6 +131,8 @@ impl MutationSpec {
             Self::RawDisks { user } => format!("raw-disks:{user}"),
             Self::BridgePrepare => String::from("bridge-prepare"),
             Self::LinuxTap { vm, .. } => format!("linux-tap:{vm}"),
+            Self::AppShortcut { bundle_id, .. } => format!("app-shortcut:{bundle_id}"),
+            Self::AppFileAssociations { .. } => String::from("app-file-associations"),
         }
     }
 
@@ -124,6 +154,8 @@ impl MutationSpec {
             Self::RawDisks { .. } => "raw-disks",
             Self::BridgePrepare => "bridge-prepare",
             Self::LinuxTap { .. } => "linux-tap",
+            Self::AppShortcut { .. } => "app-shortcut",
+            Self::AppFileAssociations { .. } => "app-file-associations",
         }
     }
 
@@ -145,6 +177,30 @@ impl MutationSpec {
             Self::RawDisks { .. } => String::from(DISK_UDEV_FILE),
             Self::BridgePrepare => String::from(BRIDGE_NAME),
             Self::LinuxTap { tap, .. } => tap.clone(),
+            Self::AppShortcut {
+                bundle_id,
+                app_name,
+                ..
+            } => {
+                if cfg!(windows) {
+                    format!(
+                        "Start menu shortcut {}",
+                        shortcut::app_shortcut_file_name(bundle_id, app_name)
+                    )
+                } else {
+                    format!(
+                        "applications/{}.desktop",
+                        desktop_app_id(Some(bundle_id), Some(app_name))
+                    )
+                }
+            }
+            Self::AppFileAssociations { .. } => {
+                if cfg!(windows) {
+                    String::from("HKCU\\Software\\Classes file associations")
+                } else {
+                    String::from("XDG MIME package and desktop handlers")
+                }
+            }
         }
     }
 
@@ -194,6 +250,15 @@ impl MutationSpec {
             Self::LinuxTap {
                 vm, bridge, tap, ..
             } => format!("Prepare TAP device {tap} for VM {vm} on bridge {bridge}"),
+            Self::AppShortcut {
+                bundle_id,
+                app_name,
+                ..
+            } => format!("Add a host shortcut for {} ({bundle_id})", app_name.trim()),
+            Self::AppFileAssociations { .. } => String::from(
+                "Register macOS installers (.dmg/.pkg) with the launcher and add an Install \
+                 verb for .app folders on Windows",
+            ),
         }
     }
 
@@ -218,6 +283,17 @@ impl MutationSpec {
             Self::RawDisks { user } => commands::raw_disks_command(user),
             Self::BridgePrepare => commands::bridge_prepare_command(),
             Self::LinuxTap { .. } => commands::linux_tap_commands(self).join(" && "),
+            Self::AppShortcut { .. } => shortcut::preview(self),
+            Self::AppFileAssociations { .. } => {
+                if cfg!(windows) {
+                    associations::windows_associations_apply_script(self)
+                } else {
+                    associations::linux_associations_preview(
+                        self,
+                        &associations::linux_association_preview_paths(),
+                    )
+                }
+            }
         }
     }
 
@@ -284,6 +360,56 @@ impl MutationSpec {
                 format!("Bring {BRIDGE_NAME} up"),
             ],
             Self::LinuxTap { .. } => commands::linux_tap_commands(self),
+            Self::AppShortcut {
+                bundle_id,
+                app_name,
+                launcher_exe,
+                install_icon,
+                ..
+            } => {
+                let app_id = desktop_app_id(Some(bundle_id), Some(app_name));
+                if cfg!(windows) {
+                    vec![
+                        format!(
+                            "Create the Start menu shortcut {}",
+                            shortcut::app_shortcut_file_name(bundle_id, app_name)
+                        ),
+                        format!(
+                            "Target {} with --launch-app {bundle_id}",
+                            launcher_exe.display()
+                        ),
+                    ]
+                } else {
+                    let mut steps = vec![format!(
+                        "Write {}.desktop to the XDG applications folder",
+                        app_id
+                    )];
+                    if *install_icon {
+                        steps.push(format!(
+                            "Install the app icon as {app_id}.png in the hicolor theme"
+                        ));
+                    }
+                    steps
+                }
+            }
+            Self::AppFileAssociations { .. } => {
+                if cfg!(windows) {
+                    vec![
+                        String::from(
+                            "Register HKCU file associations for .dmg and .pkg with the launcher",
+                        ),
+                        String::from("Add an Install in Reims Studio verb for .app folders"),
+                    ]
+                } else {
+                    vec![
+                        String::from(
+                            "Write MIME types for .dmg and .pkg to the XDG MIME packages folder",
+                        ),
+                        String::from("Write handler desktop entries for .dmg and .pkg"),
+                        String::from("Register the handlers as default with xdg-mime"),
+                    ]
+                }
+            }
         }
     }
 
@@ -366,6 +492,41 @@ impl MutationSpec {
                     ));
                 }
                 steps
+            }
+            Self::AppShortcut {
+                bundle_id,
+                app_name,
+                install_icon,
+                ..
+            } => {
+                if cfg!(windows) {
+                    vec![format!(
+                        "Remove the Start menu shortcut {} if it still matches",
+                        shortcut::app_shortcut_file_name(bundle_id, app_name)
+                    )]
+                } else {
+                    let app_id = desktop_app_id(Some(bundle_id), Some(app_name));
+                    let mut steps = vec![format!("Remove {app_id}.desktop if it still matches")];
+                    if *install_icon {
+                        steps.push(format!(
+                            "Remove the installed {app_id}.png icon if it still matches"
+                        ));
+                    }
+                    steps
+                }
+            }
+            Self::AppFileAssociations { .. } => {
+                if cfg!(windows) {
+                    vec![String::from(
+                        "Remove the owned .dmg/.pkg associations and the .app folder verb from HKCU",
+                    )]
+                } else {
+                    vec![
+                        String::from("Remove the owned MIME XML and handler desktop entries"),
+                        String::from("Remove the owned default handler entries from mimeapps.list"),
+                        String::from("Refresh the MIME database"),
+                    ]
+                }
             }
         }
     }
@@ -450,6 +611,22 @@ impl MutationSpec {
                 }
                 Ok(())
             }
+            Self::AppShortcut {
+                bundle_id,
+                app_name,
+                launcher_exe,
+                icon_path,
+                ..
+            } => super::app_integration::validate_app_shortcut_local(
+                bundle_id,
+                app_name,
+                launcher_exe,
+                icon_path,
+            ),
+            Self::AppFileAssociations {
+                launcher_exe,
+                install_args,
+            } => super::app_integration::validate_associations_local(launcher_exe, install_args),
             Self::Whpx
             | Self::HypervHypervisor
             | Self::Udmabuf
@@ -457,6 +634,37 @@ impl MutationSpec {
             | Self::KvmIgnoreMsrs
             | Self::UsbUdev
             | Self::BridgePrepare => Ok(()),
+        }
+    }
+
+    /// Cross-platform validation used when decoding a manifest record: the
+    /// absolute path shape may belong to the other host OS so a portable
+    /// folder moved between hosts still reports the entry as maintained by
+    /// the other platform instead of rejecting the whole manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable message for structurally invalid specs.
+    pub(crate) fn validate_stored(&self) -> Result<(), String> {
+        match self {
+            Self::Autostart { .. } => Ok(()),
+            Self::AppShortcut {
+                bundle_id,
+                app_name,
+                launcher_exe,
+                icon_path,
+                ..
+            } => super::app_integration::validate_app_shortcut_stored(
+                bundle_id,
+                app_name,
+                launcher_exe,
+                icon_path,
+            ),
+            Self::AppFileAssociations {
+                launcher_exe,
+                install_args,
+            } => super::app_integration::validate_associations_stored(launcher_exe, install_args),
+            _ => self.validate(),
         }
     }
 

@@ -39,6 +39,7 @@
 //! ```
 
 pub mod adapter;
+pub mod app_identity;
 pub mod autostart;
 // `clipboard`, `guest_window` and `monitors` are crate-internal modules:
 // external callers use the crate-root re-exports below and no in-workspace
@@ -76,6 +77,7 @@ pub mod vulkan;
 mod wide;
 
 pub use adapter::{AdapterError, CommandSpec, EngineAdapter, VmSpec};
+pub use app_identity::{desktop_app_id, sanitize_app_id_part};
 pub use autostart::apply_autostart;
 pub use main_window::{
     hide_main_window, main_window_hide_supported, prime_main_window_background, show_main_window,

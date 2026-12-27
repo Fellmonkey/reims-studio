@@ -13,6 +13,8 @@ use super::super::types::{HostMutationRecord, RunnerError};
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Deadline for elevated fixes (the user may leave a UAC or pkexec prompt open).
 pub(super) const ELEVATED_TIMEOUT: Duration = Duration::from_secs(300);
+/// Deadline for per-user desktop tools (`xdg-mime`, `update-mime-database`).
+pub(super) const USER_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs a user-level PowerShell script bounded by [`PROBE_TIMEOUT`].
 pub(super) fn run_user_powershell(script: &str) -> Option<Output> {
@@ -21,6 +23,33 @@ pub(super) fn run_user_powershell(script: &str) -> Option<Output> {
         &["-NoProfile", "-NonInteractive", "-Command", script],
         PROBE_TIMEOUT,
     )
+}
+
+/// Runs a user-level PowerShell script and maps spawn failures, timeouts
+/// and non-zero exits to a [`RunnerError`] carrying `what`.
+pub(super) fn run_user_powershell_checked(script: &str, what: &str) -> Result<Output, RunnerError> {
+    let output = run_user_powershell(script)
+        .ok_or_else(|| RunnerError(format!("{what}: PowerShell did not finish in time")))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(RunnerError(format!("{what}: {}", output_detail(&output))))
+    }
+}
+
+/// Runs a bounded per-user tool command and returns its output when the
+/// process started and exited.
+pub(super) fn run_user_command(
+    program: &str,
+    args: &[&str],
+    what: &str,
+) -> Result<Output, RunnerError> {
+    proc::run_bounded_output(program, args, USER_TOOL_TIMEOUT).ok_or_else(|| {
+        RunnerError(format!(
+            "{what}: {program} did not finish within {} seconds",
+            USER_TOOL_TIMEOUT.as_secs()
+        ))
+    })
 }
 
 /// Extracts a concise failure detail from a bounded process output.

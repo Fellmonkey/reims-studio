@@ -32,6 +32,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod app_integration;
 mod cleanup;
 mod commands;
 mod constants;
@@ -46,6 +47,12 @@ mod types;
 mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_app_associations;
+#[cfg(test)]
+mod tests_app_layer;
+#[cfg(test)]
+mod tests_app_shortcut;
 #[cfg(test)]
 mod tests_cleanup;
 #[cfg(test)]
