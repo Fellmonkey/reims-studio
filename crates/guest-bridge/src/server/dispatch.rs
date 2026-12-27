@@ -242,6 +242,18 @@ pub(super) async fn dispatch(
                 None => respond(stream, "404 Not Found", "text/plain", b"not reported").await,
             }
         }
+        ("GET", "/apps/poll") => {
+            crate::apps_jobs::handle_poll(stream, state, crate::AppsChannel::User, query).await
+        }
+        ("POST", "/apps/result") => {
+            crate::apps_jobs::handle_result(stream, state, crate::AppsChannel::User, &body).await
+        }
+        ("GET", "/apps/root/poll") => {
+            crate::apps_jobs::handle_poll(stream, state, crate::AppsChannel::Root, query).await
+        }
+        ("POST", "/apps/root/result") => {
+            crate::apps_jobs::handle_result(stream, state, crate::AppsChannel::Root, &body).await
+        }
         ("GET", "/clipboard/image") => {
             clipboard_http::handle_clipboard_image_get(stream, state).await
         }

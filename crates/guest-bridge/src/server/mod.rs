@@ -403,6 +403,7 @@ fn build_state(config: BridgeConfig) -> State {
         dns_policy: config.dns_policy.clone(),
         dns_resolver: config.dns_resolver.clone(),
         windows_feed: config.windows_feed,
+        apps_jobs: config.apps_jobs,
     }
 }
 

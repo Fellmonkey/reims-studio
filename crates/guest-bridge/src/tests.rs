@@ -3,6 +3,7 @@
 //! `clipboard_limits_tests` / `clipboard_method_tests` modules keep
 //! importing the fixture helpers from here.
 
+mod apps;
 mod clipboard;
 mod dav;
 mod drag;

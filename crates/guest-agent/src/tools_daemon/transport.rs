@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::bridge::{BridgeClient, ExchangeError, TransferOutcome};
+use crate::bridge::{AppResultStatus, BridgeClient, ExchangeError, TransferOutcome};
 use crate::update::{AgentManifest, MAX_AGENT_BYTES, TOOLS_PREFIX, VERSION_MANIFEST_NAME};
 
 /// Cap on the manifest body (it is a few short lines per file).
@@ -44,6 +44,19 @@ pub trait ToolsTransport {
         size: u64,
         sha256: [u8; 32],
     ) -> Result<(), String>;
+
+    /// Long-polls the root package channel for up to `wait_secs`.
+    /// Implementations without the root channel answer `Ok(None)`.
+    fn poll_root_job(&mut self, wait_secs: u64) -> Result<Option<Vec<u8>>, String> {
+        let _ = wait_secs;
+        Ok(None)
+    }
+
+    /// Posts one root package job result body.
+    fn post_root_result(&mut self, body: &[u8]) -> Result<AppResultStatus, String> {
+        let _ = body;
+        Ok(AppResultStatus::Accepted)
+    }
 }
 
 /// The production transport: a [`BridgeClient`] driven by a private
@@ -200,6 +213,32 @@ impl ToolsTransport for BridgeTransport {
                     let _ = std::fs::remove_file(dest);
                     last = detail;
                 }
+            }
+        }
+        Err(last)
+    }
+
+    fn poll_root_job(&mut self, wait_secs: u64) -> Result<Option<Vec<u8>>, String> {
+        let mut last = String::from("no bridge authority reached");
+        for client in &self.clients {
+            match self.runtime.block_on(client.longpoll_app_job(
+                true,
+                "guest-tools-daemon",
+                wait_secs,
+            )) {
+                Ok(job) => return Ok(job),
+                Err(error) => last = format!("root poll: {error}"),
+            }
+        }
+        Err(last)
+    }
+
+    fn post_root_result(&mut self, body: &[u8]) -> Result<AppResultStatus, String> {
+        let mut last = String::from("no bridge authority reached");
+        for client in &self.clients {
+            match self.runtime.block_on(client.post_app_result(true, body)) {
+                Ok(status) => return Ok(status),
+                Err(error) => last = format!("root result: {error}"),
             }
         }
         Err(last)

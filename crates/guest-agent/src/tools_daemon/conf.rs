@@ -19,6 +19,10 @@ pub struct DaemonConf {
     pub enabled: Option<bool>,
     /// Lowest console uid treated as a user.
     pub min_uid: Option<u32>,
+    /// Whether the root package helper polls `/apps/root/poll`.
+    pub pkg_helper: Option<bool>,
+    /// Optional explicit share root of the console user.
+    pub share_root: Option<String>,
 }
 
 impl DaemonConf {
@@ -33,6 +37,8 @@ impl DaemonConf {
             enabled,
             clipboard_max_bytes: _,
             min_uid,
+            pkg_helper,
+            share_root,
         } = parse_conf(text);
         Self {
             host,
@@ -40,6 +46,8 @@ impl DaemonConf {
             token,
             enabled,
             min_uid,
+            pkg_helper,
+            share_root,
         }
     }
 
@@ -79,13 +87,18 @@ mod tests {
 
     #[test]
     fn parses_the_root_conf_keys() {
-        let conf =
-            DaemonConf::parse("host=10.0.2.2\nport=8080\ntoken=abc\nenabled=false\nmin_uid=501\n");
+        let conf = DaemonConf::parse(
+            "host=10.0.2.2\nport=8080\ntoken=abc\nenabled=false\nmin_uid=501\npkg_helper=1\nshare_root=/Users/me/ReimsShare\n",
+        );
         assert_eq!(conf.host.as_deref(), Some("10.0.2.2"));
         assert_eq!(conf.port, Some(8080));
         assert_eq!(conf.token.as_deref(), Some("abc"));
         assert_eq!(conf.enabled, Some(false));
         assert_eq!(conf.min_uid, Some(501));
+        assert_eq!(conf.pkg_helper, Some(true));
+        assert_eq!(conf.share_root.as_deref(), Some("/Users/me/ReimsShare"));
+        assert_eq!(DaemonConf::parse("pkg_helper=0").pkg_helper, Some(false));
+        assert_eq!(DaemonConf::parse("pkg_helper=maybe").pkg_helper, None);
         assert_eq!(DaemonConf::parse(""), DaemonConf::default());
     }
 

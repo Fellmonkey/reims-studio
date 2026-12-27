@@ -1,5 +1,6 @@
 //! Guest bridge: file copying into the shared folder and the in-process
 //! clipboard bridge.
+pub(crate) mod apps;
 mod clipboard_sync;
 mod config;
 mod dns;

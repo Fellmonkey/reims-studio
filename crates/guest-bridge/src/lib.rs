@@ -19,6 +19,7 @@
 //! # }
 //! ```
 
+mod apps_jobs;
 mod clipboard_meta;
 mod clipboard_state;
 mod config_traits;
@@ -36,6 +37,14 @@ mod clipboard_method_tests;
 #[cfg(test)]
 mod tests;
 
+pub use apps_jobs::{
+    APPS_HISTORY_TTL_MS, APPS_MAX_LEASE_MS, APPS_MAX_TTL_MS, APPS_POLL_DEFAULT_WAIT_SECS,
+    APPS_POLL_MAX_WAIT_SECS, APPS_POLL_MIN_WAIT_SECS, AppErrorCode, AppErrorPayload,
+    AppJobEnvelope, AppJobOutcome, AppOp, AppsChannel, AppsJobService, EnqueueError,
+    MAX_APPS_ERROR_DETAIL_BYTES, MAX_APPS_ERROR_MESSAGE_BYTES, MAX_APPS_HISTORY,
+    MAX_APPS_JOB_BYTES, MAX_APPS_PENDING_JOBS, MAX_APPS_RESULT_BYTES, MAX_APPS_SMALL_RESULT_BYTES,
+    PollOutcome, SubmitOutcome, WaitError,
+};
 pub use clipboard_meta::{ClipboardFileMeta, ClipboardMeta};
 pub(crate) use clipboard_state::{ClipOrigin, ClipboardPayload, ClipboardState, parse_seen_id};
 pub use dav::percent_encode_segment;
@@ -321,6 +330,9 @@ pub struct BridgeConfig {
     /// `/windows` v2 feed (see [`BridgeConfig::with_windows_feed`]);
     /// `None` makes both `/windows` routes answer `503`.
     pub windows_feed: Option<WindowsFeed>,
+    /// Allowlisted app-jobs service (see [`BridgeConfig::with_apps_jobs`]);
+    /// `None` makes every `/apps/*` route answer `503`.
+    pub apps_jobs: Option<AppsJobService>,
 }
 
 /// The default tools directory: a `guest-tools` sibling of the share root,
@@ -388,7 +400,16 @@ impl BridgeConfig {
             dns_policy: Arc::new(RwLock::new(DnsConfig::off())),
             dns_resolver: None,
             windows_feed: None,
+            apps_jobs: None,
         }
+    }
+
+    /// Installs the app-jobs service behind `/apps/*` and `/apps/root/*`.
+    /// `None` (the default) makes all four routes answer `503`.
+    #[must_use]
+    pub fn with_apps_jobs(mut self, apps_jobs: Option<AppsJobService>) -> Self {
+        self.apps_jobs = apps_jobs;
+        self
     }
 
     /// Installs `policy` as the bridge's clipboard policy, replacing the
@@ -862,6 +883,8 @@ struct State {
     dns_resolver: Option<Arc<dyn DnsResolver>>,
     /// `/windows` v2 feed; `None` answers both `/windows` routes `503`.
     windows_feed: Option<crate::WindowsFeed>,
+    /// Allowlisted app-jobs service; `None` answers `/apps/*` routes `503`.
+    pub(crate) apps_jobs: Option<AppsJobService>,
 }
 
 impl State {
