@@ -602,3 +602,13 @@ local/601	app install/open/remove/sync validate arguments and require the runnin
 local/602	The GUI flag parser parses --install-app paths and rejects bad values	parses_install_app_path_and_rejects_bad_values
 local/603	The pipe v4 install_app request round-trips without changing other requests	install_app_v4_request_round_trips_without_changing_other_requests
 local/604	Headless commands keep their own --vm and flag words	headless_commands_keep_their_own_vm_and_flag_words
+local/605	MCP does not list the Stream, App windows and windows list tools in schema order	tools_list_includes_the_stream_app_and_windows_tools_in_order
+local/606	MCP stream and app tools do not dispatch the exact CLI commands or lose path and target arguments	stream_and_app_tools_dispatch_the_exact_cli_commands
+local/607	MCP stream and app tools accept invalid arguments or an unconfirmed app removal	stream_and_app_tools_reject_invalid_arguments_before_dispatch
+local/608	MCP stream and app tools map CLI failures and successes to the wrong tool result	stream_and_app_tools_map_outcomes_to_tool_results
+local/609	MCP stream and app tool audit lines could leak paths, bundle ids or window titles	audit_lines_for_stream_and_app_tools_are_content_free
+local/610	windows list does not read the bridge /windows feed or render human and JSON output	windows_list_reads_the_bridge_feed_and_renders_human_and_json
+local/611	windows list hides stale snapshots or rejects an empty window list	windows_list_marks_a_stale_snapshot_and_accepts_an_empty_list
+local/612	windows list fails with an opaque error when the bridge port or token is missing	windows_list_fails_when_the_bridge_port_or_token_is_missing
+local/613	windows list accepts bad HTTP statuses, oversized or non-UTF-8 bridge bodies	windows_list_maps_http_statuses_and_bad_bodies_to_clear_failures
+local/614	windows list is routed through the GUI pipe or missing from help	windows_list_is_a_local_two_word_command_listed_in_help
