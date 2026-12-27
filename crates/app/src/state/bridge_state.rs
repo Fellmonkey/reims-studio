@@ -58,4 +58,14 @@ pub(crate) struct VmBridgeSession {
         Option<Arc<std::sync::RwLock<reims_core::prelude::ClipboardPolicy>>>,
     /// Live DNS-policy handle for this VM's bridge.
     pub(crate) dns_policy_handle: Option<Arc<std::sync::RwLock<reims_core::contracts::DnsConfig>>>,
+    /// `/windows` v2 feed attached to this VM's bridge, for in-process
+    /// consumers (`StreamEngine`, diagnostics, CLI/MCP read paths).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the bridge session accessors consumed by the stream engine"
+        )
+    )]
+    pub(crate) windows_feed: Option<crate::bridge::windows::BridgeWindowsFeed>,
 }

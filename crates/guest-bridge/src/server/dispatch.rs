@@ -233,6 +233,8 @@ pub(super) async fn dispatch(
             *state.active_window.lock().await = Some(text.to_string());
             respond(stream, "204 No Content", "text/plain", b"").await
         }
+        ("POST", "/windows") => crate::windows::handle_post(stream, state, &body).await,
+        ("GET", "/windows") => crate::windows::handle_get(stream, state).await,
         ("GET", "/active-window") => {
             let report = state.active_window.lock().await.clone();
             match report {

@@ -13,5 +13,6 @@ mod limits;
 mod longpoll;
 mod slot_arbitration;
 mod tools;
+mod windows;
 
 pub(crate) use fixture::{fixture, fixture_with_policy, http_request, request, response_body};

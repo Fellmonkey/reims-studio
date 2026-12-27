@@ -1,10 +1,9 @@
 # `reims-stream` contract fixtures
 
-These files are the frozen binary/text fixtures for the `reims-stream` contract
-(`.agent/rootless/ARCHITECTURE.local.md`, `.agent/rootless/PROTOCOLS.local.md`).
-They are pure test data: no production code lives here and no secrets are
-included (the VNC password `reims123` and the DES challenge are fixture
-literals).
+These files are the frozen binary/text fixtures for the `reims-stream` wire
+contract. They are pure test data: no production code lives here and no
+secrets are included (the VNC password `reims123` and the DES challenge are
+fixture literals).
 
 ## Provenance and licensing
 
@@ -16,18 +15,17 @@ literals).
   ExtendedDesktopSize, `-314` AlphaCursor; `ui/vnc.c` `vnc_cursor_define` for
   the cursor payloads; `ui/cursor.c` for the 512×512 cursor cap).
 - **A real 5 s RFB capture from the pinned engine is deliberately deferred**
-  until the Phase 0 engine/VNC probe (S0.1) proves `-vnc ...,display=gfx` and
-  `password=on` on the Reims builds. When it lands it belongs in
-  `capture/` with its QEMU `--version`, engine id, resolution and a note that
-  it contains no user data; do not replace these deterministic fixtures with
-  it — add it as an extra case.
+  until an engine probe proves `-vnc ...,display=gfx` and `password=on` on the
+  Reims builds. When it lands it belongs in `capture/` with its QEMU
+  `--version`, engine id, resolution and a note that it contains no user data;
+  do not replace these deterministic fixtures with it — add it as an extra
+  case.
 - **`wingeom.ndjson`** is hand-written to the v2 schema; it is not captured
-  from a running guest. G1 replaces it with real output in a separate fixture
-  once the Swift helper exists.
+  from a running guest and will be joined by a captured sample in a separate
+  fixture once the helper ships.
 - This directory is part of the repository and is licensed under Apache-2.0
-  (see `LICENSE` / `NOTICE`). No WSM code is copied; WSM is Apache-2.0 and any
-  later port of its algorithms (continuous corners, input cadence, occlusion
-  cache) must carry a `NOTICE` attribution.
+  (see `LICENSE` / `NOTICE`). The implementation and fixtures are original
+  Reims Studio work.
 - The VNC Authentication challenge-response is single DES-ECB with a
   bit-reversed password key, exactly as RFC 6143 §7.2.2 / QEMU's
   `vnc_munge_des_rfb_key` do. `gen_fixtures.py` contains a small pure-Python
@@ -46,7 +44,7 @@ literals).
 | `rfb_vnc_auth_reject.bin` | VNC auth handshake followed by `SecurityResult = 1` and reason `Authentication failed` (expect `AuthFailed(Some("Authentication failed"))`). |
 | `invalid/*.bin` | One malformed message per file; `rfb_cases.json.invalid` names the expected `RfbError` variant and, where useful, the first error detail. |
 | `incomplete/*.bin` | Valid prefixes that end mid-message. Feeding the whole file must return `Ok`, never error, and emit only the listed events. |
-| `wingeom.ndjson` | 16 NDJSON lines (seq 0..15) covering `hello`, `snap`, `delta`, `hb`, `activate`, `launch`, `terminate`, `space`; schema-exact samples for G1/G2/R1. |
+| `wingeom.ndjson` | 16 NDJSON lines (seq 0..15) covering `hello`, `snap`, `delta`, `hb`, `activate`, `launch`, `terminate`, `space`; schema-exact samples for stream consumers. |
 
 Committed total is well under the 1 MiB budget (~90 KiB at the time of
 writing).
@@ -97,7 +95,7 @@ writing).
   512×512, max buffered ServerCutText 65536 bytes (longer text is skipped by
   streaming and emits no event).
 
-### How R1 should consume `rfb_cases.json`
+### How the stream crate consumes `rfb_cases.json`
 
 1. Build `RfbClient::new(config, SharedFrame::new(0,0))` from each case's
    `config` (`password`, `requests_enabled`, `shared: true`).
@@ -116,7 +114,7 @@ writing).
    `cursor()` hash. Use the `vnc_auth` block as a known-answer test for the
    DES helper (`key_munged_hex`, `response_hex`).
 6. `invalid` cases: `push_bytes` must return `Err` whose variant name matches
-   `error` (see the Rust enum in `ARCHITECTURE.local.md §3.1`); when
+   `error` (see the `RfbError` enum in the stream contract); when
    `events_before_error` is present, the events returned before the error must
    match it (the error is returned from the same `push_bytes` call that
    consumes the bad bytes; an implementation may return the preceding events
@@ -136,8 +134,9 @@ writing).
 
 16 lines, one JSON object per line, `v: 2`, contiguous `seq` 0..15, a single
 `inst` (`3fa9c2d1`). `gen_fixtures.py` checks the invariants (seq contiguity,
-`z == index` on `snap`, delta `put`/`del`/`order` consistency, required
-fields, ≤256 windows).
+`z == index` on `snap`, delta `put`/`del`/`order` consistency, each delta
+`put` entry carrying its current order index in `z`, required fields,
+at most 256 windows).
 
 Sequence summary:
 
@@ -151,7 +150,7 @@ Sequence summary:
 | 5 | `delta` | order change only (`put: []`, `order: [...]`) |
 | 6 | `launch` | app launch event (Demo pid 730) |
 | 7 | `delta` | new window 1060 inserted at the front + Notes title appears after `sr` flips to `true`; `order` includes the new id |
-| 8 | `delta` | iTerm2 1044 minimized (`on_screen=false`, `minimized=true`), no `order` (existing id only) |
+| 8 | `delta` | iTerm2 1044 minimized (`on_screen=false`, `minimized=true`), no `order` (existing id only); `front_pid` stays 730 while Demo (1060) is still frontmost |
 | 9 | `terminate` | Demo terminates |
 | 10 | `delta` | window removal (`del: [1060]`) + `order` shrinking the list |
 | 11 | `hb` | heartbeat |
@@ -160,7 +159,7 @@ Sequence summary:
 | 14 | `hb` | heartbeat before keyframe |
 | 15 | `snap` | periodic keyframe: titles present for 1042/1043/1045 (one with an em dash to exercise UTF-8), others omitted |
 
-Expected `WindowTree::build` for `AppWindows` (useful for R1/R1-test
+Expected `WindowTree::build` for `AppWindows` (useful for integration
 assertions):
 
 - `Dock` (1050) and `Control Center` (1051) are classified/filtered out.
@@ -175,7 +174,7 @@ assertions):
 - `title` falls back to `app` whenever omitted.
 - `MacMode` yields a single full-display `MAC_DESKTOP_SURFACE_ID` placement.
 
-The bridge `/windows` merge semantics (`PROTOCOLS.local.md §2.2`) can be
-replayed line by line over this file: seq 0–15 are gap-free, seq 2's `order`
+The bridge `/windows` v2 merge contract can be
+replayed line by line over this file: seq 0-15 are gap-free, seq 2's `order`
 is a permutation of the live ids, seq 7's `order` adds 1060, seq 10 removes
 it, and seq 8/13 are existing-id-only updates without `order`.

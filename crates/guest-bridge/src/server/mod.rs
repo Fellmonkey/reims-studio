@@ -402,6 +402,7 @@ fn build_state(config: BridgeConfig) -> State {
         clipboard_stats: Mutex::new(crate::ClipboardStats::default()),
         dns_policy: config.dns_policy.clone(),
         dns_resolver: config.dns_resolver.clone(),
+        windows_feed: config.windows_feed,
     }
 }
 

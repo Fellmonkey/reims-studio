@@ -170,6 +170,7 @@ mod exit_identity_tests {
                 guest_tools_handle: None,
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
+                windows_feed: None,
             },
         );
         (directory, studio)
@@ -259,6 +260,7 @@ mod exit_identity_tests {
                 guest_tools_handle: None,
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
+                windows_feed: None,
             },
         );
         let _ = on_bridge(

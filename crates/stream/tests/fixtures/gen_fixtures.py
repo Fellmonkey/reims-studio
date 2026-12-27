@@ -12,7 +12,7 @@ only validated here.
 Provenance
 ----------
 No captured VNC traffic is included yet: the live 5 s RFB capture from the
-pinned engine is deferred until the Phase 0 engine/VNC probe (S0.1) works.
+pinned engine is deferred until a dedicated engine/VNC probe works.
 These files are synthetic, built from RFC 6143 (RFB 3.8) and QEMU's documented
 wire behaviour (ui/vnc.h, ui/vnc.c, ui/cursor.c):
 
@@ -758,7 +758,8 @@ def validate_wingeom() -> int:
                 assert w["layer"] >= 0
                 assert w["app"], "app must not be empty"
         if value["type"] == "delta":
-            put_ids = [w["id"] for w in value.get("put", [])]
+            put = value.get("put", [])
+            put_ids = [w["id"] for w in put]
             del_ids = value.get("del", [])
             assert len(set(put_ids)) == len(put_ids), f"line {number} duplicate put id"
             assert len(set(del_ids)) == len(del_ids), f"line {number} duplicate del id"
@@ -771,6 +772,8 @@ def validate_wingeom() -> int:
             else:
                 assert not new_ids, f"line {number} new id without order"
                 assert not del_ids, f"line {number} del without order"
+            for w in put:
+                assert w["z"] == order.index(w["id"]), f"line {number} put z is not the current order index"
     assert last_seq is not None and inst is not None
     return len(lines)
 
@@ -809,7 +812,7 @@ def main() -> int:
 
     cases = {
         "generated_by": "gen_fixtures.py",
-        "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred to Phase 0 S0.1",
+        "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred to a dedicated probe",
         "limits": {
             "max_width": 5120, "max_height": 2160, "max_server_name": 4096,
             "max_rects_per_update": 1024, "max_cursor_dim": 512, "max_cut_text_bytes": 65536,
