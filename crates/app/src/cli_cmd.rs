@@ -451,7 +451,7 @@ fn path_strs(path: &[String]) -> Vec<&str> {
 ///
 /// `--portable <dir>`, `--json`, `--yes`, `--force`, `--keep-files`,
 /// `--check`, `--skip-cache`, `--delete-old`, `--repair-only`,
-/// `--extended-l2`/`--no-extended-l2`, `--keymap <raw|mac>` and
+/// `--extended-l2`/`--no-extended-l2`, `--compress`, `--keymap <raw|mac>` and
 /// `--channel <stable|alpha|dev>` are accepted anywhere; everything else is
 /// positional: command words first, then the trailing arguments for the
 /// command (see [`split_command`]).
@@ -509,6 +509,7 @@ pub(crate) fn parse_cli(arguments: &[String]) -> (PathBuf, Vec<String>, Vec<Stri
                 }
                 "--extended-l2" => options.extended_l2(true),
                 "--no-extended-l2" => options.extended_l2(false),
+                "--compress" => options.compress(),
                 "--keymap" => options.keymap(iter.next().map(String::as_str)),
                 "--channel" => options.channel(iter.next().map(String::as_str)),
                 "--vm" => match iter.next() {
@@ -668,6 +669,7 @@ fn execute_with(
         }
         ["installer", "eject"] => vm::installer_set_outcome(root, target_vm(flags), false),
         ["installer", "attach"] => vm::installer_set_outcome(root, target_vm(flags), true),
+        ["installer", "remove"] => snapshot::installer_remove_outcome(root, flags),
         ["snapshot", "list"] => snapshot::snapshot_list_outcome(root, flags),
         ["snapshot", "create", ..] => {
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Create)
@@ -743,6 +745,7 @@ mod pipe_flag_tests {
             },
             CommandOptions::Compact {
                 extended_l2: Some(false),
+                compress: true,
             },
             CommandOptions::DataMigrate(DataMigrateOptions {
                 check: true,
@@ -947,7 +950,7 @@ pub(crate) fn autoinstall_after_vm_start(root: &Path, vm_name: &str) {
 
 /// Usage text shared by `help` and unknown-command errors.
 pub(crate) const HELP: &str = "\
-Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [--skip-cache] [--delete-old] [--repair-only] [--extended-l2|--no-extended-l2] [--keymap <raw|mac>] [--vm <name>] [--portable <dir>] <command>
+Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [--skip-cache] [--delete-old] [--repair-only] [--extended-l2|--no-extended-l2] [--compress] [--keymap <raw|mac>] [--vm <name>] [--portable <dir>] <command>
 
   version                 name, version, recorded engine and channel
   doctor                  host checks (exit 1 when a blocker is found)
@@ -988,11 +991,12 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   guest reinstall         reinstall the guest agent (running GUI: the dashboard's Reinstall action)
   guest enable|disable    turn the guest agent's clipboard sync on or off (the GUI master switch)
   installer eject|attach  detach or re-attach the macOS installer image
+  installer remove        delete installer.img (needs --yes and a stopped VM)
   snapshot list           disk snapshots and usage
   snapshot create NAME    take a snapshot (NAME optional, auto-generated)
   snapshot restore NAME   roll the disk back (needs --yes)
   snapshot delete NAME    remove a snapshot (needs --yes)
-  compact | disk compact  rewrite the disk without freed clusters (--extended-l2 forces extended L2 on, --no-extended-l2 off; default is the vm.toml preference)
+  compact | disk compact  rewrite the disk without freed clusters (--compress compresses clusters with zstd; --extended-l2 forces extended L2 on, --no-extended-l2 off; default is the vm.toml preference)
   host raw-disks          list raw host disks available for passthrough
   host integration list   recorded host-side changes outside the portable folder with live status
   host integration status same entries plus counts and manifest/journal summary
@@ -1047,7 +1051,7 @@ fn help_outcome() -> CmdOutcome {
                 "vm discard-suspend", "vm fullscreen", "vm autoinstall", "vm provision",
                 "stream start", "stream status", "stream view", "stream pause", "stream resume",
                 "guest status", "guest reinstall", "guest enable", "guest disable",
-                "installer eject", "installer attach",
+                "installer eject", "installer attach", "installer remove",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
                 "host raw-disks", "host integration", "data migrate",

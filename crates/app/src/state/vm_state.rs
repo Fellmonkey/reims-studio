@@ -319,6 +319,13 @@ pub(crate) struct SnapshotUiState {
     /// beside Compact; seeded from the loaded image's own setting or
     /// the saved preference whenever the snapshot list reloads).
     pub(crate) extended_l2: bool,
+    /// Compress clusters with zstd on the next compaction (per-run checkbox,
+    /// never persisted in `vm.toml`).
+    pub(crate) compress: bool,
+    /// A guest trim (`shrink_preflight`/`shrink`) is running.
+    pub(crate) trim_busy: bool,
+    /// Last guest trim outcome for the active VM, shown on the card.
+    pub(crate) trim_last: Option<(String, crate::disk::TrimOutcome)>,
 }
 
 /// A pending guest APFS expansion as the dashboard shows it: the marker

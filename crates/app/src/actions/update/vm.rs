@@ -384,8 +384,13 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.toasts.clear_busy();
             match result {
                 Ok(compacted) => {
+                    let status_key = if compacted.compressed {
+                        "act-compacted-status-compressed"
+                    } else {
+                        "act-compacted-status"
+                    };
                     let text = studio.locale.tr_args(
-                        "act-compacted-status",
+                        status_key,
                         &crate::i18n::make_args([
                             (
                                 "reclaimed",
@@ -422,6 +427,9 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     }
                     if compacted.extended_l2_enabled {
                         studio.push_log(studio.locale.tr("act-compacted-l2-log"));
+                    }
+                    if compacted.compressed {
+                        studio.push_log(studio.locale.tr("act-compacted-compressed-log"));
                     }
                     list_snapshots_task(studio)
                 }
@@ -494,29 +502,8 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
         | Message::AutoInstallProgress { .. } => {
             super::autoinstall::on_autoinstall(studio, message)
         }
-        _ => Task::none(),
+        message => super::disk_ops::on_message(studio, message),
     }
-}
-
-/// Applies host-side CPU tuning to the freshly started QEMU process: safe
-/// affinity (P-cores when there is headroom, P+E otherwise), EcoQoS opt-out
-/// and memory priority 5. Runs off the UI thread; failures land in the log.
-fn vm_tuning_task(studio: &Studio) -> Task<Message> {
-    let vcpus = studio.form.vcpus.trim().parse::<usize>().unwrap_or(1);
-    let locale = studio.locale.active;
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let Some(pid) = reims_platform::find_qemu_pid() else {
-                    return Err(crate::i18n::Translator::new(locale).format("act-qemu-not-found"));
-                };
-                reims_platform::tune_qemu_process(pid, vcpus).map_err(|error| error.to_string())
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("tuning task failed: {error}")))
-        },
-        Message::VmTuningDone,
-    )
 }
 
 /// `reims-ctl stop` (or `--force` for a force-stop) on a worker thread:
@@ -863,7 +850,7 @@ fn vm_started_effects(
     studio.github_star.milestone_seen = true;
     maybe_show_github_star_popup(studio);
     let bridge = start_bridge(studio);
-    let mut tasks = vec![bridge, vm_tuning_task(studio)];
+    let mut tasks = vec![bridge, super::vm_extra::vm_tuning_task(studio)];
     if let Some(view) = stream_view {
         let vm_name = studio.vm.name.clone();
         if let Err(error) = crate::stream_session::attach_session(studio, &vm_name, config, view) {

@@ -32,7 +32,7 @@
 //! ```json
 //! {"kind":"keymap","keymap":null,"invalid":false}
 //! {"kind":"update-check","channel":"alpha","invalid":false}
-//! {"kind":"compact","extended_l2":false}
+//! {"kind":"compact","extended_l2":false,"compress":true}
 //! {"kind":"data-migrate","check":true,"skip_cache":false,"delete_old":false,"repair_only":false}
 //! {"kind":"conflict","first":"--keymap","second":"--channel"}
 //! ```
@@ -70,11 +70,15 @@ pub(crate) enum CommandOptions {
         /// `--channel` carried a value that names no channel.
         invalid: bool,
     },
-    /// `compact` / `disk compact` options: `--extended-l2`/`--no-extended-l2`.
+    /// `compact` / `disk compact` options: `--extended-l2`/`--no-extended-l2`
+    /// and `--compress`.
     Compact {
         /// `Some(true)` from `--extended-l2`, `Some(false)` from
         /// `--no-extended-l2`, `None` defers to the saved `vm.toml` choice.
         extended_l2: Option<bool>,
+        /// `--compress`: rewrite clusters with zstd compression.
+        #[serde(default)]
+        compress: bool,
     },
     /// `data migrate` options: `--check`, `--skip-cache`, `--delete-old`,
     /// `--repair-only`.
@@ -123,8 +127,16 @@ impl CommandOptions {
     /// Explicit extended-L2 choice, when the compact group applies.
     pub(crate) fn extended_l2(&self) -> Option<bool> {
         match self {
-            Self::Compact { extended_l2 } => *extended_l2,
+            Self::Compact { extended_l2, .. } => *extended_l2,
             _ => None,
+        }
+    }
+
+    /// Whether `--compress` was given on the compact command line.
+    pub(crate) fn compress(&self) -> bool {
+        match self {
+            Self::Compact { compress, .. } => *compress,
+            _ => false,
         }
     }
 
@@ -182,7 +194,10 @@ impl OptionGroup {
                 channel: None,
                 invalid: false,
             },
-            Self::Compact => CommandOptions::Compact { extended_l2: None },
+            Self::Compact => CommandOptions::Compact {
+                extended_l2: None,
+                compress: false,
+            },
             Self::DataMigrate => CommandOptions::DataMigrate(DataMigrateOptions::default()),
         }
     }
@@ -276,8 +291,18 @@ impl OptionsBuilder {
         let Some(options) = self.slot(OptionGroup::Compact, flag) else {
             return;
         };
-        if let CommandOptions::Compact { extended_l2 } = options {
+        if let CommandOptions::Compact { extended_l2, .. } = options {
             *extended_l2 = Some(enabled);
+        }
+    }
+
+    /// `--compress` on the compact option group.
+    pub(super) fn compress(&mut self) {
+        let Some(options) = self.slot(OptionGroup::Compact, "--compress") else {
+            return;
+        };
+        if let CommandOptions::Compact { compress, .. } = options {
+            *compress = true;
         }
     }
 

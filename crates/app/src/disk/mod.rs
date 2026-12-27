@@ -23,17 +23,26 @@ use std::path::{Path, PathBuf};
 
 mod compact;
 mod import;
+mod installer;
 mod resize;
+mod trim;
 
 #[cfg(test)]
 pub(crate) use compact::compact_disk;
+#[cfg(test)]
+pub(crate) use compact::compact_disk_with_options_and_free_in;
 pub(crate) use compact::{
-    CompactResult, compact_disk_in, compact_disk_with_l2_in, create_overlay, ensure_cloneable,
-    recover_interrupted_compact, root_from_disk_path,
+    CompactOptions, CompactResult, compact_disk_in, compact_disk_with_l2_in,
+    compact_disk_with_options_in, create_overlay, ensure_cloneable, recover_interrupted_compact,
+    root_from_disk_path,
 };
 pub(crate) use import::{
     ensure_image_disk, ensure_raw_device_accessible, import_disk, import_disk_with_l2,
     is_raw_device_path,
+};
+pub(crate) use installer::{
+    installer_file_size, installer_path_for, media_references_installer,
+    remove_file_reporting_freed,
 };
 #[cfg(test)]
 pub(crate) use resize::resize_disk;
@@ -41,6 +50,10 @@ pub(crate) use resize::{
     GUEST_APFS_EXPAND_COMMAND, GUEST_APFS_EXPAND_COMMAND_RECOVERY, PendingResize,
     RESIZE_STATE_HOST_DONE, ResizeResult, clear_pending_resize, parse_resize_target,
     pending_resize_for_virtual, read_pending_resize, resize_disk_in,
+};
+pub(crate) use trim::{
+    TrimDecision, TrimOutcome, TrimUnsupported, parse_shrink_preflight, parse_shrink_result,
+    trim_decision,
 };
 
 /// The VM's system-disk path, recovering an interrupted compaction swap
@@ -70,7 +83,9 @@ pub(crate) fn vm_disk_path(
 // uses crate::qimg directly), and the submodules import qimg types
 // directly now.
 #[cfg(test)]
-pub(crate) use compact::{build_compact_args, build_overlay_args, ensure_compactable};
+pub(crate) use compact::{
+    build_compact_args, build_compact_convert_args, build_overlay_args, ensure_compactable,
+};
 #[cfg(test)]
 pub(crate) use import::{build_import_args, ensure_importable};
 #[cfg(test)]
@@ -82,6 +97,8 @@ pub(crate) use resize::{
 #[cfg(test)]
 use import::{import_donor_running_with, import_source_is_destination};
 
+#[cfg(test)]
+mod compact_option_tests;
 #[cfg(test)]
 mod tests;
 

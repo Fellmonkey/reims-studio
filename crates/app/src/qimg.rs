@@ -112,6 +112,31 @@ pub(crate) fn resolve_extended_l2(source: &Qcow2CreateOptions, enable: bool) -> 
     resolved
 }
 
+/// Resolves the creation options for a rewrite that compresses clusters with
+/// zstd (`qemu-img convert -c`): the resolved source options are preserved,
+/// with `compression_type` replaced by `zstd` (never appended beside a source
+/// `zlib`). A v2 (`compat=0.10`) or compat-less source cannot carry a
+/// compression type, so it is upgraded like [`resolve_extended_l2`] does.
+#[must_use]
+pub(crate) fn resolve_compression(
+    source: &Qcow2CreateOptions,
+    compress: bool,
+) -> Qcow2CreateOptions {
+    if !compress {
+        return source.clone();
+    }
+    let mut resolved = source.clone();
+    resolved.compression_type = String::from("zstd");
+    let compat = resolved.compat.trim();
+    if compat.is_empty() || compat == "0.10" {
+        resolved.compat = String::from("1.1");
+    }
+    if resolved.cluster_size == 0 {
+        resolved.cluster_size = 65_536;
+    }
+    resolved
+}
+
 impl Qcow2CreateOptions {
     /// The creation options an imported non-qcow2 image (vmdk/raw) is
     /// converted with: the same explicit set a fresh launcher disk uses

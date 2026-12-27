@@ -73,6 +73,15 @@ pub(crate) fn recover_interrupted_compact(disk: &Path) {
     let _ = std::fs::remove_file(&journal);
 }
 
+/// Per-run compaction choices (not persisted in `vm.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CompactOptions {
+    /// Force extended L2 entries on the rewritten image.
+    pub extended_l2: bool,
+    /// Compress clusters with zstd (`qemu-img convert -c`).
+    pub compress: bool,
+}
+
 /// Result of a successful compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompactResult {
@@ -86,6 +95,8 @@ pub(crate) struct CompactResult {
     /// resolved creation options, so a source image that already had
     /// them reports true even when the caller did not ask for them).
     pub extended_l2_enabled: bool,
+    /// Whether the rewrite compressed clusters with zstd.
+    pub compressed: bool,
 }
 
 /// Builds `qemu-img convert -p -f qcow2 -O qcow2` arguments preserving the
@@ -95,10 +106,24 @@ pub(crate) fn build_compact_args(
     dst: &Path,
     options: &Qcow2CreateOptions,
 ) -> Vec<String> {
+    build_compact_convert_args(src, dst, options, false)
+}
+
+/// [`build_compact_args`] with the optional `-c` compression flag (the
+/// caller passes options resolved by [`crate::qimg::resolve_compression`]).
+pub(crate) fn build_compact_convert_args(
+    src: &Path,
+    dst: &Path,
+    options: &Qcow2CreateOptions,
+    compress: bool,
+) -> Vec<String> {
     let mut arguments: Vec<String> = ["convert", "-p", "-f", "qcow2", "-O", "qcow2"]
         .iter()
         .map(|part| (*part).to_owned())
         .collect();
+    if compress {
+        arguments.push("-c".to_owned());
+    }
     let option_string = options.option_string();
     if !option_string.is_empty() {
         arguments.push("-o".to_owned());
@@ -385,7 +410,59 @@ pub(crate) fn compact_disk_with_l2_in(
     enable_extended_l2: bool,
     locale: crate::i18n::Locale,
 ) -> AppResult<CompactResult> {
-    compact_disk_with_l2_root(Some(root), img, disk, progress, enable_extended_l2, locale)
+    compact_disk_with_options_in(
+        root,
+        img,
+        disk,
+        progress,
+        CompactOptions {
+            extended_l2: enable_extended_l2,
+            compress: false,
+        },
+        locale,
+    )
+}
+
+/// Compacts `disk` with explicit per-run choices (extended L2 and/or zstd
+/// cluster compression). The host free-space preflight, `qemu-img check`,
+/// journaled swap and rollback are the same as [`compact_disk_with_l2_in`].
+///
+/// # Errors
+///
+/// See [`compact_disk_with_l2_in`].
+pub(crate) fn compact_disk_with_options_in(
+    root: &Path,
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    options: CompactOptions,
+    locale: crate::i18n::Locale,
+) -> AppResult<CompactResult> {
+    compact_disk_with_options_root(Some(root), img, disk, progress, options, locale, None)
+}
+
+/// Test seam: [`compact_disk_with_options_in`] with the host free-space
+/// measurement injected so the low-space refusal can be exercised with
+/// compression requested.
+#[cfg(test)]
+pub(crate) fn compact_disk_with_options_and_free_in(
+    root: &Path,
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    options: CompactOptions,
+    locale: crate::i18n::Locale,
+    free_bytes: Option<u64>,
+) -> AppResult<CompactResult> {
+    compact_disk_with_options_root(
+        Some(root),
+        img,
+        disk,
+        progress,
+        options,
+        locale,
+        Some(free_bytes),
+    )
 }
 
 fn compact_disk_with_l2_root(
@@ -395,6 +472,29 @@ fn compact_disk_with_l2_root(
     progress: &AtomicU64,
     enable_extended_l2: bool,
     locale: crate::i18n::Locale,
+) -> AppResult<CompactResult> {
+    compact_disk_with_options_root(
+        root,
+        img,
+        disk,
+        progress,
+        CompactOptions {
+            extended_l2: enable_extended_l2,
+            compress: false,
+        },
+        locale,
+        None,
+    )
+}
+
+fn compact_disk_with_options_root(
+    root: Option<&Path>,
+    img: &Path,
+    disk: &Path,
+    progress: &AtomicU64,
+    compact_options: CompactOptions,
+    locale: crate::i18n::Locale,
+    free_override: Option<Option<u64>>,
 ) -> AppResult<CompactResult> {
     let tr = crate::i18n::Translator::new(locale);
     // A raw host device has no image clusters to reclaim.
@@ -406,11 +506,13 @@ fn compact_disk_with_l2_root(
     recover_interrupted_compact(disk);
     ensure_tools(img, disk, &tr)?;
     let before = crate::qimg::info(img, disk, &tr)?;
-    let free = reims_platform::free_bytes_at(
-        disk.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(disk),
-    );
+    let free = free_override.unwrap_or_else(|| {
+        reims_platform::free_bytes_at(
+            disk.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(disk),
+        )
+    });
     ensure_compactable(&before, free, &tr).map_err(AppError::Invalid)?;
     // Compaction rewrites the image in place; a disk that clone overlays
     // still back must stay byte-identical for them.
@@ -426,10 +528,17 @@ fn compact_disk_with_l2_root(
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&bak);
 
-    let options = crate::qimg::resolve_extended_l2(&before.options, enable_extended_l2);
+    let image_options =
+        crate::qimg::resolve_extended_l2(&before.options, compact_options.extended_l2);
+    let image_options = crate::qimg::resolve_compression(&image_options, compact_options.compress);
+    let convert_args = if compact_options.compress {
+        build_compact_convert_args(disk, &tmp, &image_options, true)
+    } else {
+        build_compact_args(disk, &tmp, &image_options)
+    };
     crate::qimg::convert_checked(
         img,
-        &build_compact_args(disk, &tmp, &options),
+        &convert_args,
         &tmp,
         progress,
         None,
@@ -485,7 +594,8 @@ fn compact_disk_with_l2_root(
         before_bytes: before.actual_bytes,
         after_bytes,
         reclaimed_bytes: before.actual_bytes.saturating_sub(after_bytes),
-        extended_l2_enabled: options.extended_l2.unwrap_or(false),
+        extended_l2_enabled: image_options.extended_l2.unwrap_or(false),
+        compressed: compact_options.compress,
     })
 }
 

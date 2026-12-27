@@ -149,6 +149,11 @@ pub(crate) enum Modal {
         /// Preferred view mode the switch applies after the restart.
         target: DefaultViewMode,
     },
+    /// Confirmation before deleting `installer.img`; carries its size.
+    RemoveInstaller {
+        /// Bytes the installer image occupies now.
+        size_bytes: u64,
+    },
 }
 
 /// The engine release currently selected in the catalog, if any.
