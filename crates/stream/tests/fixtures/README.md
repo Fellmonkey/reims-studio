@@ -44,7 +44,7 @@ fixture literals).
 | `rfb_vnc_auth_reject.bin` | VNC auth handshake followed by `SecurityResult = 1` and reason `Authentication failed` (expect `AuthFailed(Some("Authentication failed"))`). |
 | `invalid/*.bin` | One malformed message per file; `rfb_cases.json.invalid` names the expected `RfbError` variant and, where useful, the first error detail. |
 | `incomplete/*.bin` | Valid prefixes that end mid-message. Feeding the whole file must return `Ok`, never error, and emit only the listed events. |
-| `wingeom.ndjson` | 16 NDJSON lines (seq 0..15) covering `hello`, `snap`, `delta`, `hb`, `activate`, `launch`, `terminate`, `space`; schema-exact samples for G1/G2/R1. |
+| `wingeom.ndjson` | 16 NDJSON lines (seq 0..15) covering `hello`, `snap`, `delta`, `hb`, `activate`, `launch`, `terminate`, `space`; schema-exact samples for window/stream tests. |
 
 Committed total is well under the 1 MiB budget (~90 KiB at the time of
 writing).
@@ -95,7 +95,7 @@ writing).
   512×512, max buffered ServerCutText 65536 bytes (longer text is skipped by
   streaming and emits no event).
 
-### How R1 should consume `rfb_cases.json`
+### How the client tests consume `rfb_cases.json`
 
 1. Build `RfbClient::new(config, SharedFrame::new(0,0))` from each case's
    `config` (`password`, `requests_enabled`, `shared: true`).
@@ -114,7 +114,7 @@ writing).
    `cursor()` hash. Use the `vnc_auth` block as a known-answer test for the
    DES helper (`key_munged_hex`, `response_hex`).
 6. `invalid` cases: `push_bytes` must return `Err` whose variant name matches
-   `error` (see the Rust enum in `ARCHITECTURE.local.md §3.1`); when
+   `error` (see the `RfbError` enum in `reims_stream::rfb`); when
    `events_before_error` is present, the events returned before the error must
    match it (the error is returned from the same `push_bytes` call that
    consumes the bad bytes; an implementation may return the preceding events
@@ -158,7 +158,7 @@ Sequence summary:
 | 14 | `hb` | heartbeat before keyframe |
 | 15 | `snap` | periodic keyframe: titles present for 1042/1043/1045 (one with an em dash to exercise UTF-8), others omitted |
 
-Expected `WindowTree::build` for `AppWindows` (useful for R1/R1-test
+Expected `WindowTree::build` for `AppWindows` (useful for layout/stream-test
 assertions):
 
 - `Dock` (1050) and `Control Center` (1051) are classified/filtered out.
@@ -173,7 +173,7 @@ assertions):
 - `title` falls back to `app` whenever omitted.
 - `MacMode` yields a single full-display `MAC_DESKTOP_SURFACE_ID` placement.
 
-The bridge `/windows` merge semantics (`PROTOCOLS.local.md §2.2`) can be
+The bridge `/windows` merge semantics can be
 replayed line by line over this file: seq 0–15 are gap-free, seq 2's `order`
 is a permutation of the live ids, seq 7's `order` adds 1060, seq 10 removes
 it, and seq 8/13 are existing-id-only updates without `order`.
