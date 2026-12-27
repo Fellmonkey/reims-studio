@@ -390,6 +390,8 @@ struct SnapMsg {
     sr: bool,
     #[serde(default)]
     menubar: Option<MenuBarSlot>,
+    #[serde(default, rename = "truncated")]
+    _truncated: bool,
     windows: Vec<WindowInfo>,
 }
 
@@ -412,6 +414,8 @@ struct DeltaMsg {
     del: Vec<u32>,
     #[serde(default)]
     order: Option<Vec<u32>>,
+    #[serde(default, rename = "truncated")]
+    _truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
