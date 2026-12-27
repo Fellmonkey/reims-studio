@@ -3878,6 +3878,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "reims-stream"
+version = "0.6.6"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "reims-studio"
 version = "0.6.6"
 dependencies = [
