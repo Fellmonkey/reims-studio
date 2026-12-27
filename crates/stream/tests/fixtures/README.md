@@ -1,10 +1,9 @@
 # `reims-stream` contract fixtures
 
-These files are the frozen binary/text fixtures for the `reims-stream` contract
-(`.agent/rootless/ARCHITECTURE.local.md`, `.agent/rootless/PROTOCOLS.local.md`).
-They are pure test data: no production code lives here and no secrets are
-included (the VNC password `reims123` and the DES challenge are fixture
-literals).
+These files are the frozen binary/text fixtures for the `reims-stream` wire
+contract. They are pure test data: no production code lives here and no
+secrets are included (the VNC password `reims123` and the DES challenge are
+fixture literals).
 
 ## Provenance and licensing
 
@@ -16,18 +15,17 @@ literals).
   ExtendedDesktopSize, `-314` AlphaCursor; `ui/vnc.c` `vnc_cursor_define` for
   the cursor payloads; `ui/cursor.c` for the 512×512 cursor cap).
 - **A real 5 s RFB capture from the pinned engine is deliberately deferred**
-  until the Phase 0 engine/VNC probe (S0.1) proves `-vnc ...,display=gfx` and
-  `password=on` on the Reims builds. When it lands it belongs in
-  `capture/` with its QEMU `--version`, engine id, resolution and a note that
-  it contains no user data; do not replace these deterministic fixtures with
-  it — add it as an extra case.
+  until an engine probe proves `-vnc ...,display=gfx` and `password=on` on the
+  Reims builds. When it lands it belongs in `capture/` with its QEMU
+  `--version`, engine id, resolution and a note that it contains no user data;
+  do not replace these deterministic fixtures with it — add it as an extra
+  case.
 - **`wingeom.ndjson`** is hand-written to the v2 schema; it is not captured
-  from a running guest. G1 replaces it with real output in a separate fixture
-  once the Swift helper exists.
+  from a running guest and will be joined by a captured sample in a separate
+  fixture once the helper ships.
 - This directory is part of the repository and is licensed under Apache-2.0
-  (see `LICENSE` / `NOTICE`). No WSM code is copied; WSM is Apache-2.0 and any
-  later port of its algorithms (continuous corners, input cadence, occlusion
-  cache) must carry a `NOTICE` attribution.
+  (see `LICENSE` / `NOTICE`). The implementation and fixtures are original
+  Reims Studio work.
 - The VNC Authentication challenge-response is single DES-ECB with a
   bit-reversed password key, exactly as RFC 6143 §7.2.2 / QEMU's
   `vnc_munge_des_rfb_key` do. `gen_fixtures.py` contains a small pure-Python
