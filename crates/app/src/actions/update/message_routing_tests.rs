@@ -242,6 +242,14 @@ fn every_message() -> Vec<Message> {
         Message::SetVmHeadlessRes(String::from("1920x1080")),
         Message::SetVmIdlePause(true),
         Message::SetVmIdlePauseDelay(300),
+        Message::LaunchApp(crate::launch_app::LaunchIntent {
+            vm: None,
+            target: String::from("com.apple.Safari"),
+        }),
+        Message::LaunchAppVmStarted {
+            vm: String::from("macos-tahoe"),
+            result: Ok(()),
+        },
         Message::CreateArmVm,
         Message::ToggleAutoInstall(true),
         Message::ToggleAutoInstallSla(true),
@@ -791,6 +799,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetVmHeadlessRes(_)
         | Message::SetVmIdlePause(_)
         | Message::SetVmIdlePauseDelay(_) => Domain::Apps,
+        Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } => Domain::LaunchApp,
     }
 }
 
@@ -816,6 +825,7 @@ fn every_message_has_a_handler() {
         Domain::DataMigrate,
         Domain::HostIntegration,
         Domain::Apps,
+        Domain::LaunchApp,
         Domain::Pipe,
     ] {
         assert!(

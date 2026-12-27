@@ -203,6 +203,9 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
         let _ = reply.send(ok_response(&request, json!({ "pong": true })));
         return Task::none();
     }
+    if request.cmd.as_slice() == ["launch_app"] {
+        return on_pipe_launch_app(studio, request, &reply);
+    }
     // `vm autoinstall start|resume`: the worker thread must live in this
     // (the GUI) process, so spawn it here and answer at once — the direct
     // execution path refuses GUI-less starts honestly. The spawn itself
@@ -256,6 +259,65 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
         request,
         reply,
     ))
+}
+
+/// `launch_app` (pipe protocol v4): validates the target and the target VM,
+/// answers `ok` as soon as the request is accepted (the VM start / wake /
+/// launch flow itself runs asynchronously in [`crate::launch_app`]) so the
+/// client process can exit while the GUI keeps working.
+fn on_pipe_launch_app(studio: &mut Studio, request: Request, reply: &ReplySender) -> Task<Message> {
+    let vm = request.vm.clone().unwrap_or_else(|| studio.vm.name.clone());
+    let target = request
+        .target
+        .clone()
+        .or_else(|| match request.args.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        });
+    let Some(target) = target.filter(|target| crate::launch_app::validate_target(target)) else {
+        let message = String::from(
+            "launch_app needs a target: a bundle id (com.apple.Safari) or an absolute .app path",
+        );
+        let _ = reply.send(Response {
+            v: request.v,
+            id: request.id,
+            ok: false,
+            data: Some(json!({ "error": message })),
+            error: Some(message),
+            code: Some(2),
+            human: None,
+        });
+        return Task::none();
+    };
+    if crate::read_vm_config(&studio.portable_root, &vm).is_err() {
+        let message = format!("no virtual machine named {vm}");
+        let _ = reply.send(Response {
+            v: request.v,
+            id: request.id,
+            ok: false,
+            data: Some(json!({ "error": message, "vm": vm })),
+            error: Some(message.clone()),
+            code: Some(1),
+            human: None,
+        });
+        return Task::none();
+    }
+    let _ = reply.send(Response {
+        v: request.v,
+        id: request.id,
+        ok: true,
+        data: Some(json!({ "accepted": true, "vm": vm.clone(), "target": target.clone() })),
+        error: None,
+        code: None,
+        human: Some(format!("Opening {target} in VM {vm}")),
+    });
+    crate::launch_app::start(
+        studio,
+        crate::launch_app::LaunchIntent {
+            vm: Some(vm),
+            target,
+        },
+    )
 }
 
 /// Drives a `guest` pipe request through its GUI message and answers it.
@@ -1041,6 +1103,61 @@ mod tests {
         assert_eq!(data["agent"], "unknown");
         assert_eq!(data["bridge"]["port"], 1);
         assert_eq!(data["bridge"]["reachable"], false);
+    }
+
+    /// `launch_app` (pipe v4): a valid request is accepted at once and the
+    /// asynchronous flow reports its terminal failure through the status,
+    /// log and tray attention channel.
+    #[test]
+    fn a_pipe_launch_app_request_is_accepted_and_failures_are_reported() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        vm_fixture(&studio);
+        let mut request = Request::new(&["launch_app"], Vec::new(), false, false);
+        request.vm = Some(studio.vm.name.clone());
+        request.target = Some(String::from("com.apple.Safari"));
+        let (units, response) = drive_inline(&mut studio, request);
+        assert_eq!(units, 0, "acceptance is answered inline");
+        assert!(response.ok, "{response:?}");
+        let data = response.data.expect("data");
+        assert_eq!(data["accepted"], true);
+        assert_eq!(data["target"], "com.apple.Safari");
+        assert_eq!(studio.status.tone, crate::ui::theme::Tone::Error);
+        assert!(studio.launch_app.has_attention());
+        assert!(!studio.launch_app.is_active(), "no orphan pending flow");
+        let log = studio.logs.page(0, studio.logs.len());
+        assert!(log.contains("App windows need a newer engine"), "{log}");
+    }
+
+    /// `launch_app` validates its target and VM before accepting.
+    #[test]
+    fn a_pipe_launch_app_rejects_bad_targets_and_unknown_vms() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        vm_fixture(&studio);
+
+        let mut bad_target = Request::new(&["launch_app"], Vec::new(), false, false);
+        bad_target.target = Some(String::from("not a target"));
+        let (units, response) = drive_inline(&mut studio, bad_target);
+        assert_eq!(units, 0);
+        assert!(!response.ok);
+        assert_eq!(response.code, Some(2));
+        assert!(!studio.launch_app.has_attention());
+
+        let mut unknown_vm = Request::new(&["launch_app"], Vec::new(), false, false);
+        unknown_vm.vm = Some(String::from("ghost"));
+        unknown_vm.target = Some(String::from("com.apple.Safari"));
+        let (units, response) = drive_inline(&mut studio, unknown_vm);
+        assert_eq!(units, 0);
+        assert!(!response.ok);
+        assert_eq!(response.code, Some(1));
+        assert!(
+            response
+                .error
+                .expect("error")
+                .contains("no virtual machine named ghost")
+        );
+        assert!(!studio.launch_app.is_active());
     }
 
     #[test]

@@ -62,11 +62,14 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     // `boot_from` directly and never create a real tray.
     let tray_model = tray::tray_menu_model(&studio);
     let tray_vm_status = tray::vm_tray_status(&studio);
+    let tray_attention = studio.launch_app.has_attention();
     let tray_tooltip = tray::tray_tooltip(&studio, tray_vm_status);
-    let tray_status = tray::init_tray_status(&tray_model, tray_vm_status, &tray_tooltip);
+    let tray_status =
+        tray::init_tray_status(&tray_model, tray_vm_status, &tray_tooltip, tray_attention);
     studio.tray.available = tray_status.available();
     if studio.tray.available {
-        studio.tray.menu_signature = tray::tray_render_signature(&tray_model, tray_vm_status);
+        studio.tray.menu_signature =
+            tray::tray_render_signature(&tray_model, tray_vm_status, tray_attention);
     }
     match tray_status {
         tray::TrayInit::NoWatcher => {
@@ -196,6 +199,18 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     } else {
         Task::none()
     };
+    // Cold `--launch-app`: land the (hidden, or visible when no tray exists)
+    // window on the Apps page and start the launch flow after boot state is
+    // ready. `--tray`/`--background` keep the normal page.
+    let launch_app_intent = flags.launch_app.clone();
+    if launch_app_intent.is_some() && studio.stage == Stage::Dashboard {
+        studio.stage = Stage::Apps;
+        studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
+    }
+    let launch_app_task = match launch_app_intent {
+        Some(intent) => Task::done(Message::LaunchApp(intent)),
+        None => Task::none(),
+    };
     (
         studio,
         Task::batch([
@@ -210,6 +225,7 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
             autostart_vm_task,
             autostart_heal_task,
             pipe_task,
+            launch_app_task,
         ]),
     )
 }
@@ -581,6 +597,7 @@ pub(super) fn boot_from_with_probe(
         ),
         stream: crate::stream_session::StreamUiState::default(),
         apps: crate::state::AppsUiState::default(),
+        launch_app: crate::launch_app::LaunchAppState::default(),
     };
     // A newer subscribed build already in the boot cache is offered on
     // the first frame; the background refresh re-evaluates when it lands.

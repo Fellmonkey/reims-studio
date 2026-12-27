@@ -37,15 +37,122 @@ pub(crate) use tasks::{animation_frames_needed, tick_interval};
 use state::boot_with_flags;
 use tasks::subscription;
 
-/// GUI-only launch flags (`--background`, `--start-vm`): combinable
-/// with each other, exclusive with every headless mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// GUI-only launch flags (`--background`/`--tray`, `--start-vm`,
+/// `--launch-app`, `--portable`): combinable where documented, exclusive
+/// with every headless mode. `--launch-app` implies a hidden start and
+/// cannot be combined with `--start-vm`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct GuiFlags {
     /// Open hidden in the tray instead of showing the window
-    /// (`--background`).
+    /// (`--background`, `--tray`; implied by `--launch-app`).
     pub(crate) start_hidden: bool,
     /// Start (or resume) the VM once after opening (`--start-vm`).
     pub(crate) start_vm_once: bool,
+    /// Pending app launch from `--launch-app <target> [--vm <name>]`.
+    pub(crate) launch_app: Option<crate::launch_app::LaunchIntent>,
+    /// Explicit portable folder (`--portable <dir>`), applied as the
+    /// portable-root environment variable before anything reads it.
+    pub(crate) portable: Option<std::path::PathBuf>,
+}
+
+/// Whether `arg` is a GUI-only launch option word (including `=value`
+/// forms). `--portable` is deliberately not one: `--cli`/`--mcp` carry
+/// their own `--portable` argument, so it only selects the GUI parse when
+/// it is the first word.
+fn is_gui_word(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--background" | "--tray" | "--start-vm" | "--launch-app" | "--vm"
+    ) || arg.starts_with("--launch-app=")
+        || arg.starts_with("--vm=")
+}
+
+/// Whether the command line selects the GUI parser: a GUI-only word
+/// anywhere, or a leading `--portable` (the GUI form of the root override).
+fn wants_gui_parse(args: &[String]) -> bool {
+    args.iter().any(|arg| is_gui_word(arg))
+        || args
+            .first()
+            .is_some_and(|arg| arg == "--portable" || arg.starts_with("--portable="))
+}
+
+/// Reads the value of a GUI option: inline (`--flag=value`) or the next
+/// argument; empty values and another option word are refused.
+fn gui_option_value(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        return if value.is_empty() {
+            Err(format!("{flag} requires a value"))
+        } else {
+            Ok(value.to_owned())
+        };
+    }
+    *index += 1;
+    match args.get(*index) {
+        Some(value) if !value.is_empty() && !value.starts_with("--") => Ok(value.clone()),
+        _ => Err(format!("{flag} requires a value")),
+    }
+}
+
+/// Parses the GUI option words (no headless word is present).
+fn parse_gui_args(args: &[String]) -> Result<GuiFlags, String> {
+    let mut flags = GuiFlags::default();
+    let mut target: Option<String> = None;
+    let mut vm: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args.get(index).map(String::as_str).unwrap_or_default();
+        if arg == "--background" || arg == "--tray" {
+            flags.start_hidden = true;
+        } else if arg == "--start-vm" {
+            flags.start_vm_once = true;
+        } else if arg == "--launch-app" || arg.starts_with("--launch-app=") {
+            let inline = arg.strip_prefix("--launch-app=");
+            let value = gui_option_value(args, &mut index, inline, "--launch-app")?;
+            if target.replace(value).is_some() {
+                return Err(String::from("--launch-app given more than once"));
+            }
+        } else if arg == "--vm" || arg.starts_with("--vm=") {
+            let inline = arg.strip_prefix("--vm=");
+            let value = gui_option_value(args, &mut index, inline, "--vm")?;
+            if vm.replace(value).is_some() {
+                return Err(String::from("--vm given more than once"));
+            }
+        } else if arg == "--portable" || arg.starts_with("--portable=") {
+            let inline = arg.strip_prefix("--portable=");
+            let value = gui_option_value(args, &mut index, inline, "--portable")?;
+            if flags
+                .portable
+                .replace(std::path::PathBuf::from(value))
+                .is_some()
+            {
+                return Err(String::from("--portable given more than once"));
+            }
+        } else {
+            return Err(format!("Unknown option: {arg}"));
+        }
+        index += 1;
+    }
+    match target {
+        Some(target) => {
+            if flags.start_vm_once {
+                return Err(String::from(
+                    "--launch-app cannot be combined with --start-vm",
+                ));
+            }
+            flags.launch_app = Some(crate::launch_app::validate_intent(&target, vm.as_deref())?);
+            flags.start_hidden = true;
+        }
+        None if vm.is_some() => {
+            return Err(String::from("--vm requires --launch-app <target>"));
+        }
+        None => {}
+    }
+    Ok(flags)
 }
 
 /// The parsed boot command line.
@@ -79,8 +186,7 @@ pub(crate) enum BootArgs {
 /// headless modes keep their historical shape (first word decides;
 /// `--cli` and `--mcp` collect the rest verbatim).
 pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
-    let gui_word = |word: &str| word == "--background" || word == "--start-vm";
-    if args.iter().any(|arg| gui_word(arg)) {
+    if wants_gui_parse(args) {
         if let Some(other) = args.iter().find(|arg| {
             matches!(
                 arg.as_str(),
@@ -95,16 +201,10 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
             )
         }) {
             return Err(format!(
-                "{other} cannot be combined with --background/--start-vm"
+                "{other} cannot be combined with --background/--tray/--launch-app/--start-vm"
             ));
         }
-        if let Some(other) = args.iter().find(|arg| !gui_word(arg)) {
-            return Err(format!("Unknown option: {other}"));
-        }
-        return Ok(BootArgs::Gui(GuiFlags {
-            start_hidden: args.iter().any(|arg| arg == "--background"),
-            start_vm_once: args.iter().any(|arg| arg == "--start-vm"),
-        }));
+        return parse_gui_args(args).map(BootArgs::Gui);
     }
     match args.first().map(String::as_str) {
         None => Ok(BootArgs::Gui(GuiFlags::default())),
@@ -159,12 +259,22 @@ pub(crate) fn parse_boot_args(args: &[String]) -> Result<BootArgs, String> {
     }
 }
 
+/// Top-level usage line shared by `--help` and usage errors.
+const USAGE: &str = "Usage: reims-studio [--background | --tray | --launch-app <target> [--vm <name>]] [--start-vm] [--portable <dir>] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]";
+
 fn print_usage() {
-    println!(
-        "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]"
-    );
+    println!("{USAGE}");
     println!("  --background  open the GUI hidden in the tray (a second --background");
     println!("           launch against a running instance exits silently, unfocused)");
+    println!("  --tray        same hidden tray start as --background");
+    println!("  --launch-app <target> [--vm <name>]");
+    println!("           open an app (bundle id or absolute .app path) in the VM's");
+    println!("           App windows; implies a hidden tray start, hands the request");
+    println!("           to a running instance over the single-instance pipe (exit 0");
+    println!("           accepted, 1 refused) or starts hidden with a pending launch");
+    println!("  --vm <name>   VM folder for --launch-app (default: active VM)");
+    println!("  --portable <dir>");
+    println!("           use this portable folder for the GUI launch/pipe lookup");
     println!("  --start-vm    start (or resume) the VM once after opening; against a");
     println!("           running instance it neither focuses nor starts it");
     println!("           (use --cli vm start for that)");
@@ -236,24 +346,63 @@ pub fn run() -> iced::Result {
         Err(error) => {
             console::attach_for_cli();
             eprintln!("{error}");
-            eprintln!(
-                "Usage: reims-studio [--background] [--start-vm] [--cli <command> | --mcp [--portable <dir>] | --check | --e2e | --help]"
-            );
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
         Ok(BootArgs::Gui(flags)) => {
-            // Single-instance handoff. A plain second launch asks the
-            // running instance to come forward. A `--background` (or
-            // `--start-vm`) launch against a live instance pings it
-            // instead: when one answers, exit silently — no focus steal
-            // for `--background`, and `--start-vm` neither focuses nor
-            // starts anything in a running instance (the `--cli vm`
-            // commands are the way to drive a live instance).
-            if flags.start_hidden || flags.start_vm_once {
-                if pipe_server::try_ping_existing(&portable_root()) {
+            if let Some(dir) = &flags.portable {
+                // SAFETY: this runs on the main thread before iced, the
+                // tray, the pipe server or any bridge thread exists, so no
+                // concurrent reader can observe the change.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the portable-root override must be in the process environment before iced spawns its threads"
+                )]
+                unsafe {
+                    std::env::set_var(crate::constants::PORTABLE_DIR_ENV, dir);
+                }
+            }
+            let root = portable_root();
+            // Single-instance handoff. `--launch-app` sends `launch_app`
+            // over the pipe and exits without touching iced: 0 when the
+            // running instance accepted it, 1 on a refused pipe or request.
+            // A plain second launch asks the instance to come forward. A
+            // `--background`/`--tray` (or `--start-vm`) launch pings it and
+            // exits silently when one answers.
+            if let Some(intent) = &flags.launch_app {
+                match crate::launch_app::send_to_existing(&root, intent) {
+                    crate::pipe_proto::PipeAttempt::Answered(response) => {
+                        console::attach_for_cli();
+                        if response.ok {
+                            if let Some(line) = response.human.or_else(|| {
+                                response
+                                    .data
+                                    .as_ref()
+                                    .and_then(|data| data.get("message"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            }) {
+                                println!("{line}");
+                            }
+                            return Ok(());
+                        }
+                        if let Some(error) = response.error {
+                            eprintln!("{error}");
+                        }
+                        std::process::exit(1);
+                    }
+                    crate::pipe_proto::PipeAttempt::NoInstance => {}
+                    crate::pipe_proto::PipeAttempt::Failed(reason) => {
+                        console::attach_for_cli();
+                        eprintln!("reims-studio: {reason}");
+                        std::process::exit(1);
+                    }
+                }
+            } else if flags.start_hidden || flags.start_vm_once {
+                if pipe_server::try_ping_existing(&root) {
                     return Ok(());
                 }
-            } else if pipe_server::try_focus_existing(&portable_root()) {
+            } else if pipe_server::try_focus_existing(&root) {
                 return Ok(());
             }
             launch_gui(flags)
@@ -307,7 +456,7 @@ pub(crate) fn launch_gui(flags: GuiFlags) -> iced::Result {
             std::env::set_var("ICED_BACKEND", "vello-cpu");
         }
     }
-    iced::application(move || boot_with_flags(flags), update, ui::view)
+    iced::application(move || boot_with_flags(flags.clone()), update, ui::view)
         .title(|_: &Studio| String::from("Reims Studio"))
         .theme(|state: &Studio| state.theme.theme.clone())
         .window(window_settings())

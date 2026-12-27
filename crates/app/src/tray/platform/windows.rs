@@ -64,20 +64,20 @@ fn build_menu(items: &[TrayItem]) -> Option<muda::Menu> {
 
 /// The status-dot icon for `status` as a `tray_icon::Icon`, or
 /// `None` when the base render failed.
-fn status_icon(status: TrayVmStatus) -> Option<tray_icon::Icon> {
-    let rgba = tray_icon_rgba_for_status(status)?;
+fn status_icon(status: TrayVmStatus, attention: bool) -> Option<tray_icon::Icon> {
+    let rgba = tray_icon_rgba_for_status(status, attention)?;
     tray_icon::Icon::from_rgba(rgba.to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE).ok()
 }
 
 /// Creates the tray icon; `false` when the icon render or the shell
 /// tray is unavailable.
-fn init_inner(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> bool {
+fn init_inner(items: &[TrayItem], status: TrayVmStatus, tooltip: &str, attention: bool) -> bool {
     TRAY.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_some() {
             return true;
         }
-        let Some(icon) = status_icon(status) else {
+        let Some(icon) = status_icon(status, attention) else {
             return false;
         };
         let Some(menu) = build_menu(items) else {
@@ -104,8 +104,13 @@ fn init_inner(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> bool {
 
 /// [`init_inner`] as a [`TrayInit`]: ready when the icon was created,
 /// indeterminate (and not running) otherwise.
-pub(super) fn init_status(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> TrayInit {
-    if init_inner(items, status, tooltip) {
+pub(super) fn init_status(
+    items: &[TrayItem],
+    status: TrayVmStatus,
+    tooltip: &str,
+    attention: bool,
+) -> TrayInit {
+    if init_inner(items, status, tooltip, attention) {
         TrayInit::Ready
     } else {
         TrayInit::Indeterminate { running: false }
@@ -118,15 +123,21 @@ pub(super) fn init_status_with_watcher(
     status: TrayVmStatus,
     tooltip: &str,
     _watcher: Option<bool>,
+    attention: bool,
 ) -> TrayInit {
-    init_status(items, status, tooltip)
+    init_status(items, status, tooltip, attention)
 }
 
 /// Replaces the tray menu with a fresh muda menu for `items` and
 /// re-renders the status-dot icon and tooltip for `status`.
 /// `false` (no tray, or the shell rejected an item/icon) leaves the
 /// previous render in place so the caller retries next tick.
-pub(super) fn rebuild(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> bool {
+pub(super) fn rebuild(
+    items: &[TrayItem],
+    status: TrayVmStatus,
+    tooltip: &str,
+    attention: bool,
+) -> bool {
     TRAY.with(|slot| {
         let slot = slot.borrow();
         let Some(tray) = slot.as_ref() else {
@@ -135,7 +146,7 @@ pub(super) fn rebuild(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -
         let Some(menu) = build_menu(items) else {
             return false;
         };
-        let Some(icon) = status_icon(status) else {
+        let Some(icon) = status_icon(status, attention) else {
             return false;
         };
         tray.set_menu(Some(Box::new(menu)));

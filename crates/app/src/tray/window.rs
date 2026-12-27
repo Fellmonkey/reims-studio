@@ -111,6 +111,9 @@ pub(crate) fn autostart_apply_task(
 pub(crate) fn tray_open_task(studio: &mut Studio) -> iced::Task<Message> {
     let was_hidden = studio.tray.hidden;
     studio.tray.hidden = false;
+    // Opening the window counts as reading the pending launch-app
+    // notification, so the tray attention badge clears.
+    studio.launch_app.clear_attention();
     // The theme background is read while the studio is borrowed: it
     // primes the Win32 class brush so the prepaint erase is the theme
     // color, not white, on both restore paths.

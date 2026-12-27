@@ -3,7 +3,12 @@ use crate::tray::model::{TrayItem, TrayVmStatus};
 
 /// No tray on this platform: never ready, never confirmed absent —
 /// indeterminate and not running, like a failed Windows init.
-pub(super) fn init_status(_items: &[TrayItem], _status: TrayVmStatus, _tooltip: &str) -> TrayInit {
+pub(super) fn init_status(
+    _items: &[TrayItem],
+    _status: TrayVmStatus,
+    _tooltip: &str,
+    _attention: bool,
+) -> TrayInit {
     TrayInit::Indeterminate { running: false }
 }
 
@@ -13,12 +18,18 @@ pub(super) fn init_status_with_watcher(
     status: TrayVmStatus,
     tooltip: &str,
     _watcher: Option<bool>,
+    attention: bool,
 ) -> TrayInit {
-    init_status(items, status, tooltip)
+    init_status(items, status, tooltip, attention)
 }
 
 /// No tray to rebuild.
-pub(super) fn rebuild(_items: &[TrayItem], _status: TrayVmStatus, _tooltip: &str) -> bool {
+pub(super) fn rebuild(
+    _items: &[TrayItem],
+    _status: TrayVmStatus,
+    _tooltip: &str,
+    _attention: bool,
+) -> bool {
     false
 }
 
