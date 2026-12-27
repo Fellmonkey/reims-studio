@@ -20,7 +20,7 @@ Stream profiles needs a stop and start.
 | Linux x86-64 host | Preview implementation. Native presentation backends are implemented and selected from the session environment: Wayland when `WAYLAND_DISPLAY` names a session (`xdg_toplevel` surfaces, `FocusLive` geometry policy) or X11 when only `DISPLAY` is set (MIT-SHM surfaces with a `PutImage` fallback, `Mirror` geometry policy). Live verification on real Linux desktops is still pending. |
 | UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards, and the live app library with icons, install/uninstall dialogs and progress banners; Settings has **App windows** (including the package helper toggle), **Power** and **Shortcuts and file types** cards; profile changes that need a restart are confirmed in a dialog. |
 | Guest app management | **Wired end to end.** The launcher attaches a fresh app-job service to every bridge session, owns the per-VM app registry (`runtime/apps.json`) and icon cache, and drives the Apps page, `--launch-app`, `--install-app` and the `app` CLI commands through guest `list_apps`, `launch`, `install`, `uninstall`, `raise_window` and root `install_pkg` jobs. Apps under `/System/Applications` and related system roots are listed read-only; `.pkg` installs need the opt-in package helper. Live checks on Windows covered `app sync`/`app list`, `.app` install, open (including a system app) and uninstall; real `.dmg`/`.pkg` installs, the package helper flow, host shortcuts/file associations and Linux shortcuts still need live verification. |
-| MCP tools | **Planned.** No MCP tools for the Stream profile or the guest window feed exist yet. |
+| MCP tools | **Shipped.** `stream_status`, `stream_start`, `stream_view`, `stream_pause`, `stream_resume`, `app_list`, `app_install`, `app_open`, `app_sync`, `app_remove` (requires `confirm: true`) and `windows_list` expose the same surface as the CLI; see [MCP.md](MCP.md). The read-only CLI `windows list [--json]` returns the guest `/windows` v2 snapshot. |
 
 ## Requirements
 
@@ -524,6 +524,33 @@ guest agent:
   Running state and window ids come from the `/windows` feed. `--launch-app`
   and `--install-app` (and the `app` CLI commands) use the same pipeline.
 
+### Disk hygiene and installer image cleanup
+
+- **Compression on compaction.** The Snapshots card checkbox **Compress
+  clusters (zstd)** (per run, not saved in `vm.toml`) or CLI
+  `compact --compress` / `disk compact --compress` rewrites `disk.qcow2` with
+  `qemu-img convert -c` and `compression_type=zstd` after the same host
+  free-space preflight; the rewritten image still passes `qemu-img check` and
+  the journaled swap, and the CLI JSON adds `"compressed"`.
+- **Guest trim first.** While the VM is running with a connected guest app
+  service, the Dashboard Snapshots card action **Reclaim free space in macOS**
+  wakes a paused Stream session, submits `shrink_preflight` and then `shrink`
+  through the guest app service (APFS `diskutil apfs trimspace` in the guest),
+  and reports the trimmed and free bytes, or why the volume cannot be trimmed
+  (non-APFS or trim unsupported). It never stops the VM or compacts
+  automatically; stop the VM afterwards and compact to return the freed space
+  to the host. The engine drive keeps `discard=unmap` with
+  `discard-no-unref=on` on NVMe/virtio qcow2 v3, and the Stream profile adds
+  `detect-zeroes=on`.
+- **Installer image removal** is opt-in only. Once macOS is installed the
+  installer image is never deleted automatically: **Machines → Images →
+  Remove installer image…** (destructive confirmation showing the freed size
+  and the reinstall warning) or `installer remove --yes [--vm <name>]`
+  deletes `installer.img`, detaches `installer_attached` and reports the freed
+  bytes. It refuses a running VM and a suspend whose saved media includes the
+  installer; a missing file counts as already removed. `--cli installer
+  remove` without `--yes` exits 2 without touching anything.
+
 ### Session lifecycle
 
 - **One Stream session per launcher process.** One VM owns the session; a
@@ -561,14 +588,17 @@ guest agent:
   X11 uses MIT-SHM 1.2+ with a core `PutImage` fallback, a 1-bit core cursor,
   a fixed `WM_CLASS`, no window icon, and no INCR/`XdndProxy` drag support.
 - **App management live coverage.** Windows live checks covered `app sync`/
-  `app list`, installing a `.app` bundle, opening an app (including a system
-  app) and uninstalling a managed app against a signed-in guest. Real `.dmg`
-  and `.pkg` installations, the package-helper `.pkg` flow, Windows Start
-  menu/Explorer/HKCU shortcut and association behavior, and Linux GNOME/
-  `xdg-mime` shortcuts and associations are exercised by unit and platform
-  tests only and still need live verification. One calculator launch by bundle
-  id did not create a host window during the smoke run; whether that is app
-  behavior was not confirmed.
+  `app list`, installing a `.app` bundle (CLI and the `--install-app` pipe
+  path), opening an app (including a system app) and uninstalling a managed
+  app against a signed-in guest, plus creating/removing a per-app Start menu
+  shortcut and registering/removing the `.dmg`/`.pkg` and `.app` verb
+  associations from Settings (registry and manifest checked). Real `.dmg` and
+  `.pkg` installations, the package-helper `.pkg` flow, opening a shortcut and
+  double-clicking an associated file end to end in Explorer, and Linux
+  GNOME/`xdg-mime` shortcuts and associations are exercised by unit and
+  platform tests only and still need live verification. One calculator launch
+  by bundle id did not create a host window during the smoke run; whether that
+  is app behavior was not confirmed.
 - **App management limits.** Installs and uninstalls only manage bundles under
   `/Applications` and `~/Applications`; system apps are read-only (launch/open
   and shortcuts are allowed, uninstall returns `InvalidPath` with
@@ -596,7 +626,15 @@ guest agent:
   **Repair** picks up an icon that appeared. AppImage and Nix-wrapper launches
   target the wrapper/AppImage path; cross-OS manifest records are
   shown as unavailable and left for their platform.
-- **No MCP tools** for Stream or guest apps yet.
+- **MCP tools follow the same GUI requirement as the CLI**: `stream_status`, `app_list` and `windows_list` work whenever the runtime files or guest bridge are reachable, while `stream_start`/`stream_view`/`stream_pause`/`stream_resume` and app install/open/remove/sync need a running launcher instance.
+- **Disk hygiene limits.** Compressed compaction uses the conservative
+  free-space preflight of the uncompressed path and needs room for a full
+  second image plus the safety margin; the compression choice is per run and
+  not saved. Guest trim needs a running VM with a connected guest app service
+  and an APFS volume reporting TRIM support, and has no CLI command yet (use
+  the Dashboard Snapshots card). `installer.img` removal is refused while a
+  suspend snapshot references the installer, and removing it means a
+  reinstall needs the installer again.
 - **UI limits.** The Apps page is bound to the active VM; the display-profile
   conflict dialog for a suspend snapshot captured under the other profile is
   not implemented (the mismatch is reported only when resuming).

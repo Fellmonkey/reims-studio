@@ -612,3 +612,11 @@ local/611	windows list hides stale snapshots or rejects an empty window list	win
 local/612	windows list fails with an opaque error when the bridge port or token is missing	windows_list_fails_when_the_bridge_port_or_token_is_missing
 local/613	windows list accepts bad HTTP statuses, oversized or non-UTF-8 bridge bodies	windows_list_maps_http_statuses_and_bad_bodies_to_clear_failures
 local/614	windows list is routed through the GUI pipe or missing from help	windows_list_is_a_local_two_word_command_listed_in_help
+local/615	Compressed compaction must force compression_type=zstd with -c instead of keeping zlib or duplicating the option	compact_args_compress_adds_dash_c_and_replaces_zlib_with_zstd
+local/616	Compressed compaction through the bundled qemu-img must use -c and zstd and still pass the integrity check	compact_disk_compress_rewrites_through_the_shim_with_zstd
+local/617	Low host free space must still refuse compaction when zstd compression is requested	compact_disk_compress_still_refuses_low_space_before_converting
+local/618	Guest trim must not submit shrink for non-APFS or trim-unsupported volumes	unsupported_preflight_never_submits_shrink
+local/619	Guest trim must enforce the busy gate and report a missing guest app service	on_trim_guards_running_busy_and_missing_service
+local/620	installer.img removal must require explicit confirmation and never touch the file without --yes	installer_remove_requires_confirmation_without_side_effects
+local/621	installer remove must delete the image, detach installer_attached and report freed bytes	installer_remove_deletes_image_detaches_config_and_reports_freed_bytes
+local/622	Removing installer.img while suspended must refuse when suspend media includes the installer and allow otherwise	suspend_referencing_installer_refuses_but_unrelated_suspend_allows
