@@ -91,6 +91,10 @@ strict:
   (the agent's longpoll for drag-in commands) and `POST /drag-in/event` (the
   agent's ready/started/ended/failed reports) stay behind the bridge bearer
   token and answer `503` when the relay is disabled.
+- `POST /windows` and `GET /windows` carry the guest window feed and take the
+  bridge bearer token; see [Guest window feed](#guest-window-feed-windows).
+  The legacy `POST`/`GET /active-window` routes remain for the dashboard's
+  frontmost-app report.
 - `GET /health` and `GET /reims-install` stay public. The first is a
   liveness probe; the second is the Recovery-phase script and carries no
   secrets.
@@ -110,6 +114,59 @@ legacy agent ports. GUI sessions run one bridge per live VM; CLI-started VMs
 on the VM's stop marker, QEMU exit or when a GUI takes over the port. An
 ephemeral headless bridge is still used only for the duration of the
 autoinstall worker.
+
+## Guest window feed (`/windows`)
+
+The guest agent's window helper (`wingeom` v2) prints newline-delimited JSON
+from the user's Aqua session and the agent posts each message to the bridge.
+Both routes require the bridge bearer token, like the rest of the guest portal.
+
+- `POST /windows` takes one v2 JSON message per request with a
+  `Content-Length` body of at most **256 KiB**:
+  - `hello` announces a helper instance (`inst`, `arch`, `seq`); it updates
+    liveness and the expected sequence for a new instance without changing the
+    window list.
+  - `snap` is a full snapshot (`inst`, `seq`, `t`, `disp`, `scale`,
+    `front_pid`, `sr`, optional `menubar`, `windows`); a snapshot from a new
+    `inst` becomes the new base, and for the current instance a snapshot is
+    accepted when `seq > last_seq`.
+  - `delta` carries `del`, `put`, optional `order` and header updates; it is
+    accepted only when `seq == last_seq + 1` and a base snapshot exists, must
+    list every live window id in `order` exactly once, and assigns `z` from the
+    order.
+  - `hb` is a heartbeat (`inst`, `seq`): it refreshes liveness and the feed
+    revision without changing the window snapshot.
+  - `activate`, `launch`, `terminate` and `space` are NSWorkspace events; they
+    advance `seq`/liveness and bump the feed revision without mutating the
+    snapshot (the next snapshot or delta carries the updated windows).
+  A message with `seq <= last_seq` for the current instance is an idempotent
+  duplicate (`204`, no state change). A delta with a sequence gap answers
+  `409 Conflict` with `{"error":"seq_gap"}`, and any non-snapshot message from
+  a new instance answers `409 Conflict` with `{"error":"need_snap"}`; both
+  leave the snapshot unchanged, and the helper recovers with its periodic
+  snapshot (at least every 30 s). Other responses: `204 No Content` on
+  acceptance, `400 Bad Request` (`bad json` or `invalid`), `401 Unauthorized`,
+  `413 Payload Too Large`, and `503 Service Unavailable` when the bridge has no
+  configured feed.
+- `GET /windows` serves the latest merged snapshot as JSON:
+  `{v, inst, seq, t, disp, scale, front_pid, sr, menubar, windows, stale,
+  age_ms, revision}`, normalised so each window's `z` equals its index in
+  `windows`. `t` is the guest time of the last snapshot or delta; `age_ms` is
+  measured from the last accepted message of any kind (including heartbeats);
+  `stale` is true when `age_ms > 3000`, with at most 3 seconds considered
+  fresh. Before any snapshot has been accepted the route answers `404 Not
+  Found` (`not reported`); without a feed it answers `503`.
+- `reims_guest_bridge::WindowsFeed` owns the merged state and a
+  `tokio::sync::watch` view (`WindowsFeedView`: `revision`, latest snapshot,
+  `last_rx_unix_ms`, last event) for in-process consumers. Every guest bridge
+  (GUI, the detached headless daemon and `--serve-bridge`) attaches one, so
+  the Stream engine watches it and `GET /windows` works from the CLI too.
+- The legacy `/active-window` pair remains: `POST /active-window` stores the
+  agent's compact frontmost-app/window summary (or an older v1 helper line)
+  and `GET /active-window` serves it to the dashboard's Network section. A v2
+  helper posts to both routes: full snapshots, deltas, heartbeats and events
+  to `/windows`, and the compact summary to `/active-window` only when it
+  changes.
 
 ## Windows: direct TAP, or capture hub (Npcap)
 

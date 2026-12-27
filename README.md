@@ -82,6 +82,7 @@ executed on your physical GPU. The launcher itself renders entirely on the CPU.
 | **Installation** | Guided setup, automatic host checks and prebuilt engines |
 | **Portability** | Move your VM data between compatible Windows and Linux hosts |
 | **VM management** | Snapshots, suspend, resume, cloning and disk management |
+| **App windows** | Native macOS app windows on Windows through the Stream profile (CLI preview; Linux backends in progress) |
 | **Guest integration** | Clipboard, shared folders, file transfers and input |
 | **Networking** | NAT, wired bridge and network-off modes |
 | **Automation** | Native CLI, JSON output and an MCP server with 27 tools |
@@ -369,6 +370,7 @@ Manage your virtual machines from the **Machines** page.
 - Automatic resolution adjustment
 - Aspect ratio locking
 - Borderless and fullscreen modes
+- App windows (preview, Windows host): each macOS application window as a native Windows window, or the desktop as Mac mode, driven from the CLI (Linux presentation backends, UI controls and guest app management are planned)
 - Custom keyboard mappings and modifier remapping
 - Optional Windows IME integration
 
@@ -715,6 +717,23 @@ the host; with `--yes` it removes only manifest-owned entries and reports
 removed, already-absent, skipped, failed and remaining counts. As everywhere,
 `--portable <dir>` selects the portable folder.
 
+#### App windows (Stream mode, Windows preview)
+
+```bash
+reims-studio --cli stream start app_windows --vm=my-vm
+reims-studio --cli stream status --json --vm=my-vm
+reims-studio --cli stream view mac_mode --vm=my-vm
+reims-studio --cli stream pause --vm=my-vm
+reims-studio --cli stream resume --vm=my-vm
+```
+
+Requires a running Reims Studio instance (the commands are served over the
+single-instance pipe), an engine with the `window-stream` capability and a
+signed-in macOS user (no auto-login yet). App windows and Mac mode switch
+without restarting the VM; `vm stop` ends the session. Linux host presentation
+backends and in-app controls are planned. See
+[App windows and Stream mode](docs/APP-MODE.md).
+
 <details>
 <summary><strong>More CLI examples</strong></summary>
 
@@ -975,6 +994,19 @@ headlessly.
 </details>
 
 <details>
+<summary><strong>What is App windows mode?</strong></summary>
+
+App windows is the Stream display profile: a headless VM whose screen is read
+over VNC and presented as native Windows windows, one per macOS application
+(and Mac mode for the whole desktop). It is a Windows-host preview controlled
+from the CLI (`stream start|status|view|pause|resume`) and needs an engine with
+the `window-stream` capability and a signed-in macOS user. Linux presentation
+backends and in-app controls are planned. See
+[App windows and Stream mode](docs/APP-MODE.md).
+
+</details>
+
+<details>
 <summary><strong>Does it work on ARM64?</strong></summary>
 
 ARM64 launcher builds are experimental.
@@ -1005,6 +1037,7 @@ Review and comply with the applicable Apple software license agreement.
 |---|---|
 | [Documentation index](docs/README.md) | Guides and technical references |
 | [Architecture](docs/ARCHITECTURE.md) | Application design and runtime architecture |
+| [App windows](docs/APP-MODE.md) | Stream display profile, CLI, runtime files and preview limitations |
 | [Delivered result](docs/RESULT.md) | Release artifacts, guarantees and acceptance criteria |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Doctor findings, AppImage and NixOS notes |
 | [Engine bundles](docs/ENGINE.md) | Engine channels, manifests and compatibility |
