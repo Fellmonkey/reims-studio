@@ -424,23 +424,31 @@ impl PresentBackend for X11Backend {
 
 /// Returns the presentation backend for the current host.
 ///
-/// Windows always gets [`Win32Backend`]. Other hosts get an
-/// [`UnsupportedBackend`] naming the session's window system until their
-/// backend lands.
+/// Windows always gets [`Win32Backend`]. On Linux a Wayland session (a
+/// non-empty `WAYLAND_DISPLAY`) gets [`WaylandBackend`], otherwise an X11
+/// display gets [`X11Backend`]; a session without either gets an
+/// [`UnsupportedBackend`] naming the expected window system.
 #[must_use]
 pub fn backend_for_host() -> Box<dyn PresentBackend> {
     #[cfg(windows)]
     {
         Box::new(Win32Backend::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
-        let kind = if wayland {
-            PresentKind::Wayland
+        if wayland {
+            return Box::new(WaylandBackend::new());
+        }
+        let x11 = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+        if x11 {
+            Box::new(X11Backend::new())
         } else {
-            PresentKind::X11
-        };
-        Box::new(UnsupportedBackend::new(kind))
+            Box::new(UnsupportedBackend::new(PresentKind::X11))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Box::new(UnsupportedBackend::new(PresentKind::Wayland))
     }
 }
