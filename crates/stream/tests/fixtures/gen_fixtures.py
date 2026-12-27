@@ -12,7 +12,7 @@ only validated here.
 Provenance
 ----------
 No captured VNC traffic is included yet: the live 5 s RFB capture from the
-pinned engine is deferred until the Phase 0 engine/VNC probe (S0.1) works.
+pinned engine is deferred until the engine/VNC probe works.
 These files are synthetic, built from RFC 6143 (RFB 3.8) and QEMU's documented
 wire behaviour (ui/vnc.h, ui/vnc.c, ui/cursor.c):
 
@@ -809,7 +809,7 @@ def main() -> int:
 
     cases = {
         "generated_by": "gen_fixtures.py",
-        "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred to Phase 0 S0.1",
+        "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred until the engine/VNC probe works",
         "limits": {
             "max_width": 5120, "max_height": 2160, "max_server_name": 4096,
             "max_rects_per_update": 1024, "max_cursor_dim": 512, "max_cut_text_bytes": 65536,

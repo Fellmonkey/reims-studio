@@ -1,6 +1,6 @@
 {
   "generated_by": "gen_fixtures.py",
-  "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred to Phase 0 S0.1",
+  "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred until the engine/VNC probe works",
   "limits": {
     "max_width": 5120,
     "max_height": 2160,
