@@ -129,7 +129,10 @@ its GUID). QEMU opens the TAP itself and raises its media status;
 for LAN access the TAP adapter needs membership in the Windows
 network bridge with the physical adapter — created automatically
 by the TAP install fix and by the bridge-mode start's prepare step
-(`netsh bridge`, one administrator prompt at most), never by hand.
+(`netsh bridge`, one administrator prompt at most), never by hand. The
+driver install, adapter and bridge membership are recorded in the
+host-mutation manifest; cleanup removes the adapter and bridge membership
+but leaves the driver package in the Windows DriverStore.
 The TAP driver admits one opener, so one
 TAP adapter serves one running VM (a second VM naming it is refused
 by name); guest frames then ride the kernel bridge at wire speed
@@ -165,7 +168,8 @@ Linux bridge mode needs `iproute2` (the `ip` command) and
 device (`reims-<vm>-<hash4>`, at most 15 bytes) enslaved to the shared
 kernel bridge **`reimsbr0`**, created and brought up by the Doctor
 **bridge-prepare** fix — creating host bridges is a Doctor action, not
-a silent start side effect. If `reimsbr0` is missing, the start refuses
+a silent start side effect — and recorded in the host-mutation manifest
+when the launcher creates it. If `reimsbr0` is missing, the start refuses
 and names the fix (or the manual commands):
 
 ```bash
@@ -175,8 +179,9 @@ sudo ip link set reimsbr0 up
 
 At the first bridge start the launcher additionally enslaves the
 chosen physical uplink to `reimsbr0` **once** (later starts find it
-already attached) and creates the TAP owned by the invoking user. If
-the picked uplink is itself a bridge, the TAP joins that bridge
+already attached) and creates the TAP owned by the invoking user. The
+uplink attachment and bridge are recorded in the host-mutation manifest.
+If the picked uplink is itself a bridge, the TAP joins that bridge
 instead and `reimsbr0` is never touched; an uplink that is already a
 port of a *different* bridge is refused rather than silently moved.
 
@@ -199,15 +204,21 @@ device's kernel counters under `/sys/class/net/<tap>/statistics` -
 
 Stopping the VM deletes only the TAP device this session created. The
 shared bridge and the enslaved uplink **stay attached** after the VM
-stops — that is host state the launcher deliberately does not tear
-down (other VMs may share `reimsbr0`, and re-enslaving on every start
-would need elevation every time). To detach the uplink manually:
+stops — other VMs may share `reimsbr0`, and re-enslaving on every start
+would need elevation every time. The bridge and any uplink attached by a
+VM start are recorded in the host-mutation manifest (`host-mutations.json`
+in the portable folder), so they can be removed in one step:
+**Settings → Host integration → Clean up all host integration** or
+`reims-studio --cli host integration cleanup --yes` detaches the recorded
+uplink and deletes the manifest-owned `reimsbr0` together with the other
+recorded host changes. The manual equivalent remains:
 
 ```bash
 sudo ip link set <uplink> nomaster
+sudo ip link del reimsbr0
 ```
 
-(and, when no VM needs it any longer, `sudo ip link del reimsbr0`).
+(delete `reimsbr0` only when no VM needs it any longer).
 
 ## Wired only
 

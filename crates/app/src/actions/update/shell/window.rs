@@ -162,7 +162,12 @@ pub(super) fn on_set_autostart_app(studio: &mut Studio, enabled: bool) -> Task<M
         return Task::none();
     }
     match crate::fsutil::launch_target() {
-        Ok(exe) => crate::tray::autostart_apply_task(enabled, exe, studio.portable_root.clone()),
+        Ok(exe) => crate::tray::autostart_apply_task(
+            enabled,
+            exe,
+            studio.portable_root.clone(),
+            studio.portable_root.clone(),
+        ),
         Err(error) => {
             studio.tray.autostart_app = !enabled;
             studio.status = Notice::key_error("act-tray-autostart-failed", error);
@@ -191,6 +196,7 @@ pub(super) fn on_autostart_finished(
                     "act-tray-autostart-off"
                 },
             );
+            return Task::done(Message::RefreshHostIntegration);
         }
         Err(error) => {
             studio.tray.autostart_app = !enabled;

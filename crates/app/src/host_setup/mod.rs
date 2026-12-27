@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use reims_core::prelude::HostOs;
+use reims_platform::host_mutations::{HostMutations, MutationSpec};
 
 mod linux;
 mod windows;
@@ -57,6 +58,9 @@ pub struct HostFix {
     pub params: Vec<(String, String)>,
     /// Command run with elevated privileges.
     pub command: String,
+    /// Host mutation owning this fix's apply/remove manifest entry.
+    /// `None` for manual-guidance rows and the one-shot restart command.
+    pub(crate) mutation: Option<MutationSpec>,
     /// Whether the desired state is already present.
     pub done: bool,
     /// Whether a restart is needed after the command succeeds.
@@ -123,10 +127,11 @@ pub fn restart_host(os: HostOs) -> Result<(), String> {
         variant: "",
         params: Vec::new(),
         command,
+        mutation: None,
         done: false,
         restart: false,
     };
-    apply(os, &fix).map(|_| ())
+    apply_direct(os, &fix).map(|_| ())
 }
 
 /// Runs one fix, asking the desktop's privilege helper for elevation.
@@ -135,16 +140,52 @@ pub fn restart_host(os: HostOs) -> Result<(), String> {
 ///
 /// Returns the failure text when the helper cannot start, the user cancels the
 /// prompt, or the command exits unsuccessfully.
-pub fn apply(os: HostOs, fix: &HostFix) -> Result<String, String> {
+pub fn apply(os: HostOs, fix: &HostFix, root: &Path) -> Result<String, String> {
+    if fix.mutation.is_some() {
+        return apply_with(&HostMutations::new(root), fix);
+    }
+    apply_direct(os, fix)
+}
+
+/// Applies a fix through an existing host-mutation integration.
+///
+/// # Errors
+///
+/// Returns the failure text when the fix is manual guidance without a mutation
+/// specification, or when the host-mutation layer fails to apply it.
+pub(crate) fn apply_with(integration: &HostMutations, fix: &HostFix) -> Result<String, String> {
+    validate_fix(fix)?;
+    if fix.done {
+        return Ok(String::from("Already applied."));
+    }
+    let Some(spec) = fix.mutation.as_ref() else {
+        return Err(format!("{} has no host mutation specification.", fix.title));
+    };
+    integration
+        .apply(spec)
+        .map(|_| String::new())
+        .map_err(|error| format!("{} failed: {error}", fix.title))
+}
+
+fn validate_fix(fix: &HostFix) -> Result<(), String> {
     if fix.command.is_empty() {
         return Err(format!(
             "{} has no automated command; follow the manual step shown.",
             fix.title
         ));
     }
+    Ok(())
+}
+
+fn apply_direct(os: HostOs, fix: &HostFix) -> Result<String, String> {
+    validate_fix(fix)?;
     if fix.done {
         return Ok(String::from("Already applied."));
     }
+    run_direct(os, fix)
+}
+
+fn run_direct(os: HostOs, fix: &HostFix) -> Result<String, String> {
     let output = if os == HostOs::Windows {
         // Bounded like every other spawn: the budget is generous
         // (300 s) because the elevated child waits on the user's UAC

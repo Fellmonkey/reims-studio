@@ -10,9 +10,9 @@
 //!
 //! The cards are split by family into submodules: `appearance` (theme and
 //! color pickers), `keymap` (the keymap editor), `vm_cards` (the per-VM
-//! display, clipboard and machine cards reused by `screens::vms`) and
+//! display, clipboard and machine cards reused by `screens::vms`),
 //! `data_folder` (the upkeep cards: ports, maintenance and the data-folder
-//! migration).
+//! migration) and `host_integration` (recorded host-side changes and cleanup).
 
 use iced::advanced::Widget as _;
 use std::time::Instant;
@@ -30,6 +30,7 @@ use reims_core::prelude::Channel;
 
 mod appearance;
 mod data_folder;
+mod host_integration;
 mod keymap;
 mod vm_cards;
 mod vm_editors;
@@ -56,6 +57,7 @@ pub fn view<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
                 (9.0, data_folder::ports(studio, theme)),
                 (4.0, data_folder::maintenance(studio, theme)),
                 (7.0, data_folder::data_folder_card(studio, theme)),
+                (7.0, host_integration::host_integration_card(studio, theme)),
             ],
         ),]
         .spacing(tokens::GAP_LG)

@@ -44,17 +44,12 @@ fn env_value_set(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }
 
-/// Upstream's USB passthrough udev rule; `host_setup` writes it verbatim.
-pub(crate) const UDEV_RULE: &str = "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}!=\"09\", GROUP=\"kvm\", MODE=\"0664\", TAG+=\"uaccess\"";
-/// Where upstream's USB passthrough rule lives.
-pub(crate) const UDEV_FILE: &str = "/etc/udev/rules.d/70-reims-ctl-usb.rules";
-/// Sysfs switch the `lru_gen` min_ttl fix writes; also used by `host_setup`
-/// to build that fix's command.
-pub(crate) const MIN_TTL_FILE: &str = "/sys/kernel/mm/lru_gen/min_ttl_ms";
-/// Sysfs switch for the `kvm.ignore_msrs` module parameter; the
-/// `host_setup` fix writes `Y` here the way the min_ttl fix reuses
-/// [`MIN_TTL_FILE`].
-pub(crate) const KVM_IGNORE_MSRS_FILE: &str = "/sys/module/kvm/parameters/ignore_msrs";
+/// Linux host-mutation paths and rules come from the platform layer's
+/// host-mutation module: one source of truth for the probes here and the
+/// elevated commands the app builds from them.
+pub(crate) use reims_platform::host_mutations::{
+    KVM_IGNORE_MSRS_FILE, MIN_TTL_FILE, UDEV_FILE, UDEV_RULE,
+};
 
 /// The `kvm.ignore_msrs` module parameter (`Y`/`N`), or `None` when
 /// it could not be read (module not loaded). The `host_setup` fix

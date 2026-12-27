@@ -2,9 +2,12 @@
 yanked = "deny"
 # Single advisory source (CI-04/D-8): `cargo deny check` owns the ignores and
 # their expiry dates. Do not add .cargo/audit.toml back. (The ignores for
-# the iced 0.14 graph — paste, rustybuzz, ttf-parser, the zbus stack and
-# lru — are gone with the 0.15 port: none of those crates are in the graph
+# the iced 0.14 graph - paste, rustybuzz, ttf-parser, the zbus stack and
+# lru - are gone with the 0.15 port: none of those crates are in the graph
 # anymore.)
+ignore = [
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5 is pinned by ksni 0.3 and the iced window stack; no compatible 5.x fix exists yet, track the next ksni/iced update", expiry = "2027-02-01" },
+]
 
 [bans]
 multiple-versions = "warn"

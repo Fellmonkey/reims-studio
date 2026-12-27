@@ -49,6 +49,7 @@ pub mod dns;
 pub(crate) mod explorer;
 pub(crate) mod fullscreen;
 pub(crate) mod guest_window;
+pub mod host_mutations;
 pub(crate) mod hotkey;
 pub mod ime_coalesce;
 pub(crate) mod ime_hook;

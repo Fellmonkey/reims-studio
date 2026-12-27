@@ -86,11 +86,12 @@ pub(crate) fn autostart_apply_task(
     enabled: bool,
     exe: std::path::PathBuf,
     workdir: std::path::PathBuf,
+    root: std::path::PathBuf,
 ) -> iced::Task<Message> {
     iced::Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                reims_platform::apply_autostart(enabled, &exe, &workdir)
+                reims_platform::apply_autostart(enabled, &exe, &workdir, &root)
             })
             .await
             .unwrap_or_else(|error| Err(format!("autostart task failed: {error}")))

@@ -6,7 +6,52 @@ use crate::host_setup::linux::LinuxState;
 use crate::host_setup::linux::kvm_group_command;
 use crate::host_setup::linux::linux_fixes_for;
 use crate::host_setup::linux::validated_username;
+use reims_platform::host_mutations::{
+    HostMutationRecord, HostMutations, HostProbe, HostRunner, MutationSpec, RevertMode,
+    RunnerError, RunnerEvidence,
+};
 use reims_platform::map_count_target;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Counts real apply calls and reports the target as owned once applied, so
+/// tests can prove fixes route through the host-mutation layer without
+/// spawning a process.
+#[derive(Default)]
+struct FakeRunner {
+    applied: AtomicUsize,
+}
+
+impl HostRunner for FakeRunner {
+    fn supports(&self, _spec: &MutationSpec) -> bool {
+        true
+    }
+
+    fn probe(&self, _spec: &MutationSpec, record: Option<&HostMutationRecord>) -> HostProbe {
+        if record.is_some() && self.applied.load(Ordering::SeqCst) > 0 {
+            HostProbe::Owned
+        } else {
+            HostProbe::Absent
+        }
+    }
+
+    fn apply(&self, _spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> {
+        self.applied.fetch_add(1, Ordering::SeqCst);
+        Ok(RunnerEvidence {
+            fingerprint: None,
+            previous: None,
+        })
+    }
+
+    fn revert(
+        &self,
+        _spec: &MutationSpec,
+        _record: Option<&HostMutationRecord>,
+        _mode: RevertMode,
+    ) -> Result<(), RunnerError> {
+        Ok(())
+    }
+}
 
 /// The `hyperv_hypervisor` blocker is answered by enabling both
 /// Windows features elevated, in the DISM syntax the finding
@@ -504,8 +549,8 @@ fn tap_install_command_quotes_the_portable_root() {
         .split_once("'-Command',")
         .expect("the elevated runner passes -Command")
         .1
-        .strip_suffix(" | Out-Null")
-        .expect("the runner pipes to Out-Null");
+        .strip_suffix("; if ($null -eq $p) { exit 1 }; exit $p.ExitCode } catch { exit 1 }")
+        .expect("the elevated runner propagates the child exit code");
     assert!(
         rest.starts_with('\'') && rest.ends_with('\''),
         "the inner script must be one quoted literal: {rest}"
@@ -520,5 +565,148 @@ fn tap_install_command_quotes_the_portable_root() {
     assert!(
         inner.contains(&format!("$d = {dir_literal};")),
         "the staged driver directory must be one quoted literal in the inner script: {inner}"
+    );
+}
+
+#[test]
+fn doctor_fix_apply_routes_through_host_mutations_with_fake_runner() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let fake = Arc::new(FakeRunner::default());
+    let integration = HostMutations::with_runner(root, Arc::clone(&fake) as Arc<dyn HostRunner>);
+    let spec = MutationSpec::UsbUdev;
+    let fix = crate::host_setup::HostFix {
+        code: "usb",
+        title: String::from("USB passthrough rule"),
+        detail: String::from("detail"),
+        variant: "",
+        params: Vec::new(),
+        command: spec.command_preview(),
+        mutation: Some(spec),
+        done: false,
+        restart: false,
+    };
+    crate::host_setup::apply_with(&integration, &fix).expect("first apply");
+    let manifest = integration.manifest_path();
+    assert!(
+        manifest.is_file(),
+        "manifest written at {}",
+        manifest.display()
+    );
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    assert!(
+        text.contains("\"usb\""),
+        "manifest records the mutation id: {text}"
+    );
+    assert_eq!(fake.applied.load(Ordering::SeqCst), 1);
+    let second = crate::host_setup::apply_with(&integration, &fix);
+    assert!(second.is_ok(), "second apply is idempotent: {second:?}");
+    assert_eq!(
+        fake.applied.load(Ordering::SeqCst),
+        1,
+        "an applied mutation is not re-run"
+    );
+}
+
+#[test]
+fn linux_fixes_carry_matching_mutation_specs() {
+    let memory_mib = 8192;
+    let (want, _) = map_count_target(memory_mib);
+    let broken = LinuxState {
+        udmabuf: false,
+        kvm: false,
+        maps: want - 1,
+        min_ttl: 1_000,
+        kvm_ignore_msrs: Some(false),
+        udev: false,
+        disk_udev: false,
+        reims_bridge: false,
+    };
+    let fixes = linux_fixes_for(memory_mib, &broken, Some("alice"));
+    for fix in &fixes {
+        let spec = fix
+            .mutation
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} must carry a mutation spec", fix.code));
+        assert_eq!(
+            spec.command_preview(),
+            fix.command,
+            "{} preview matches the fix command",
+            fix.code
+        );
+    }
+    let missing_user = LinuxState {
+        udmabuf: true,
+        kvm: false,
+        maps: want,
+        min_ttl: 0,
+        kvm_ignore_msrs: Some(true),
+        udev: true,
+        disk_udev: false,
+        reims_bridge: true,
+    };
+    let manual = linux_fixes_for(memory_mib, &missing_user, None);
+    let codes: Vec<&str> = manual.iter().map(|fix| fix.code).collect();
+    assert_eq!(codes, ["udmabuf", "kvm", "raw-disks"]);
+    let udmabuf = manual
+        .iter()
+        .find(|fix| fix.code == "udmabuf")
+        .expect("udmabuf row");
+    assert!(udmabuf.done);
+    assert_eq!(
+        udmabuf.mutation.as_ref().map(MutationSpec::command_preview),
+        Some(udmabuf.command.clone())
+    );
+    for fix in manual.iter().filter(|fix| fix.code != "udmabuf") {
+        assert!(fix.mutation.is_none(), "{} is manual guidance", fix.code);
+        assert!(
+            fix.command.is_empty(),
+            "{} has no automated command",
+            fix.code
+        );
+    }
+}
+
+#[test]
+fn windows_fixes_carry_matching_mutation_specs() {
+    let root = std::path::Path::new("C:/portable");
+    for fix in [
+        crate::host_setup::windows::whpx_fix(false),
+        crate::host_setup::windows::hyperv_hypervisor_fix(false),
+        crate::host_setup::windows::tap_fix(root, false),
+    ] {
+        let spec = fix
+            .mutation
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} must carry a mutation spec", fix.code));
+        assert_eq!(
+            spec.command_preview(),
+            fix.command,
+            "{} preview matches the fix command",
+            fix.code
+        );
+    }
+    assert_eq!(
+        crate::host_setup::windows::hyperv_hypervisor_command(),
+        MutationSpec::HypervHypervisor.command_preview()
+    );
+    let tap = crate::host_setup::windows::tap_fix(root, false);
+    assert!(
+        tap.command.contains("pnputil.exe /add-driver"),
+        "{}",
+        tap.command
+    );
+    assert!(tap.command.contains("--tap-create"), "{}", tap.command);
+    assert!(
+        tap.command.contains("netsh bridge create"),
+        "{}",
+        tap.command
+    );
+    let bridge = MutationSpec::TapBridge {
+        tap_guid: String::from("{12345678-9ABC-DEF0-1122-334455667788}"),
+    };
+    assert_eq!(
+        crate::host_setup::windows::tap_bridge_command("{12345678-9ABC-DEF0-1122-334455667788}"),
+        bridge.command_preview()
     );
 }

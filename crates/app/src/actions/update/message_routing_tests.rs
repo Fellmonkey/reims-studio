@@ -25,6 +25,16 @@ fn diagnostics_export_fixture() -> crate::DiagnosticsDialogData {
     }
 }
 
+/// A minimal cleanup-plan fixture for the routing table below.
+fn cleanup_plan_fixture() -> reims_platform::host_mutations::CleanupPlan {
+    reims_platform::host_mutations::CleanupPlan {
+        manifest_path: std::path::PathBuf::from("host-mutations.json"),
+        items: Vec::new(),
+        removable: 0,
+        skipped: 0,
+    }
+}
+
 /// Every `Message` variant, once, for the routing table below.
 fn every_message() -> Vec<Message> {
     vec![
@@ -436,6 +446,23 @@ fn every_message() -> Vec<Message> {
             cancelled: false,
             result: Err(String::from("x")),
         },
+        Message::RefreshHostIntegration,
+        Message::HostIntegrationLoaded(Ok(cleanup_plan_fixture())),
+        Message::AskHostIntegrationCleanup,
+        Message::CancelHostIntegrationCleanup,
+        Message::ConfirmHostIntegrationCleanup,
+        Message::HostIntegrationCleaned {
+            cleanup: Ok(reims_platform::host_mutations::CleanupReport {
+                manifest_path: std::path::PathBuf::from("host-mutations.json"),
+                results: Vec::new(),
+                removed: 0,
+                already_absent: 0,
+                skipped: 0,
+                failed: 0,
+                remaining: 0,
+            }),
+            plan: Ok(cleanup_plan_fixture()),
+        },
     ]
 }
 
@@ -727,6 +754,12 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::StartDataMigration
         | Message::CancelDataMigration
         | Message::DataMigrationFinished { .. } => Domain::DataMigrate,
+        Message::RefreshHostIntegration
+        | Message::HostIntegrationLoaded(_)
+        | Message::AskHostIntegrationCleanup
+        | Message::CancelHostIntegrationCleanup
+        | Message::ConfirmHostIntegrationCleanup
+        | Message::HostIntegrationCleaned { .. } => Domain::HostIntegration,
         Message::PipeCommand(_) | Message::PipeCommandFinished { .. } => Domain::Pipe,
     }
 }
@@ -751,6 +784,7 @@ fn every_message_has_a_handler() {
         Domain::Form,
         Domain::Vms,
         Domain::DataMigrate,
+        Domain::HostIntegration,
         Domain::Pipe,
     ] {
         assert!(

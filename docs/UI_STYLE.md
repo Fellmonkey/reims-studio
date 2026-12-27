@@ -89,20 +89,24 @@ it in the same pull request.
   mutable state lives in `Studio`, grouped into named domain sub-states in
   `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`,
   `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`,
-  `engine_update`, `tray`, `autoinstall`, `data_migrate`) under a small set of
+  `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`)
+  under a small set of
   shell-level fields — screens read the group they render, not loose flags.
   Newer surfaces follow the same rule: the Configure step's storage-folder
   field, network-mode tabs, raw-disk picker, autoinstall toggle/SLA and provision fields render
   from `form`; the dashboard's bridge/TAP traffic line and guest-DNS badges
   (with copyable apply/disable commands) render from the network report;
   the unattended-install panel is a view over `autoinstall` (worker
-  registry + checkpoint snapshot), and the Settings data-folder card over
-  `data_migrate` — none of them grows loose `Studio` fields. `update` maps
-  `Message` to state plus a `Task`, which keeps the reducer testable without
-  a window.
+  registry + checkpoint snapshot), the Settings data-folder card over
+  `data_migrate`, and the Settings Host integration card over
+  `host_integration` (plan, confirmation, running/report), with cleanup
+  running off the UI thread — none of them grows loose `Studio` fields.
+  `update` maps `Message` to state plus a `Task`, which keeps the reducer
+  testable without a window.
 - Module layout: `ui/mod.rs` (shell, theme wiring, view dispatch),
-  `ui/screens/**` (one module per screen), `ui/widgets.rs`, `ui/theme.rs`,
-  `ui/tokens.rs`, `ui/telemetry.rs`, `ui/toast.rs`.
+  `ui/screens/**` (one module per screen; the Settings Host integration
+  card is `ui/screens/settings/host_integration.rs`), `ui/widgets.rs`,
+  `ui/theme.rs`, `ui/tokens.rs`, `ui/telemetry.rs`, `ui/toast.rs`.
 
 ## Verification
 

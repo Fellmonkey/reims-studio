@@ -832,6 +832,25 @@ pub(crate) enum Message {
         /// Migration report on success, failure message otherwise.
         result: Result<crate::datamigrate::MigrationReport, String>,
     },
+    /// Refresh the Settings host-integration card's cleanup plan.
+    RefreshHostIntegration,
+    /// Result of the host-integration cleanup-plan refresh.
+    HostIntegrationLoaded(Result<reims_platform::host_mutations::CleanupPlan, String>),
+    /// Ask to confirm the host-integration cleanup (opens the inline
+    /// confirmation in the Settings card).
+    AskHostIntegrationCleanup,
+    /// Dismiss the host-integration cleanup confirmation.
+    CancelHostIntegrationCleanup,
+    /// Run the host-integration cleanup after confirmation.
+    ConfirmHostIntegrationCleanup,
+    /// Result of a host-integration cleanup run: the cleanup report and
+    /// the refreshed plan, each or its failure message.
+    HostIntegrationCleaned {
+        /// Cleanup outcome.
+        cleanup: Result<reims_platform::host_mutations::CleanupReport, String>,
+        /// Refreshed plan after the cleanup attempt.
+        plan: Result<reims_platform::host_mutations::CleanupPlan, String>,
+    },
     /// The window was resized; carries the new size for responsive layouts.
     WindowResized(iced::Size),
 }

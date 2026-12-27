@@ -710,6 +710,7 @@ fn fix_applied_marks_fix_and_reruns() {
         variant: "",
         params: Vec::new(),
         command: String::from("command"),
+        mutation: None,
         done: false,
         restart: false,
     }];
@@ -743,6 +744,7 @@ fn fix_applied_marks_fix_and_reruns() {
         variant: "",
         params: Vec::new(),
         command: String::from("command"),
+        mutation: None,
         done: false,
         restart: true,
     }];

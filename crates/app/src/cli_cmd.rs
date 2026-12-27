@@ -21,6 +21,7 @@ mod datamigrate;
 mod doctor;
 mod export;
 mod guest;
+mod host_integration;
 mod input;
 pub(crate) mod options;
 mod provision;
@@ -129,7 +130,8 @@ pub(crate) fn run_cli(arguments: &[String]) -> i32 {
 /// GUI instance when one answers, in-process otherwise.
 ///
 /// `vm list` is a purely local inventory scan, `vm clone` creates new
-/// folders, and `data migrate` copies the root this process resolved —
+/// folders, `data migrate` copies the root this process resolved, and
+/// `host integration` reads the host-mutation manifest of that root —
 /// those execute in-process through the same executor. Every other
 /// command, including a non-default `--vm` target (pipe protocol v2
 /// carries the VM name), prefers the running instance. A
@@ -368,13 +370,18 @@ fn reconcile_headless_bridge(
 
 /// Whether a command must execute in-process instead of piping to
 /// the running GUI instance: pure local inventory (`vm list`), a
-/// folder-creating clone, and `data migrate` (it copies the root this
+/// folder-creating clone, `data migrate` (it copies the root this
 /// process resolved — piping it would migrate the instance's folder,
-/// not the `--portable` one named here). A non-default `--vm` target
-/// is *not* local-only anymore: pipe protocol v2 carries the VM name
-/// to the instance, which re-validates and executes it there.
+/// not the `--portable` one named here), and `host integration` (it
+/// reads and cleans the host-mutation manifest of that same root). A
+/// non-default `--vm` target is *not* local-only anymore: pipe protocol
+/// v2 carries the VM name to the instance, which re-validates and
+/// executes it there.
 fn is_local_only(path: &[String]) -> bool {
-    path == ["vm", "list"] || path == ["vm", "clone"] || path == ["data", "migrate"]
+    path == ["vm", "list"]
+        || path == ["vm", "clone"]
+        || path == ["data", "migrate"]
+        || path == ["host", "integration"]
 }
 
 /// [`is_local_only`] plus the argument-dependent local case: `vm provision
@@ -656,6 +663,7 @@ fn execute_with(
             snapshot::snapshot_op_outcome(root, args, flags, crate::snapshot::SnapshotOp::Delete)
         }
         ["host", "raw-disks"] => snapshot::raw_disks_outcome(root),
+        ["host", "integration"] => host_integration::host_integration_outcome(root, args, flags),
         ["data", "migrate", ..] => datamigrate::data_migrate_outcome(root, args, flags),
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root, flags),
         ["vm", "resize", ..] | ["disk", "resize", ..] => {
@@ -964,6 +972,9 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   snapshot delete NAME    remove a snapshot (needs --yes)
   compact | disk compact  rewrite the disk without freed clusters (--extended-l2 forces extended L2 on, --no-extended-l2 off; default is the vm.toml preference)
   host raw-disks          list raw host disks available for passthrough
+  host integration list   recorded host-side changes outside the portable folder with live status
+  host integration status same entries plus counts and manifest/journal summary
+  host integration cleanup show what cleanup would remove; pass --yes to remove only manifest-owned entries
   data migrate <DST>      copy the whole data folder to DST and repair its stored paths there
                           --check plans only (gates+sizes, copies nothing); --skip-cache drops cache/*.tar.zst
                           --delete-old removes the old folder's data after verification (needs --yes)
@@ -1007,7 +1018,7 @@ fn help_outcome() -> CmdOutcome {
                 "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
-                "host raw-disks", "data migrate",
+                "host raw-disks", "host integration", "data migrate",
                 "shot", "qmp", "key", "type",
                 "click", "mouse", "drag", "focus", "update check"
             ]

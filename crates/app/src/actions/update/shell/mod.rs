@@ -79,16 +79,22 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::Stage(stage) => {
             let dashboard = matches!(stage, Stage::Dashboard);
             let vms = matches!(stage, Stage::Vms);
+            let settings = matches!(stage, Stage::Settings);
             if dashboard {
                 studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
             }
             studio.stage = stage;
-            if dashboard {
+            let base = if dashboard {
                 list_snapshots_task(studio)
             } else if vms {
                 super::scan_vms_task(studio)
             } else {
                 Task::none()
+            };
+            if settings {
+                Task::batch([base, Task::done(Message::RefreshHostIntegration)])
+            } else {
+                base
             }
         }
         Message::SetTheme(mode) => {
