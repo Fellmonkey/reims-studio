@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{BLACKNESS, BitBlt, HDC, PatBlt, SRCCOPY};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HCURSOR, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer,
-    LoadCursorW, SC_SIZE, SetTimer,
+    LoadCursorW, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
 };
 
 use super::super::mapping;
@@ -40,7 +40,7 @@ const CORNER_MIN_PX: f64 = 12.0;
 /// Corner diagonal budget per host scale factor.
 const CORNER_SCALE: f64 = 12.0;
 /// Inset from both window edges for corner grab points (guest points).
-const CORNER_GRAB_INSET_PT: f64 = 7.0;
+const CORNER_GRAB_INSET_PT: f64 = 4.0;
 /// Inset from the dragged edge for edge grab points (guest points).
 const EDGE_GRAB_INSET_PT: f64 = 1.0;
 
@@ -191,8 +191,9 @@ pub(super) fn load_cursor(kind: ResizeCursorKind) -> Option<HCURSOR> {
 }
 
 /// Guest window-local point used to grab `edge` of a guest window described
-/// by `rect` (guest display points): one point inside an edge or seven points
-/// inside each edge at a rounded corner.
+/// by `rect` (guest display points): one point inside an edge or four points
+/// inside each edge at a rounded corner (close enough to the corner to
+/// register as a diagonal resize without landing outside the rounded shape).
 pub(super) fn guest_resize_grab(edge: ResizeEdge, rect: Rect) -> (f64, f64) {
     let x = f64::from(rect.x);
     let y = f64::from(rect.y);
@@ -372,6 +373,27 @@ pub(super) fn handle_sizing(win: &mut Window, lparam: LPARAM) {
         emit_pointer_move(win, guest_x, guest_y);
         win.resize_last_guest = Some((guest_x, guest_y));
     }
+    // Borderless popups have no sizing frame, so the default sizing loop
+    // proposes rectangles without moving the window. Apply the proposed
+    // rectangle ourselves while suppressing user-geometry events; the guest
+    // follows through the synthetic pointer drag above.
+    let previous_suppress = win.suppress_user_events;
+    win.suppress_user_events = true;
+    // SAFETY: `win.hwnd` is the live window currently in its size loop; the
+    // rectangle comes from the WM_SIZING proposal and no z-order/activation
+    // change is requested.
+    let _ = unsafe {
+        SetWindowPos(
+            win.hwnd,
+            None,
+            proposed.left,
+            proposed.top,
+            proposed.right.saturating_sub(proposed.left),
+            proposed.bottom.saturating_sub(proposed.top),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    win.suppress_user_events = previous_suppress;
 }
 
 /// Releases the synthetic guest pointer when a host resize loop ends and
@@ -656,15 +678,15 @@ mod tests {
         assert_eq!(guest_resize_grab(ResizeEdge::Right, rect), (499.0, 230.0));
         assert_eq!(guest_resize_grab(ResizeEdge::Top, rect), (300.0, 81.0));
         assert_eq!(guest_resize_grab(ResizeEdge::Bottom, rect), (300.0, 379.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::TopLeft, rect), (107.0, 87.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::TopRight, rect), (493.0, 87.0));
+        assert_eq!(guest_resize_grab(ResizeEdge::TopLeft, rect), (104.0, 84.0));
+        assert_eq!(guest_resize_grab(ResizeEdge::TopRight, rect), (496.0, 84.0));
         assert_eq!(
             guest_resize_grab(ResizeEdge::BottomLeft, rect),
-            (107.0, 373.0)
+            (104.0, 376.0)
         );
         assert_eq!(
             guest_resize_grab(ResizeEdge::BottomRight, rect),
-            (493.0, 373.0)
+            (496.0, 376.0)
         );
     }
 

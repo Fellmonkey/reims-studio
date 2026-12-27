@@ -781,8 +781,10 @@ unsafe fn handle_message(
         }
         WM_SIZING => {
             resize::handle_sizing(win, lparam);
-            // SAFETY: forwards the sizing message to the default procedure.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            // Borderless popups have no sizing frame, so `handle_sizing`
+            // applies the proposed rectangle itself; report that the proposal
+            // was accepted.
+            LRESULT(1)
         }
         WM_TIMER => {
             if resize::handle_zoom_timer(win, hwnd, wparam.0).is_some() {
