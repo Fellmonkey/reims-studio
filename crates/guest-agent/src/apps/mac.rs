@@ -2,11 +2,15 @@
 //!
 //! AppKit supplies the 256x256 icon pixmap and the Trash move, the
 //! running-application list and activation; `ApplicationServices` backs
-//! the Accessibility raise/resize calls (with the private window-id
-//! symbol resolved dynamically so linking never depends on it). Every
+//! the Accessibility raise/resize calls. The Accessibility name
+//! constants and the private window-id symbol are resolved dynamically
+//! through `dlsym`, so linking only depends on the C functions and never
+//! on data symbols that Apple's headers do not export consistently. Every
 //! subprocess goes through the bounded runner with an argv vector.
 
+use std::ffi::{CStr, c_char, c_int};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use objc2::AnyThread as _;
 use objc2::runtime::AnyObject;
@@ -70,12 +74,6 @@ unsafe extern "C" {
     ) -> i32;
     fn AXValueCreate(value_type: u32, value: *const core::ffi::c_void) -> AxValueRef;
     fn AXValueGetValue(value: AxValueRef, value_type: u32, value: *mut core::ffi::c_void) -> u8;
-    static kAXWindowsAttribute: CfStringRef;
-    static kAXMainAttribute: CfStringRef;
-    static kAXFocusedAttribute: CfStringRef;
-    static kAXRaiseAction: CfStringRef;
-    static kAXPositionAttribute: CfStringRef;
-    static kAXSizeAttribute: CfStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -87,21 +85,110 @@ unsafe extern "C" {
     fn CFRelease(value: CfTypeRef);
     fn CFArrayGetCount(array: CfArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CfArrayRef, index: isize) -> *const core::ffi::c_void;
-    static kCFBooleanTrue: CfTypeRef;
 }
+
+const RTLD_LAZY: c_int = 0x1;
+const RTLD_GLOBAL: c_int = 0x8;
+const RTLD_DEFAULT_HANDLE: *mut core::ffi::c_void = -2_isize as *mut core::ffi::c_void;
+const APPLICATION_SERVICES_FRAMEWORK: &CStr =
+    c"/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices";
+const HISERVICES_FRAMEWORK: &CStr =
+    c"/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices";
+
+static APPLICATION_SERVICES_HANDLE: OnceLock<usize> = OnceLock::new();
 
 #[expect(
     unsafe_code,
-    reason = "dlsym resolves the private AX window-id symbol without a link-time dependency"
+    reason = "dlopen/dlsym dynamically resolve framework data symbols without link-time references"
 )]
 unsafe extern "C" {
-    fn dlsym(
-        handle: *mut core::ffi::c_void,
-        symbol: *const core::ffi::c_char,
-    ) -> *mut core::ffi::c_void;
+    fn dlsym(handle: *mut core::ffi::c_void, symbol: *const c_char) -> *mut core::ffi::c_void;
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut core::ffi::c_void;
+}
+
+fn application_services_handle() -> *mut core::ffi::c_void {
+    let stored = *APPLICATION_SERVICES_HANDLE.get_or_init(|| {
+        for path in [APPLICATION_SERVICES_FRAMEWORK, HISERVICES_FRAMEWORK] {
+            // SAFETY: `path` is a valid NUL-terminated framework path and
+            // `dlopen` only loads the already-installed framework, returning
+            // a handle or null.
+            #[expect(
+                unsafe_code,
+                reason = "dlopen obtains a handle for the already-linked framework"
+            )]
+            let handle = unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
+            if !handle.is_null() {
+                return handle as usize;
+            }
+        }
+        0
+    });
+    stored as *mut core::ffi::c_void
+}
+
+fn framework_symbol(name: &CStr) -> *mut core::ffi::c_void {
+    // SAFETY: `RTLD_DEFAULT_HANDLE` is the documented `RTLD_DEFAULT` value
+    // for the global symbol scope and `name` is a valid NUL-terminated
+    // symbol name.
+    #[expect(
+        unsafe_code,
+        reason = "dlsym resolves framework data symbols without link-time references"
+    )]
+    let global = unsafe { dlsym(RTLD_DEFAULT_HANDLE, name.as_ptr()) };
+    if !global.is_null() {
+        return global;
+    }
+    let handle = application_services_handle();
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `handle` came from a successful `dlopen` of the framework and
+    // `name` is a valid NUL-terminated symbol name.
+    #[expect(
+        unsafe_code,
+        reason = "dlsym reads a symbol address from the loaded framework handle"
+    )]
+    unsafe {
+        dlsym(handle, name.as_ptr())
+    }
+}
+
+fn resolve_string_constant(name: &CStr) -> Option<CfStringRef> {
+    let symbol = framework_symbol(name);
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: Apple exports Accessibility name constants as
+    // `CFStringRef const kAX...` data pointers; `symbol` points to that
+    // pointer-sized slot owned by the loaded framework. The slot is read
+    // once and the referenced CFString is never released here.
+    #[expect(
+        unsafe_code,
+        reason = "dereferences the framework's CFStringRef constant slot after a non-null dlsym"
+    )]
+    let value = unsafe { *symbol.cast::<CfStringRef>() };
+    (!value.is_null()).then_some(value)
+}
+
+fn resolve_boolean_true() -> Option<CfTypeRef> {
+    let symbol = framework_symbol(c"kCFBooleanTrue");
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: CoreFoundation exports `kCFBooleanTrue` as a `CFBooleanRef`
+    // data pointer; `symbol` points to that pointer-sized slot owned by
+    // the framework. The referenced singleton is never released here.
+    #[expect(
+        unsafe_code,
+        reason = "dereferences the framework's CFBooleanRef constant slot after a non-null dlsym"
+    )]
+    let value = unsafe { *symbol.cast::<CfTypeRef>() };
+    (!value.is_null()).then_some(value)
 }
 
 fn ax_trusted() -> bool {
+    // SAFETY: `AXIsProcessTrusted` takes no arguments, has no preconditions
+    // and only reads this process's Accessibility TCC grant.
     #[expect(
         unsafe_code,
         reason = "AXIsProcessTrusted has no preconditions and only reads the TCC grant"
@@ -115,11 +202,16 @@ fn icon_png(path: &str) -> Option<Vec<u8>> {
     let _ = std::fs::metadata(path).ok()?;
     let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
     let empty = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
+    // SAFETY: `NSDeviceRGBColorSpace` is an AppKit-exported static string
+    // reference that lives for the lifetime of the process.
     #[expect(
         unsafe_code,
         reason = "NSDeviceRGBColorSpace is an AppKit-exported static"
     )]
     let color = unsafe { NSDeviceRGBColorSpace };
+    // SAFETY: null planes ask `NSBitmapImageRep` to allocate its own buffer
+    // for a 256x256 8-bit RGBA non-planar bitmap; all other arguments match
+    // the documented initializer contract.
     #[expect(
         unsafe_code,
         reason = "initWithBitmapDataPlanes is unsafe; null planes let the rep allocate its own buffer"
@@ -150,6 +242,9 @@ fn icon_png(path: &str) -> Option<Vec<u8>> {
         1.0,
     );
     NSGraphicsContext::setCurrentContext(None);
+    // SAFETY: `rep` is a live NSBitmapImageRep and `empty` is the correctly
+    // typed empty properties dictionary, so the encode call cannot observe
+    // a mismatched generic value.
     #[expect(
         unsafe_code,
         reason = "representationUsingType_properties is unsafe; the empty properties dictionary matches the generics"
@@ -178,19 +273,13 @@ fn trash_item(path: &str) -> Result<(), TrashFailure> {
 }
 
 fn resolve_get_window() -> Option<GetWindowFn> {
-    #[expect(
-        unsafe_code,
-        reason = "dlsym is the documented dynamic lookup for the private AX window-id symbol"
-    )]
-    let symbol = unsafe {
-        dlsym(
-            -2_isize as *mut core::ffi::c_void,
-            c"_AXUIElementGetWindow".as_ptr(),
-        )
-    };
+    let symbol = framework_symbol(c"_AXUIElementGetWindow");
     if symbol.is_null() {
         return None;
     }
+    // SAFETY: the resolved symbol has the documented
+    // `AXUIElementGetWindow(AXUIElementRef, *mut CGWindowID)` C signature
+    // and is only called with a live AX window element below.
     #[expect(
         unsafe_code,
         reason = "the resolved symbol has the documented AXUIElementGetWindow C signature"
@@ -205,6 +294,8 @@ fn resolve_get_window() -> Option<GetWindowFn> {
 fn window_id_of(get_window: Option<GetWindowFn>, element: AxUiElementRef) -> Option<u32> {
     let function = get_window?;
     let mut window_id = 0_u32;
+    // SAFETY: `function` is the checked AXUIElementGetWindow symbol and
+    // `element` is a live AX window element borrowed from the windows array.
     #[expect(
         unsafe_code,
         reason = "calls the resolved AXUIElementGetWindow symbol on a live AX element"
@@ -214,7 +305,18 @@ fn window_id_of(get_window: Option<GetWindowFn>, element: AxUiElementRef) -> Opt
 }
 
 fn ax_raise(pid: i32, window_id: Option<u32>) -> AxRaiseOutcome {
+    let Some(windows_attribute) = resolve_string_constant(c"kAXWindowsAttribute") else {
+        return AxRaiseOutcome::Failed(String::from("AX window attribute unavailable"));
+    };
+    let Some(raise_action) = resolve_string_constant(c"kAXRaiseAction") else {
+        return AxRaiseOutcome::Failed(String::from("AX raise action unavailable"));
+    };
+    let main_attribute = resolve_string_constant(c"kAXMainAttribute");
+    let focused_attribute = resolve_string_constant(c"kAXFocusedAttribute");
+    let boolean_true = resolve_boolean_true();
     let get_window = resolve_get_window();
+    // SAFETY: `AXUIElementCreateApplication` takes any pid and returns a
+    // +1 CF object (or null, checked below) that is released before return.
     #[expect(
         unsafe_code,
         reason = "AXUIElementCreateApplication returns a +1 CF object released below"
@@ -224,35 +326,41 @@ fn ax_raise(pid: i32, window_id: Option<u32>) -> AxRaiseOutcome {
         return AxRaiseOutcome::Failed(String::from("AX application element unavailable"));
     }
     let mut windows: CfTypeRef = std::ptr::null();
+    // SAFETY: `app` is a live AX application element, `windows_attribute`
+    // is a resolved non-null CFStringRef and `&mut windows` is a valid
+    // out-pointer for the +1 CF array released below.
     #[expect(
         unsafe_code,
         reason = "AXUIElementCopyAttributeValue returns a +1 CF array released below"
     )]
-    let status = unsafe { AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &mut windows) };
+    let status = unsafe { AXUIElementCopyAttributeValue(app, windows_attribute, &mut windows) };
     if status != 0 || windows.is_null() {
         if !windows.is_null() {
+            // SAFETY: `windows` is a non-null +1 CF object returned above
+            // and is not used after this release.
             #[expect(unsafe_code, reason = "releases the +1 CF array")]
             unsafe {
                 CFRelease(windows);
             }
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
         }
         return AxRaiseOutcome::Failed(format!("AX windows unavailable ({status})"));
     }
-    let count = {
-        #[expect(
-            unsafe_code,
-            reason = "reads the count of the CF array collected above"
-        )]
-        unsafe {
-            CFArrayGetCount(windows as CfArrayRef)
-        }
-    };
+    // SAFETY: `windows` is the live CF array returned by the successful
+    // attribute copy above.
+    #[expect(
+        unsafe_code,
+        reason = "reads the count of the CF array collected above"
+    )]
+    let count = unsafe { CFArrayGetCount(windows as CfArrayRef) };
     let mut target: Option<AxUiElementRef> = None;
     for index in 0..count {
+        // SAFETY: `index` is within the live CF array's count and the
+        // returned element is borrowed from `windows` for this loop.
         #[expect(unsafe_code, reason = "borrows one element from the live CF array")]
         let element =
             unsafe { CFArrayGetValueAtIndex(windows as CfArrayRef, index) } as AxUiElementRef;
@@ -273,10 +381,12 @@ fn ax_raise(pid: i32, window_id: Option<u32>) -> AxRaiseOutcome {
         }
     }
     let Some(element) = target else {
+        // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
         #[expect(unsafe_code, reason = "releases the +1 CF array")]
         unsafe {
             CFRelease(windows);
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
@@ -292,28 +402,44 @@ fn ax_raise(pid: i32, window_id: Option<u32>) -> AxRaiseOutcome {
             | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
         let _ = running.activateWithOptions(options);
     }
+    // SAFETY: `element` is a live AX window borrowed from `windows` and
+    // `raise_action` is the resolved non-null kAXRaiseAction CFStringRef.
     #[expect(
         unsafe_code,
         reason = "performs kAXRaiseAction on the located AX window element"
     )]
-    let raise_status = unsafe { AXUIElementPerformAction(element, kAXRaiseAction) };
-    if raise_status == 0 {
-        #[expect(unsafe_code, reason = "sets kAXMainAttribute to true on the AX window")]
-        unsafe {
-            let _ = AXUIElementSetAttributeValue(element, kAXMainAttribute, kCFBooleanTrue);
+    let raise_status = unsafe { AXUIElementPerformAction(element, raise_action) };
+    if raise_status == 0
+        && let Some(boolean_true) = boolean_true
+    {
+        if let Some(main_attribute) = main_attribute {
+            // SAFETY: `element` is a live AX window, `main_attribute` is the
+            // resolved non-null attribute name and `boolean_true` is the
+            // resolved non-null CFBoolean singleton.
+            #[expect(unsafe_code, reason = "sets kAXMainAttribute to true on the AX window")]
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(element, main_attribute, boolean_true);
+            }
         }
-        #[expect(
-            unsafe_code,
-            reason = "sets kAXFocusedAttribute to true on the AX window"
-        )]
-        unsafe {
-            let _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
+        if let Some(focused_attribute) = focused_attribute {
+            // SAFETY: `element` is a live AX window, `focused_attribute` is
+            // the resolved non-null attribute name and `boolean_true` is the
+            // resolved non-null CFBoolean singleton.
+            #[expect(
+                unsafe_code,
+                reason = "sets kAXFocusedAttribute to true on the AX window"
+            )]
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(element, focused_attribute, boolean_true);
+            }
         }
     }
+    // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
     #[expect(unsafe_code, reason = "releases the +1 CF array")]
     unsafe {
         CFRelease(windows);
     }
+    // SAFETY: `app` is the non-null +1 AX application element created above.
     #[expect(unsafe_code, reason = "releases the +1 AX application element")]
     unsafe {
         CFRelease(app);
@@ -326,7 +452,18 @@ fn ax_raise(pid: i32, window_id: Option<u32>) -> AxRaiseOutcome {
 }
 
 fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome {
+    let Some(windows_attribute) = resolve_string_constant(c"kAXWindowsAttribute") else {
+        return AxResizeOutcome::Failed(String::from("AX window attribute unavailable"));
+    };
+    let Some(size_attribute) = resolve_string_constant(c"kAXSizeAttribute") else {
+        return AxResizeOutcome::Failed(String::from("AX size attribute unavailable"));
+    };
+    let Some(position_attribute) = resolve_string_constant(c"kAXPositionAttribute") else {
+        return AxResizeOutcome::Failed(String::from("AX position attribute unavailable"));
+    };
     let get_window = resolve_get_window();
+    // SAFETY: `AXUIElementCreateApplication` takes any pid and returns a
+    // +1 CF object (or null, checked below) that is released before return.
     #[expect(
         unsafe_code,
         reason = "AXUIElementCreateApplication returns a +1 CF object released below"
@@ -336,35 +473,41 @@ fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome 
         return AxResizeOutcome::Failed(String::from("AX application element unavailable"));
     }
     let mut windows: CfTypeRef = std::ptr::null();
+    // SAFETY: `app` is a live AX application element, `windows_attribute`
+    // is a resolved non-null CFStringRef and `&mut windows` is a valid
+    // out-pointer for the +1 CF array released below.
     #[expect(
         unsafe_code,
         reason = "AXUIElementCopyAttributeValue returns a +1 CF array released below"
     )]
-    let status = unsafe { AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &mut windows) };
+    let status = unsafe { AXUIElementCopyAttributeValue(app, windows_attribute, &mut windows) };
     if status != 0 || windows.is_null() {
         if !windows.is_null() {
+            // SAFETY: `windows` is a non-null +1 CF object returned above
+            // and is not used after this release.
             #[expect(unsafe_code, reason = "releases the +1 CF array")]
             unsafe {
                 CFRelease(windows);
             }
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
         }
         return AxResizeOutcome::Failed(format!("AX windows unavailable ({status})"));
     }
-    let count = {
-        #[expect(
-            unsafe_code,
-            reason = "reads the count of the CF array collected above"
-        )]
-        unsafe {
-            CFArrayGetCount(windows as CfArrayRef)
-        }
-    };
+    // SAFETY: `windows` is the live CF array returned by the successful
+    // attribute copy above.
+    #[expect(
+        unsafe_code,
+        reason = "reads the count of the CF array collected above"
+    )]
+    let count = unsafe { CFArrayGetCount(windows as CfArrayRef) };
     let mut target: Option<AxUiElementRef> = None;
     for index in 0..count {
+        // SAFETY: `index` is within the live CF array's count and the
+        // returned element is borrowed from `windows` for this loop.
         #[expect(unsafe_code, reason = "borrows one element from the live CF array")]
         let element =
             unsafe { CFArrayGetValueAtIndex(windows as CfArrayRef, index) } as AxUiElementRef;
@@ -374,10 +517,12 @@ fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome 
         }
     }
     let Some(element) = target else {
+        // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
         #[expect(unsafe_code, reason = "releases the +1 CF array")]
         unsafe {
             CFRelease(windows);
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
@@ -392,52 +537,72 @@ fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome 
         x: f64::from(bounds.x),
         y: f64::from(bounds.y),
     };
+    // SAFETY: `AXValueCreate` with type 2 wraps a pointer to the live stack
+    // `CgSize` and returns a +1 CF value (or null, checked below).
     #[expect(unsafe_code, reason = "creates an AXValue wrapping a CGSize")]
     let size_value =
         unsafe { AXValueCreate(2, (&size as *const CgSize).cast::<core::ffi::c_void>()) };
     if size_value.is_null() {
+        // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
         #[expect(unsafe_code, reason = "releases the +1 CF array")]
         unsafe {
             CFRelease(windows);
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
         }
         return AxResizeOutcome::Failed(String::from("AXValueCreate(size) failed"));
     }
+    // SAFETY: `element` is a live AX window, `size_attribute` is the
+    // resolved non-null kAXSizeAttribute CFStringRef and `size_value` is the
+    // live +1 AXValue created above.
     #[expect(unsafe_code, reason = "sets kAXSizeAttribute on the AX window")]
-    let set_size = unsafe { AXUIElementSetAttributeValue(element, kAXSizeAttribute, size_value) };
+    let set_size = unsafe { AXUIElementSetAttributeValue(element, size_attribute, size_value) };
+    // SAFETY: `size_value` is the +1 AXValue created above and is not used
+    // after this release.
     #[expect(unsafe_code, reason = "releases the +1 AXValue")]
     unsafe {
         CFRelease(size_value);
     }
+    // SAFETY: `AXValueCreate` with type 1 wraps a pointer to the live stack
+    // `CgPoint` and returns a +1 CF value (or null, checked below).
     #[expect(unsafe_code, reason = "creates an AXValue wrapping a CGPoint")]
     let point_value =
         unsafe { AXValueCreate(1, (&point as *const CgPoint).cast::<core::ffi::c_void>()) };
     if point_value.is_null() {
+        // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
         #[expect(unsafe_code, reason = "releases the +1 CF array")]
         unsafe {
             CFRelease(windows);
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
         }
         return AxResizeOutcome::Failed(String::from("AXValueCreate(point) failed"));
     }
+    // SAFETY: `element` is a live AX window, `position_attribute` is the
+    // resolved non-null kAXPositionAttribute CFStringRef and `point_value`
+    // is the live +1 AXValue created above.
     #[expect(unsafe_code, reason = "sets kAXPositionAttribute on the AX window")]
     let set_position =
-        unsafe { AXUIElementSetAttributeValue(element, kAXPositionAttribute, point_value) };
+        unsafe { AXUIElementSetAttributeValue(element, position_attribute, point_value) };
+    // SAFETY: `point_value` is the +1 AXValue created above and is not used
+    // after this release.
     #[expect(unsafe_code, reason = "releases the +1 AXValue")]
     unsafe {
         CFRelease(point_value);
     }
     if set_size != 0 || set_position != 0 {
+        // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
         #[expect(unsafe_code, reason = "releases the +1 CF array")]
         unsafe {
             CFRelease(windows);
         }
+        // SAFETY: `app` is the non-null +1 AX application element created above.
         #[expect(unsafe_code, reason = "releases the +1 AX application element")]
         unsafe {
             CFRelease(app);
@@ -449,15 +614,19 @@ fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome 
     let mut actual_point = CgPoint::default();
     let mut actual_size = CgSize::default();
     let mut actual_position: CfTypeRef = std::ptr::null();
+    // SAFETY: `element` is a live AX window, `position_attribute` is the
+    // resolved non-null attribute name and `&mut actual_position` is a valid
+    // out-pointer for the +1 CF value released below.
     #[expect(
         unsafe_code,
         reason = "reads back kAXPositionAttribute from the AX window"
     )]
-    let position_status = unsafe {
-        AXUIElementCopyAttributeValue(element, kAXPositionAttribute, &mut actual_position)
-    };
+    let position_status =
+        unsafe { AXUIElementCopyAttributeValue(element, position_attribute, &mut actual_position) };
     let mut read_ok = false;
     if position_status == 0 && !actual_position.is_null() {
+        // SAFETY: `actual_position` is the +1 AXValue returned above and
+        // `&mut actual_point` is a valid out-pointer for its CGPoint payload.
         #[expect(unsafe_code, reason = "decodes the AXValue CGPoint payload")]
         let decoded = unsafe {
             AXValueGetValue(
@@ -467,16 +636,23 @@ fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome 
             )
         };
         read_ok |= decoded != 0;
+        // SAFETY: `actual_position` is a non-null +1 CF object and is not
+        // used after this release.
         #[expect(unsafe_code, reason = "releases the +1 AXValue")]
         unsafe {
             CFRelease(actual_position);
         }
     }
     let mut actual_size_ref: CfTypeRef = std::ptr::null();
+    // SAFETY: `element` is a live AX window, `size_attribute` is the
+    // resolved non-null attribute name and `&mut actual_size_ref` is a valid
+    // out-pointer for the +1 CF value released below.
     #[expect(unsafe_code, reason = "reads back kAXSizeAttribute from the AX window")]
     let size_status =
-        unsafe { AXUIElementCopyAttributeValue(element, kAXSizeAttribute, &mut actual_size_ref) };
+        unsafe { AXUIElementCopyAttributeValue(element, size_attribute, &mut actual_size_ref) };
     if size_status == 0 && !actual_size_ref.is_null() {
+        // SAFETY: `actual_size_ref` is the +1 AXValue returned above and
+        // `&mut actual_size` is a valid out-pointer for its CGSize payload.
         #[expect(unsafe_code, reason = "decodes the AXValue CGSize payload")]
         let decoded = unsafe {
             AXValueGetValue(
@@ -486,15 +662,19 @@ fn ax_resize(pid: i32, window_id: u32, bounds: WindowBounds) -> AxResizeOutcome 
             )
         };
         read_ok &= decoded != 0;
+        // SAFETY: `actual_size_ref` is a non-null +1 CF object and is not
+        // used after this release.
         #[expect(unsafe_code, reason = "releases the +1 AXValue")]
         unsafe {
             CFRelease(actual_size_ref);
         }
     }
+    // SAFETY: `windows` is the non-null +1 CF array and is not used after release.
     #[expect(unsafe_code, reason = "releases the +1 CF array")]
     unsafe {
         CFRelease(windows);
     }
+    // SAFETY: `app` is the non-null +1 AX application element created above.
     #[expect(unsafe_code, reason = "releases the +1 AX application element")]
     unsafe {
         CFRelease(app);
