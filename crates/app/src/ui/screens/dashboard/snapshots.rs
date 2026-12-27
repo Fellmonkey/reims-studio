@@ -64,47 +64,6 @@ pub(crate) fn snapshot_created_short(created_at_unix: i64, created_label: &str) 
         .collect()
 }
 
-/// Human summary of the last guest trim outcome, shown on the card.
-pub(crate) fn trim_outcome_label(
-    outcome: &crate::disk::TrimOutcome,
-    tr: &crate::i18n::Translator,
-) -> String {
-    use crate::disk::TrimOutcome;
-    match outcome {
-        TrimOutcome::Trimmed {
-            trimmed_bytes,
-            free_bytes,
-            volume,
-            ..
-        } => tr.format_args(
-            "dash-snap-trim-last",
-            Some(&crate::i18n::make_args([
-                (
-                    "trimmed",
-                    crate::i18n::owned_arg(crate::ui::format::bytes(*trimmed_bytes)),
-                ),
-                (
-                    "free",
-                    crate::i18n::owned_arg(crate::ui::format::bytes(*free_bytes)),
-                ),
-                ("volume", crate::i18n::owned_arg(volume.clone())),
-            ])),
-        ),
-        TrimOutcome::Unsupported {
-            free_bytes, volume, ..
-        } => tr.format_args(
-            "dash-snap-trim-last-unsupported",
-            Some(&crate::i18n::make_args([
-                (
-                    "free",
-                    crate::i18n::owned_arg(crate::ui::format::bytes(*free_bytes)),
-                ),
-                ("volume", crate::i18n::owned_arg(volume.clone())),
-            ])),
-        ),
-    }
-}
-
 /// Disk restore points of the stopped VM: take one before a risky change,
 /// roll the disk back to it, or delete it when it is no longer needed.
 ///
@@ -364,40 +323,6 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
             ._boxed(),
         );
     }
-    if studio.vm.launched && !studio.vm.deleting {
-        let trim_service = studio
-            .bridge
-            .vms
-            .get(&studio.vm.name)
-            .is_some_and(|session| session.apps_jobs.is_some());
-        let trim_enabled = trim_service && !studio.snapshots.trim_busy && !busy;
-        let mut trim_items: Vec<Ui<'a>> = vec![t::secondary_enabled(
-            tr.tr("dash-snap-trim"),
-            trim_enabled.then_some(Message::TrimGuestDisk),
-        )];
-        if studio.snapshots.trim_busy {
-            trim_items.push(t::muted_inline(theme, tr.tr("dash-snap-trim-busy")));
-        } else if !trim_service {
-            trim_items.push(t::muted_inline(theme, tr.tr("dash-snap-trim-unavailable")));
-        }
-        items.push(t::divider());
-        items.push(
-            row(trim_items)
-                .spacing(tokens::GAP_SM)
-                .align_y(iced::Alignment::Center)
-                .wrap()
-                ._boxed(),
-        );
-        items.push(t::muted(theme, tr.tr("dash-snap-trim-hint")));
-        if let Some((_, outcome)) = studio
-            .snapshots
-            .trim_last
-            .as_ref()
-            .filter(|(vm, _)| vm == &studio.vm.name)
-        {
-            items.push(t::muted(theme, trim_outcome_label(outcome, &tr.translator)));
-        }
-    }
     t::card_headed(
         studio.locale.rtl(),
         tr.tr("dash-snap-eyebrow"),
@@ -409,38 +334,12 @@ pub(super) fn snapshots_card<'a>(studio: &'a Studio, theme: &'a Theme, enabled: 
 
 #[cfg(test)]
 mod tests {
-    use super::trim_outcome_label;
-    use crate::disk::{TrimOutcome, TrimUnsupported};
-
     #[test]
-    fn trim_outcome_label_resolves_trimmed_and_unsupported() {
-        let english = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
-        let trimmed = TrimOutcome::Trimmed {
-            trimmed_bytes: 4096,
-            free_bytes: 8192,
-            volume: String::from("/System/Volumes/Data"),
-            method: String::from("apfs_trimspace"),
-        };
-        let text = trim_outcome_label(&trimmed, &english);
-        assert!(text.contains("Last trim:"), "{text}");
-        assert!(text.contains("/System/Volumes/Data"), "{text}");
-        let unsupported = TrimOutcome::Unsupported {
-            free_bytes: 1024,
-            volume: String::from("/Volumes/ExFAT"),
-            reason: TrimUnsupported::NotApfs,
-        };
-        let text = trim_outcome_label(&unsupported, &english);
-        assert!(text.contains("/Volumes/ExFAT"), "{text}");
-        assert!(text.contains("cannot be trimmed"), "{text}");
-    }
-
-    #[test]
-    fn snapshots_card_renders_running_trim_controls_in_every_locale() {
+    fn snapshots_card_renders_compression_controls_in_every_locale() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = crate::test_support::boot_with_root(directory.path());
         studio.vm.launched = true;
         studio.snapshots.compress = true;
-        studio.snapshots.trim_busy = true;
         let theme = studio.theme.theme.clone();
         for tag in ["en", "de", "es", "fr", "pt-BR", "ru", "ar"] {
             studio

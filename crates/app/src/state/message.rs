@@ -159,13 +159,6 @@ pub(crate) enum Message {
     ToggleExtendedL2(bool),
     /// Compress clusters with zstd on the next compaction (per-run toggle).
     ToggleCompactCompress(bool),
-    /// Reclaim free space inside the running guest (APFS trimspace).
-    TrimGuestDisk,
-    /// Result of a guest trim: the VM it ran for and the outcome.
-    TrimGuestFinished {
-        vm: String,
-        result: Result<disk::TrimOutcome, String>,
-    },
     /// Pass a raw host disk through as the VM's system disk
     /// instead of importing an image file (the wizard's ExistingDisk
     /// branch toggle, reused by the Settings VM card).

@@ -208,15 +208,6 @@ fn every_message() -> Vec<Message> {
             extended_l2_enabled: false,
             compressed: true,
         })),
-        Message::TrimGuestDisk,
-        Message::TrimGuestFinished {
-            vm: String::from("macos-tahoe"),
-            result: Ok(crate::disk::TrimOutcome::Unsupported {
-                free_bytes: 1,
-                volume: String::from("/System/Volumes/Data"),
-                reason: crate::disk::TrimUnsupported::NotApfs,
-            }),
-        },
         Message::AskResizeDisk,
         Message::CancelResizeDisk,
         Message::ResizeDiskConfirmed,
@@ -700,8 +691,6 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::CompactDisk
         | Message::ToggleExtendedL2(_)
         | Message::ToggleCompactCompress(_)
-        | Message::TrimGuestDisk
-        | Message::TrimGuestFinished { .. }
         | Message::CompactFinished(_)
         | Message::AskResizeDisk
         | Message::CancelResizeDisk

@@ -25,7 +25,6 @@ mod compact;
 mod import;
 mod installer;
 mod resize;
-mod trim;
 
 #[cfg(test)]
 pub(crate) use compact::compact_disk;
@@ -50,10 +49,6 @@ pub(crate) use resize::{
     GUEST_APFS_EXPAND_COMMAND, GUEST_APFS_EXPAND_COMMAND_RECOVERY, PendingResize,
     RESIZE_STATE_HOST_DONE, ResizeResult, clear_pending_resize, parse_resize_target,
     pending_resize_for_virtual, read_pending_resize, resize_disk_in,
-};
-pub(crate) use trim::{
-    TrimDecision, TrimOutcome, TrimUnsupported, parse_shrink_preflight, parse_shrink_result,
-    trim_decision,
 };
 
 /// The VM's system-disk path, recovering an interrupted compaction swap

@@ -17,7 +17,6 @@ mod bridge;
 mod catalog;
 mod datamigrate;
 mod disk_ops;
-mod disk_trim;
 mod doctor;
 pub(crate) mod engine_update;
 mod form;
@@ -322,8 +321,6 @@ fn domain(message: &Message) -> Domain {
         | Message::CompactDisk
         | Message::ToggleExtendedL2(_)
         | Message::ToggleCompactCompress(_)
-        | Message::TrimGuestDisk
-        | Message::TrimGuestFinished { .. }
         | Message::CompactFinished(_)
         | Message::AskResizeDisk
         | Message::CancelResizeDisk
