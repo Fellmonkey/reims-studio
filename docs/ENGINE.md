@@ -378,7 +378,10 @@ manual dispatch or `engines-arm/**` tags, and it never touches
 5. `collect-bundle.sh` assembles `upstream/reims-vgpu/bundle/` (`bin/`,
    `firmware/`, `vaapi/`, `share/qemu/`, `licenses/`), asserts that the built
    QEMU advertises the engine devices, and reports the optional
-   video-disable property and the VA-API driver. Newer upstream engines have
+   video-disable property and the VA-API driver. `share/qemu/` carries the
+   QEMU keymaps under `keymaps/` (`keymaps/en-us` and the rest of the source
+   set), because VNC loads `keymaps/en-us` from the data directory at
+   startup and fails without it. Newer upstream engines have
    no video-disable property; the manifest then stores `video_prop_name:
    null`. Prebuilt OVMF is optional: newer upstream builds generate it on
    first VM creation via `reims-util` (edk2-ovmf), and the manifest then
