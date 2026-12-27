@@ -377,8 +377,8 @@ fn qmp_preview_never_dials_while_a_private_suspend_connection_owns_the_socket() 
     use super::fake::FakeQmpListener;
     use super::{
         FakeAction, QmpBusy, SessionKey, bind_fake_qmp_socket, connect_unix, expect_success,
-        lock_for_test, read_reply, send, serve_fake_qmp, socket_owned, wake_fake_qmp_listener,
-        with_qmp_session,
+        lock_for_test, read_reply, send, serve_fake_qmp, socket_owned, socket_owned_for,
+        wake_fake_qmp_listener, with_qmp_session,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -424,7 +424,7 @@ fn qmp_preview_never_dials_while_a_private_suspend_connection_owns_the_socket() 
 
     // Releasing the private connection frees the socket for a session.
     drop(private);
-    assert!(!socket_owned());
+    assert!(!socket_owned_for(&socket));
     with_qmp_session(&key, |reader| {
         send(reader, &serde_json::json!({ "execute": "query-status" }))?;
         expect_success(read_reply(reader)?)

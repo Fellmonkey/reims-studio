@@ -28,6 +28,16 @@ use tokio::sync::oneshot;
 
 use crate::qmp::{QmpStream, connect_unix};
 
+mod registry;
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "the Stream session lifecycle calls register/unregister"
+    )
+)]
+pub(crate) use registry::{active_mux, register_active_mux, unregister_active_mux};
+
 /// Maximum number of queued Input batches.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 /// Maximum number of queued Control commands. Critical lifecycle commands
@@ -863,6 +873,9 @@ fn set_read_timeout(stream: &QmpStream, timeout: Option<Duration>) -> std::io::R
     match stream {
         QmpStream::Unix { stream, .. } => stream.set_read_timeout(timeout),
         QmpStream::Tcp(stream) => stream.set_read_timeout(timeout),
+        QmpStream::Mux(_) => Err(std::io::Error::other(
+            "mux-backed QMP stream has no socket timeout",
+        )),
     }
 }
 
@@ -870,6 +883,9 @@ fn set_write_timeout(stream: &QmpStream, timeout: Option<Duration>) -> std::io::
     match stream {
         QmpStream::Unix { stream, .. } => stream.set_write_timeout(timeout),
         QmpStream::Tcp(stream) => stream.set_write_timeout(timeout),
+        QmpStream::Mux(_) => Err(std::io::Error::other(
+            "mux-backed QMP stream has no socket timeout",
+        )),
     }
 }
 

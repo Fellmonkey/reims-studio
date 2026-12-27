@@ -12,6 +12,12 @@
 //! chardev accepts one client at a time, so a second dial would queue on
 //! (and later steal) the slot a suspend migration is using.
 //!
+//! While a Stream session runs, its multiplexer owns the VM's socket. Shared
+//! session operations whose socket path has an active multiplexer
+//! ([`crate::stream_engine::qmp_mux::register_active_mux`]) are routed
+//! through it as a short-lived virtual [`QmpStream::Mux`] session instead of
+//! dialing; without a registered multiplexer behavior is unchanged.
+//!
 //! It also owns the one spelling table for key chords: both the CLI `key`
 //! command and the guest paste chord spell chords through
 //! [`parse_key_chord`], so `cmd+c` means Cmd+C everywhere.
@@ -29,6 +35,7 @@ use uds_windows::UnixStream;
 #[cfg(test)]
 mod fake;
 mod keyboard;
+mod mux_stream;
 
 #[cfg(test)]
 pub(crate) use fake::{
@@ -351,9 +358,15 @@ pub(crate) fn socket_owned() -> bool {
     !lock_unpoisoned(&QMP_SOCKET_OWNER).is_empty()
 }
 
-/// Whether one specific VM's QMP socket is currently owned. A suspend on
-/// another VM does not gate this VM's preview.
+/// Whether one specific VM's QMP socket is currently owned by a legacy
+/// session or private dial. A suspend on another VM does not gate this VM's
+/// preview. An active Stream multiplexer is not reported as an owner here:
+/// it owns the socket for its session, but legacy preview operations are
+/// routed through it at Preview priority instead of skipping the frame.
 pub(crate) fn socket_owned_for(socket: &std::path::Path) -> bool {
+    if crate::stream_engine::qmp_mux::active_mux(socket).is_some() {
+        return false;
+    }
     lock_unpoisoned(&QMP_SOCKET_OWNER)
         .get(socket)
         .is_some_and(|state| state.depth > 0)
@@ -392,6 +405,9 @@ pub(crate) enum QmpStream {
         _owner: Option<QmpSocketOwner>,
     },
     Tcp(TcpStream),
+    /// A short-lived legacy session virtualized over the active QMP
+    /// multiplexer instead of a dialled socket (see [`mux_stream`]).
+    Mux(mux_stream::MuxStream),
 }
 
 impl QmpStream {
@@ -433,6 +449,7 @@ impl QmpStream {
         let result = match self {
             Self::Unix { stream, .. } => stream.set_read_timeout(timeout),
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            Self::Mux(_) => Ok(()),
         };
         result.map_err(|error| format!("cannot set QMP timeout: {error}"))
     }
@@ -441,8 +458,18 @@ impl QmpStream {
         let result = match self {
             Self::Unix { stream, .. } => stream.set_write_timeout(timeout),
             Self::Tcp(stream) => stream.set_write_timeout(timeout),
+            Self::Mux(_) => Ok(()),
         };
         result.map_err(|error| format!("cannot set QMP timeout: {error}"))
+    }
+
+    /// Whether this stream is multiplexer-backed and saw its Control queue
+    /// refuse a command during the current operation.
+    fn saw_mux_busy(&self) -> bool {
+        match self {
+            Self::Mux(stream) => stream.saw_busy(),
+            _ => false,
+        }
     }
 }
 
@@ -451,6 +478,7 @@ impl Read for QmpStream {
         match self {
             Self::Unix { stream, .. } => stream.read(buffer),
             Self::Tcp(stream) => stream.read(buffer),
+            Self::Mux(stream) => stream.read(buffer),
         }
     }
 }
@@ -460,6 +488,7 @@ impl Write for QmpStream {
         match self {
             Self::Unix { stream, .. } => stream.write(buffer),
             Self::Tcp(stream) => stream.write(buffer),
+            Self::Mux(stream) => stream.write(buffer),
         }
     }
 
@@ -467,6 +496,7 @@ impl Write for QmpStream {
         match self {
             Self::Unix { stream, .. } => stream.flush(),
             Self::Tcp(stream) => stream.flush(),
+            Self::Mux(stream) => stream.flush(),
         }
     }
 }
@@ -665,7 +695,16 @@ fn session_ping(reader: &mut BufReader<QmpStream>) -> SessionPing {
 /// still be in flight, so the session is dropped for the next caller to
 /// redial cleanly.
 ///
-/// `op` runs while the session lock and the socket ownership are held, so
+/// When the Stream engine has an active QMP multiplexer registered for
+/// `key`'s socket, `op` instead runs against a short-lived virtual stream
+/// over that multiplexer, bypassing the socket owner and cached session:
+/// `screendump` commands are queued at `QmpPriority::Preview`, every other
+/// command at `QmpPriority::Control`, QMP error replies come back as `error`
+/// lines, a full Control queue returns [`QmpBusy`]'s message, and each
+/// multiplexer reply waits at most the per-op timeout ([`OP_IO_TIMEOUT`]).
+///
+/// Without an active multiplexer, `op` runs while the session lock and the
+/// socket ownership are held, so
 /// it must never call [`connect_unix`] (directly or indirectly): that dial
 /// waits for ownership on the same thread and would deadlock. A nested
 /// [`with_qmp_session`] is refused as busy instead.
@@ -679,7 +718,22 @@ pub(crate) fn with_qmp_session<R>(
 /// [`with_qmp_session`] with an explicit per-op I/O budget (a parameter so
 /// tests can prove a stuck op is dropped on time instead of waiting the
 /// production 3 s).
-fn with_qmp_session_io<R>(
+pub(crate) fn with_qmp_session_io<R>(
+    key: &SessionKey,
+    op_timeout: Duration,
+    op: impl FnOnce(&mut BufReader<QmpStream>) -> Result<R, String>,
+) -> Result<R, String> {
+    if let Some(socket) = key.socket.as_deref()
+        && let Some(mux) = crate::stream_engine::qmp_mux::active_mux(socket)
+    {
+        return mux_stream::with_mux_session(mux, op_timeout, op);
+    }
+    with_direct_session(key, op_timeout, op)
+}
+
+/// The unchanged direct-socket path of [`with_qmp_session_io`], used when
+/// no multiplexer is registered for `key`'s socket.
+fn with_direct_session<R>(
     key: &SessionKey,
     op_timeout: Duration,
     op: impl FnOnce(&mut BufReader<QmpStream>) -> Result<R, String>,
@@ -762,7 +816,8 @@ fn with_qmp_session_io<R>(
 
 /// Drops the cached session, freeing the connection it holds. Does not
 /// touch socket ownership: a private dial in progress keeps its own
-/// [`QmpSocketOwner`] independently of the cache.
+/// [`QmpSocketOwner`] independently of the cache, and an active Stream
+/// multiplexer registration is untouched (its session owns its lifecycle).
 pub(crate) fn invalidate_qmp_session() {
     let mut guard = lock_unpoisoned(&QMP_SESSION);
     *guard = None;
