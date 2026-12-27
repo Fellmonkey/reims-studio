@@ -406,10 +406,10 @@ fn too_many_rects_and_zero_rect_updates() {
 
     let (mut client, _) = ready_client(8, 6);
     let mut update = vec![0u8, 0];
-    update.extend_from_slice(&1025u16.to_be_bytes());
+    update.extend_from_slice(&16385u16.to_be_bytes());
     assert_eq!(
         client.push_bytes(&update).unwrap_err(),
-        RfbError::TooManyRects(1025)
+        RfbError::TooManyRects(16385)
     );
 
     let mut config = test_config(None, true);
@@ -425,15 +425,62 @@ fn too_many_rects_and_zero_rect_updates() {
     );
 
     let mut config = test_config(None, true);
-    config.limits.max_rects_per_update = 4096;
+    config.limits.max_rects_per_update = 32768;
     let (mut client, _) = new_client(config);
     feed_ok(&mut client, &handshake_none(8, 6, b"F"));
+    let _ = client.poll_outgoing();
     let mut too_many = vec![0u8, 0];
-    too_many.extend_from_slice(&1025u16.to_be_bytes());
+    too_many.extend_from_slice(&16385u16.to_be_bytes());
     assert_eq!(
         client.push_bytes(&too_many).unwrap_err(),
-        RfbError::TooManyRects(1025)
+        RfbError::TooManyRects(16385)
     );
+
+    let mut at_cap = vec![0u8, 0];
+    at_cap.extend_from_slice(&16384u16.to_be_bytes());
+    let (mut client, _) = ready_client(8, 6);
+    assert!(client.push_bytes(&at_cap).unwrap().is_empty());
+}
+
+#[test]
+fn thousands_of_raw_rects_parse_into_one_update() {
+    let (mut client, frame) = ready_client(64, 64);
+    let mut rects = Vec::with_capacity(4000);
+    for index in 0..4000u16 {
+        let x = index % 64;
+        let y = index / 64;
+        let fill = u8::try_from(index % 251).unwrap();
+        rects.push(raw_rect_solid(x, y, 1, 1, fill));
+    }
+    let refs: Vec<&[u8]> = rects.iter().map(Vec::as_slice).collect();
+    let events = feed_ok(&mut client, &fb_update(&refs));
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        RfbEvent::Damage { region, full } => {
+            assert!(!full);
+            assert!(!region.is_empty());
+            assert!(region.len() <= MAX_DAMAGE_RECTS);
+            assert!(region.contains_point(0, 0));
+            assert!(region.contains_point(31, 62));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    let shared = lock_frame(&frame);
+    assert_eq!(shared.dims(), (64, 64));
+    for index in 0..4000u16 {
+        let x = usize::from(index % 64);
+        let y = usize::from(index / 64);
+        let fill = u8::try_from(index % 251).unwrap();
+        let offset = (y * 64 + x) * 4;
+        assert!(
+            shared.pixels()[offset..offset + 4]
+                .iter()
+                .all(|&byte| byte == fill),
+            "pixel {index}"
+        );
+    }
+    drop(shared);
+    assert_eq!(client.poll_outgoing(), fur(true, 64, 64));
 }
 
 #[test]

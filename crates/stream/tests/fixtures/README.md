@@ -91,7 +91,7 @@ writing).
   cursor events carry the SHA-256 of the decoded RGBA cursor bytes
   (`w*h*4`, R,G,B,A).
 - Limits assumed by the expectations (also in `rfb_cases.json.limits`):
-  max 5120×2160, max server name 4096, max 1024 rects per update, max cursor
+  max 5120×2160, max server name 4096, max 16384 rects per update, max cursor
   512×512, max buffered ServerCutText 65536 bytes (longer text is skipped by
   streaming and emits no event).
 

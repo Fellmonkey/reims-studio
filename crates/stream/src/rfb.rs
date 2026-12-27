@@ -55,7 +55,7 @@ pub type SharedFrame = Arc<Mutex<FrameBuffer>>;
 /// Protocol limits enforced by [`RfbClient`].
 ///
 /// The defaults match the stream contract: 5120x2160 framebuffer, 4096-byte
-/// server name, 1024 rectangles per update, 512-pixel cursor edge and 64 KiB
+/// server name, 16384 rectangles per update, 512-pixel cursor edge and 64 KiB
 /// buffered cut text. Limits may be lowered; values above the contract hard
 /// caps are clamped to those caps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub struct RfbLimits {
     pub max_height: u16,
     /// Maximum accepted server desktop name length in bytes (default 4096).
     pub max_server_name: usize,
-    /// Maximum number of rectangles in one `FramebufferUpdate` (default 1024).
+    /// Maximum number of rectangles in one `FramebufferUpdate` (default 16384).
     pub max_rects_per_update: u16,
     /// Maximum accepted cursor width and height in pixels (default 512).
     pub max_cursor_dim: u16,
@@ -83,7 +83,7 @@ impl Default for RfbLimits {
             max_width: crate::types::MAX_FB_WIDTH,
             max_height: crate::types::MAX_FB_HEIGHT,
             max_server_name: 4096,
-            max_rects_per_update: 1024,
+            max_rects_per_update: 16384,
             max_cursor_dim: 512,
             max_cut_text_bytes: 65536,
         }

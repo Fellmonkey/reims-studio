@@ -609,10 +609,10 @@ def build_invalid() -> tuple[dict[str, bytes], list[dict]]:
     )
     add(
         "fbupdate_too_many_rects",
-        base + b"\x00\x00" + be16(1025),
+        base + b"\x00\x00" + be16(16385),
         None,
         "TooManyRects",
-        1025,
+        16385,
         ready,
     )
     add(
@@ -815,7 +815,7 @@ def main() -> int:
         "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred to a dedicated engine/VNC probe",
         "limits": {
             "max_width": 5120, "max_height": 2160, "max_server_name": 4096,
-            "max_rects_per_update": 1024, "max_cursor_dim": 512, "max_cut_text_bytes": 65536,
+            "max_rects_per_update": 16384, "max_cursor_dim": 512, "max_cut_text_bytes": 65536,
         },
         "pixel_format_hex": PIXEL_FORMAT_BGRX.hex(),
         "set_pixel_format_hex": SET_PIXEL_FORMAT.hex(),
