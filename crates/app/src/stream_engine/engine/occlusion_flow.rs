@@ -1,0 +1,88 @@
+//! Occlusion-cache confirmation and capture gating for the engine.
+
+use std::sync::Arc;
+
+use reims_stream::damage::DamageRegion;
+use reims_stream::layout::{Layout, visible_fb_region};
+use reims_stream::types::{Rect, SurfaceId};
+
+use super::runtime::{Engine, lock_frame};
+
+/// Whether any rectangle of `region` intersects `rect`.
+fn region_intersects(region: &DamageRegion, rect: Rect) -> bool {
+    region
+        .rects()
+        .iter()
+        .any(|candidate| !candidate.intersection(rect).is_empty())
+}
+
+/// Whether `new` contains any pixel outside `previous`.
+pub(super) fn visible_region_grew(new: &DamageRegion, previous: &DamageRegion) -> bool {
+    for &rect in new.rects() {
+        let mut remaining = DamageRegion::from_rect(rect);
+        for &cut in previous.rects() {
+            if remaining.is_empty() {
+                break;
+            }
+            remaining = remaining.subtract(cut);
+        }
+        if !remaining.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+impl Engine {
+    /// Promotes pending clean captures confirmed by the latest feed update.
+    /// Later exposes use the confirmed clean regions for cache fills.
+    ///
+    /// Captures are never promoted while a geometry change is held back or a
+    /// host resize is still being reconciled: the layout does not match the
+    /// master framebuffer during those windows.
+    pub(super) fn confirm_occlusion(&mut self, now: u64) {
+        if !self.pending_geometry.is_empty() || !self.resize_reconcile.is_empty() {
+            return;
+        }
+        let _ = self.occlusion.confirm(self.list_epoch, now);
+    }
+
+    /// Captures currently visible (uncovered) pixels of affected windows into
+    /// the occlusion cache pending state. Confirmation happens on a later
+    /// window-feed update, never in the same frame.
+    pub(super) fn capture_occlusion(
+        &mut self,
+        layout: &Layout,
+        damaged: &DamageRegion,
+        exposed: &[(SurfaceId, Rect)],
+        now: u64,
+    ) {
+        // Only capture when the applied layout matches the current master
+        // framebuffer: held geometry changes and pending host-resize
+        // reconciliation leave placements stale relative to master pixels.
+        if !self.pending_geometry.is_empty() || !self.resize_reconcile.is_empty() {
+            return;
+        }
+        let frame = Arc::clone(&self.frame);
+        let master = lock_frame(&frame);
+        if master.width == 0 || master.height == 0 {
+            return;
+        }
+        let epoch = self.list_epoch;
+        for placement in &layout.placements {
+            let id = placement.key.window_id;
+            if id == 0 || placement.fb_rect.is_empty() {
+                continue;
+            }
+            let surface = placement.surface;
+            let touched = region_intersects(damaged, placement.fb_rect)
+                || exposed.iter().any(|(planned, _)| *planned == surface);
+            if !touched {
+                continue;
+            }
+            let visible = visible_fb_region(layout, surface);
+            self.occlusion
+                .capture(id, placement.fb_rect, &visible, &master, epoch, now);
+        }
+    }
+}

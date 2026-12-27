@@ -13,7 +13,7 @@ use reims_platform::present::{
 };
 use reims_stream::damage::DamageRegion;
 use reims_stream::layout::{
-    CacheLimits, Layout, OcclusionCache, SurfaceLimits, SurfaceRegistry, WindowTree,
+    CacheLimits, Layout, OcclusionCache, SurfaceLimits, SurfaceRegistry, TrafficLights, WindowTree,
 };
 use reims_stream::rfb::SharedFrame;
 use reims_stream::session_sm::{
@@ -142,6 +142,9 @@ pub(super) struct Engine {
     pub(super) last_stack_geometry: Vec<(u32, bool, Rect)>,
     pub(super) occlusion: OcclusionCache,
     pub(super) list_epoch: u64,
+    pub(super) traffic_lights: BTreeMap<SurfaceId, TrafficLights>,
+    pub(super) traffic_probe: BTreeSet<SurfaceId>,
+    pub(super) visible_regions: BTreeMap<SurfaceId, DamageRegion>,
     pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
     pub(super) force_present: bool,
     pub(super) damage: DamageRegion,
@@ -250,6 +253,9 @@ impl Engine {
             last_stack_geometry: Vec::new(),
             occlusion: OcclusionCache::new(CacheLimits::default()),
             list_epoch: 0,
+            traffic_lights: BTreeMap::new(),
+            traffic_probe: BTreeSet::new(),
+            visible_regions: BTreeMap::new(),
             resize_reconcile: BTreeMap::new(),
             force_present: false,
             damage: DamageRegion::empty(),
@@ -451,6 +457,9 @@ impl Engine {
         self.last_stack_ids.clear();
         self.last_stack_geometry.clear();
         self.occlusion = OcclusionCache::new(CacheLimits::default());
+        self.traffic_lights.clear();
+        self.traffic_probe.clear();
+        self.visible_regions.clear();
         self.resize_reconcile.clear();
         self.force_present = false;
         self.damage = DamageRegion::empty();
