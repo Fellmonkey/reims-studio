@@ -39,8 +39,8 @@
 //!   mode flips) and the HTTP share-sync worker behind the
 //!   [`MountBackend`] seam and `flock` file locks
 //!   ([`try_acquire_file_lock`]) on `sync.lock`/`mount.lock`. Phase
-//!   2e adds the frontmost identity report, the wingeom
-//!   FIFO-lifecycle and overlayd supervision, and signal-driven
+//!   2e adds the frontmost identity report, the wingeom v2 piped
+//!   helper lifecycle and overlayd supervision, and signal-driven
 //!   graceful shutdown ([`ShutdownHandle`]).
 
 pub mod agent;

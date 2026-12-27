@@ -20,8 +20,8 @@
 //! with mode flips, and the manifest-diff HTTP sync worker, all
 //! under `flock` locks on `sync.lock`/`mount.lock`. Phase 2e
 //! (`agent::supervision`) fills the last stubs: the frontmost
-//! identity report, the wingeom FIFO lifecycle, overlayd
-//! supervision, and signal-driven graceful shutdown.
+//! identity report, the wingeom v2 piped helper lifecycle,
+//! overlayd supervision, and signal-driven graceful shutdown.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -45,6 +45,7 @@ mod share;
 mod staged;
 mod supervision;
 mod typed;
+pub mod wingeom;
 
 pub use config::{AgentConfig, AgentConfigError, json_escape, read_number_file};
 #[cfg_attr(
@@ -365,8 +366,8 @@ pub struct Agent {
     front_ticks: u64,
     sync_ticks: u64,
     /// Resident-helper supervision state (phase 2e: owned wingeom/
-    /// overlayd children, the FIFO reader thread, generation
-    /// counter — see [`supervision`]).
+    /// overlayd children, the wingeom stdout reader thread, respawn
+    /// backoff — see [`supervision`]).
     helpers: supervision::HelperState,
     /// The graceful-shutdown trigger shared with the signal
     /// watcher and with tests (phase 2e).
@@ -928,14 +929,16 @@ impl Agent {
         outcome.lp_status.clone_from(&self.lp_status);
         outcome.clipboard_block_ok = clipboard_block_ok || drag_wake_skipped;
 
-        // 2. Cadences that run even when the longpoll failed: mount
-        // maintenance (with the wingeom/overlay starters and the
-        // network report) every 15 ticks, tick 1 first; the
-        // frontmost identity report every 4 ticks.
+        // 2. Cadences that run even when the longpoll failed: the
+        // wingeom helper liveness/respawn check every tick (so a dead
+        // helper restarts promptly, with exponential backoff), mount
+        // maintenance (with the overlay starter and the network report)
+        // every 15 ticks, tick 1 first; the frontmost identity report
+        // every 4 ticks.
+        self.maybe_start_wingeom();
         self.mount_ticks += 1;
         if self.mount_ticks % 15 == 1 {
             self.maybe_start_mount_tick();
-            self.maybe_start_wingeom();
             self.maybe_start_overlay();
             self.report_network().await;
             self.prune_err_log();

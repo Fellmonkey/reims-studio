@@ -1,22 +1,24 @@
-//! Phase 2e: the frontmost identity report, the wingeom helper
-//! lifecycle (per-generation FIFO + reader), overlayd supervision
-//! and signal-driven graceful shutdown. Split out of `agent.rs` for
-//! the workspace source-files line cap. This module owns every
-//! spawn of the resident helpers; it is on the architecture
+//! Resident helper supervision: the frontmost identity report, the
+//! wingeom v2 piped helper lifecycle (NDJSON stdout reader + forwarder),
+//! overlayd supervision and signal-driven graceful shutdown. Split out of
+//! `agent.rs` for the workspace source-files line cap. This module owns
+//! every spawn of the resident helpers; it is on the architecture
 //! allowlist deliberately.
 //!
 //! The helper binaries are the operator-installed ones in the
 //! state dir (`wingeom` / `overlayd` beside the agent state):
 //! absent or non-executable means the feature is silently skipped.
-//! The guest is macOS-only, so the FIFO/`ps`/`kill -0` lifecycle
-//! is `cfg(unix)`; off unix the starters are no-ops (the identity
-//! report still runs, which is what the non-macOS tests exercise).
+//! The guest is macOS-only, so the pipe/`ps`/`kill -0` lifecycle is
+//! `cfg(unix)`; off unix the starters are no-ops (the identity report
+//! still runs, which is what the non-macOS tests exercise).
 //!
-//! `mkfifo` goes through the external `mkfifo` command rather than a
-//! libc `extern`: `std` has no FIFO creation, and the libc
-//! signature's mode type differs per OS (u16 on Darwin, u32 on
-//! Linux), so the subprocess keeps this module free of unsafe FFI
-//! for one short spawn per helper generation.
+//! `wingeom` runs as `wingeom --v2` with stdin closed and stdout on a
+//! pipe read by a reader thread: complete NDJSON lines are classified
+//! by [`super::wingeom::WingeomFeed`] and queued in order to a poster
+//! task that sends them to `POST /windows` (and legacy summaries to
+//! `POST /active-window`). A failed or exited helper is respawned on
+//! the agent tick with exponential backoff (1 s doubling up to 30 s,
+//! reset once it has stayed up for 10 s).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +30,6 @@ use super::*;
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
-use std::fs::OpenOptions;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -37,36 +37,53 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-/// `O_NONBLOCK` for the FIFO open (0x0004 on macOS/BSD, 0x0800 on
-/// Linux): the guest is macOS-only, but the reader also builds on Linux.
 #[cfg(unix)]
-const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
-    0x0004
-} else {
-    0x0800
-};
+use super::wingeom::{NdjsonFramer, WindowsPostGate, WingeomFeed};
+
+/// First respawn delay after a wingeom child died or failed to spawn.
+#[cfg(unix)]
+const WINGEOM_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// Upper bound of the wingeom respawn delay.
+#[cfg(unix)]
+const WINGEOM_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Uptime after which a healthy wingeom child resets the respawn backoff.
+#[cfg(unix)]
+const WINGEOM_STABLE_AFTER: Duration = Duration::from_secs(10);
+/// Capacity of the stdout-line queue feeding the sequential poster task.
+/// Bounded so a long bridge outage applies backpressure to the helper
+/// instead of growing memory without limit.
+#[cfg(unix)]
+const WINGEOM_QUEUE_CAPACITY: usize = 64;
 
 /// Borrowed supervisor state for the resident helpers: the owned
 /// child processes (the authoritative liveness signal), the wingeom
-/// reader thread, and the wingeom generation counter the shell
-/// starter derives FIFO names from.
+/// stdout reader thread, and the respawn backoff clock.
 #[derive(Default)]
 pub(super) struct HelperState {
     /// The owned `wingeom` helper child, when spawned by this agent.
     wingeom_child: Option<std::process::Child>,
-    /// The FIFO reader thread forwarding wingeom lines (unix only:
-    /// there is no FIFO off unix).
+    /// The wingeom stdout reader thread (unix only: the helper runs
+    /// as a piped child there).
     #[cfg(unix)]
     wingeom_reader: Option<JoinHandle<()>>,
-    /// Per-generation FIFO counter (the shell `wingeom_gen_counter`).
-    #[cfg(unix)]
-    wingeom_gen: u64,
-    /// Shutdown flag the wingeom FIFO reader checks, so cleanup can stop
-    /// it promptly instead of hanging on a wedged read (unix only).
+    /// Shutdown flag the wingeom reader checks, so cleanup can stop it
+    /// promptly even if the pipe read has not unblocked yet (unix only).
     #[cfg(unix)]
     wingeom_reader_quit: Arc<AtomicBool>,
+    /// Earliest instant of the next wingeom respawn after an exit or
+    /// failed spawn; absent once a spawn succeeds.
+    #[cfg(unix)]
+    wingeom_retry_at: Option<Instant>,
+    /// Current exponential backoff delay (zero before the first failure
+    /// and after the child has been stable for long enough).
+    #[cfg(unix)]
+    wingeom_backoff: Duration,
+    /// When the current wingeom child was spawned, for the stability reset.
+    #[cfg(unix)]
+    wingeom_started_at: Option<Instant>,
     /// The owned `overlayd` helper child, when spawned by this agent.
     overlay_child: Option<std::process::Child>,
 }
@@ -163,112 +180,77 @@ fn pidfile_helper_alive(pidfile: &Path, bin: &Path) -> bool {
     process_alive(pid) && ps_command(pid).is_some_and(|command| ps_command_matches(&command, bin))
 }
 
-/// Creates a FIFO at `path` through the external `mkfifo` tool
-/// (see the module doc for why not a libc call). False when the
-/// tool is missing or refuses — the shell starter then returns
-/// silently without spawning anything.
+/// One ordered unit of work for the sequential poster task.
 #[cfg(unix)]
-fn mkfifo(path: &Path) -> bool {
-    let args = [OsStr::new(path)];
-    super::share::run_bounded("mkfifo", &args, Duration::from_secs(5), false).success()
+enum PostItem {
+    /// A v2 NDJSON line for `POST /windows`.
+    Windows(String),
+    /// A legacy `POST /active-window` body (v2 summary or old v1 line).
+    ActiveWindow(String),
 }
 
-/// The one-forward-per-second gate of the wingeom reader (the
-/// shell reader's `wg_last_forward` epoch-second check: a line is
-/// forwarded only when at least a second has passed since the
-/// previous forward; intermediate lines are dropped/coalesced).
-/// Platform-free on purpose (only the reader thread consuming it
-/// is unix-only), so the gate is unit-tested on every host.
-#[derive(Debug, Default)]
-struct ForwardThrottle {
-    last_forward: Option<Instant>,
-}
-
-impl ForwardThrottle {
-    #[cfg_attr(
-        not(any(unix, test)),
-        expect(
-            dead_code,
-            reason = "only the unix wingeom reader consumes the throttle in production; the platform-free gate is unit-tested on every host"
-        )
-    )]
-    fn allow(&mut self, now: Instant) -> bool {
-        if self
-            .last_forward
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return false;
-        }
-        self.last_forward = Some(now);
-        true
-    }
-}
-
-/// Reads `fifo` line by line on its own thread (the shell reader
-/// subshell's shape): lines starting with `{` are forwarded to
-/// `POST /active-window` through a detached spawn, throttled to
-/// one per second; every other line is dropped. The thread ends when
-/// cleanup sets the quit flag (bounded join), not on a writer's EOF:
-/// it holds a write end itself so the FIFO never reads as closed.
+/// Reads the helper's piped stdout on its own thread: bytes are framed
+/// into complete lines ([`NdjsonFramer`]), classified by [`WingeomFeed`],
+/// and the resulting forwards are pushed in order to a poster task on the
+/// agent runtime. The poster runs a single sequential request at a time so
+/// `POST /windows` lines reach the bridge in `seq` order; the bounded queue
+/// applies backpressure to the helper during a bridge outage. The reader
+/// exits on EOF (helper died/closed stdout) or when cleanup sets `quit`.
 #[cfg(unix)]
 fn run_wingeom_reader(
-    fifo: &Path,
+    mut stdout: std::process::ChildStdout,
     client: BridgeClient,
     handle: tokio::runtime::Handle,
     quit: Arc<AtomicBool>,
 ) {
     use std::io::Read;
-    // Open read-write and non-blocking: a read-only non-blocking FIFO reports
-    // EOF until the first writer appears, so the reader could exit before
-    // `start_wingeom` opened the write end - and that open then blocked
-    // forever. Holding a write end ourselves keeps the pipe alive; the
-    // `quit` flag and the bounded join in cleanup end the thread.
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(mut file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_NONBLOCK)
-        .open(fifo)
-    else {
-        return;
-    };
-    let mut pending: Vec<u8> = Vec::new();
-    let mut scratch = [0_u8; 4096];
-    let mut throttle = ForwardThrottle::default();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<PostItem>(WINGEOM_QUEUE_CAPACITY);
+    handle.spawn(async move {
+        let mut gate = WindowsPostGate::new();
+        while let Some(item) = receiver.recv().await {
+            match item {
+                PostItem::Windows(line) => {
+                    let now = Instant::now();
+                    if !gate.allow(now) {
+                        continue;
+                    }
+                    let result = client.post_windows(&line).await;
+                    gate.record(now, result.err().and_then(|error| error.status()));
+                }
+                PostItem::ActiveWindow(body) => {
+                    let _ = client.post_active_window(&body).await;
+                }
+            }
+        }
+    });
+    let mut framer = NdjsonFramer::new();
+    let mut feed = WingeomFeed::new();
+    let mut buffer = [0_u8; 8192];
     loop {
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        match file.read(&mut scratch) {
-            Ok(0) => {
-                // No writer right now (or a closed one): keep the reader
-                // alive for the next generation instead of exiting.
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            Ok(n) => pending.extend_from_slice(&scratch[..n]),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
+        let count = match stdout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-        }
-        // Split complete lines out of the accumulated bytes; a line may
-        // straddle reads, so the scan runs on the whole pending buffer.
-        while let Some(pos) = pending.iter().position(|&byte| byte == b'\n') {
-            let raw = pending.drain(..=pos).collect::<Vec<u8>>();
-            let mut line = String::from_utf8_lossy(&raw).into_owned();
-            line.pop(); // trailing '\n'
-            let line = line.trim_end_matches('\r');
-            if line.starts_with('{') && throttle.allow(Instant::now()) {
-                let client = client.clone();
-                let body = line.to_owned();
-                handle.spawn(async move {
-                    let _ = client.post_active_window(&body).await;
-                });
+        };
+        for line in framer.push(&buffer[..count]) {
+            let output = feed.process(&line);
+            if output.post_windows && sender.blocking_send(PostItem::Windows(line)).is_err() {
+                return;
+            }
+            if let Some(summary) = output.active_window
+                && sender
+                    .blocking_send(PostItem::ActiveWindow(summary))
+                    .is_err()
+            {
+                return;
             }
         }
     }
+    // `sender` drops here; the poster drains already queued items and exits.
 }
 
 /// Formats the frontmost identity report body (the shell
@@ -393,14 +375,12 @@ impl Agent {
         });
     }
 
-    /// Graceful-shutdown cleanup (the shell trap's job list):
-    /// terminates and reaps the owned wingeom helper, overlayd and
-    /// the FIFO reader thread, in job order, and returns how many
-    /// helper children were reaped. No final overlay state is
-    /// published (the shell trap writes none), and the mount
-    /// credential descriptor needs no close: it is a per-attempt
-    /// local in the mount backend, never held across ticks.
-    /// Idempotent; also the test seam for the cleanup list.
+    /// Graceful-shutdown cleanup: terminates and reaps the owned
+    /// wingeom helper, overlayd and the wingeom stdout reader thread,
+    /// in that order, and returns how many helper children were reaped.
+    /// The helper child is stopped first so its stdout pipe closes and
+    /// the reader reaches EOF before the bounded join. Idempotent; also
+    /// the test seam for the cleanup list.
     pub fn cleanup_children(&mut self) -> u32 {
         let mut reaped = 0;
         if reap_child(&mut self.helpers.wingeom_child) {
@@ -414,10 +394,10 @@ impl Agent {
         reaped
     }
 
-    /// Stops and reaps the wingeom FIFO reader with a bounded join: the
+    /// Stops and reaps the wingeom stdout reader with a bounded join: the
     /// quit flag is set first, then the handle is joined for up to one
     /// second; a reader still stuck in a read is detached rather than
-    /// letting shutdown hang (it exits on its own once the pipes close).
+    /// letting shutdown hang (it exits on its own once the pipe closes).
     #[cfg(unix)]
     fn reap_wingeom_reader(&mut self) {
         if let Some(reader) = self.helpers.wingeom_reader.take() {
@@ -447,12 +427,12 @@ impl Agent {
         self.state_path("overlayd")
     }
 
-    /// True when the wingeom helper/reader pair is running: for a
-    /// helper this agent spawned, the owned child handle (reaped
-    /// by the probe) plus the reader thread; otherwise the pidfile
-    /// probe with `kill -0` and an exact `ps` match, plus the reader
-    /// pidfile probe, so a helper surviving a previous agent life is
-    /// neither duplicated nor trusted blindly.
+    /// True when the wingeom helper is running: for a helper this agent
+    /// spawned, the owned child handle (reaped by the probe) plus the
+    /// reader thread; a dead owned child is cleared and arms the respawn
+    /// backoff. With no owned child, the pidfile probe (`kill -0` plus an
+    /// exact `ps` match) and the reader pidfile check whether a helper
+    /// from a previous agent life is still alive.
     #[cfg(unix)]
     pub(super) fn wingeom_alive(&mut self) -> bool {
         enum Probe {
@@ -474,20 +454,45 @@ impl Agent {
                     .wingeom_reader
                     .as_ref()
                     .is_some_and(|reader| !reader.is_finished());
-                self.pidfile_matches(pid) && reader_running
+                let alive = self.pidfile_matches(pid) && reader_running;
+                if alive
+                    && self
+                        .helpers
+                        .wingeom_started_at
+                        .is_some_and(|started| started.elapsed() >= WINGEOM_STABLE_AFTER)
+                {
+                    self.helpers.wingeom_backoff = Duration::ZERO;
+                }
+                alive
             }
             Probe::Exited => {
                 self.helpers.wingeom_child = None;
-                self.pidfile_wingeom_pair_alive()
+                self.helpers.wingeom_started_at = None;
+                self.record_wingeom_failure();
+                false
             }
             Probe::Empty => self.pidfile_wingeom_pair_alive(),
         }
     }
 
+    /// Arms the next wingeom respawn after a child exit or failed spawn:
+    /// the delay starts at [`WINGEOM_BACKOFF_MIN`] and doubles up to
+    /// [`WINGEOM_BACKOFF_MAX`] across consecutive failures.
+    #[cfg(unix)]
+    fn record_wingeom_failure(&mut self) {
+        let next = if self.helpers.wingeom_backoff.is_zero() {
+            WINGEOM_BACKOFF_MIN
+        } else {
+            (self.helpers.wingeom_backoff * 2).min(WINGEOM_BACKOFF_MAX)
+        };
+        self.helpers.wingeom_backoff = next;
+        self.helpers.wingeom_retry_at = Some(Instant::now() + next);
+    }
+
     /// The pidfile half of [`Agent::wingeom_alive`]: the helper
     /// pidfile probe (`kill -0` plus the exact `ps` match), and
     /// the reader pidfile alive under `kill -0` (no `ps` match on
-    /// the reader, exactly like the shell).
+    /// the reader).
     #[cfg(unix)]
     fn pidfile_wingeom_pair_alive(&self) -> bool {
         if !pidfile_helper_alive(&self.state_path("wingeom.pid"), &self.wingeom_bin()) {
@@ -543,17 +548,14 @@ impl Agent {
         }
     }
 
-    /// Starts the wingeom geometry helper once (called on the mount
-    /// cadence): when the binary is absent or the pair already runs,
-    /// a silent no-op. Otherwise stale FIFOs/pidfiles are swept, a
-    /// fresh per-generation FIFO
-    /// (`wingeom.fifo-<agent>-<agent>-<gen>`) is created, the reader
-    /// thread is started (its pidfile is written by this starter
-    /// holding the agent pid: the reader is an in-process thread with
-    /// no child pid, and the file keeps the pidfile shape for the
-    /// fallback probe), and the helper is spawned onto the FIFO with
-    /// `REIMS_AGENT_PID` set, its pidfile written from the child pid.
-    /// Owned remnants of a previous pair are terminated first.
+    /// Starts the wingeom v2 geometry helper when it is not running (called
+    /// on every agent tick): a silent no-op when the binary is absent, the
+    /// helper is alive, or the respawn backoff deadline has not passed.
+    /// Otherwise owned remnants/pidfiles are cleaned, `wingeom --v2` is
+    /// spawned with `REIMS_AGENT_PID` set, stdin closed, stdout piped to the
+    /// NDJSON reader thread and stderr inherited (the agent log), and its
+    /// pidfile is written from the child pid. The reader pidfile keeps the
+    /// agent pid (the reader is an in-process thread, not a child).
     pub fn maybe_start_wingeom(&mut self) {
         #[cfg(unix)]
         self.start_wingeom_unix();
@@ -573,72 +575,56 @@ impl Agent {
         if self.wingeom_alive() {
             return;
         }
-        // Terminate owned remnants of a dead pair (a running
+        let now = Instant::now();
+        if self
+            .helpers
+            .wingeom_retry_at
+            .is_some_and(|retry_at| now < retry_at)
+        {
+            return;
+        }
+        let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
+            return;
+        };
+        // Terminate owned remnants of a previous child/reader (a running
         // helper whose reader died, or an unreaped zombie).
         let _ = reap_child(&mut self.helpers.wingeom_child);
         self.reap_wingeom_reader();
         let state_dir = self.config.state_dir().to_path_buf();
-        for name in ["wingeom.fifo", "wingeom.pid", "wingeom-reader.pid"] {
+        for name in ["wingeom.pid", "wingeom-reader.pid"] {
             let _ = fs::remove_file(state_dir.join(name));
         }
-        if let Ok(entries) = fs::read_dir(&state_dir) {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("wingeom.fifo-")
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-        self.helpers.wingeom_gen += 1;
         let agent_pid = std::process::id();
-        let fifo = state_dir.join(format!(
-            "wingeom.fifo-{agent_pid}-{agent_pid}-{}",
-            self.helpers.wingeom_gen
-        ));
-        if !mkfifo(&fifo) {
-            return;
-        }
-        let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
-            let _ = fs::remove_file(&fifo);
-            return;
-        };
-        // A fresh quit handle per generation: the previous reader keeps the
-        // old (set) flag and exits, while the new reader starts unset. A
-        // shared flag stayed true after the first reap, so the new reader
-        // exited immediately and the write-end open below blocked forever.
-        self.helpers.wingeom_reader_quit = Arc::new(AtomicBool::new(false));
-        let reader = std::thread::spawn({
-            let fifo = fifo.clone();
-            let client = self.client.clone();
-            let quit = Arc::clone(&self.helpers.wingeom_reader_quit);
-            move || run_wingeom_reader(&fifo, client, handle, quit)
-        });
-        self.helpers.wingeom_reader = Some(reader);
-        write_pidfile(&state_dir.join("wingeom-reader.pid"), agent_pid);
-        // Opening the write end rendezvouses with the reader
-        // thread's open; the helper then inherits the descriptor
-        // as its stdout.
-        let Ok(write_end) = OpenOptions::new().write(true).open(&fifo) else {
-            return;
-        };
         let spawned = Command::new(&bin)
+            .arg("--v2")
             .env("REIMS_AGENT_PID", agent_pid.to_string())
             .stdin(Stdio::null())
-            .stdout(Stdio::from(write_end))
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn();
-        match spawned {
-            Ok(child) => {
-                write_pidfile(&state_dir.join("wingeom.pid"), child.id());
-                self.helpers.wingeom_child = Some(child);
-            }
-            Err(_) => {
-                let _ = fs::remove_file(state_dir.join("wingeom.pid"));
-            }
-        }
+        let Ok(mut child) = spawned else {
+            self.record_wingeom_failure();
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = reap_child(&mut Some(child));
+            self.record_wingeom_failure();
+            return;
+        };
+        write_pidfile(&state_dir.join("wingeom.pid"), child.id());
+        write_pidfile(&state_dir.join("wingeom-reader.pid"), agent_pid);
+        // A fresh quit handle per child: the previous reader keeps the old
+        // (set) flag and exits, while the new reader starts unset.
+        self.helpers.wingeom_reader_quit = Arc::new(AtomicBool::new(false));
+        let reader = std::thread::spawn({
+            let client = self.client.clone();
+            let quit = Arc::clone(&self.helpers.wingeom_reader_quit);
+            move || run_wingeom_reader(stdout, client, handle, quit)
+        });
+        self.helpers.wingeom_reader = Some(reader);
+        self.helpers.wingeom_child = Some(child);
+        self.helpers.wingeom_started_at = Some(Instant::now());
+        self.helpers.wingeom_retry_at = None;
     }
 
     /// Starts overlayd once (the shell `maybe_start_overlay`,
@@ -749,26 +735,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn forward_throttle_allows_first_then_once_per_second() {
-        let mut throttle = ForwardThrottle::default();
-        let start = Instant::now();
-        assert!(throttle.allow(start), "first line forwards");
-        assert!(!throttle.allow(start), "same instant is coalesced");
-        assert!(
-            !throttle.allow(start + Duration::from_millis(999)),
-            "inside the second is coalesced"
-        );
-        assert!(
-            throttle.allow(start + Duration::from_secs(1)),
-            "one second later forwards again"
-        );
-        assert!(
-            !throttle.allow(start + Duration::from_secs(1) + Duration::from_millis(500)),
-            "the window restarts at each forward"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn read_pidfile_parses_digits_only() {
@@ -836,11 +802,12 @@ mod tests {
     fn pidfile_helper_alive_requires_the_exact_ps_match() {
         // A copied `/bin/sh` under the helper name, spawned
         // arg-free with its stdin held open: its `ps` command is
-        // exactly that path (helpers are spawned arg-free), so the
-        // probe matches it — and refuses any other binary path.
-        // A shell-script helper would read as the interpreter's
-        // command line instead, which is why the lifecycle tests'
-        // fake scripts rely on the owned-child probe, not this one.
+        // exactly that path (the pidfile probe expects an arg-free
+        // helper), so the probe matches it — and refuses any other
+        // binary path. A shell-script helper would read as the
+        // interpreter's command line instead, which is why the
+        // lifecycle tests' fake scripts rely on the owned-child
+        // probe, not this one.
         let dir = tempfile::tempdir().expect("temp dir");
         let bin = dir.path().join("wingeom");
         fs::copy("/bin/sh", &bin).expect("copy sleeper binary");

@@ -2,12 +2,12 @@
     clippy::expect_used,
     reason = "integration fixture failures must fail loudly with the step named"
 )]
-//! Phase-2e supervision integration against the real
-//! `reims-guest-bridge` server: the frontmost identity report
-//! round-trips through `POST /active-window`, and the wingeom /
-//! overlayd lifecycles run against fake helper shell scripts in a
-//! temporary state dir (unix only — the helpers are shell scripts
-//! and the FIFO/`ps`/`kill -0` lifecycle is unix; off unix the
+//! Resident-helper supervision integration against the real
+//! `reims-guest-bridge` server and a capture bridge: the frontmost
+//! identity report round-trips through `POST /active-window`, and the
+//! wingeom v2 / overlayd lifecycles run against fake helper shell
+//! scripts in a temporary state dir (unix only — the helpers are shell
+//! scripts and the pipe/`ps`/`kill -0` lifecycle is unix; off unix the
 //! starters are inert no-ops and only the platform-independent
 //! identity/shutdown paths run).
 
@@ -241,32 +241,143 @@ fn kill_process(pid: u32) {
     assert!(status.success(), "kill -9 {pid} refused");
 }
 
-/// A wingeom lookalike with the real helper's JSON-line shape
-/// (`wingeom.swift`): a burst of three window-list lines (the
-/// reader must forward only the first inside the throttle
-/// second), a non-JSON line (dropped by the `{` filter), then one
-/// more line after the throttle, then it idles.
+/// A wingeom v2 lookalike (`wingeom.swift --v2`): verifies the `--v2`
+/// argument, prints hello, snap, delta, hb and one legacy v1 line, then
+/// idles holding stdout open.
 #[cfg(unix)]
-const WINGEOM_BURST_LINE_1: &str = r#"{"t":1,"sr":true,"front_pid":11,"disp":[800,600],"wins":[{"id":1,"pid":11,"app":"Fake","x":0,"y":0,"w":100,"h":100}]}"#;
-#[cfg(unix)]
-const WINGEOM_BURST_LINE_2: &str = r#"{"t":2,"sr":true,"front_pid":11,"disp":[800,600],"wins":[]}"#;
-#[cfg(unix)]
-const WINGEOM_BURST_LINE_3: &str = r#"{"t":3,"sr":true,"front_pid":11,"disp":[800,600],"wins":[]}"#;
-#[cfg(unix)]
-const WINGEOM_BURST_LINE_4: &str = r#"{"t":4,"sr":true,"front_pid":11,"disp":[800,600],"wins":[]}"#;
-
-#[cfg(unix)]
-const WINGEOM_BURST_SCRIPT: &str = "#!/bin/sh\n\
-printf '%s\\n' '{\"t\":1,\"sr\":true,\"front_pid\":11,\"disp\":[800,600],\"wins\":[{\"id\":1,\"pid\":11,\"app\":\"Fake\",\"x\":0,\"y\":0,\"w\":100,\"h\":100}]}'\n\
-printf '%s\\n' '{\"t\":2,\"sr\":true,\"front_pid\":11,\"disp\":[800,600],\"wins\":[]}'\n\
-printf '%s\\n' 'not-json-ignored'\n\
-printf '%s\\n' '{\"t\":3,\"sr\":true,\"front_pid\":11,\"disp\":[800,600],\"wins\":[]}'\n\
-sleep 3\n\
-printf '%s\\n' '{\"t\":4,\"sr\":true,\"front_pid\":11,\"disp\":[800,600],\"wins\":[]}'\n\
+const WINGEOM_V2_SCRIPT: &str = "#!/bin/sh\n\
+if [ \"$1\" != \"--v2\" ]; then exit 3; fi\n\
+cat <<'EOF'\n\
+{\"v\":2,\"type\":\"hello\",\"inst\":\"3fa9c2d1\",\"seq\":0,\"t\":1000,\"arch\":\"x86_64\",\"sr\":false,\"disp\":[800,600],\"scale\":2.0}\n\
+{\"v\":2,\"type\":\"snap\",\"inst\":\"3fa9c2d1\",\"seq\":1,\"t\":1100,\"disp\":[800,600],\"scale\":2.0,\"front_pid\":42,\"sr\":false,\"menubar\":{\"h\":24,\"x0\":0,\"x1\":800},\"windows\":[{\"id\":7,\"pid\":42,\"layer\":0,\"z\":0,\"bundle\":\"com.example.A\",\"app\":\"Alpha\",\"x\":0,\"y\":0,\"w\":300,\"h\":200,\"on_screen\":true,\"minimized\":false}]}\n\
+{\"v\":2,\"type\":\"delta\",\"inst\":\"3fa9c2d1\",\"seq\":2,\"t\":1200,\"disp\":[800,600],\"scale\":2.0,\"front_pid\":43,\"sr\":true,\"menubar\":{\"h\":24,\"x0\":0,\"x1\":800},\"put\":[{\"id\":8,\"pid\":43,\"layer\":0,\"z\":0,\"bundle\":\"com.example.B\",\"app\":\"Beta\",\"x\":5,\"y\":6,\"w\":100,\"h\":80,\"on_screen\":true,\"minimized\":false}],\"del\":[],\"order\":[8,7]}\n\
+{\"v\":2,\"type\":\"hb\",\"inst\":\"3fa9c2d1\",\"seq\":3,\"t\":1300}\n\
+{\"t\":1400,\"sr\":false,\"front_pid\":42,\"disp\":[800,600],\"wins\":[{\"id\":7,\"pid\":42,\"app\":\"Alpha\",\"x\":0,\"y\":0,\"w\":300,\"h\":200}]}\n\
+EOF\n\
 while :; do sleep 1; done\n";
 
+/// A pre-v2 wingeom binary: ignores arguments and prints legacy v1 lines.
 #[cfg(unix)]
-const WINGEOM_SLEEP_SCRIPT: &str = "#!/bin/sh\nwhile :; do sleep 1; done\n";
+const WINGEOM_V1_LINE_1: &str = r#"{"t":1,"sr":false,"front_pid":42,"disp":[800,600],"wins":[{"id":7,"pid":42,"app":"Alpha","x":0,"y":0,"w":300,"h":200}]}"#;
+#[cfg(unix)]
+const WINGEOM_V1_LINE_2: &str = r#"{"t":2,"sr":false,"front_pid":42,"disp":[800,600],"wins":[]}"#;
+#[cfg(unix)]
+const WINGEOM_V1_SCRIPT: &str = "#!/bin/sh\n\
+cat <<'EOF'\n\
+{\"t\":1,\"sr\":false,\"front_pid\":42,\"disp\":[800,600],\"wins\":[{\"id\":7,\"pid\":42,\"app\":\"Alpha\",\"x\":0,\"y\":0,\"w\":300,\"h\":200}]}\n\
+{\"t\":2,\"sr\":false,\"front_pid\":42,\"disp\":[800,600],\"wins\":[]}\n\
+EOF\n\
+while :; do sleep 1; done\n";
+
+/// A sleeping wingeom lookalike that records its first argument beside
+/// itself (the state dir) and idles.
+#[cfg(unix)]
+const WINGEOM_SLEEP_SCRIPT: &str = "#!/bin/sh\n\
+printf '%s' \"$1\" > \"$(dirname \"$0\")/wingeom-arg.txt\"\n\
+while :; do sleep 1; done\n";
+
+/// A capture bridge: records every `(path, body)` pair of POSTs and
+/// answers `204` with `Content-Length: 0`, reading requests into memory
+/// under the bridge body caps.
+#[cfg(unix)]
+struct Captured {
+    requests: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for Captured {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[cfg(unix)]
+impl Captured {
+    fn bodies(&self, path: &str) -> Vec<String> {
+        self.requests
+            .lock()
+            .expect("capture lock")
+            .iter()
+            .filter(|(seen, _)| seen == path)
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+async fn capture_bridge() -> (SocketAddr, Captured) {
+    let (listener, address) = reims_testkit::bind_ephemeral_with_retry_addr()
+        .await
+        .expect("bind capture bridge");
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(count) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buffer[..count]);
+                    if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = position + 4;
+                        break;
+                    }
+                    if raw.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_owned();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let Ok(count) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buffer[..count]);
+                }
+                let body = String::from_utf8_lossy(&raw[header_end..header_end + content_length])
+                    .into_owned();
+                sink.lock().expect("capture lock").push((path, body));
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    (address, Captured { requests, server })
+}
 
 /// An overlayd lookalike: records the agent pid from its
 /// environment beside itself, then idles (it polls files; the
@@ -394,9 +505,20 @@ async fn wingeom_lifecycle_starts_once_and_restarts_after_kill() {
         Some(std::process::id()),
         "reader pidfile holds the agent pid (in-process reader thread)"
     );
+    let arg_path = fixture.state_dir.join("wingeom-arg.txt");
+    let arg_seen = wait_for(
+        || std::fs::read_to_string(&arg_path).is_ok_and(|arg| arg == "--v2"),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        arg_seen,
+        "wingeom is spawned in v2 mode (arg: {:?})",
+        std::fs::read_to_string(&arg_path)
+    );
 
-    // A second starter pass — direct and through the tick's mount
-    // cadence — is a no-op while the pair runs.
+    // A second starter pass — direct and through the tick's liveness
+    // check — is a no-op while the helper runs.
     agent.maybe_start_wingeom();
     agent.tick().await;
     assert_eq!(
@@ -405,8 +527,8 @@ async fn wingeom_lifecycle_starts_once_and_restarts_after_kill() {
         "no duplicate helper while the first runs"
     );
 
-    // Killing the helper ends the pair; the next starter pass
-    // reaps it and spawns a fresh generation.
+    // Killing the helper ends it; the next starter pass reaps it and
+    // respawns after the backoff delay.
     kill_process(first_pid);
     let restarted = wait_for(
         || {
@@ -425,18 +547,9 @@ async fn wingeom_lifecycle_starts_once_and_restarts_after_kill() {
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
-    let agent_pid = std::process::id();
     assert!(
-        names
-            .iter()
-            .any(|name| name == &format!("wingeom.fifo-{agent_pid}-{agent_pid}-2")),
-        "second-generation FIFO exists: {names:?}"
-    );
-    assert!(
-        !names
-            .iter()
-            .any(|name| name == &format!("wingeom.fifo-{agent_pid}-{agent_pid}-1")),
-        "first-generation FIFO was swept at the restart: {names:?}"
+        !names.iter().any(|name| name.starts_with("wingeom.fifo")),
+        "the v2 lifecycle uses a pipe, no FIFO files: {names:?}"
     );
 
     assert_eq!(agent.cleanup_children(), 1, "one helper child reaped");
@@ -445,11 +558,15 @@ async fn wingeom_lifecycle_starts_once_and_restarts_after_kill() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn wingeom_reader_forwards_throttled_lines_to_the_bridge() {
+async fn wingeom_v2_reader_posts_lines_to_windows_and_summary_to_active_window() {
     let fixture = fixture().await;
+    let (address, captured) = capture_bridge().await;
     let fake = Arc::new(FakePasteboard::new());
-    write_executable(&fixture.state_dir.join("wingeom"), WINGEOM_BURST_SCRIPT);
-    let mut agent = agent(&fixture, &fake);
+    write_executable(&fixture.state_dir.join("wingeom"), WINGEOM_V2_SCRIPT);
+    let config = AgentConfig::loopback(address, "secret", fixture.state_dir.clone())
+        .with_longpoll_wait_secs(0);
+    let mut agent = Agent::new(config, Box::new(SharedPasteboard(Arc::clone(&fake))))
+        .with_mount_backend(Arc::new(NoMountBackend));
 
     agent.maybe_start_wingeom();
     assert!(
@@ -457,45 +574,84 @@ async fn wingeom_reader_forwards_throttled_lines_to_the_bridge() {
         "helper started"
     );
 
-    // The burst's first line is forwarded; the following lines
-    // inside the same second are coalesced away by the throttle.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(body) = active_window(&fixture).await {
-            assert_eq!(body, WINGEOM_BURST_LINE_1, "first burst line forwarded");
+        let windows = captured.bodies("/windows");
+        let active = captured.bodies("/active-window");
+        if windows.len() >= 4 && active.len() >= 3 {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "first wingeom line never reached the bridge"
+            "wingeom lines never reached the capture bridge: windows={windows:?} active={active:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Inside the throttle window the bridge report must not move
-    // to the second or third burst line.
-    let quiet_until = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < quiet_until {
-        let body = active_window(&fixture).await.expect("report present");
-        assert_ne!(body, WINGEOM_BURST_LINE_2, "second line must be throttled");
-        assert_ne!(body, WINGEOM_BURST_LINE_3, "third line must be throttled");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let windows = captured.bodies("/windows");
+    assert_eq!(windows.len(), 4, "hello, snap, delta and hb lines");
+    assert!(windows[0].contains(r#""type":"hello""#));
+    assert!(windows[1].contains(r#""type":"snap""#));
+    assert!(windows[2].contains(r#""type":"delta""#));
+    assert!(windows[3].contains(r#""type":"hb""#));
 
-    // The post-throttle line (printed after the script's 3 s sleep)
-    // is forwarded.
+    let active = captured.bodies("/active-window");
+    assert_eq!(
+        active.len(),
+        3,
+        "two changed summaries, then the legacy line"
+    );
+    let first: serde_json::Value = serde_json::from_str(&active[0]).expect("first summary JSON");
+    assert_eq!(first["front_pid"], 42);
+    assert_eq!(first["name"], "Alpha");
+    assert_eq!(first["count"], 1);
+    let second: serde_json::Value = serde_json::from_str(&active[1]).expect("second summary JSON");
+    assert_eq!(second["front_pid"], 43);
+    assert_eq!(second["name"], "Beta");
+    assert_eq!(second["count"], 2);
+    assert_eq!(second["sr"], true);
+    assert_eq!(
+        active[2],
+        r#"{"t":1400,"sr":false,"front_pid":42,"disp":[800,600],"wins":[{"id":7,"pid":42,"app":"Alpha","x":0,"y":0,"w":300,"h":200}]}"#,
+        "a legacy v1 line is forwarded unchanged to /active-window"
+    );
+
+    assert_eq!(agent.cleanup_children(), 1, "one helper child reaped");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_v1_wingeom_output_feeds_active_window_only() {
+    let fixture = fixture().await;
+    let (address, captured) = capture_bridge().await;
+    let fake = Arc::new(FakePasteboard::new());
+    write_executable(&fixture.state_dir.join("wingeom"), WINGEOM_V1_SCRIPT);
+    let config = AgentConfig::loopback(address, "secret", fixture.state_dir.clone())
+        .with_longpoll_wait_secs(0);
+    let mut agent = Agent::new(config, Box::new(SharedPasteboard(Arc::clone(&fake))))
+        .with_mount_backend(Arc::new(NoMountBackend));
+
+    agent.maybe_start_wingeom();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if active_window(&fixture).await.as_deref() == Some(WINGEOM_BURST_LINE_4) {
+        if captured.bodies("/active-window").len() >= 2 {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "post-throttle wingeom line never reached the bridge"
+            "legacy wingeom lines never reached the capture bridge"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
+    assert_eq!(
+        captured.bodies("/active-window"),
+        vec![WINGEOM_V1_LINE_1.to_owned(), WINGEOM_V1_LINE_2.to_owned()],
+        "old helper output stays on the legacy route"
+    );
+    assert!(
+        captured.bodies("/windows").is_empty(),
+        "legacy lines are never sent to /windows"
+    );
     assert_eq!(agent.cleanup_children(), 1, "one helper child reaped");
 }
 
@@ -548,9 +704,18 @@ async fn frontmost_identity_is_suppressed_while_wingeom_runs() {
         0,
         "helper already dead and reaped by the probe"
     );
-    // The reader thread ended with the helper's EOF; a fresh start
-    // is still possible for the next cadence.
-    agent.maybe_start_wingeom();
+    // The reader thread ended with the helper's EOF; the next starter
+    // pass respawns after the backoff delay.
+    let restarted = wait_for(
+        || {
+            agent.maybe_start_wingeom();
+            pidfile_pid(&fixture.state_dir, "wingeom.pid")
+                .is_some_and(|pid| pid != helper_pid && process_running(pid))
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(restarted, "helper restarted after the backoff");
     assert_eq!(agent.cleanup_children(), 1, "restarted helper cleaned up");
 }
 
