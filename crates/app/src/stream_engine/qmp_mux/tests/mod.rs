@@ -4,5 +4,6 @@
 //! timeout, reconnect and shutdown scenarios.
 
 mod harness;
+mod legacy;
 mod priority;
 mod resilience;
