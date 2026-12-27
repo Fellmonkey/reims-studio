@@ -50,7 +50,9 @@ schema = 1
 # helpers, tested on Linux and (for the predicate) on every host.
 "crates/clip-tool" = 10
 "crates/engine-mgr" = 1
-"crates/guest-agent" = 14
+# 14 -> 13 (2026-12-27): the piped NDJSON window reader replaced the FIFO
+# reader and throttle helpers; the remaining pure helpers sit outside gates.
+"crates/guest-agent" = 13
 "crates/packetbridge" = 10
 # 86 -> 92 (2026-12-22): the raw-disk in-use probe, X11 root-rect
 # translation, TAP alignment/lifecycle helpers and the single-instance state
