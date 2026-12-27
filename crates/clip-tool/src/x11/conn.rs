@@ -111,6 +111,14 @@ pub(super) fn create_window(
     Ok(window)
 }
 
+/// Whether `$DISPLAY`'s X server accepts a connection (X11 or XWayland).
+/// The native X11 backend is preferred whenever it does: reading a Wayland
+/// selection through `wl-paste` maps a helper window that steals focus on
+/// GNOME Wayland, while XWayland bridges the selection without any window.
+pub(super) fn reachable() -> bool {
+    RustConnection::connect(None).is_ok()
+}
+
 /// Connects to `$DISPLAY` and creates the owner/requestor window.
 pub(super) fn connect_window(event_mask: Option<EventMask>) -> XResult<(RustConnection, u32)> {
     let (conn, screen) = RustConnection::connect(None).map_err(err_str)?;

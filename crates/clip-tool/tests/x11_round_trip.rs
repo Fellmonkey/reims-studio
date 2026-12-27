@@ -166,3 +166,76 @@ fn x11_write_read_and_targets_round_trip() {
     write_payload(&helper, "application/octet-stream", &large);
     assert_eq!(read_payload(&helper, "application/octet-stream"), large);
 }
+
+/// With a reachable X server (XWayland under a Wayland compositor) the helper
+/// must use its native X11 backend even when `WAYLAND_DISPLAY` is set and a
+/// `wl-paste` is on `PATH`: `wl-paste` maps a helper window that steals focus
+/// on GNOME Wayland. A stub `wl-paste` records any call and fails; a
+/// successful read with no marker proves the X11 backend served it.
+#[test]
+#[ignore = "needs an X server (Xvfb): run with --ignored under xvfb-run"]
+fn x11_is_preferred_over_wayland_when_the_x_server_is_reachable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if std::env::var_os("DISPLAY").is_none_or(|value| value.is_empty()) {
+        return;
+    }
+    let Some(helper) = helper() else {
+        panic!("CARGO_BIN_EXE_reims-clip-tool not set (run via cargo test)");
+    };
+    let payload: &[u8] = b"x11-over-wayland-probe";
+    write_payload(&helper, "text/plain", payload);
+
+    let dir = std::env::temp_dir().join(format!(
+        "reims-clip-tool-wayland-preference-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    must(std::fs::create_dir_all(&dir), "create stub dir");
+    let marker = dir.join("wl-paste-called");
+    let stub = dir.join("wl-paste");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 42\n",
+        marker.display()
+    );
+    must(std::fs::write(&stub, script), "write wl-paste stub");
+    must(
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)),
+        "chmod wl-paste stub",
+    );
+
+    let mut child = must(
+        Command::new(&helper)
+            .args(["-o", "-selection", "clipboard", "-t", "TARGETS"])
+            .env("PATH", &dir)
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn(),
+        "spawn helper read with WAYLAND_DISPLAY",
+    );
+    let drain = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let status = wait_bounded(&mut child, "wait helper read with WAYLAND_DISPLAY");
+    let targets = drain.map_or_else(Vec::new, |handle| handle.join().unwrap_or_default());
+    let targets = String::from_utf8_lossy(&targets).into_owned();
+    let marker_seen = marker.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(status.success(), "helper read failed: {status}");
+    assert!(
+        !marker_seen,
+        "wl-paste was called instead of the native X11 backend"
+    );
+    assert!(
+        targets.contains("text/plain"),
+        "X11 targets listing: {targets:?}"
+    );
+    assert_eq!(read_payload(&helper, "text/plain"), payload);
+}

@@ -83,9 +83,14 @@
 //!   replies are otherwise unbounded (no per-reply deadline beyond
 //!   the bounded waits for readiness and `SelectionNotify`).
 //!
-//! # Wayland delegation
+//! # Wayland
 //!
-//! If `WAYLAND_DISPLAY` is set, the selection is `CLIPBOARD` or
+//! On Linux the native X11 backend is tried first whenever an X server
+//! `$DISPLAY` names accepts a connection, Wayland session or not: under a
+//! Wayland compositor that is XWayland, whose selection bridge serves the
+//! Wayland clipboard without mapping any helper window. Falling back to the
+//! system `wl-copy`/`wl-paste` is for pure Wayland sessions with no XWayland:
+//! there, if `WAYLAND_DISPLAY` is set, the selection is `CLIPBOARD` or
 //! `PRIMARY`, and the wl tool for the operation is on `PATH`, this
 //! process `exec`s it (same process image, stdin/stdout inherited)
 //! with wl-compatible args translated from whatever spelling was
@@ -94,8 +99,8 @@
 //! `wl-paste [--primary] --list-types`. On non-Unix platforms the tool
 //! is spawned and waited on instead of `exec`ed. Either way this
 //! process exits with the wl tool's own exit code. If the exec itself
-//! fails, or no wl tool exists (e.g. XWayland-only), the X11 path is
-//! tried on Linux; on other platforms the helper then exits nonzero.
+//! fails, or no wl tool exists, the X11 path is tried (and reports its own
+//! error). Only the X11 serving daemon child always uses X11.
 
 mod args;
 mod targets;
@@ -131,28 +136,49 @@ fn write_stdout(bytes: &[u8]) -> i32 {
     }
 }
 
-/// Top-level dispatch after parsing: Wayland delegation first (but
-/// never for the daemon child, which exists to serve X11), then the
-/// X11 backend on Linux. Returns the process exit code.
-fn dispatch_tool(parsed: &ParsedArgs) -> i32 {
-    if !is_daemon_child()
-        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-        && let Some((tool, args)) = wayland_delegation(parsed)
-        && let Some(path) = find_on_path(tool)
+/// The Wayland tool resolved for `parsed`: its name, translated args and path on
+/// `PATH`, or `None` for the X11 serving child, without `WAYLAND_DISPLAY`, or
+/// when the app has no translation or the tool is not on `PATH`.
+fn wayland_tool(parsed: &ParsedArgs) -> Option<(&'static str, Vec<String>, std::path::PathBuf)> {
+    if is_daemon_child() || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|value| value.is_empty())
     {
-        match exec_wayland_tool(&path, &args) {
-            Ok(code) => return code,
-            Err(error) => {
-                eprintln!("reims-clip-tool: delegating to {tool} failed ({error}); trying X11");
-            }
-        }
+        return None;
     }
+    let (tool, args) = wayland_delegation(parsed)?;
+    let path = find_on_path(tool)?;
+    Some((tool, args, path))
+}
+
+/// Top-level dispatch after parsing: the native X11 backend first whenever an X
+/// server is reachable (XWayland bridges Wayland sessions without a helper
+/// window), the system `wl-copy`/`wl-paste` only on a pure Wayland session
+/// without one. Returns the process exit code.
+fn dispatch_tool(parsed: &ParsedArgs) -> i32 {
     #[cfg(target_os = "linux")]
     {
+        if is_daemon_child() || x11::reachable() {
+            return x11::run(parsed);
+        }
+        if let Some((tool, args, path)) = wayland_tool(parsed) {
+            match exec_wayland_tool(&path, &args) {
+                Ok(code) => return code,
+                Err(error) => {
+                    eprintln!("reims-clip-tool: delegating to {tool} failed ({error}); trying X11");
+                }
+            }
+        }
         x11::run(parsed)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        if let Some((tool, args, path)) = wayland_tool(parsed) {
+            match exec_wayland_tool(&path, &args) {
+                Ok(code) => return code,
+                Err(error) => {
+                    eprintln!("reims-clip-tool: delegating to {tool} failed ({error})");
+                }
+            }
+        }
         eprintln!(
             "reims-clip-tool: the native clipboard backend is Linux-only; \
              no Wayland tool was usable on this platform"

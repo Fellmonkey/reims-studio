@@ -1,5 +1,6 @@
 //! Wayland delegation: translate an invocation to the equivalent
-//! `wl-copy`/`wl-paste` call and `exec` it.
+//! `wl-copy`/`wl-paste` call and `exec` it. Used only when no X server is
+//! reachable (pure Wayland): with XWayland the native X11 backend runs instead.
 
 use std::path::PathBuf;
 
