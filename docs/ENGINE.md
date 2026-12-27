@@ -46,8 +46,9 @@ this list):
 | `patched` | `host-drop` | `host-drop` | — (not emitted) |
 
 - `host-drop` is the launcher-facing capability name for live host drag-in: the
-  engine's Windows window owns an OLE drop target that reports enter (with the
-  dragged host paths), over, leave and drop as JSON events to
+  engine's window owns a real drop target (OLE on Windows, XDND on Linux X11,
+  a `wl_data_device` on Linux Wayland) that reports enter (with the dragged
+  host paths), over, leave and drop as JSON events to
   `REIMS_VGPU_WINDOW_HOST_DRAG_URL` with `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN` as
   the bearer token (the persistent per-VM `vms/<name>/host-drag.token`). The
   bridge's `POST /host-drag` route takes those events and the drop answer names
@@ -61,8 +62,8 @@ this list):
   reports; the launcher no longer has that path.
 - Drag-out is the same window in the other direction: the launcher sets
   `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` to `<portable>/drag-out/<vm>` at every start
-  (the engine reads it on Windows, and requires every staged path to lie inside
-  that directory). A guest drag uploads a `reims-drag-manifest.txt` into its
+  (the engine reads it on Windows and Linux, and requires every staged path to
+  lie inside that directory). A guest drag uploads a `reims-drag-manifest.txt` into its
   portal staging dir first; the simple format is `id=<batch>` then flat
   `name=<upload name>` / `size=<bytes>` pairs, while a drag carrying folders
   (or renamed paths) also writes `extended=1`, `item=<top-level item>`,
@@ -86,9 +87,10 @@ this list):
   A direct hand-off without a manifest writes `request` and `ready` together
   after its downloads finish. The engine leaves a request alone until `ready`
   matches and takes it only while the left button is held with the guest's
-  drag at an edge: it writes `taken`, runs the host's own OLE drag (folders
+  drag at an edge: it writes `taken`, runs the host's own drag (OLE on
+  Windows, XDND on Linux X11, a `wl_data_source` on Linux Wayland; folders
   go out whole with their trees, every regular file marked as from the
-  internet) so the pointer leaves the window and the drop lands where the mouse
+  internet on Windows) so the pointer leaves the window and the drop lands where the mouse
   is, then writes `result` (`dropped`/`cancelled`) and lifts the guest's
   buttons. A request that waits as the button goes down or up is answered
   `cancelled`, and a drag that never reaches the edge or is superseded leaves

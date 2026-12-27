@@ -84,7 +84,8 @@ strict:
   automatically; no other route accepts an old token.
 - `POST /host-drag` authorizes with the per-VM host-drag token
   (`host-drag.token`) only, never the guest bridge token: it accepts the live
-  enter/over/leave/drop events from the engine's OLE drop target and answers a
+  enter/over/leave/drop events from the engine's live drop target (OLE on
+  Windows, XDND on Linux X11, `wl_data_device` on Linux Wayland) and answers a
   drop with the guest's effect. Without a configured drag token or drag-in
   relay it answers `503 Service Unavailable`. The guest's `GET /drag-in/poll`
   (the agent's longpoll for drag-in commands) and `POST /drag-in/event` (the

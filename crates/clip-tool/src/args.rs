@@ -2,7 +2,7 @@
 
 /// Help text printed by `--help`/`-h` and on usage errors.
 pub(crate) const USAGE: &str = "\
-reims-clip-tool — bundled X11 clipboard helper (Wayland sessions delegate to wl-copy/wl-paste)
+reims-clip-tool — bundled clipboard helper (native X11, and XWayland under Wayland; pure Wayland delegates to wl-copy/wl-paste)
 
 USAGE:
   reims-clip-tool -selection clipboard -t <mime>            write stdin as the clipboard selection

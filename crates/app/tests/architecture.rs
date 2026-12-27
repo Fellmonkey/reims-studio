@@ -319,9 +319,10 @@ fn process_spawning_stays_in_known_modules() {
         // proc.rs is platform's shared bounded tool runner + PATH
         // lookup; clipboard.rs/monitors.rs delegate their spawns here.
         "crates/platform/src/proc.rs",
-        // reims-clip-tool delegates to wl-copy/wl-paste on Wayland by
-        // design (the bundled helper owns the session-tool choice) and
-        // self-spawns its serving daemon (x11/daemon.rs).
+        // reims-clip-tool delegates to wl-copy/wl-paste on pure Wayland
+        // sessions (no reachable X server) by design (the bundled helper owns
+        // the session-tool choice) and self-spawns its serving daemon
+        // (x11/daemon.rs).
         "crates/clip-tool/src/wayland.rs",
         "crates/clip-tool/src/x11/daemon.rs",
         // The share module owns the mount machine's spawns (the

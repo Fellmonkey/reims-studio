@@ -801,9 +801,9 @@ pub fn bundled_clip_tool_resolved() -> bool {
 }
 
 /// Linux clipboard via the bundled `reims-clip-tool` helper next to
-/// the current executable (override: `REIMS_CLIP_TOOL`) — it serves
-/// X11 natively and delegates to the session's `wl-copy`/`wl-paste`
-/// on Wayland, so no system clipboard tool is required. These entry
+/// the current executable (override: `REIMS_CLIP_TOOL`) - it serves X11
+/// and XWayland natively, delegating to `wl-copy`/`wl-paste` only on pure
+/// Wayland without X11, so no system clipboard tool is required. These entry
 /// points run on per-change worker threads, never the UI thread, and
 /// helper resolution is a stat walk per call, so there is no cache to
 /// invalidate when the helper appears mid-session. Every failure
