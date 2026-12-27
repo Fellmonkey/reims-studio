@@ -358,6 +358,7 @@ fn win32_backend_starts_presents_a_tiny_frame_and_shuts_down() {
         },
         focusable: true,
         show_in_taskbar: true,
+        traffic_lights: reims_stream::layout::TrafficLights::STANDARD,
     };
     let master = Arc::new(Mutex::new(FrameBuffer::new(2, 2)));
     let frames = FrameSet::new(master, Vec::new());

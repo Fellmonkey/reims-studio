@@ -14,13 +14,14 @@
 use std::time::{Duration, Instant};
 
 use reims_stream::input::PointerButton;
+use reims_stream::layout::TrafficLights;
 use reims_stream::types::{Rect, SurfaceId};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{BLACKNESS, BitBlt, HDC, PatBlt, SRCCOPY};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HCURSOR, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
-    SC_SIZE,
+    HTTOPLEFT, HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer,
+    LoadCursorW, SC_SIZE, SetTimer,
 };
 
 use super::super::mapping;
@@ -233,23 +234,6 @@ pub(super) fn guest_resize_rect(start_guest: Rect, start_host: Rect, new_host: R
     )
 }
 
-/// Converts a guest display point to client pixels for the current surface
-/// mapping (the inverse of the engine's client-to-guest tablet mapping).
-pub(super) fn guest_to_client(
-    guest_x: f64,
-    guest_y: f64,
-    visible: Rect,
-    client_w: u32,
-    client_h: u32,
-) -> (f64, f64) {
-    if visible.w <= 0 || visible.h <= 0 || client_w == 0 || client_h == 0 {
-        return (0.0, 0.0);
-    }
-    let x = (guest_x - f64::from(visible.x)) * f64::from(client_w) / f64::from(visible.w);
-    let y = (guest_y - f64::from(visible.y)) * f64::from(client_h) / f64::from(visible.h);
-    (x, y)
-}
-
 /// Destination/source crop for painting a stale DIB 1:1 into a resized client,
 /// anchored to the right and/or bottom edges. Returns
 /// `(dst_x, dst_y, src_x, src_y, width, height)`.
@@ -293,27 +277,16 @@ pub(super) fn anchored_blit_geometry(
     ))
 }
 
-fn client_point(win: &Window, guest_x: f64, guest_y: f64) -> Option<(f64, f64, u32, u32)> {
-    let placement = win.placement.as_ref()?;
-    let visible = placement.visible_rect;
-    let (client_w, client_h) = win.client_phys;
-    if visible.w <= 0 || visible.h <= 0 || client_w == 0 || client_h == 0 {
-        return None;
-    }
-    let (x, y) = guest_to_client(guest_x, guest_y, visible, client_w, client_h);
-    Some((x, y, client_w, client_h))
+fn guest_pointer_move(surface: SurfaceId, guest_x: f64, guest_y: f64) -> PresentEvent {
+    PresentEvent::Input(HostInputEvent::PointerMoveGuest {
+        surface,
+        x: guest_x,
+        y: guest_y,
+    })
 }
 
 fn emit_pointer_move(win: &Window, guest_x: f64, guest_y: f64) {
-    if let Some((x, y, surface_w, surface_h)) = client_point(win, guest_x, guest_y) {
-        win.emit(PresentEvent::Input(HostInputEvent::PointerMove {
-            surface: win.surface,
-            x,
-            y,
-            surface_w,
-            surface_h,
-        }));
-    }
+    win.emit(guest_pointer_move(win.surface, guest_x, guest_y));
 }
 
 fn emit_pointer_button(win: &Window, down: bool) {
@@ -489,23 +462,28 @@ pub(super) fn paint_anchored(
     };
 }
 
-/// Guest point for the green traffic-light button center in window-local
-/// points.
-pub(super) const ZOOM_BUTTON_LOCAL: (f64, f64) = (55.0, 14.0);
+/// Delay before the synthetic Option-click zoom sequence is emitted so a
+/// focus activation raised by the same host click reaches the guest first.
+pub(super) const ZOOM_ACTIVATION_DELAY_MS: u32 = 160;
+/// Window timer identifier for the deferred zoom click.
+const ZOOM_TIMER_ID: usize = 1;
 
-/// Option-click sequence (`AltLeft` down, left click at the green button,
-/// `AltLeft` up) for `surface`.
+/// Option-click sequence (`AltLeft` down, left click at the zoom button
+/// center, `AltLeft` up) for `surface`.
+///
+/// `lights` carries guest window-local button centers relative to `visible`;
+/// the move event uses absolute guest display points so it does not depend on
+/// potentially stale host/client geometry.
 pub(super) fn zoom_option_click_events(
     surface: SurfaceId,
     visible: Rect,
-    client_w: u32,
-    client_h: u32,
+    lights: TrafficLights,
 ) -> Vec<PresentEvent> {
-    if visible.w <= 0 || visible.h <= 0 || client_w == 0 || client_h == 0 {
+    if visible.w <= 0 || visible.h <= 0 {
         return Vec::new();
     }
-    let x = ZOOM_BUTTON_LOCAL.0 * f64::from(client_w) / f64::from(visible.w);
-    let y = ZOOM_BUTTON_LOCAL.1 * f64::from(client_h) / f64::from(visible.h);
+    let x = f64::from(visible.x) + lights.zoom.0;
+    let y = f64::from(visible.y) + lights.zoom.1;
     let key = |down| {
         PresentEvent::Input(HostInputEvent::Key {
             surface,
@@ -517,13 +495,7 @@ pub(super) fn zoom_option_click_events(
     };
     vec![
         key(true),
-        PresentEvent::Input(HostInputEvent::PointerMove {
-            surface,
-            x,
-            y,
-            surface_w: client_w,
-            surface_h: client_h,
-        }),
+        PresentEvent::Input(HostInputEvent::PointerMoveGuest { surface, x, y }),
         PresentEvent::Input(HostInputEvent::PointerButton {
             surface,
             button: PointerButton::Left,
@@ -538,18 +510,52 @@ pub(super) fn zoom_option_click_events(
     ]
 }
 
-/// Emits the Option-click zoom sequence for the green button without
-/// creating a macOS fullscreen Space.
+/// Emits the Option-click zoom sequence for the zoom button without creating
+/// a guest fullscreen Space.
 pub(super) fn emit_zoom_option_click(win: &Window, surface: SurfaceId) -> usize {
     let Some(placement) = win.placement.as_ref() else {
         return 0;
     };
-    let (client_w, client_h) = win.client_phys;
-    let events = zoom_option_click_events(surface, placement.visible_rect, client_w, client_h);
+    let events =
+        zoom_option_click_events(surface, placement.visible_rect, placement.traffic_lights);
     for event in &events {
         win.emit(event.clone());
     }
     events.len()
+}
+
+/// Schedules the synthetic zoom click after [`ZOOM_ACTIVATION_DELAY_MS`] so a
+/// focus activation triggered by clicking an inactive host window is
+/// processed before the click. Falls back to emitting immediately if the
+/// window timer cannot be armed.
+pub(super) fn schedule_zoom_option_click(win: &mut Window, hwnd: HWND) -> bool {
+    if win.zoom_timer_pending {
+        // SAFETY: `hwnd` is live; cancelling an armed timer for this window is
+        // always allowed.
+        let _ = unsafe { KillTimer(Some(hwnd), ZOOM_TIMER_ID) };
+    }
+    // SAFETY: `hwnd` is live and no timer callback is used; the timer is
+    // delivered as WM_TIMER to the surface window procedure.
+    let timer = unsafe { SetTimer(Some(hwnd), ZOOM_TIMER_ID, ZOOM_ACTIVATION_DELAY_MS, None) };
+    if timer != 0 {
+        win.zoom_timer_pending = true;
+        return true;
+    }
+    win.zoom_timer_pending = false;
+    let _ = emit_zoom_option_click(win, win.surface);
+    false
+}
+
+/// Handles `WM_TIMER`; returns `Some(emitted)` when the deferred zoom click
+/// fired and the message was consumed.
+pub(super) fn handle_zoom_timer(win: &mut Window, hwnd: HWND, timer_id: usize) -> Option<usize> {
+    if timer_id != ZOOM_TIMER_ID || !win.zoom_timer_pending {
+        return None;
+    }
+    // SAFETY: `hwnd` is live; the timer id belongs to this window.
+    let _ = unsafe { KillTimer(Some(hwnd), ZOOM_TIMER_ID) };
+    win.zoom_timer_pending = false;
+    Some(emit_zoom_option_click(win, win.surface))
 }
 
 #[cfg(test)]
@@ -681,19 +687,17 @@ mod tests {
     }
 
     #[test]
-    fn guest_client_mapping_round_trips_for_resize_pointer_targets() {
-        let visible = Rect::new(100, 80, 400, 300);
-        let (client_x, client_y) = guest_to_client(300.0, 230.0, visible, 1000, 750);
-        assert_eq!((client_x, client_y), (500.0, 375.0));
-        let (local_x, local_y) =
-            super::super::window::client_to_guest_local(client_x, client_y, (1000, 750), visible);
-        assert!((local_x - 200.0).abs() < 1e-9);
-        assert!((local_y - 150.0).abs() < 1e-9);
-        assert!(
-            (f64::from(visible.x) + local_x - 300.0).abs() < 1e-9
-                && (f64::from(visible.y) + local_y - 230.0).abs() < 1e-9
-        );
-        assert_eq!(guest_to_client(0.0, 0.0, Rect::EMPTY, 100, 100), (0.0, 0.0));
+    fn resize_drags_emit_guest_display_absolute_moves() {
+        let surface = app_surface_id(42);
+        let event = guest_pointer_move(surface, 300.0, 230.0);
+        match event {
+            PresentEvent::Input(HostInputEvent::PointerMoveGuest { surface: s, x, y }) => {
+                assert_eq!(s, surface);
+                assert!((x - 300.0).abs() < 1e-9);
+                assert!((y - 230.0).abs() < 1e-9);
+            }
+            other => panic!("expected guest-absolute pointer move, got {other:?}"),
+        }
     }
 
     #[test]
@@ -729,7 +733,8 @@ mod tests {
     fn zoom_option_click_sequence_presses_and_releases_alt_around_the_click() {
         let surface = app_surface_id(42);
         let visible = Rect::new(100, 80, 400, 300);
-        let events = zoom_option_click_events(surface, visible, 800, 600);
+        let lights = TrafficLights::STANDARD;
+        let events = zoom_option_click_events(surface, visible, lights);
         assert_eq!(events.len(), 5);
         assert_eq!(
             events[0],
@@ -742,19 +747,12 @@ mod tests {
             })
         );
         match &events[1] {
-            PresentEvent::Input(HostInputEvent::PointerMove {
-                surface: s,
-                x,
-                y,
-                surface_w,
-                surface_h,
-            }) => {
+            PresentEvent::Input(HostInputEvent::PointerMoveGuest { surface: s, x, y }) => {
                 assert_eq!(*s, surface);
-                assert!((*x - 110.0).abs() < 1e-9);
-                assert!((*y - 28.0).abs() < 1e-9);
-                assert_eq!((*surface_w, *surface_h), (800, 600));
+                assert!((*x - (f64::from(visible.x) + lights.zoom.0)).abs() < 1e-9);
+                assert!((*y - (f64::from(visible.y) + lights.zoom.1)).abs() < 1e-9);
             }
-            other => panic!("expected pointer move, got {other:?}"),
+            other => panic!("expected guest-absolute pointer move, got {other:?}"),
         }
         assert_eq!(
             events[2],
@@ -782,6 +780,26 @@ mod tests {
                 text: None,
             })
         );
-        assert!(zoom_option_click_events(surface, Rect::EMPTY, 800, 600).is_empty());
+        assert!(zoom_option_click_events(surface, Rect::EMPTY, lights).is_empty());
+    }
+
+    #[test]
+    fn zoom_option_click_targets_the_detected_zoom_center() {
+        let surface = app_surface_id(42);
+        let visible = Rect::new(50, 30, 800, 600);
+        let lights = TrafficLights {
+            close: (25.5, 25.5),
+            minimize: (48.5, 25.5),
+            zoom: (71.5, 25.5),
+        };
+        let events = zoom_option_click_events(surface, visible, lights);
+        match &events[1] {
+            PresentEvent::Input(HostInputEvent::PointerMoveGuest { surface: s, x, y }) => {
+                assert_eq!(*s, surface);
+                assert!((*x - 121.5).abs() < 1e-9);
+                assert!((*y - 55.5).abs() < 1e-9);
+            }
+            other => panic!("expected guest-absolute pointer move, got {other:?}"),
+        }
     }
 }

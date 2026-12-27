@@ -15,8 +15,8 @@ use reims_stream::blit::{
 };
 use reims_stream::damage::DamageRegion;
 use reims_stream::layout::{
-    FitTransform, GeometryPolicy, Layout, PlacementGeometry, SurfacePlacement, WindowKey,
-    WindowRole, visible_fb_region,
+    FitTransform, GeometryPolicy, Layout, PlacementGeometry, SurfacePlacement, TrafficLights,
+    WindowKey, WindowRole, visible_fb_region,
 };
 use reims_stream::types::{
     FrameBuffer, MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId, app_surface_id,
@@ -42,6 +42,7 @@ fn placement(surface: SurfaceId, key_id: u32, z: u32, fb_rect: Rect) -> SurfaceP
         geometry: PlacementGeometry::Mirrored { rect: fb_rect },
         focusable: true,
         show_in_taskbar: true,
+        traffic_lights: TrafficLights::STANDARD,
     }
 }
 

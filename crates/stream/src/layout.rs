@@ -16,6 +16,7 @@ mod occlusion;
 pub(crate) mod region;
 mod registry;
 mod solver;
+mod titlebar;
 mod tree;
 
 pub use occlusion::{CacheLimits, OcclusionCache, SamplePolicy};
@@ -26,6 +27,10 @@ pub use registry::{
 pub use solver::{
     FitTransform, HostGeometry, Layout, LayoutSolver, PlacementGeometry, SurfacePlacement,
     visible_fb_region,
+};
+pub use titlebar::{
+    TITLEBAR_SCAN_HEIGHT_PT, TITLEBAR_SCAN_WIDTH_PT, TrafficLights, detect_traffic_lights,
+    titlebar_scan_rect,
 };
 pub use tree::{
     AttachKind, FrontApp, FrontSource, GeometryPolicy, SYSTEM_BUNDLES, WindowKey, WindowNode,

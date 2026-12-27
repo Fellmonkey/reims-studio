@@ -192,6 +192,7 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         app_resize_transition: false,
         paint_anchor_right: false,
         paint_anchor_bottom: false,
+        zoom_timer_pending: false,
         rounded,
         owned: Vec::new(),
         client_phys: (client_w, client_h),
