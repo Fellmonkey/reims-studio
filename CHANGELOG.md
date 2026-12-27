@@ -20,6 +20,10 @@ All notable changes to Reims Studio are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- ARM engine builds: the bundle collector no longer expects a standalone `reims-restore` binary (upstream `reims-restore` is a library linked into `reims-ctl`, which now receives arm64 IPSW restore directly), so the `Build engines (ARM)` workflow builds and publishes ARM bundles again.
+
 ## [0.6.6] - 2026-12-27
 
 ### Fixed

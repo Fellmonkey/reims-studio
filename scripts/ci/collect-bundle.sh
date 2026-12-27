@@ -192,14 +192,6 @@ if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
   CARGO_TARGET_DIR="$root/target" \
     cargo build --release --locked --manifest-path "$root/crates/reims-ctl/Cargo.toml"
   cp "$root/target/release/reims-ctl" "$root/bundle/bin/"
-  if [[ "$guest_arch" == "arm64" ]]; then
-    # Upstream installs reims-restore beside reims-ctl where arm64 VMs run
-    # (the IPSW restore), so the ARM beta bundle carries it too. Same
-    # target dir: shared dependencies are not rebuilt.
-    CARGO_TARGET_DIR="$root/target" \
-      cargo build --release --locked --manifest-path "$root/crates/reims-restore/Cargo.toml"
-    cp "$root/target/release/reims-restore" "$root/bundle/bin/"
-  fi
 fi
 
 for binary in "$qemu_name" "$img_name" "$helper_name"; do

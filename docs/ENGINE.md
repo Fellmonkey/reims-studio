@@ -248,8 +248,10 @@ Triggers, jobs and artifacts:
 - The runner is `ubuntu-22.04-arm`, the prefix `linux_aarch64`, the emulator
   `qemu-system-aarch64` (an ARM host runs arm64 macOS guests under KVM), the
   guest payload the arm64e one from `guest/prebuilt-arm64e/set.toml`, and
-  the tools `reims-ctl` + `reims-restore` - no `reims-util`, no OVMF (arm64
-  VMs boot through the `reims-ctl`/Ambrosia restore path). The manifest is
+  the tool `reims-ctl` (arm64 IPSW restore lives in its linked
+  `reims-restore` library; upstream ships no standalone `reims-restore`
+  binary) - no `reims-util`, no OVMF (arm64 VMs boot through the
+  `reims-ctl`/Ambrosia restore path). The manifest is
   generated with `ENGINE_PREFIX=linux_aarch64`, `OS_NAME=linux` and
   `ARCH=aarch64` (so it carries `"arch": "aarch64"`) and the channel's usual
   capabilities plus the literal `arm-beta` marker that flags the bundle
