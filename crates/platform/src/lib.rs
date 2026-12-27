@@ -58,6 +58,7 @@ pub(crate) mod monitors;
 pub mod mounts;
 pub mod paths;
 pub mod preflight;
+pub mod present;
 pub(crate) mod proc;
 pub mod raw_disks;
 pub mod session;
@@ -115,6 +116,11 @@ pub use preflight::{
     AudioInput, Finding, GpuInput, GpuSelection, HostInput, Level, LinuxInput, NetworkInput,
     PreflightDoctor, PreflightInput, PreflightReport, VulkanInput, WhpxState, available_memory_mib,
     map_count_target,
+};
+pub use present::{
+    DragOutRequest, DragOutStatus, DragSink, HostDragEvent, PresentBackend, PresentChannels,
+    PresentCommand, PresentError, PresentEvent, PresentFault, PresentKind, PresentPlan,
+    UnsupportedBackend, Win32Backend, backend_for_host,
 };
 pub use proc::{
     BoundedToolError, elevation_helper, find_executable, is_executable_file,

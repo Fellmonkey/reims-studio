@@ -1,0 +1,535 @@
+//! Surface window lifecycle: creation, geometry updates, restacking, identity
+//! and destruction.
+#![expect(
+    unsafe_code,
+    reason = "Win32 window creation, positioning, icon messages and OLE drop-target registration are unsafe by their APIs; every block carries a SAFETY comment"
+)]
+
+use std::ffi::c_void;
+use std::path::Path;
+use std::sync::Arc;
+
+use reims_stream::layout::{PlacementGeometry, SurfacePlacement, WindowRole};
+use reims_stream::types::{Rect, SurfaceId};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Ole::RevokeDragDrop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, ICON_BIG, ICON_SMALL, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
+    WM_SETICON,
+};
+use windows::core::PCWSTR;
+
+use super::super::PresentFault;
+use super::super::mapping;
+use super::drop::SurfaceDrop;
+use super::host::HostState;
+use super::system;
+use super::window::Window;
+
+fn placement_logical_rect(placement: &SurfacePlacement) -> Option<Rect> {
+    match placement.geometry {
+        PlacementGeometry::Mirrored { rect } => Some(rect),
+        PlacementGeometry::Managed { size_points, .. } => {
+            let width = i32::try_from(size_points.w).ok()?;
+            let height = i32::try_from(size_points.h).ok()?;
+            Some(Rect::new(0, 0, width, height))
+        }
+    }
+}
+
+fn physical_content_rect(placement: &SurfacePlacement, scale: f32) -> Option<Rect> {
+    let logical = placement_logical_rect(placement)?;
+    let physical = mapping::logical_rect_to_physical(logical, scale);
+    if physical.w <= 0 || physical.h <= 0 {
+        return None;
+    }
+    Some(physical)
+}
+
+fn current_content_physical(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is live and `rect` is a valid RECT output.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect) }.ok()?;
+    let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: `hwnd` is live and `origin` is a valid POINT.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin) };
+    Some(Rect::new(
+        origin.x,
+        origin.y,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    ))
+}
+
+fn refresh_client_phys(raw: *mut Window) {
+    // SAFETY: `raw` is a live Window allocation.
+    let hwnd = unsafe { (*raw).hwnd };
+    let mut rect = RECT::default();
+    // SAFETY: the window handle is live and `rect` is a valid RECT output.
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect) }.is_ok() {
+        let width = u32::try_from(rect.right - rect.left).unwrap_or(0);
+        let height = u32::try_from(rect.bottom - rect.top).unwrap_or(0);
+        if width > 0 && height > 0 {
+            // SAFETY: `raw` is live and only this thread mutates it.
+            unsafe {
+                (*raw).client_phys = (width, height);
+            }
+        }
+    }
+}
+
+/// Ensures a host window exists for `placement` and updates its geometry,
+/// identity and buffer size. Returns the window pointer and whether it was
+/// newly created.
+pub(super) fn ensure_for_placement(
+    state: &mut HostState,
+    placement: &SurfacePlacement,
+) -> Option<(*mut Window, bool)> {
+    if let Some(&ptr) = state.windows.get(&placement.surface) {
+        update_window(state, ptr, placement);
+        return Some((ptr, false));
+    }
+    create_window(state, placement).map(|ptr| (ptr, true))
+}
+
+fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<*mut Window> {
+    let scale = mapping::sanitize_scale(state.host_scale);
+    let (style, ex_style, owned) = system::window_styles(
+        &placement.role,
+        placement.show_in_taskbar,
+        placement.focusable,
+    );
+    let owner_hwnd = if owned {
+        match &placement.role {
+            WindowRole::Sheet { owner, .. } | WindowRole::Popup { owner, .. } => {
+                state.windows.get(owner).map(|&ptr| {
+                    // SAFETY: every pointer in `state.windows` is a live Window.
+                    unsafe { (*ptr).hwnd }
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let physical = physical_content_rect(placement, scale).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
+    let outer =
+        system::outer_rect_for_content(physical, style, ex_style, mapping::dpi_for_scale(scale));
+    let logical = placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
+    let title = mapping::initial_title(placement.surface, &placement.key.app);
+    let client_w = u32::try_from(physical.w).unwrap_or(0);
+    let client_h = u32::try_from(physical.h).unwrap_or(0);
+    let events = state.events.clone();
+    let window = Box::new(Window {
+        surface: placement.surface,
+        hwnd: HWND(std::ptr::null_mut()),
+        style,
+        ex_style,
+        focusable: placement.focusable,
+        placement: Some(placement.clone()),
+        applied_logical_rect: Some(logical),
+        applied_logical_size: (
+            u32::try_from(logical.w).unwrap_or(0),
+            u32::try_from(logical.h).unwrap_or(0),
+        ),
+        applied_logical_origin: (logical.x, logical.y),
+        client_phys: (client_w, client_h),
+        presented: placement.visible_rect,
+        title: title.clone(),
+        bundle: placement.key.bundle.clone(),
+        app: placement.key.app.clone(),
+        icon_big: None,
+        icon_small: None,
+        dib: None,
+        suppress_user_events: true,
+        pointer_tracked: false,
+        wheel_dy: 0,
+        wheel_dx: 0,
+        cursor: state.cursor,
+        host_scale: scale,
+        events,
+        drop: None,
+        drop_registered: false,
+        visible: false,
+    });
+    let raw = Box::into_raw(window);
+    let class = system::to_wide("ReimsStreamSurface");
+    let title_wide = system::to_wide(&title);
+    let instance = system::module_instance();
+    // SAFETY: `raw` is a valid, exclusively owned Window pointer passed as
+    // the create parameter; the window procedure installs it in GWLP_USERDATA
+    // and the pointer stays valid until destroy_surface frees it.
+    let created = unsafe {
+        CreateWindowExW(
+            ex_style,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            style,
+            outer.x,
+            outer.y,
+            outer.w,
+            outer.h,
+            owner_hwnd,
+            None,
+            Some(instance),
+            Some(raw as *const c_void),
+        )
+    };
+    let hwnd = match created {
+        Ok(hwnd) => hwnd,
+        Err(_) => {
+            // SAFETY: CreateWindowExW failed, so no window references `raw`.
+            drop(unsafe { Box::from_raw(raw) });
+            let _ = state.events.send(super::super::PresentEvent::Fault(
+                PresentFault::WindowFailed {
+                    surface: Some(placement.surface),
+                },
+            ));
+            return None;
+        }
+    };
+    // SAFETY: `raw` is the live allocation created above and only this
+    // thread touches it.
+    unsafe {
+        (*raw).hwnd = hwnd;
+        (*raw).suppress_user_events = false;
+    }
+    refresh_client_phys(raw);
+    let fb = placement.fb_rect;
+    if let (Ok(width), Ok(height)) = (u32::try_from(fb.w), u32::try_from(fb.h))
+        && width > 0
+        && height > 0
+        // SAFETY: `raw` is live; `ensure_dib` only allocates GDI objects.
+        && !unsafe { (*raw).ensure_dib(width, height) }
+    {
+        let _ = state.events.send(super::super::PresentEvent::Fault(
+            PresentFault::PresentationFailed {
+                surface: placement.surface,
+            },
+        ));
+    }
+    let (bundle, app, title) = unsafe {
+        (
+            (*raw).bundle.clone(),
+            (*raw).app.clone(),
+            (*raw).title.clone(),
+        )
+    };
+    system::apply_window_identity(hwnd, &bundle, &app, &title, &state.exe);
+    // SAFETY: `raw` is live.
+    let presented = unsafe { (*raw).drop_presented() };
+    let drop = SurfaceDrop::new(
+        placement.surface,
+        hwnd,
+        state.sink.clone(),
+        Arc::clone(&state.coordinator),
+        presented,
+        state.display,
+    );
+    let registered = drop.register();
+    let initially_enabled = state
+        .drop_enabled
+        .get(&placement.surface)
+        .copied()
+        .unwrap_or(false);
+    if initially_enabled {
+        drop.set_enabled(true);
+    }
+    // SAFETY: `raw` is the live window allocation created above.
+    unsafe {
+        (*raw).drop = Some(drop);
+        (*raw).drop_registered = registered;
+    }
+    if !registered {
+        let _ = state
+            .events
+            .send(super::super::PresentEvent::Fault(PresentFault::DragFailed));
+    }
+    state.windows.insert(placement.surface, raw);
+    Some(raw)
+}
+
+fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePlacement) {
+    let scale = mapping::sanitize_scale(state.host_scale);
+    // SAFETY: `raw` is a live Window owned by `state.windows`; only this
+    // thread touches it and no reference is held across Win32 calls.
+    let (hwnd, style, ex_style) = unsafe { ((*raw).hwnd, (*raw).style, (*raw).ex_style) };
+    unsafe {
+        (*raw).placement = Some(placement.clone());
+        (*raw).focusable = placement.focusable;
+        (*raw).presented = placement.visible_rect;
+        (*raw).host_scale = scale;
+    }
+    let logical = placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
+    if let Some(physical) = physical_content_rect(placement, scale) {
+        let current = current_content_physical(hwnd);
+        if current != Some(physical) {
+            let outer = system::outer_rect_for_content(
+                physical,
+                style,
+                ex_style,
+                mapping::dpi_for_scale(scale),
+            );
+            // SAFETY: `raw` is live and only this thread mutates it.
+            unsafe {
+                (*raw).suppress_user_events = true;
+            }
+            // SAFETY: the window handle is live and the outer rectangle is
+            // computed for its current styles; no z-order or activation change
+            // is requested.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    outer.x,
+                    outer.y,
+                    outer.w,
+                    outer.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            // SAFETY: `raw` is live and only this thread mutates it.
+            unsafe {
+                (*raw).suppress_user_events = false;
+            }
+            refresh_client_phys(raw);
+        }
+    }
+    // SAFETY: `raw` is live and only this thread mutates it.
+    unsafe {
+        (*raw).applied_logical_rect = Some(logical);
+        (*raw).applied_logical_origin = (logical.x, logical.y);
+        (*raw).applied_logical_size = (
+            u32::try_from(logical.w).unwrap_or(0),
+            u32::try_from(logical.h).unwrap_or(0),
+        );
+    }
+    let fb = placement.fb_rect;
+    if let (Ok(width), Ok(height)) = (u32::try_from(fb.w), u32::try_from(fb.h))
+        && width > 0
+        && height > 0
+        // SAFETY: `raw` is live; `ensure_dib` only allocates GDI objects.
+        && !unsafe { (*raw).ensure_dib(width, height) }
+    {
+        let _ = state.events.send(super::super::PresentEvent::Fault(
+            PresentFault::PresentationFailed {
+                surface: placement.surface,
+            },
+        ));
+    }
+    // SAFETY: `raw` is live; field reads are copied out immediately.
+    let (app, title, identity_changed) = unsafe {
+        (
+            (*raw).app.clone(),
+            (*raw).title.clone(),
+            (*raw).bundle != placement.key.bundle || (*raw).app != placement.key.app,
+        )
+    };
+    if identity_changed {
+        let was_app_title = title.is_empty() || title == app;
+        let new_title = if was_app_title {
+            mapping::initial_title(placement.surface, &placement.key.app)
+        } else {
+            title
+        };
+        // SAFETY: `raw` is live and only this thread mutates it.
+        unsafe {
+            (*raw).bundle = placement.key.bundle.clone();
+            (*raw).app = placement.key.app.clone();
+            (*raw).title = new_title.clone();
+        }
+        system::apply_window_identity(
+            hwnd,
+            &placement.key.bundle,
+            &placement.key.app,
+            &new_title,
+            &state.exe,
+        );
+    }
+    // SAFETY: `raw` is live.
+    let presented = unsafe { (*raw).drop_presented() };
+    let drop_target = unsafe { (*raw).drop.clone() };
+    if let Some(drop_target) = drop_target {
+        drop_target.update_mapping(presented, state.display);
+    }
+}
+
+/// Destroys one surface window, revoking its drop target and releasing all
+/// GDI and icon resources.
+pub(super) fn destroy_surface(state: &mut HostState, surface: SurfaceId) {
+    let owned: Vec<SurfaceId> = state
+        .windows
+        .iter()
+        .filter_map(|(id, &ptr)| {
+            // SAFETY: every pointer in `state.windows` is a live Window.
+            let role = unsafe { (*ptr).placement.as_ref().map(|p| p.role.clone()) };
+            match role {
+                Some(WindowRole::Sheet { owner, .. } | WindowRole::Popup { owner, .. })
+                    if owner == surface =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    for child in owned {
+        destroy_surface(state, child);
+    }
+    let Some(raw) = state.windows.remove(&surface) else {
+        return;
+    };
+    // SAFETY: `raw` is a live Window allocation owned by `state.windows`.
+    let (hwnd, drop_target, registered) =
+        unsafe { ((*raw).hwnd, (*raw).drop.clone(), (*raw).drop_registered) };
+    if !hwnd.0.is_null() {
+        if let Some(drop_target) = &drop_target {
+            drop_target.synthetic_leave();
+        }
+        if registered {
+            // SAFETY: the drop target was registered on this live window on
+            // this OLE apartment thread.
+            let _ = unsafe { RevokeDragDrop(hwnd) };
+        }
+        // SAFETY: `hwnd` is a live window owned by this thread; DestroyWindow
+        // sends the destroy messages synchronously while `raw` is still alive.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+    state.last_z_order.retain(|entry| *entry != surface);
+    state.drop_enabled.remove(&surface);
+    // SAFETY: the window is destroyed and no message can reference `raw`
+    // anymore; the allocation is reclaimed here.
+    drop(unsafe { Box::from_raw(raw) });
+}
+
+pub(super) fn destroy_all(state: &mut HostState) {
+    let surfaces: Vec<SurfaceId> = state.windows.keys().copied().collect();
+    for surface in surfaces {
+        destroy_surface(state, surface);
+    }
+}
+
+/// Shows a surface window without activating it and repaints the client area.
+pub(super) fn show_surface(raw: *mut Window) {
+    // SAFETY: `raw` is a live Window allocation.
+    let hwnd = unsafe { (*raw).hwnd };
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is live; show state is mutated on the surface thread.
+    unsafe {
+        (*raw).suppress_user_events = true;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        (*raw).suppress_user_events = false;
+        (*raw).visible = true;
+    }
+    // SAFETY: repaint request on a live window; WM_PAINT is handled on this
+    // thread without touching HostState.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+    }
+}
+
+/// Hides a surface window without destroying it.
+pub(super) fn hide_surface(raw: *mut Window) {
+    // SAFETY: `raw` is a live Window allocation.
+    let hwnd = unsafe { (*raw).hwnd };
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is live and the window belongs to this thread.
+    unsafe {
+        (*raw).suppress_user_events = true;
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        (*raw).suppress_user_events = false;
+        (*raw).visible = false;
+        if let Some(drop) = &(*raw).drop {
+            drop.synthetic_leave();
+        }
+    }
+}
+
+/// Applies the desired front-to-back order when it changed.
+pub(super) fn restack_if_needed(state: &mut HostState, placements: &[SurfacePlacement]) {
+    let order: Vec<SurfaceId> = placements
+        .iter()
+        .filter(|placement| state.windows.contains_key(&placement.surface))
+        .map(|placement| placement.surface)
+        .collect();
+    if order == state.last_z_order {
+        return;
+    }
+    for surface in order.iter().rev() {
+        if let Some(&raw) = state.windows.get(surface) {
+            // SAFETY: `raw` is a live Window allocation.
+            let hwnd = unsafe { (*raw).hwnd };
+            if hwnd.0.is_null() {
+                continue;
+            }
+            // SAFETY: raises the live window to the top of the z-order
+            // without moving, resizing or activating it.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+    state.last_z_order = order;
+}
+
+/// Sets the window text and updates the stored title.
+pub(super) fn set_title(raw: *mut Window, title: &str) {
+    // SAFETY: `raw` is a live Window allocation.
+    let hwnd = unsafe {
+        (*raw).title = title.to_owned();
+        (*raw).hwnd
+    };
+    system::set_window_title(hwnd, title);
+}
+
+/// Loads and applies (or clears) the window icon from an ICO file.
+pub(super) fn set_icon(raw: *mut Window, icon: Option<&Path>) {
+    let (big, small) = icon.map(system::load_window_icons).unwrap_or((None, None));
+    let big_lparam = big.as_ref().map_or(0, |icon| icon.0 as isize);
+    let small_lparam = small.as_ref().map_or(0, |icon| icon.0 as isize);
+    // SAFETY: `raw` is a live Window allocation and these fields are only
+    // touched on this thread.
+    let (old_big, old_small, hwnd) = unsafe {
+        let old_big = std::mem::replace(&mut (*raw).icon_big, big);
+        let old_small = std::mem::replace(&mut (*raw).icon_small, small);
+        (old_big, old_small, (*raw).hwnd)
+    };
+    if !hwnd.0.is_null() {
+        // SAFETY: `hwnd` is live and the icon handles stay owned by `Window`
+        // until replaced or destroyed.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(usize::try_from(ICON_BIG).unwrap_or(0))),
+                Some(LPARAM(big_lparam)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(usize::try_from(ICON_SMALL).unwrap_or(0))),
+                Some(LPARAM(small_lparam)),
+            );
+        }
+    }
+    if let Some(old) = old_big {
+        system::destroy_icon(old);
+    }
+    if let Some(old) = old_small {
+        system::destroy_icon(old);
+    }
+}
