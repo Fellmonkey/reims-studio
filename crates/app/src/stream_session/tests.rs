@@ -367,6 +367,14 @@ fn effect_mapping_covers_logs_bell_clipboard_and_faults() {
         &mut status,
         &EngineEffect::GeometryChangedByUser { surface: 4 },
     ));
+    outcomes.extend(apply_effect(
+        &mut status,
+        &EngineEffect::RaiseWindow {
+            surface: 5,
+            pid: 502,
+            window_id: 42,
+        },
+    ));
     outcomes.extend(apply_effect(&mut status, &EngineEffect::Bell));
     outcomes.extend(apply_effect(
         &mut status,
@@ -386,12 +394,16 @@ fn effect_mapping_covers_logs_bell_clipboard_and_faults() {
             key: "stream-notice-windows-stale",
         },
     ));
-    assert_eq!(outcomes.len(), 13);
+    assert_eq!(outcomes.len(), 14);
     assert!(
         outcomes
             .iter()
             .all(|outcome| matches!(outcome, EffectOutcome::Log(_)))
     );
+    assert!(outcomes.iter().any(|outcome| match outcome {
+        EffectOutcome::Log(line) => line.contains("activated guest window 42 (pid 502)"),
+        _ => false,
+    }));
     assert!(
         !outcomes.iter().any(|outcome| match outcome {
             EffectOutcome::Log(line) => line.contains("secret clipboard text"),

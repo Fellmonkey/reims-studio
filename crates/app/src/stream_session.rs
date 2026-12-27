@@ -294,6 +294,7 @@ impl StreamSession {
         view: CoreView,
         feed: BridgeWindowsFeed,
         relay: Option<DragInRelay>,
+        apps_jobs: Option<reims_guest_bridge::AppsJobService>,
     ) -> Result<Self, String> {
         let runtime_dir = crate::vm_paths::runtime_dir(root, vm_name);
         if read_stream_endpoint(&runtime_dir)
@@ -332,7 +333,7 @@ impl StreamSession {
             let relay = relay.clone();
             Box::new(move |event| relay.submit_host_event(event, None))
         };
-        let engine_config = StreamEngineConfig::new(
+        let mut engine_config = StreamEngineConfig::new(
             root,
             vm_name,
             engine_view(view),
@@ -344,6 +345,10 @@ impl StreamSession {
         .with_window_source(Box::new(BridgeWindowSource::from_feed(feed)))
         .with_drag_handler(handler)
         .with_power(power_from_config(config));
+        if let Some(service) = apps_jobs {
+            engine_config = engine_config
+                .with_raise_handler(crate::bridge::apps::raise_window_handler(service));
+        }
         let engine = match StreamEngine::spawn(engine_config, mux.clone()) {
             Ok(engine) => engine,
             Err(error) => {
@@ -677,8 +682,9 @@ pub(crate) fn attach_session(
         }
     };
     let relay = crate::bridge::sessions::drag_in_relay(studio, vm_name);
+    let apps_jobs = crate::bridge::sessions::apps_jobs(studio, vm_name);
     let root = studio.portable_root.clone();
-    match StreamSession::start(&root, vm_name, config, view, feed, relay) {
+    match StreamSession::start(&root, vm_name, config, view, feed, relay, apps_jobs) {
         Ok(session) => {
             studio.stream.session = Some(session);
             if let Some(session) = studio.stream.session.as_ref() {

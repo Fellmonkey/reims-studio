@@ -124,8 +124,10 @@ pub struct SurfaceBlits {
     /// Ops sorted by destination `(y, x)`; coverage is bounded by damage,
     /// expose, cache fills and the surface's visible region.
     pub ops: Vec<BlitOp>,
-    /// `true` when the surface was just shown (present in `expose`): the
-    /// backend should clear the surface background before applying `ops`.
+    /// `true` when the surface was exposed and `ops` cover its whole buffer
+    /// with a complete valid frame: the backend may clear the background
+    /// before applying `ops`. Partial exposes keep `clears` false so existing
+    /// pixels are not replaced with black holes.
     pub clears: bool,
 }
 
@@ -141,7 +143,9 @@ pub struct SurfaceBlits {
 /// - Cache-fill ops copy from [`BlitSource::Window`] for each cache-fill
 ///   region clipped to the same bounds, minus master-covered pixels (master
 ///   wins). Cache ops are disjoint from master ops and from each other.
-/// - `clears` is `true` when the surface appears in `expose`.
+/// - `clears` is `true` only when the surface appears in `expose` and the
+///   resulting ops cover the whole destination buffer (a complete valid
+///   frame); incomplete exposes leave it `false`.
 ///
 /// At most [`MAX_DAMAGE_RECTS`] ops are emitted per surface; cache fills are
 /// dropped first when the budget is exhausted. Master ops are pairwise disjoint
@@ -227,11 +231,11 @@ impl PlanContext<'_, '_> {
         let visible = visible_fb_region(self.layout, surface);
         let visible_allowed = visible.clipped(allowed);
 
-        let mut clears = false;
+        let mut clears_requested = false;
         let mut exposed = DamageRegion::empty();
         for &(exposed_surface, rect) in self.expose {
             if exposed_surface == surface {
-                clears = true;
+                clears_requested = true;
                 exposed.add(rect);
             }
         }
@@ -289,6 +293,7 @@ impl PlanContext<'_, '_> {
             }
         }
 
+        let clears = clears_requested && ops_cover_surface(&ops, fb_rect, dst_size);
         if ops.is_empty() && !clears {
             return None;
         }
@@ -299,6 +304,75 @@ impl PlanContext<'_, '_> {
             clears,
         })
     }
+}
+
+/// Whether `ops` cover the entire destination buffer (a complete valid frame
+/// for `fb_rect`).
+fn ops_cover_surface(ops: &[BlitOp], fb_rect: Rect, dst_size: (u32, u32)) -> bool {
+    let (Ok(width), Ok(height)) = (u32::try_from(fb_rect.w), u32::try_from(fb_rect.h)) else {
+        return false;
+    };
+    if width == 0 || height == 0 || width != dst_size.0 || height != dst_size.1 {
+        return false;
+    }
+    let bounds = Rect::new(0, 0, fb_rect.w, fb_rect.h);
+    let mut rects = Vec::with_capacity(ops.len());
+    for op in ops {
+        let (Ok(px), Ok(py)) = (i32::try_from(op.dst_x), i32::try_from(op.dst_y)) else {
+            return false;
+        };
+        let (Ok(pw), Ok(rows)) = (i32::try_from(op.row_bytes / 4), i32::try_from(op.rows)) else {
+            return false;
+        };
+        let rect = Rect::new(px, py, pw, rows).intersection(bounds);
+        if !rect.is_empty() {
+            rects.push(rect);
+        }
+    }
+    covered_area(&rects, bounds) == bounds.area()
+}
+
+/// Exact union area of `rects` inside `bounds` by coordinate compression.
+fn covered_area(rects: &[Rect], bounds: Rect) -> i64 {
+    if bounds.is_empty() || rects.is_empty() {
+        return 0;
+    }
+    let mut xs = vec![bounds.x, bounds.right()];
+    let mut ys = vec![bounds.y, bounds.bottom()];
+    for rect in rects {
+        let clipped = rect.intersection(bounds);
+        if clipped.is_empty() {
+            continue;
+        }
+        xs.push(clipped.x);
+        xs.push(clipped.right());
+        ys.push(clipped.y);
+        ys.push(clipped.bottom());
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut area = 0_i64;
+    for pair_x in xs.windows(2) {
+        let (x0, x1) = (pair_x[0], pair_x[1]);
+        if x1 <= x0 {
+            continue;
+        }
+        for pair_y in ys.windows(2) {
+            let (y0, y1) = (pair_y[0], pair_y[1]);
+            if y1 <= y0 {
+                continue;
+            }
+            let covered = rects.iter().any(|rect| {
+                rect.x <= x0 && x1 <= rect.right() && rect.y <= y0 && y1 <= rect.bottom()
+            });
+            if covered {
+                area = area.saturating_add(i64::from(x1 - x0).saturating_mul(i64::from(y1 - y0)));
+            }
+        }
+    }
+    area
 }
 
 fn make_master_op(

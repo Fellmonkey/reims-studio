@@ -3,12 +3,11 @@
 use std::time::Duration;
 
 use reims_platform::present::PresentEvent;
-use reims_stream::blit::BlitSource;
-use reims_stream::input::{HostInputEvent, HostKey, SurfacePoints, TabletMapper};
-use reims_stream::types::{Rect, Size, WindowInfo, app_surface_id};
+use reims_stream::input::{HostInputEvent, HostKey};
+use reims_stream::types::{Rect, WindowInfo, app_surface_id};
 
 use super::harness::{
-    FakeRfbAuth, RecordedCommand, Rig, app_window, placement, placements_with_surface,
+    FakeRfbAuth, RecordedCommand, Rig, Setup, app_window, placement, placements_with_surface,
     snapshot_with, wait_until,
 };
 use crate::stream_engine::engine::EngineEffect;
@@ -51,79 +50,6 @@ fn button_event(button: &str, down: bool) -> serde_json::Value {
         "type": "btn",
         "data": { "down": down, "button": button },
     })
-}
-
-#[test]
-fn later_damage_in_another_window_never_uses_cache_ops_or_rewrites_the_first() {
-    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
-    let first = app_surface_id(42);
-    let second = app_surface_id(43);
-    let snapshot = presentation_snapshot(
-        1,
-        vec![
-            app_window(42, 100, 80, 400, 300),
-            app_window(43, 600, 200, 300, 200),
-        ],
-        Some(501),
-    );
-    rig.windows.send_snapshot(snapshot);
-    let initial = rig
-        .backend
-        .wait_present(T, |plan| {
-            placements_with_surface(plan, first) && placements_with_surface(plan, second)
-        })
-        .expect("initial plan");
-
-    // Damage inside the first window.
-    rig.rfb.queue_update(6, 6, 6, 6, 0xAA);
-    let first_plan = rig
-        .backend
-        .wait_present(T, |plan| {
-            plan.revision > initial.revision
-                && plan
-                    .blits
-                    .iter()
-                    .any(|blits| blits.surface == first && !blits.ops.is_empty())
-        })
-        .expect("plan with first-window damage");
-    for blits in &first_plan.blits {
-        assert!(
-            blits.ops.iter().all(|op| op.source == BlitSource::Master),
-            "no window cache ops may be planned"
-        );
-    }
-
-    // A later damage in the second window must not produce any op (cache or
-    // otherwise) for the first window.
-    rig.rfb.queue_update(29, 13, 4, 4, 0xBB);
-    let second_plan = rig
-        .backend
-        .wait_present(T, |plan| {
-            plan.revision > first_plan.revision
-                && plan
-                    .blits
-                    .iter()
-                    .any(|blits| blits.surface == second && !blits.ops.is_empty())
-        })
-        .expect("plan with second-window damage");
-    for blits in &second_plan.blits {
-        assert!(
-            blits.ops.iter().all(|op| op.source == BlitSource::Master),
-            "no window cache ops may be planned"
-        );
-    }
-    if let Some(first_blits) = second_plan
-        .blits
-        .iter()
-        .find(|blits| blits.surface == first)
-    {
-        assert!(
-            first_blits.ops.is_empty(),
-            "damage in another window must not rewrite the first window"
-        );
-        assert!(!first_blits.clears);
-    }
-    rig.shutdown();
 }
 
 #[test]
@@ -370,40 +296,55 @@ fn focus_uses_the_focused_surface_for_modifier_context() {
 }
 
 #[test]
-fn focus_activation_click_is_queued_before_later_keys() {
-    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+fn focus_emits_raise_request_without_pointer_motion_or_delayed_click() {
+    let raised = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i32, u32)>::new()));
+    let captured = std::sync::Arc::clone(&raised);
+    let mut rig = Rig::start_with(
+        Setup {
+            raise_handler: Some(std::sync::Arc::new(move |pid, window_id| {
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((pid, window_id));
+            })),
+            ..Setup::default()
+        },
+        FakeRfbAuth::VncNoCheck,
+    );
     let surface = app_surface_id(42);
     let mut window = app_window(42, 100, 80, 400, 300);
+    window.pid = 502;
     window.bundle = String::from("com.apple.TextEdit");
     window.app = String::from("TextEdit");
     rig.windows
         .send_snapshot(presentation_snapshot(1, vec![window], Some(501)));
-    let initial = rig
-        .backend
+    rig.backend
         .wait_present(T, |plan| placements_with_surface(plan, surface))
         .expect("initial plan");
-    let placed = placement(&initial, surface).expect("placement");
-    let visible = placed.visible_rect;
-
-    let click_guest_x = visible.x + (visible.w / 2).max(90);
-    let click_guest_y = visible.y + 10;
-    let points = SurfacePoints {
-        origin_x: visible.x,
-        origin_y: visible.y,
-        w: u32::try_from(visible.w).expect("width"),
-        h: u32::try_from(visible.h).expect("height"),
-    };
-    let (expected_x, expected_y) = TabletMapper::map_local(
-        points,
-        f64::from(click_guest_x - visible.x),
-        f64::from(click_guest_y - visible.y),
-        points.w,
-        points.h,
-        Size { w: 1440, h: 900 },
-    );
 
     rig.backend
         .send_event(PresentEvent::Input(HostInputEvent::Focus { surface }));
+    assert!(
+        rig.wait_effect(T, |effect| matches!(
+            effect,
+            EngineEffect::RaiseWindow {
+                surface: s,
+                pid: 502,
+                window_id: 42
+            } if *s == surface
+        ))
+        .is_some(),
+        "focus must emit the non-pointer raise effect"
+    );
+    assert!(
+        wait_until(T, || {
+            raised
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&(502, 42))
+        }),
+        "focus must request the guest raise_window job"
+    );
     rig.backend
         .send_event(PresentEvent::Input(HostInputEvent::Key {
             surface,
@@ -416,38 +357,25 @@ fn focus_activation_click_is_queued_before_later_keys() {
         wait_until(T, || qmp_events(&rig).contains(&key_event("a", true))),
         "key event reaches QMP"
     );
+    std::thread::sleep(Duration::from_millis(120));
     let events = qmp_events(&rig);
-    let key_index = events
-        .iter()
-        .position(|event| *event == key_event("a", true))
-        .expect("key event");
-    let click_down = events[..key_index]
-        .iter()
-        .position(|event| *event == button_event("left", true));
     assert!(
-        click_down.is_some(),
-        "synthetic titlebar click must be queued before the key"
+        !events
+            .iter()
+            .any(|event| event.get("type").and_then(|v| v.as_str()) == Some("abs")),
+        "focus must never move the guest pointer"
     );
-    let click_down = click_down.expect("click index");
     assert!(
-        events[..click_down].iter().any(|event| {
-            event.get("type").and_then(|v| v.as_str()) == Some("abs")
-                && event.pointer("/data/axis").and_then(|v| v.as_str()) == Some("x")
-                && event.pointer("/data/value").and_then(|v| v.as_u64())
-                    == Some(u64::from(expected_x))
-        }),
-        "click must point at the guest title band point"
+        !events
+            .iter()
+            .any(|event| event.get("type").and_then(|v| v.as_str()) == Some("btn")),
+        "focus must never synthesize a pointer click"
     );
-    assert!(events[..key_index].iter().any(|event| {
-        event.get("type").and_then(|v| v.as_str()) == Some("abs")
-            && event.pointer("/data/axis").and_then(|v| v.as_str()) == Some("y")
-            && event.pointer("/data/value").and_then(|v| v.as_u64()) == Some(u64::from(expected_y))
-    }));
     rig.shutdown();
 }
 
 #[test]
-fn forwarded_click_cancels_standalone_focus_activation_click() {
+fn forwarded_click_reaches_guest_without_focus_pointer_motion() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let surface = app_surface_id(42);
     rig.windows.send_snapshot(presentation_snapshot(
@@ -478,19 +406,32 @@ fn forwarded_click_cancels_standalone_focus_activation_click() {
         .iter()
         .filter(|event| **event == button_event("left", true))
         .count();
-    assert_eq!(left_down, 1, "only the forwarded click is sent");
+    assert_eq!(left_down, 1, "the forwarded click is sent once");
     assert!(
         !events
             .iter()
-            .any(|event| { event.get("type").and_then(|v| v.as_str()) == Some("abs") }),
-        "cancelled activation must not emit a synthetic titlebar pointer move"
+            .any(|event| event.get("type").and_then(|v| v.as_str()) == Some("abs")),
+        "focus and forwarded clicks must not emit synthetic pointer motion"
     );
     rig.shutdown();
 }
 
 #[test]
-fn focus_on_hidden_or_tiny_surface_skips_activation_click() {
-    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+fn hidden_surface_skips_raise_while_visible_tiny_surface_raises() {
+    let raised = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i32, u32)>::new()));
+    let captured = std::sync::Arc::clone(&raised);
+    let mut rig = Rig::start_with(
+        Setup {
+            raise_handler: Some(std::sync::Arc::new(move |pid, window_id| {
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((pid, window_id));
+            })),
+            ..Setup::default()
+        },
+        FakeRfbAuth::VncNoCheck,
+    );
     let hidden = app_surface_id(43);
     let mut hidden_window = app_window(43, 600, 200, 300, 200);
     hidden_window.minimized = true;
@@ -513,23 +454,61 @@ fn focus_on_hidden_or_tiny_surface_skips_activation_click() {
         .send_event(PresentEvent::Input(HostInputEvent::Focus {
             surface: hidden,
         }));
-    let _ = hidden;
     std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        raised
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty(),
+        "hidden surface must not trigger activation"
+    );
     assert!(
         qmp_events(&rig)
             .iter()
-            .all(|event| event.get("type").and_then(|v| v.as_str()) != Some("btn")),
-        "hidden surface must not trigger an activation click"
+            .all(|event| event.get("type").and_then(|v| v.as_str()) != Some("abs")),
+        "hidden surface must not move the guest pointer"
     );
     rig.backend
         .send_event(PresentEvent::Input(HostInputEvent::Focus { surface: tiny }));
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
-        qmp_events(&rig)
-            .iter()
-            .all(|event| event.get("type").and_then(|v| v.as_str()) != Some("btn")),
-        "tiny surface must not trigger an activation click"
+        wait_until(T, || {
+            raised
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&(501, 44))
+        }),
+        "visible tiny window still raises without pointer activation"
     );
+    rig.shutdown();
+}
+
+#[test]
+fn geometry_settled_forces_a_reconciliation_present() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    rig.backend
+        .send_event(PresentEvent::GeometrySettled { surface });
+    let reconciled = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && placements_with_surface(plan, surface)
+                && plan
+                    .blits
+                    .iter()
+                    .all(|blits| blits.ops.is_empty() && !blits.clears)
+        })
+        .expect("post-resize reconciliation present");
+    assert!(reconciled.revision > initial.revision);
     rig.shutdown();
 }
 
