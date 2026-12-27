@@ -77,7 +77,12 @@ windows-sys = { workspace = true, features = [
 # extension features, and there is no `ewmh` feature gate in x11rb — the
 # EWMH atoms are interned and read manually.
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["shm"] }
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+smithay-client-toolkit.workspace = true
+calloop.workspace = true
+memmap2.workspace = true
 
 [lints]
 workspace = true
