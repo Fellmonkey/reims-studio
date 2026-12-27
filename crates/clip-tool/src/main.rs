@@ -149,6 +149,14 @@ fn wayland_tool(parsed: &ParsedArgs) -> Option<(&'static str, Vec<String>, std::
     Some((tool, args, path))
 }
 
+/// Whether dispatch should take the native X11 backend: the serving child
+/// always serves X11, and any session whose `$DISPLAY` accepts a connection
+/// (X11 or XWayland) uses it rather than spawning a Wayland helper window.
+#[cfg(any(target_os = "linux", test))]
+fn prefers_x11(daemon_child: bool, x_server_reachable: bool) -> bool {
+    daemon_child || x_server_reachable
+}
+
 /// Top-level dispatch after parsing: the native X11 backend first whenever an X
 /// server is reachable (XWayland bridges Wayland sessions without a helper
 /// window), the system `wl-copy`/`wl-paste` only on a pure Wayland session
@@ -156,7 +164,7 @@ fn wayland_tool(parsed: &ParsedArgs) -> Option<(&'static str, Vec<String>, std::
 fn dispatch_tool(parsed: &ParsedArgs) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        if is_daemon_child() || x11::reachable() {
+        if prefers_x11(is_daemon_child(), x11::reachable()) {
             return x11::run(parsed);
         }
         if let Some((tool, args, path)) = wayland_tool(parsed) {
@@ -212,4 +220,16 @@ fn main() {
         _ => dispatch_tool(&parsed),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefers_x11;
+
+    #[test]
+    fn prefers_native_x11_whenever_the_x_server_is_reachable() {
+        assert!(prefers_x11(false, true));
+        assert!(prefers_x11(true, false));
+        assert!(!prefers_x11(false, false));
+    }
 }
