@@ -14,7 +14,7 @@ use reims_stream::keymap::ModifierContext;
 use reims_stream::layout::{LayoutSolver, SurfaceLifecycle, WindowTree, visible_fb_region};
 use reims_stream::session_sm::{FailureReason, SessionEvent, SessionPhase};
 use reims_stream::types::{
-    MAC_DESKTOP_SURFACE_ID, MENUBAR_SURFACE_ID, Rect, StreamView, SurfaceId, WindowEvent,
+    MAC_DESKTOP_SURFACE_ID, MENUBAR_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent,
 };
 
 use super::rfb_io::{RfbFailure, RfbNotice};
@@ -158,12 +158,18 @@ impl Engine {
     }
 
     fn update_display_command(&mut self) {
-        let Some(snapshot) = &self.window_snapshot else {
-            return;
-        };
-        let size = reims_stream::types::Size {
-            w: snapshot.disp[0],
-            h: snapshot.disp[1],
+        let size = match &self.window_snapshot {
+            Some(snapshot) => Size {
+                w: snapshot.disp[0],
+                h: snapshot.disp[1],
+            },
+            None => {
+                let guard = lock_frame(&self.frame);
+                Size {
+                    w: u32::from(guard.width),
+                    h: u32::from(guard.height),
+                }
+            }
         };
         if size.w == 0 || size.h == 0 {
             return;
@@ -406,12 +412,20 @@ impl Engine {
         if fb_w == 0 || fb_h == 0 {
             return;
         }
-        let Some(snapshot) = self.window_snapshot.clone() else {
-            return;
-        };
-        let snapshot_seq = snapshot.seq;
+        let snapshot_seq = self
+            .window_snapshot
+            .as_ref()
+            .map_or(self.last_snapshot_seq, |snapshot| snapshot.seq);
+        let mut tree = self.tree.clone();
+        if tree.display_points.w == 0 || tree.display_points.h == 0 {
+            tree.display_points = Size {
+                w: u32::from(fb_w),
+                h: u32::from(fb_h),
+            };
+        }
+        self.update_display_command();
         let layout = LayoutSolver::solve(
-            &self.tree,
+            &tree,
             &self.registry,
             self.policy,
             self.view,
