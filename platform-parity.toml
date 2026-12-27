@@ -61,7 +61,9 @@ schema = 1
 # are OS-bound pure helpers, each exercised on the OS that compiles it.
 # 92 -> 89 (2026-12-27): the autostart path/content helpers are now ungated
 # host-mutation commands compiled and tested on every host.
-"crates/platform" = 89
+# 89 -> 93 (2026-12-27): Linux-gated X11 surface backend helpers (keysym
+# mapping, XDND URI lists, cursor masks and input/geometry math).
+"crates/platform" = 93
 
 # Public items that exist on one declared OS and not another. Each entry is
 # a ratchet: when a counterpart lands, the entry goes stale and fails.
@@ -130,3 +132,15 @@ family = "crates/platform/src/lib"
 item = "mod x11"
 missing = ["windows"]
 reason = "The X11 backend is Linux-only; Windows uses the Win32 window APIs."
+
+[[os_divergence]]
+family = "crates/platform/src/present/mod"
+item = "fn start"
+missing = ["windows"]
+reason = "Starts the Linux X11 Surface Host Thread and its X11 connection; Windows uses the Win32 Surface Host Thread instead."
+
+[[os_divergence]]
+family = "crates/platform/src/present/mod"
+item = "struct CommandQueue"
+missing = ["windows"]
+reason = "Queues presentation commands and wake-ups for the Linux X11 Surface Host Thread; the Win32 backend has its own command forwarder."
