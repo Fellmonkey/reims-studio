@@ -550,6 +550,7 @@ fn serve_rfb_connection(
                 }
             } else {
                 lock(shared).full_requests += 1;
+                awaiting_incremental = false;
                 send_raw_update(&mut stream, 0, 0, width, height, fill)?;
             }
         }

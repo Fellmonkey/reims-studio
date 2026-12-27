@@ -207,7 +207,9 @@ pub enum SessionEvent {
         at_ms: u64,
     },
     /// First `wingeom` hello/snapshot or successful user poll proves an Aqua
-    /// session exists.
+    /// session exists. During `Waking` any fresh window-feed message also
+    /// proves the window feed is fresh without requiring a new snapshot
+    /// sequence.
     AquaSessionSeen {
         /// Event timestamp from the bridge feed.
         at_ms: u64,

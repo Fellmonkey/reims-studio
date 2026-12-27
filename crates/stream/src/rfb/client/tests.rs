@@ -144,6 +144,50 @@ fn request_full_refresh_defers_until_update_completes() {
 }
 
 #[test]
+fn request_full_refresh_now_supersedes_an_in_flight_request() {
+    let (mut client, _) = new_client(test_config(None, true));
+    feed_ok(&mut client, &handshake_none(64, 48, b"T"));
+    let mut expected = prefix_none();
+    expected.extend_from_slice(&fur(false, 64, 48));
+    expect_outgoing(&mut client, &expected);
+
+    client.request_full_refresh();
+    assert!(client.poll_outgoing().is_empty());
+    assert!(client.awaiting_update());
+
+    client.request_full_refresh_now();
+    assert_eq!(client.poll_outgoing(), fur(false, 64, 48));
+    assert!(client.awaiting_update());
+
+    let events = feed_ok(&mut client, &fb_update(&[]));
+    assert!(events.is_empty());
+    assert_eq!(client.poll_outgoing(), fur(true, 64, 48));
+    assert!(client.awaiting_update());
+}
+
+#[test]
+fn request_full_refresh_now_while_disabled_arms_pending_full() {
+    let (mut client, _) = new_client(test_config(None, false));
+    feed_ok(&mut client, &handshake_none(16, 12, b"X"));
+    expect_outgoing(&mut client, &prefix_none());
+    client.set_requests_enabled(true);
+    assert_eq!(client.poll_outgoing(), fur(true, 16, 12));
+    client.set_requests_enabled(false);
+    assert!(client.awaiting_update());
+
+    client.request_full_refresh_now();
+    assert!(client.poll_outgoing().is_empty());
+    let events = feed_ok(&mut client, &fb_update(&[]));
+    assert!(events.is_empty());
+    assert!(!client.awaiting_update());
+    assert!(client.poll_outgoing().is_empty());
+
+    client.set_requests_enabled(true);
+    assert_eq!(client.poll_outgoing(), fur(false, 16, 12));
+    assert!(client.awaiting_update());
+}
+
+#[test]
 fn request_full_refresh_before_ready_is_used_by_initial_request() {
     let (mut client, _) = new_client(test_config(None, true));
     client.request_full_refresh();

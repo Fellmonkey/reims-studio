@@ -336,6 +336,93 @@ fn pause_wake_flow_requires_frames_and_newer_snapshot() {
 }
 
 #[test]
+fn waking_completes_on_fresh_feed_signal_and_full_frame_without_newer_snapshot() {
+    let mut sm = SessionMachine::new();
+    start_to_live(&mut sm, 0);
+    let _ = sm.on_event(
+        SessionEvent::PauseRequested {
+            reason: PauseReason::User,
+        },
+        100,
+    );
+    // A feed message while paused does not carry over into the wake.
+    let _ = sm.on_event(SessionEvent::AquaSessionSeen { at_ms: 150 }, 150);
+    let fx = sm.on_event(
+        SessionEvent::WakeRequested {
+            reason: WakeReason::Tray,
+        },
+        200,
+    );
+    assert_eq!(
+        fx,
+        vec![SessionEffect::SendQmpCont, SessionEffect::ResyncGuestClock]
+    );
+    let fx = sm.on_event(SessionEvent::Resumed, 210);
+    assert_eq!(
+        fx,
+        vec![
+            SessionEffect::SetRequestsEnabled(true),
+            SessionEffect::RequestFullRefresh,
+        ]
+    );
+    // Full frame alone is not enough, and the old snapshot sequence does not
+    // count as fresh.
+    assert!(
+        sm.on_event(SessionEvent::FullFrame { at_ms: 220 }, 220)
+            .is_empty()
+    );
+    assert!(
+        sm.on_event(SessionEvent::WindowsSnapshot { seq: 5, at_ms: 230 }, 230)
+            .is_empty()
+    );
+    assert_eq!(*sm.phase(), SessionPhase::Waking);
+    // A fresh window-feed heartbeat after wake completes together with the
+    // full frame.
+    let fx = sm.on_event(SessionEvent::AquaSessionSeen { at_ms: 240 }, 240);
+    assert_eq!(
+        fx,
+        vec![
+            SessionEffect::ResyncComplete,
+            SessionEffect::PublishSnapshot,
+        ]
+    );
+    assert_eq!(*sm.phase(), SessionPhase::Live);
+    assert_eq!(sm.status(), SessionStatus::Connected);
+
+    // Mirror order: fresh heartbeat first, full frame second.
+    let mut other = SessionMachine::new();
+    start_to_live(&mut other, 0);
+    let _ = other.on_event(
+        SessionEvent::PauseRequested {
+            reason: PauseReason::User,
+        },
+        100,
+    );
+    let _ = other.on_event(
+        SessionEvent::WakeRequested {
+            reason: WakeReason::Tray,
+        },
+        200,
+    );
+    let _ = other.on_event(SessionEvent::Resumed, 210);
+    assert!(
+        other
+            .on_event(SessionEvent::AquaSessionSeen { at_ms: 220 }, 220)
+            .is_empty()
+    );
+    assert_eq!(*other.phase(), SessionPhase::Waking);
+    let fx = other.on_event(SessionEvent::FullFrame { at_ms: 230 }, 230);
+    assert_eq!(
+        fx,
+        vec![
+            SessionEffect::ResyncComplete,
+            SessionEffect::PublishSnapshot,
+        ]
+    );
+    assert_eq!(*other.phase(), SessionPhase::Live);
+}
+
+#[test]
 fn paused_job_started_wakes_and_view_switch_wake_reason_is_explicit() {
     let mut sm = SessionMachine::new();
     start_to_paused(&mut sm, 0, PauseReason::Idle);

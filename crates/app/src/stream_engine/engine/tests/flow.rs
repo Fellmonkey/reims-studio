@@ -438,6 +438,16 @@ fn bridge_window_source_polls_snapshot_and_event_changes() {
     );
     assert!(source.poll().is_none());
     assert_eq!(
+        feed.handle().apply_json(lines[3].as_bytes(), 10_050),
+        WindowsApply::Accepted
+    );
+    let heartbeat = source.poll().expect("heartbeat freshness update");
+    assert!(!heartbeat.snapshot_changed);
+    assert!(heartbeat.snapshot.is_none());
+    assert!(heartbeat.event.is_none());
+    assert!(heartbeat.revision > update.revision);
+    assert!(source.poll().is_none());
+    assert_eq!(
         feed.handle().apply_json(lines[4].as_bytes(), 10_100),
         WindowsApply::Accepted
     );

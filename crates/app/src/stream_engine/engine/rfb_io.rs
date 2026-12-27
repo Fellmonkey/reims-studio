@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use reims_stream::damage::DamageRegion;
 use reims_stream::rfb::{
-    CursorImage, RfbClient, RfbConfig, RfbError, RfbEvent, RfbLimits, RfbState, SharedFrame,
+    CursorImage, RfbClient, RfbConfig, RfbError, RfbEvent, RfbLimits, SharedFrame,
 };
 
 use super::runtime::EngineInput;
@@ -238,11 +238,9 @@ fn is_retryable_io(error: &io::Error) -> bool {
 struct Connection {
     stream: RfbStream,
     client: RfbClient,
-    /// Handshake bytes (pixel format, encodings) were already flushed; from
-    /// then on outgoing bytes are 10-byte `FramebufferUpdateRequest`s.
-    handshake_sent: bool,
-    /// The update currently in flight answers a non-incremental request.
-    in_flight_full: bool,
+    /// A full refresh was requested while requests were disabled; the next
+    /// enable must send it even when an older request is still in flight.
+    full_refresh_armed: bool,
 }
 
 enum Step {
@@ -275,8 +273,7 @@ impl Connection {
         Ok(Self {
             stream,
             client,
-            handshake_sent: false,
-            in_flight_full: false,
+            full_refresh_armed: false,
         })
     }
 
@@ -284,19 +281,6 @@ impl Connection {
         let bytes = self.client.poll_outgoing();
         if bytes.is_empty() {
             return Ok(());
-        }
-        if !self.handshake_sent {
-            self.stream
-                .write_all(&bytes)
-                .and_then(|()| self.stream.flush())
-                .map_err(|error| RfbFailure::Transport(format!("RFB write failed: {error}")))?;
-            self.handshake_sent = self.client.state() == RfbState::Normal;
-            return Ok(());
-        }
-        for request in bytes.as_chunks::<10>().0 {
-            if request[0] == 3 {
-                self.in_flight_full = request[1] == 0;
-            }
         }
         self.stream
             .write_all(&bytes)
@@ -312,27 +296,18 @@ impl Connection {
             ))),
             Ok(count) => match self.client.push_bytes(&buffer[..count]) {
                 Ok(events) => {
-                    let completed_full = self.in_flight_full;
-                    let mut damage_seen = false;
                     let notices = events
                         .into_iter()
                         .map(|event| match event {
                             RfbEvent::Ready { width, height, .. } => {
                                 RfbNotice::Ready { width, height }
                             }
-                            RfbEvent::Damage { region, full } => {
-                                let full = full || (completed_full && !damage_seen);
-                                damage_seen = true;
-                                RfbNotice::Damage { region, full }
-                            }
+                            RfbEvent::Damage { region, full } => RfbNotice::Damage { region, full },
                             RfbEvent::Cursor(image) => RfbNotice::Cursor(image),
                             RfbEvent::Bell => RfbNotice::Bell,
                             RfbEvent::CutText(text) => RfbNotice::CutText(text),
                         })
                         .collect();
-                    if damage_seen {
-                        self.in_flight_full = false;
-                    }
                     match self.flush_outgoing() {
                         Ok(()) => Step::Progress(notices),
                         Err(failure) => Step::Closed(failure),
@@ -488,7 +463,14 @@ fn apply_command(
         }
         RfbCommand::SetRequestsEnabled(enabled) => {
             if let Some(connection) = active.as_mut() {
+                let awaiting_before = connection.client.awaiting_update();
                 connection.client.set_requests_enabled(enabled);
+                if enabled && connection.full_refresh_armed {
+                    connection.full_refresh_armed = false;
+                    if awaiting_before && connection.client.awaiting_update() {
+                        connection.client.request_full_refresh_now();
+                    }
+                }
                 if let Err(failure) = connection.flush_outgoing() {
                     *active = None;
                     *pending_full_before_connect = false;
@@ -498,7 +480,13 @@ fn apply_command(
         }
         RfbCommand::RequestFullRefresh => {
             if let Some(connection) = active.as_mut() {
-                connection.client.request_full_refresh();
+                connection.full_refresh_armed = true;
+                if connection.client.requests_enabled() {
+                    connection.full_refresh_armed = false;
+                    connection.client.request_full_refresh_now();
+                } else {
+                    connection.client.request_full_refresh();
+                }
                 if let Err(failure) = connection.flush_outgoing() {
                     *active = None;
                     *pending_full_before_connect = false;
