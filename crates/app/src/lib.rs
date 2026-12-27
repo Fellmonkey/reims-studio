@@ -53,6 +53,7 @@ mod screen;
 mod settings;
 mod snapshot;
 mod state;
+pub mod stream_engine;
 mod suspend;
 mod tray;
 mod ui;
