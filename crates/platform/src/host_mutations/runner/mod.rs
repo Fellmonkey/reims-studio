@@ -23,10 +23,32 @@ impl LocalRunner {
     }
 }
 
+/// Whether an autostart executable path has the shape of the other host OS.
+fn looks_like_other_platform_path(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.starts_with('/')
+    } else {
+        let bytes = text.as_bytes();
+        (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+            || text.starts_with(r"\\")
+    }
+}
+
 impl HostRunner for LocalRunner {
     fn supports(&self, spec: &MutationSpec) -> bool {
         match spec {
-            MutationSpec::Autostart { .. } => cfg!(windows) || cfg!(target_os = "linux"),
+            // A recorded autostart path is absolute only on the OS that
+            // created it, so an entry carried over from the other platform
+            // stays reported and untouched instead of being cleaned here.
+            // Plain relative paths stay supported so the legacy disable path
+            // keeps working without an absolute target.
+            MutationSpec::Autostart { exe, .. } => {
+                (cfg!(windows) || cfg!(target_os = "linux")) && !looks_like_other_platform_path(exe)
+            }
             MutationSpec::Whpx
             | MutationSpec::HypervHypervisor
             | MutationSpec::TapWindows { .. }

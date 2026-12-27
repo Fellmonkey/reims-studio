@@ -163,7 +163,7 @@ pub(crate) fn apply_with(integration: &HostMutations, fix: &HostFix) -> Result<S
     };
     integration
         .apply(spec)
-        .map(|outcome| outcome.message)
+        .map(|_| String::new())
         .map_err(|error| format!("{} failed: {error}", fix.title))
 }
 

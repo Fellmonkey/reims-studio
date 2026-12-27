@@ -17,6 +17,7 @@ pub(super) fn on_host_integration(studio: &mut Studio, message: Message) -> Task
         Message::HostIntegrationLoaded(result) => {
             studio.host_integration.loading = false;
             studio.host_integration.confirming = false;
+            studio.host_integration.confirmed_ids.clear();
             match result {
                 Ok(plan) => {
                     studio.host_integration.plan = Some(plan);
@@ -39,24 +40,32 @@ pub(super) fn on_host_integration(studio: &mut Studio, message: Message) -> Task
             if studio.host_integration.loading || studio.host_integration.running {
                 return Task::none();
             }
-            let removable = studio
+            let removable_ids = studio
                 .host_integration
                 .plan
                 .as_ref()
-                .is_some_and(|plan| plan.removable > 0);
-            if removable {
-                studio.host_integration.confirming = true;
-            } else {
+                .map(removal_ids)
+                .unwrap_or_default();
+            if removable_ids.is_empty() {
+                studio.host_integration.confirming = false;
+                studio.host_integration.confirmed_ids.clear();
                 studio.status = Notice::key(Tone::Info, "act-host-integration-nothing");
+            } else {
+                studio.host_integration.confirmed_ids = removable_ids;
+                studio.host_integration.confirming = true;
             }
             Task::none()
         }
         Message::CancelHostIntegrationCleanup => {
             studio.host_integration.confirming = false;
+            studio.host_integration.confirmed_ids.clear();
             Task::none()
         }
         Message::ConfirmHostIntegrationCleanup => {
-            if !studio.host_integration.confirming || studio.host_integration.running {
+            if !studio.host_integration.confirming
+                || studio.host_integration.loading
+                || studio.host_integration.running
+            {
                 return Task::none();
             }
             confirm_cleanup(studio)
@@ -75,6 +84,8 @@ fn refresh_host_integration(studio: &mut Studio) -> Task<Message> {
         return Task::none();
     }
     studio.host_integration.loading = true;
+    studio.host_integration.confirming = false;
+    studio.host_integration.confirmed_ids.clear();
     studio.host_integration.error = None;
     let root = studio.portable_root.clone();
     Task::perform(
@@ -91,17 +102,48 @@ fn refresh_host_integration(studio: &mut Studio) -> Task<Message> {
     )
 }
 
+/// Mutation ids the plan would remove, in execution order.
+fn removal_ids(plan: &CleanupPlan) -> Vec<String> {
+    plan.items
+        .iter()
+        .filter(|item| item.will_remove)
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+/// Whether the live plan still matches the ids the user confirmed.
+fn plan_matches_confirmation(plan: &CleanupPlan, expected: &[String]) -> bool {
+    removal_ids(plan) == expected
+}
+
 /// Starts the confirmed cleanup on a blocking worker and refreshes the plan
-/// right after, so the result message carries both.
+/// right after, so the result message carries both. The live plan must still
+/// match the ids the user confirmed; otherwise cleanup refuses and refreshes.
 fn confirm_cleanup(studio: &mut Studio) -> Task<Message> {
     studio.host_integration.running = true;
     studio.host_integration.confirming = false;
     studio.host_integration.report = None;
+    let expected = std::mem::take(&mut studio.host_integration.confirmed_ids);
     let root = studio.portable_root.clone();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
                 let host = HostMutations::new(root);
+                let current = match host.cleanup_plan() {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        let message = error.to_string();
+                        return (Err(message.clone()), Err(message));
+                    }
+                };
+                if !plan_matches_confirmation(&current, &expected) {
+                    return (
+                        Err(String::from(
+                            "host integration changed; review the updated cleanup plan",
+                        )),
+                        Ok(current),
+                    );
+                }
                 let cleanup = host.cleanup().map_err(|error| error.to_string());
                 let plan = host.cleanup_plan().map_err(|error| error.to_string());
                 (cleanup, plan)
@@ -128,6 +170,7 @@ fn finish_cleanup(
     plan: Result<CleanupPlan, String>,
 ) {
     studio.host_integration.running = false;
+    studio.host_integration.confirmed_ids.clear();
     match cleanup {
         Ok(report) => {
             let removed = count(report.removed);
@@ -198,7 +241,7 @@ fn finish_cleanup(
 
 #[cfg(test)]
 mod tests {
-    use super::on_host_integration;
+    use super::{on_host_integration, plan_matches_confirmation, removal_ids};
     use crate::Message;
     use crate::test_support::test_studio;
     use crate::ui::theme::Tone;
@@ -275,6 +318,28 @@ mod tests {
     }
 
     #[test]
+    fn refresh_cancels_a_pending_confirmation_and_confirm_waits_for_it() {
+        let (_root, mut studio) = test_studio();
+        studio.host_integration.plan = Some(plan(1, vec![item()]));
+        let _task = on_host_integration(&mut studio, Message::AskHostIntegrationCleanup);
+        assert!(studio.host_integration.confirming);
+        let _task = on_host_integration(&mut studio, Message::RefreshHostIntegration);
+        assert!(studio.host_integration.loading);
+        assert!(!studio.host_integration.confirming);
+        studio.host_integration.confirming = true;
+        studio.host_integration.plan = Some(plan(1, vec![item()]));
+        let _task = on_host_integration(&mut studio, Message::ConfirmHostIntegrationCleanup);
+        assert!(
+            !studio.host_integration.running,
+            "confirm is ignored while loading"
+        );
+        assert!(
+            studio.host_integration.confirming,
+            "the stale confirmation closes only when the refresh lands"
+        );
+    }
+
+    #[test]
     fn ask_without_a_removable_plan_sets_an_info_notice_and_no_confirmation() {
         let (_root, mut studio) = test_studio();
         let _task = on_host_integration(&mut studio, Message::AskHostIntegrationCleanup);
@@ -292,8 +357,26 @@ mod tests {
         studio.host_integration.plan = Some(plan(1, vec![item()]));
         let _task = on_host_integration(&mut studio, Message::AskHostIntegrationCleanup);
         assert!(studio.host_integration.confirming);
+        assert_eq!(studio.host_integration.confirmed_ids, vec!["autostart"]);
         let _task = on_host_integration(&mut studio, Message::CancelHostIntegrationCleanup);
         assert!(!studio.host_integration.confirming);
+        assert!(studio.host_integration.confirmed_ids.is_empty());
+    }
+
+    #[test]
+    fn confirmed_ids_follow_only_removable_plan_items() {
+        let mut skipped = item();
+        skipped.id = String::from("stale");
+        skipped.will_remove = false;
+        let mut removable = item();
+        removable.id = String::from("usb");
+        let current = plan(1, vec![skipped, removable]);
+        assert_eq!(removal_ids(&current), vec!["usb"]);
+        assert!(plan_matches_confirmation(&current, &[String::from("usb")]));
+        assert!(!plan_matches_confirmation(
+            &current,
+            &[String::from("autostart")]
+        ));
     }
 
     #[test]

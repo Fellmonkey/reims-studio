@@ -106,7 +106,7 @@ Host probe results are described by the `host_profiles/<fingerprint>.toml` contr
 
 ## Host mutations (host integration)
 
-Every persistent change the launcher makes outside the portable folder goes through one platform-layer module, `reims_platform::host_mutations`. It records each mutation in `<portable>/host-mutations.json`, an owner-only manifest plus a capped journal written atomically (mode 0600 on Unix). Typed operations verify the host, report a status, can be dry-run and remove only state the manifest says the launcher created. Host commands run through a runner trait, so tests exercise apply, verify, rollback and cleanup against a fake host without touching the real one.
+Every persistent change the launcher makes outside the portable folder goes through one platform-layer module, `reims_platform::host_mutations`. It records each mutation in `<portable>/host-mutations.json`, a manifest plus a capped journal written atomically (mode 0600 on Unix; on Windows the file inherits the portable folder's ACL) with a sibling `.host-mutations.lock` serializing manifest writers across processes. Typed operations verify the host, report a status, can be dry-run and remove only state the manifest says the launcher created. Host commands run through a runner trait, so tests exercise apply, verify, rollback and cleanup against a fake host without touching the real one.
 
 | Platform | Operation | Host state |
 |---|---|---|
@@ -129,12 +129,12 @@ Every persistent change the launcher makes outside the portable folder goes thro
 | Status | Meaning |
 |---|---|
 | `applied` | Recorded in the manifest and present on the host as created |
-| `present` | Present on the host but not owned or recorded; never adopted or deleted |
+| `present` | Present on the host but not owned or recorded; probes return it for a concrete mutation and it is never adopted or deleted |
 | `missing` | Recorded in the manifest but no longer present on the host |
 | `stale` | Recorded but changed on the host since creation; cleanup refuses to delete it |
 | `failed` | The last operation failed; retry is possible |
 
-Ownership is strict: only operations in the manifest are recorded and cleaned up. Pre-existing or user-created entries are shown as `present` and are never adopted or deleted; the launch-at-login toggle is the exception that manages its fixed app-named entry, including legacy entries. A recorded file whose content changes on the host becomes `stale` and cleanup leaves it in place. A failed apply rolls back partial work and records no manifest entry. Cleanup removes entries in reverse order and keeps `failed` and `stale` entries for retry or attention. Windows TAP cleanup removes the adapter and bridge membership but leaves the driver package in the Windows DriverStore, which other software may share.
+Ownership is strict: only operations in the manifest are recorded and cleaned up; `list`, `status` and Settings show manifest entries, while a probe for a concrete mutation reports a pre-existing target as `present`. Pre-existing or user-created entries are never adopted or deleted; the launch-at-login toggle is the exception that manages its fixed app-named entry, including legacy entries. A recorded file whose content changes on the host becomes `stale` and cleanup leaves it in place. A failed apply rolls back partial work and records no manifest entry; cleanup also reverts residual owned state when a primary probe is already absent (for example a group membership or an attached uplink). Cleanup removes entries in reverse order and keeps `failed` and `stale` entries for retry or attention; it does not check live VM sessions, so stop running VMs before cleaning up. Windows TAP cleanup removes only the recorded adapter, its bridge membership and PnP device, and leaves the driver package in the Windows DriverStore, which other software may share.
 
 Elevation stays explicit and per action: each Doctor fix asks for Windows UAC or Linux `pkexec` (with `sudo` fallback) at apply time, and Linux bridge-mode TAP preparation uses the existing bounded privilege path at bridge start. The layer adds no services, drivers or background helpers and never elevates implicitly.
 

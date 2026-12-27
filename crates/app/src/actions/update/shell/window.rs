@@ -196,6 +196,7 @@ pub(super) fn on_autostart_finished(
                     "act-tray-autostart-off"
                 },
             );
+            return Task::done(Message::RefreshHostIntegration);
         }
         Err(error) => {
             studio.tray.autostart_app = !enabled;

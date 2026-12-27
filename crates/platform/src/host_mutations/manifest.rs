@@ -420,8 +420,24 @@ fn decode_spec(value: &Value) -> Result<MutationSpec, String> {
         }
         other => return Err(format!("unknown mutation type {other:?}")),
     };
-    spec.validate()
-        .map_err(|message| format!("invalid mutation spec: {message}"))?;
+    // Autostart paths are platform-shaped: a portable folder moved to the
+    // other OS still has to decode the recorded entry so cleanup can report
+    // it as maintained by the other platform instead of rejecting the whole
+    // manifest. The path-shape check for the live platform lives in the
+    // runner's support check.
+    let validation = match &spec {
+        MutationSpec::Autostart { exe, workdir } => {
+            if exe.as_os_str().is_empty() || workdir.as_os_str().is_empty() {
+                Err(String::from(
+                    "autostart executable and working directory must not be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => spec.validate(),
+    };
+    validation.map_err(|message| format!("invalid mutation spec: {message}"))?;
     Ok(spec)
 }
 

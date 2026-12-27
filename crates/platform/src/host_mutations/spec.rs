@@ -95,12 +95,12 @@ impl MutationSpec {
             Self::TapWindows { .. } => String::from("tap-windows"),
             Self::TapBridge { tap_guid } => format!("tap-bridge:{tap_guid}"),
             Self::Udmabuf => String::from("udmabuf"),
-            Self::KvmGroup { .. } => String::from("kvm"),
+            Self::KvmGroup { user } => format!("kvm:{user}"),
             Self::MaxMapCount { .. } => String::from("vm.max_map_count"),
             Self::MinTtl => String::from("lru_gen min_ttl_ms"),
             Self::KvmIgnoreMsrs => String::from("kvm_ignore_msrs"),
             Self::UsbUdev => String::from("usb"),
-            Self::RawDisks { .. } => String::from("raw-disks"),
+            Self::RawDisks { user } => format!("raw-disks:{user}"),
             Self::BridgePrepare => String::from("bridge-prepare"),
             Self::LinuxTap { vm, .. } => format!("linux-tap:{vm}"),
         }
@@ -306,8 +306,7 @@ impl MutationSpec {
             ],
             Self::TapWindows { .. } => vec![
                 String::from(
-                    "Remove the recorded TAP-Windows adapter, its bridge membership and PnP device \
-                     (rollback removes adapters created by a failed apply)",
+                    "Remove the recorded TAP-Windows adapter, its bridge membership and PnP device",
                 ),
                 String::from(
                     "Keep DriverStore driver packages because other software may share them",
@@ -351,12 +350,21 @@ impl MutationSpec {
                 tap,
                 uplink,
                 bridge,
+                create_tap,
+                attach_uplink,
                 ..
             } => {
-                let mut steps = vec![format!("Delete TAP device {tap}")];
-                steps.push(format!(
-                    "During full cleanup, detach {uplink} from {bridge} when this mutation attached it: ip link set {uplink} nomaster"
-                ));
+                let mut steps = Vec::new();
+                if *create_tap {
+                    steps.push(format!("Delete TAP device {tap}"));
+                } else {
+                    steps.push(format!("Leave the reused TAP device {tap} in place"));
+                }
+                if *attach_uplink {
+                    steps.push(format!(
+                        "During full cleanup, detach {uplink} from {bridge} when this mutation attached it: ip link set {uplink} nomaster"
+                    ));
+                }
                 steps
             }
         }
@@ -454,18 +462,33 @@ impl MutationSpec {
 
     /// Whether apply takes manifest ownership of the target.
     ///
-    /// A Linux TAP preparation that only attaches an existing TAP is
-    /// idempotent and does not record ownership, because the device may have
-    /// been created by an earlier VM start or the user.
+    /// A Linux TAP preparation that only adjusts a reused TAP (neither
+    /// creates the device nor attaches the uplink) is idempotent and does
+    /// not record ownership, because the target belongs to the user or an
+    /// earlier VM start.
     #[must_use]
     pub fn records_ownership(&self) -> bool {
         !matches!(
             self,
             Self::LinuxTap {
                 create_tap: false,
+                attach_uplink: false,
                 ..
             }
         )
+    }
+
+    /// Validation used by removal: disabling launch at login does not need an
+    /// absolute executable path, matching the historical toggle behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation message for malformed non-autostart specs.
+    pub(crate) fn validate_for_remove(&self) -> Result<(), String> {
+        match self {
+            Self::Autostart { .. } => Ok(()),
+            _ => self.validate(),
+        }
     }
 
     /// Whether this is the special launch-at-login mutation that can adopt and

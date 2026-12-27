@@ -219,6 +219,9 @@ fn cleanup_plan_outcome(plan: &CleanupPlan) -> CmdOutcome {
         lines.push(String::from("No host integration recorded."));
     } else {
         lines.extend(plan.items.iter().map(cleanup_item_line));
+        lines.push(String::from(
+            "Stop running VMs before cleanup; live TAP and bridge state may be in use.",
+        ));
     }
     lines.push(String::from(CLEANUP_CONFIRM_ERROR));
     let data = json!({

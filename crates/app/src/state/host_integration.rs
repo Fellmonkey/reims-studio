@@ -13,6 +13,9 @@ pub(crate) struct HostIntegrationUiState {
     pub(crate) plan: Option<CleanupPlan>,
     /// The inline cleanup confirmation is on screen.
     pub(crate) confirming: bool,
+    /// Mutation ids shown in the open confirmation; cleanup refuses to run
+    /// if the live plan no longer has exactly this set.
+    pub(crate) confirmed_ids: Vec<String>,
     /// A cleanup run is in flight on a worker.
     pub(crate) running: bool,
     /// The last successful cleanup report, for the result panel.

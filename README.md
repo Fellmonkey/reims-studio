@@ -462,7 +462,7 @@ in Settings.
 
 Supported host changes require explicit approval. Each fix is applied through
 the host-mutation layer, recorded in `host-mutations.json`, and can be removed
-later from Settings or `reims-studio --cli host integration cleanup`.
+later from Settings or `reims-studio --cli host integration cleanup --yes`.
 
 ### Portable by design
 
@@ -492,11 +492,12 @@ Suspended VM state may not be portable across different hardware.
 - Automatic path repair
 - System tray controls where supported
 
-Persistent changes outside the portable folder are recorded in the owner-only
-`host-mutations.json` manifest and capped journal. **Settings → Host
-integration** or `reims-studio --cli host integration cleanup` inspects and
-removes only entries the launcher created; pre-existing or host-modified state
-is shown but left in place.
+Persistent changes outside the portable folder are recorded in the
+`host-mutations.json` manifest and capped journal (owner-only on Unix). **Settings → Host
+integration** or `reims-studio --cli host integration cleanup --yes` inspects
+and removes only entries the launcher created; probes report pre-existing targets
+as `present` and host-modified files as `stale`, and neither is adopted or
+deleted. Stop running VMs before cleanup.
 
 The exceptions to the portable-folder promise are:
 
@@ -855,14 +856,14 @@ Reims Studio is designed to keep host integration explicit and configurable.
 | Guest bridge | Token-authenticated communication |
 | Clipboard | Per-VM policies with opt-in files and images |
 | Networking | Configurable independently for each VM |
-| Privileged changes | Explicit approval for supported host fixes, recorded in an owner-only manifest and reversible from cleanup |
+| Privileged changes | Explicit approval for supported host fixes, recorded in a manifest (owner-only on Unix) and reversible from cleanup |
 | Diagnostics | Redacted diagnostic export |
 
 Optional components such as virtualization features, network drivers,
 TAP devices and raw disk permissions may require system changes. Persistent
 host changes are recorded in `host-mutations.json`; **Settings → Host
-integration** and `reims-studio --cli host integration cleanup` remove only
-entries the launcher created.
+integration** and `reims-studio --cli host integration cleanup --yes` remove
+only entries the launcher created.
 
 A virtual machine is not a complete security boundary. Shared folders,
 clipboard synchronization, device passthrough and management interfaces
@@ -919,8 +920,8 @@ registry changes or a mandatory background service.
 
 Optional host fixes can modify system settings, install drivers or update
 permissions after approval. Persistent changes the launcher makes are recorded
-in the portable folder's owner-only `host-mutations.json` and can be removed
-with **Settings → Host integration** or
+in the portable folder's `host-mutations.json` manifest (owner-only on Unix)
+and can be removed with **Settings → Host integration** or
 `reims-studio --cli host integration cleanup --yes`.
 
 Linux bridge-mode startup can also request authorization to prepare

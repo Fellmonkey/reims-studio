@@ -51,7 +51,7 @@ fn host_integration_cleanup_removes_only_manifest_owned_entries() {
             String::from("usb"),
             String::from("vm.max_map_count"),
             String::from("udmabuf"),
-            String::from("raw-disks"),
+            String::from("raw-disks:alice"),
         ],
         "cleanup is planned in reverse manifest order"
     );
@@ -105,22 +105,23 @@ fn host_integration_cleanup_removes_only_manifest_owned_entries() {
     assert_eq!(
         reverts,
         vec![
+            (String::from("usb"), true, RevertMode::Cleanup),
             (String::from("udmabuf"), true, RevertMode::Cleanup),
-            (String::from("raw-disks"), true, RevertMode::Cleanup),
+            (String::from("raw-disks:alice"), true, RevertMode::Cleanup),
         ],
-        "only owned entries are reverted, in reverse order"
+        "owned entries and absent residuals are reverted, skipped entries never"
     );
     assert!(
         !fake
             .calls()
             .iter()
-            .any(|call| matches!(call, Call::Apply { id, .. } if id == "kvm")),
+            .any(|call| matches!(call, Call::Apply { id, .. } if id == "kvm:bob")),
         "unowned entries are never touched"
     );
 
     assert_eq!(record_ids(&layer), vec![String::from("vm.max_map_count")]);
     assert!(record(&layer, "udmabuf").is_none());
-    assert!(record(&layer, "raw-disks").is_none());
+    assert!(record(&layer, "raw-disks:alice").is_none());
     assert!(record(&layer, "usb").is_none());
     let stale = record(&layer, "vm.max_map_count").expect("stale entry kept");
     assert_eq!(stale.last_error, None);
@@ -135,7 +136,7 @@ fn host_integration_cleanup_removes_only_manifest_owned_entries() {
         vec![
             String::from("usb"),
             String::from("udmabuf"),
-            String::from("raw-disks"),
+            String::from("raw-disks:alice"),
         ]
     );
     assert!(
@@ -200,6 +201,43 @@ fn cleanup_failure_keeps_entry_and_retry_succeeds() {
 }
 
 #[test]
+fn cleanup_reverts_residual_owned_state_when_probe_reports_absent() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let raw = MutationSpec::RawDisks {
+        user: String::from("alice"),
+    };
+    layer.apply(&raw).expect("apply raw");
+    fake.set_probe(&raw, HostProbe::Absent);
+    fake.clear_calls();
+
+    let report = layer.cleanup().expect("cleanup");
+    assert_eq!(report.already_absent, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.remaining, 0);
+    assert_eq!(
+        reverts(&fake.calls()),
+        vec![(raw.id(), true, RevertMode::Cleanup)],
+        "an absent primary probe still reverts residual owned state"
+    );
+    assert!(record(&layer, &raw.id()).is_none());
+
+    // A residual cleanup failure keeps the record for a later retry.
+    layer.apply(&raw).expect("re-apply raw");
+    fake.set_probe(&raw, HostProbe::Absent);
+    fake.fail_revert(&raw, "residual gpasswd failed");
+    let failed = layer.cleanup().expect("failed cleanup persists");
+    assert_eq!(failed.failed, 1);
+    assert_eq!(failed.remaining, 1);
+    let stored = record(&layer, &raw.id()).expect("failed entry kept");
+    assert_eq!(
+        stored.last_error.as_deref(),
+        Some("residual gpasswd failed")
+    );
+}
+
+#[test]
 fn cleanup_skips_unsupported_and_present_entries_without_revert() {
     let root = temp_root();
     let fake = FakeRunner::new();
@@ -235,7 +273,7 @@ fn cleanup_skips_unsupported_and_present_entries_without_revert() {
     let present_item = plan
         .items
         .iter()
-        .find(|item| item.id == "kvm")
+        .find(|item| item.id == "kvm:alice")
         .expect("kvm item");
     assert!(present_item.supported);
     assert!(!present_item.will_remove);
@@ -288,7 +326,7 @@ fn cleanup_processes_entries_in_reverse_order() {
     assert_eq!(
         result_ids,
         vec![
-            String::from("raw-disks"),
+            String::from("raw-disks:alice"),
             String::from("udmabuf"),
             String::from("whpx"),
         ]

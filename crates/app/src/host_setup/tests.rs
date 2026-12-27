@@ -549,8 +549,8 @@ fn tap_install_command_quotes_the_portable_root() {
         .split_once("'-Command',")
         .expect("the elevated runner passes -Command")
         .1
-        .strip_suffix(" | Out-Null")
-        .expect("the runner pipes to Out-Null");
+        .strip_suffix("; if ($null -eq $p) { exit 1 }; exit $p.ExitCode } catch { exit 1 }")
+        .expect("the elevated runner propagates the child exit code");
     assert!(
         rest.starts_with('\'') && rest.ends_with('\''),
         "the inner script must be one quoted literal: {rest}"

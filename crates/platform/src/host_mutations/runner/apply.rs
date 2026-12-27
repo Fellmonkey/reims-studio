@@ -13,6 +13,10 @@ use super::super::constants::{
     kvm_ignore_msrs_modprobe_content, min_ttl_tmpfiles_content, sysctl_content,
     udmabuf_load_content, usb_udev_content,
 };
+use super::super::revert_scripts::{
+    hyperv_remove_command_for, max_map_count_remove_script, min_ttl_remove_script,
+    raw_disks_remove_script, whpx_remove_command,
+};
 use super::super::spec::MutationSpec;
 use super::super::types::{RunnerError, RunnerEvidence};
 use super::{autostart, exec, probe};
@@ -23,21 +27,71 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
     match spec {
         MutationSpec::Autostart { exe, workdir } => autostart::apply(exe, workdir),
         MutationSpec::Whpx => {
-            exec::run_elevated_windows(&whpx_command())?;
-            Ok(RunnerEvidence::default())
+            let previous = probe::windows_feature_states()
+                .ok_or_else(|| {
+                    RunnerError(String::from(
+                        "cannot read Windows optional feature state before apply",
+                    ))
+                })
+                .map(probe::feature_states_previous)?;
+            if let Err(error) = exec::run_elevated_windows(&whpx_command()) {
+                if !probe::feature_was_enabled(Some(&previous), "HypervisorPlatform") {
+                    let _ = exec::run_elevated_windows(&whpx_remove_command());
+                }
+                return Err(error);
+            }
+            Ok(RunnerEvidence {
+                fingerprint: None,
+                previous: Some(previous),
+            })
         }
         MutationSpec::HypervHypervisor => {
-            exec::run_elevated_windows(&hyperv_hypervisor_command())?;
-            Ok(RunnerEvidence::default())
+            let previous = probe::windows_feature_states()
+                .ok_or_else(|| {
+                    RunnerError(String::from(
+                        "cannot read Windows optional feature state before apply",
+                    ))
+                })
+                .map(probe::feature_states_previous)?;
+            if let Err(error) = exec::run_elevated_windows(&hyperv_hypervisor_command()) {
+                if let Some(command) = hyperv_remove_command_for(Some(&previous)) {
+                    let _ = exec::run_elevated_windows(&command);
+                }
+                return Err(error);
+            }
+            Ok(RunnerEvidence {
+                fingerprint: None,
+                previous: Some(previous),
+            })
         }
         MutationSpec::TapWindows {
             driver_dir,
             launcher_exe,
         } => {
-            exec::run_elevated_windows(&tap_install_command(driver_dir, launcher_exe))?;
+            if let Err(error) =
+                exec::run_elevated_windows(&tap_install_command(driver_dir, launcher_exe))
+            {
+                if let Some(Some(guid)) = probe::tap_adapter_guid_probe() {
+                    let _ = exec::run_elevated_windows(
+                        &super::super::revert_scripts::tap_windows_target_remove_command(&guid),
+                    );
+                }
+                return Err(error);
+            }
+            let guid = probe::tap_adapter_guid_probe()
+                .ok_or_else(|| {
+                    RunnerError(String::from(
+                        "cannot inspect TAP-Windows adapters after installation",
+                    ))
+                })?
+                .ok_or_else(|| {
+                    RunnerError(String::from(
+                        "TAP-Windows adapter identity was not found after installation",
+                    ))
+                })?;
             Ok(RunnerEvidence {
                 fingerprint: None,
-                previous: probe::tap_adapter_guid(),
+                previous: Some(guid),
             })
         }
         MutationSpec::TapBridge { tap_guid } => {
@@ -57,7 +111,14 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
             } else {
                 "absent"
             };
-            exec::run_linux_elevated(&kvm_group_command(user))?;
+            if let Err(error) = exec::run_linux_elevated(&kvm_group_command(user)) {
+                if previous == "absent" {
+                    let _ = exec::run_linux_elevated(
+                        &super::super::revert_scripts::kvm_group_remove_command(user),
+                    );
+                }
+                return Err(error);
+            }
             Ok(RunnerEvidence {
                 fingerprint: None,
                 previous: Some(previous.to_owned()),
@@ -66,7 +127,10 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
         MutationSpec::MaxMapCount { target } => {
             let previous =
                 exec::read_u64(Path::new(MAX_MAP_COUNT_FILE)).map(|value| value.to_string());
-            exec::run_linux_elevated(&max_map_count_command(*target))?;
+            if let Err(error) = exec::run_linux_elevated(&max_map_count_command(*target)) {
+                let _ = exec::run_linux_elevated(&max_map_count_remove_script(previous.as_deref()));
+                return Err(error);
+            }
             Ok(RunnerEvidence {
                 fingerprint: Some(content_fingerprint(sysctl_content(*target).as_bytes())),
                 previous,
@@ -74,7 +138,10 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
         }
         MutationSpec::MinTtl => {
             let previous = exec::read_u64(Path::new(MIN_TTL_FILE)).map(|value| value.to_string());
-            exec::run_linux_elevated(&min_ttl_command())?;
+            if let Err(error) = exec::run_linux_elevated(&min_ttl_command()) {
+                let _ = exec::run_linux_elevated(&min_ttl_remove_script(previous.as_deref()));
+                return Err(error);
+            }
             Ok(RunnerEvidence {
                 fingerprint: Some(content_fingerprint(min_ttl_tmpfiles_content().as_bytes())),
                 previous,
@@ -106,7 +173,10 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
             } else {
                 "absent"
             };
-            exec::run_linux_elevated(&raw_disks_command(user))?;
+            if let Err(error) = exec::run_linux_elevated(&raw_disks_command(user)) {
+                let _ = exec::run_linux_elevated(&raw_disks_remove_script(user, Some(previous)));
+                return Err(error);
+            }
             Ok(RunnerEvidence {
                 fingerprint: Some(content_fingerprint(disk_udev_content().as_bytes())),
                 previous: Some(previous.to_owned()),

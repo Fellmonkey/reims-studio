@@ -205,7 +205,7 @@ fn remove_owned_unowned_and_legacy_autostart() {
         outcome.message
     );
     assert!(fake.revert_calls().is_empty());
-    assert!(record(&layer, "kvm").is_none());
+    assert!(record(&layer, "kvm:bob").is_none());
 
     let absent = MutationSpec::UsbUdev;
     fake.clear_calls();
@@ -235,6 +235,128 @@ fn remove_owned_unowned_and_legacy_autostart() {
     }
     assert!(record(&layer, "autostart").is_none());
     assert!(record_ids(&layer).is_empty());
+}
+
+#[test]
+fn failed_refresh_marks_the_entry_failed_and_a_later_apply_clears_it() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let first = MutationSpec::MaxMapCount { target: 1000 };
+    let second = MutationSpec::MaxMapCount { target: 2000 };
+    layer.apply(&first).expect("apply first");
+    fake.set_probe(&first, HostProbe::Owned);
+    fake.fail_apply(&second, "refresh failed");
+    let error = layer.apply(&second).expect_err("refresh fails");
+    assert!(
+        matches!(&error, HostMutationsError::Backend { message, .. } if message == "refresh failed"),
+        "{error:?}"
+    );
+    let stored = record(&layer, "vm.max_map_count").expect("old entry kept");
+    assert_eq!(stored.spec, first);
+    assert_eq!(stored.last_error.as_deref(), Some("refresh failed"));
+    assert_eq!(
+        layer.status_of(&first).expect("status"),
+        MutationStatus::Failed
+    );
+
+    let retried = layer.apply(&second).expect("retry refresh");
+    assert_eq!(retried.status, MutationStatus::Applied);
+    assert!(retried.changed);
+    let stored = record(&layer, "vm.max_map_count").expect("updated entry");
+    assert_eq!(stored.spec, second);
+    assert_eq!(stored.last_error, None);
+    assert_eq!(
+        layer.status_of(&second).expect("status"),
+        MutationStatus::Applied
+    );
+}
+
+#[test]
+fn already_applied_apply_clears_a_sticky_last_error() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let spec = MutationSpec::Udmabuf;
+    layer.apply(&spec).expect("apply");
+    fake.set_probe(&spec, HostProbe::Owned);
+    fake.fail_revert(&spec, "remove failed");
+    layer.remove(&spec).expect_err("remove fails");
+    assert_eq!(
+        record(&layer, "udmabuf")
+            .expect("kept")
+            .last_error
+            .as_deref(),
+        Some("remove failed")
+    );
+
+    let outcome = layer.apply(&spec).expect("already applied clears error");
+    assert_eq!(outcome.status, MutationStatus::Applied);
+    assert!(outcome.changed, "clearing last_error updates the manifest");
+    assert_eq!(outcome.message, "already applied");
+    assert_eq!(record(&layer, "udmabuf").expect("record").last_error, None);
+    assert_eq!(
+        layer.status_of(&spec).expect("status"),
+        MutationStatus::Applied
+    );
+}
+
+#[test]
+fn stale_autostart_toggle_removal_forces_the_fixed_entry() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let autostart = autostart_spec(root.path());
+    layer.apply(&autostart).expect("apply autostart");
+    fake.set_probe(
+        &autostart,
+        HostProbe::Stale(String::from("shortcut changed")),
+    );
+    fake.clear_calls();
+
+    let outcome = layer.remove(&autostart).expect("explicit toggle removal");
+    assert_eq!(outcome.status, MutationStatus::Missing);
+    assert!(outcome.changed);
+    let reverts = fake.revert_calls();
+    assert_eq!(reverts.len(), 1);
+    match &reverts[0] {
+        Call::Revert {
+            id, recorded, mode, ..
+        } => {
+            assert_eq!(id, "autostart");
+            assert!(!recorded, "stale fixed entry is force-removed");
+            assert_eq!(*mode, RevertMode::Remove);
+        }
+        other => panic!("expected revert call, got {other:?}"),
+    }
+    assert!(record(&layer, "autostart").is_none());
+}
+
+#[test]
+fn unrecorded_warm_tap_apply_still_rejects_a_corrupt_manifest() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let corrupt = b"{ not json";
+    std::fs::write(layer.manifest_path(), corrupt).expect("write corrupt manifest");
+    let warm = MutationSpec::LinuxTap {
+        vm: String::from("tahoe"),
+        tap: String::from("tap-tahoe"),
+        bridge: String::from("reimsbr0"),
+        uplink: String::from("eth0"),
+        user: String::new(),
+        create_tap: false,
+        attach_uplink: false,
+        bridge_up: false,
+        attach_tap: true,
+        tap_up: false,
+    };
+    let error = layer
+        .apply(&warm)
+        .expect_err("corrupt manifest rejects apply");
+    assert!(matches!(error, HostMutationsError::ManifestInvalid { .. }));
+    assert_eq!(fake.apply_calls("linux-tap:tahoe"), 0);
+    assert_eq!(std::fs::read(layer.manifest_path()).expect("read"), corrupt);
 }
 
 #[test]
@@ -297,26 +419,26 @@ fn dry_run_reports_actions_without_applying_or_writing() {
     assert_eq!(plan.action, PlanAction::Unsupported);
     assert!(plan.message.contains("not supported"), "{}", plan.message);
 
-    let alice = raw_disks("alice");
-    layer.apply(&alice).expect("apply alice");
-    fake.set_probe(&alice, HostProbe::Owned);
+    let maxmap = MutationSpec::MaxMapCount { target: 1000 };
+    layer.apply(&maxmap).expect("apply maxmap");
+    fake.set_probe(&maxmap, HostProbe::Owned);
     let autostart_outcome = layer.apply(&autostart).expect("apply autostart");
     assert!(autostart_outcome.changed);
     fake.set_probe(&autostart, HostProbe::Owned);
     fake.clear_calls();
     let before = manifest_raw(&layer);
 
-    let plan = layer.dry_run(&alice).expect("already applied");
+    let plan = layer.dry_run(&maxmap).expect("already applied");
     assert_eq!(plan.action, PlanAction::AlreadyApplied);
     assert_eq!(plan.status, MutationStatus::Applied);
 
-    let changed = raw_disks("bob");
+    let changed = MutationSpec::MaxMapCount { target: 2000 };
     let plan = layer.dry_run(&changed).expect("update plan");
     assert_eq!(plan.action, PlanAction::WouldUpdate);
     assert!(plan.message.contains("parameters"), "{}", plan.message);
 
-    fake.set_probe(&alice, HostProbe::Stale(String::from("modified outside")));
-    let plan = layer.dry_run(&alice).expect("blocked plan");
+    fake.set_probe(&maxmap, HostProbe::Stale(String::from("modified outside")));
+    let plan = layer.dry_run(&maxmap).expect("blocked plan");
     assert_eq!(plan.action, PlanAction::BlockedStale);
     assert_eq!(plan.status, MutationStatus::Stale);
     assert_eq!(plan.message, "modified outside");
@@ -347,7 +469,7 @@ fn stale_record_apply_refused_except_autostart_refresh() {
     fake.set_probe(&raw, HostProbe::Stale(String::from("modified outside")));
     let message = expect_stale(layer.apply(&raw));
     assert_eq!(message, "modified outside");
-    assert_eq!(fake.apply_calls("raw-disks"), 1);
+    assert_eq!(fake.apply_calls(&raw.id()), 1);
     assert_eq!(manifest_raw(&layer), before);
 
     fake.set_probe(&raw, HostProbe::Present);
@@ -451,6 +573,146 @@ fn corrupt_manifest_is_rejected_and_never_overwritten() {
 }
 
 #[test]
+fn legacy_autostart_disable_accepts_a_relative_executable() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let spec = MutationSpec::Autostart {
+        exe: std::path::PathBuf::from("reims-studio.exe"),
+        workdir: std::path::PathBuf::from("."),
+    };
+    fake.set_probe(&spec, HostProbe::Present);
+    let outcome = layer.remove(&spec).expect("legacy disable still works");
+    assert_eq!(outcome.status, MutationStatus::Missing);
+    assert!(outcome.changed);
+    assert!(outcome.record.is_none());
+    assert_eq!(fake.revert_calls().len(), 1);
+    assert!(matches!(
+        layer.apply(&spec),
+        Err(HostMutationsError::InvalidSpec(_))
+    ));
+}
+
+#[test]
+fn linux_tap_uplink_ownership_survives_stop_and_cleanup_detaches() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let spec = MutationSpec::LinuxTap {
+        vm: String::from("tahoe"),
+        tap: String::from("tap-tahoe"),
+        bridge: String::from("reimsbr0"),
+        uplink: String::from("eth0"),
+        user: String::from("alice"),
+        create_tap: true,
+        attach_uplink: true,
+        bridge_up: true,
+        attach_tap: true,
+        tap_up: true,
+    };
+    layer.apply(&spec).expect("apply Linux TAP");
+    fake.set_probe(&spec, HostProbe::Owned);
+    fake.clear_calls();
+    let removed = layer.remove(&spec).expect("stop removes TAP");
+    assert!(removed.changed);
+    let retained = removed.record.expect("uplink ownership retained");
+    assert!(matches!(
+        retained.spec,
+        MutationSpec::LinuxTap {
+            create_tap: false,
+            attach_uplink: true,
+            ..
+        }
+    ));
+    let stored = record(&layer, "linux-tap:tahoe").expect("record kept for uplink");
+    assert!(matches!(
+        stored.spec,
+        MutationSpec::LinuxTap {
+            create_tap: false,
+            attach_uplink: true,
+            ..
+        }
+    ));
+    let reverts = fake.revert_calls();
+    assert_eq!(reverts.len(), 1);
+    match &reverts[0] {
+        Call::Revert {
+            spec,
+            recorded,
+            mode,
+            ..
+        } => {
+            assert!(recorded);
+            assert_eq!(*mode, RevertMode::Remove);
+            assert!(matches!(
+                spec,
+                MutationSpec::LinuxTap {
+                    create_tap: true,
+                    attach_uplink: true,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected revert, got {other:?}"),
+    }
+
+    // A later start that reuses an existing TAP keeps the old uplink ownership.
+    let warm = MutationSpec::LinuxTap {
+        vm: String::from("tahoe"),
+        tap: String::from("tap-tahoe"),
+        bridge: String::from("reimsbr0"),
+        uplink: String::from("eth0"),
+        user: String::from("alice"),
+        create_tap: false,
+        attach_uplink: false,
+        bridge_up: false,
+        attach_tap: false,
+        tap_up: false,
+    };
+    fake.set_probe(&warm, HostProbe::Owned);
+    layer.apply(&warm).expect("warm apply");
+    let stored = record(&layer, "linux-tap:tahoe").expect("ownership remains");
+    assert!(matches!(
+        stored.spec,
+        MutationSpec::LinuxTap {
+            create_tap: false,
+            attach_uplink: true,
+            ..
+        }
+    ));
+
+    // Cleanup on an absent TAP still runs the recorded Cleanup revert so the
+    // uplink is detached, then drops the record.
+    fake.set_probe(&warm, HostProbe::Absent);
+    fake.clear_calls();
+    let report = layer.cleanup().expect("cleanup");
+    assert_eq!(report.already_absent, 1);
+    assert_eq!(report.remaining, 0);
+    let reverts = fake.revert_calls();
+    assert_eq!(reverts.len(), 1);
+    match &reverts[0] {
+        Call::Revert {
+            spec,
+            recorded,
+            mode,
+            ..
+        } => {
+            assert!(recorded);
+            assert_eq!(*mode, RevertMode::Cleanup);
+            assert!(matches!(
+                spec,
+                MutationSpec::LinuxTap {
+                    create_tap: false,
+                    attach_uplink: true,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected cleanup revert, got {other:?}"),
+    }
+}
+
+#[test]
 fn status_list_and_counts_follow_live_probes() {
     let root = temp_root();
     let fake = FakeRunner::new();
@@ -505,7 +767,7 @@ fn status_list_and_counts_follow_live_probes() {
     assert_eq!(
         listed
             .iter()
-            .find(|view| view.id == "raw-disks")
+            .find(|view| view.id == "raw-disks:alice")
             .expect("raw view")
             .status,
         MutationStatus::Stale

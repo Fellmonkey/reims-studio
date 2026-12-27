@@ -188,10 +188,13 @@ pub(crate) fn autostart_preview(exe: &Path, workdir: &Path) -> String {
 }
 
 /// Wraps `inner` in the single elevated PowerShell prompt used by Windows fixes.
+///
+/// The wrapper waits for the elevated child and exits with its exit code, so a
+/// failed inner command or a cancelled UAC prompt fails the outer process too.
 #[must_use]
 pub(crate) fn elevated_powershell(inner: &str) -> String {
     format!(
-        "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command',{} | Out-Null",
+        "try {{ $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-Command',{}; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
         powershell_single_quoted(inner)
     )
 }

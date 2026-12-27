@@ -1,5 +1,8 @@
 use super::runner::exec::{parse_ignore_msrs, recorded_file_allows_revert};
-use super::runner::probe::{group_has_member, parse_feature_states};
+use super::runner::probe::{
+    feature_states_previous, feature_was_enabled, group_has_member, parse_feature_states,
+    unowned_exact_file_probe, unowned_rule_file_probe,
+};
 use super::{
     CleanupItemOutcome, HostMutationRecord, HostProbe, HostRunner, LocalRunner, MutationSpec,
     MutationStatus, PlanAction, RevertMode, RunnerError, content_fingerprint,
@@ -75,6 +78,19 @@ fn local_runner_support_matrix_matches_host_platform() {
         assert_eq!(runner.supports(&spec), expected, "{}", spec.id());
     }
 
+    let foreign_autostart = MutationSpec::Autostart {
+        exe: if cfg!(windows) {
+            std::path::PathBuf::from("/home/a/reims-studio")
+        } else {
+            std::path::PathBuf::from(r"C:\Users\A\reims-studio.exe")
+        },
+        workdir: root.path().to_path_buf(),
+    };
+    assert!(
+        !runner.supports(&foreign_autostart),
+        "an autostart entry with the other platform's path shape stays unsupported"
+    );
+
     let unsupported_apply = if cfg!(windows) {
         MutationSpec::Udmabuf
     } else {
@@ -90,6 +106,27 @@ fn local_runner_support_matrix_matches_host_platform() {
         .revert(&unsupported_apply, None, RevertMode::Remove)
         .expect_err("unsupported revert");
     assert!(error.to_string().contains("not supported"), "{error}");
+}
+
+#[test]
+fn local_runner_marks_foreign_autostart_paths_unsupported() {
+    let root = temp_root();
+    let foreign_exe = if cfg!(windows) {
+        std::path::PathBuf::from("/home/a/reims-studio")
+    } else {
+        std::path::PathBuf::from(r"C:\Users\A\reims-studio.exe")
+    };
+    let foreign = MutationSpec::Autostart {
+        exe: foreign_exe,
+        workdir: root.path().to_path_buf(),
+    };
+    let local = MutationSpec::Autostart {
+        exe: root.path().join("reims-studio.exe"),
+        workdir: root.path().to_path_buf(),
+    };
+    let runner = LocalRunner::new();
+    assert!(!runner.supports(&foreign), "{:?}", foreign.id());
+    assert!(runner.supports(&local), "{:?}", local.id());
 }
 
 #[test]
@@ -148,6 +185,44 @@ fn probe_parsers_cover_groups_features_and_ignore_msrs() {
     for value in ["", "maybe", "2"] {
         assert_eq!(parse_ignore_msrs(value), None, "{value}");
     }
+}
+
+#[test]
+fn unowned_persistence_files_are_present_or_stale_never_absent() {
+    assert_eq!(
+        unowned_exact_file_probe(b"expected\n", "expected\n"),
+        HostProbe::Present
+    );
+    assert!(matches!(
+        unowned_exact_file_probe(b"user edited\n", "expected\n"),
+        HostProbe::Stale(_)
+    ));
+    let rule = "SUBSYSTEM==\"usb\", GROUP=\"kvm\"";
+    assert_eq!(
+        unowned_rule_file_probe(format!("# comment\n{rule}\n").as_bytes(), rule),
+        HostProbe::Present
+    );
+    assert!(matches!(
+        unowned_rule_file_probe(b"# user rule\nSUBSYSTEM==\"block\"\n", rule),
+        HostProbe::Stale(_)
+    ));
+}
+
+#[test]
+fn windows_feature_previous_snapshot_scopes_cleanup() {
+    let snapshot = feature_states_previous((Some(1), Some(2)));
+    assert_eq!(
+        snapshot,
+        "HypervisorPlatform=1;Microsoft-Hyper-V-Hypervisor=2"
+    );
+    assert!(feature_was_enabled(Some(&snapshot), "HypervisorPlatform"));
+    assert!(!feature_was_enabled(
+        Some(&snapshot),
+        "Microsoft-Hyper-V-Hypervisor"
+    ));
+    assert!(!feature_was_enabled(None, "HypervisorPlatform"));
+    let unknown = feature_states_previous((None, None));
+    assert!(!feature_was_enabled(Some(&unknown), "HypervisorPlatform"));
 }
 
 #[test]

@@ -55,8 +55,12 @@ pub(crate) fn group_has_member(text: &str, group: &str, user: &str) -> bool {
 
 /// Whether the live account database lists `user` in `group`.
 pub(crate) fn system_group_has_member(group: &str, user: &str) -> bool {
-    let text = exec::read_text(Path::new(GROUPS_FILE)).unwrap_or_default();
-    group_has_member(&text, group, user)
+    system_group_has_member_checked(group, user).unwrap_or(false)
+}
+
+fn system_group_has_member_checked(group: &str, user: &str) -> Option<bool> {
+    let text = exec::read_text(Path::new(GROUPS_FILE))?;
+    Some(group_has_member(&text, group, user))
 }
 
 fn present_owned(present: bool, record: Option<&HostMutationRecord>) -> HostProbe {
@@ -69,7 +73,35 @@ fn present_owned(present: bool, record: Option<&HostMutationRecord>) -> HostProb
     }
 }
 
-fn windows_feature_probe() -> Option<(Option<u32>, Option<u32>)> {
+fn probe_unavailable(message: &str) -> HostProbe {
+    HostProbe::Stale(message.to_owned())
+}
+
+/// Classifies an existing persistence file with exact expected content when no
+/// manifest record owns it: matching content is `present` (never adopted),
+/// different content is `stale` (refused rather than overwritten).
+pub(crate) fn unowned_exact_file_probe(bytes: &[u8], expected: &str) -> HostProbe {
+    if bytes == expected.as_bytes() {
+        HostProbe::Present
+    } else {
+        HostProbe::Stale(String::from(
+            "persistence file exists with different content",
+        ))
+    }
+}
+
+/// Classifies an existing rule file when no manifest record owns it: a file
+/// carrying the expected rule line is `present`, any other content is `stale`.
+pub(crate) fn unowned_rule_file_probe(bytes: &[u8], rule: &str) -> HostProbe {
+    let text = String::from_utf8_lossy(bytes);
+    if text.lines().any(|line| line.trim() == rule) {
+        HostProbe::Present
+    } else {
+        HostProbe::Stale(String::from("rule file exists with different content"))
+    }
+}
+
+pub(super) fn windows_feature_states() -> Option<(Option<u32>, Option<u32>)> {
     let output = exec::run_user_powershell(&windows_feature_probe_command())?;
     if !output.status.success() {
         return None;
@@ -78,36 +110,72 @@ fn windows_feature_probe() -> Option<(Option<u32>, Option<u32>)> {
     Some(parse_feature_states(&text))
 }
 
-/// Reads the interface GUID of the first present TAP-Windows adapter.
-pub(super) fn tap_adapter_guid() -> Option<String> {
+/// Serializes a Windows optional-feature probe snapshot for manifest
+/// `previous` evidence.
+pub(crate) fn feature_states_previous(states: (Option<u32>, Option<u32>)) -> String {
+    fn state_text(state: Option<u32>) -> String {
+        state.map_or_else(|| String::from("unknown"), |value| value.to_string())
+    }
+    format!(
+        "HypervisorPlatform={};Microsoft-Hyper-V-Hypervisor={}",
+        state_text(states.0),
+        state_text(states.1)
+    )
+}
+
+/// Whether a feature in a recorded Windows-feature snapshot was already
+/// enabled (`InstallState` 1) before the launcher changed anything.
+pub(crate) fn feature_was_enabled(previous: Option<&str>, feature: &str) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    previous.split(';').any(|part| {
+        let Some((name, value)) = part.split_once('=') else {
+            return false;
+        };
+        name.trim() == feature && value.trim().parse::<u32>().is_ok_and(|state| state == 1)
+    })
+}
+
+/// Reads the interface GUID of the first present TAP-Windows adapter, keeping
+/// "probe could not run" (`None`) apart from "no adapter is present"
+/// (`Some(None)`).
+pub(super) fn tap_adapter_guid_probe() -> Option<Option<String>> {
     let output = exec::run_user_powershell(&tap_windows_adapter_guid_script())?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let guid = text.trim();
-    (!guid.is_empty()).then(|| guid.to_owned())
+    Some((!guid.is_empty()).then(|| guid.to_owned()))
 }
 
 fn probe_windows(spec: &MutationSpec, record: Option<&HostMutationRecord>) -> HostProbe {
     match spec {
-        MutationSpec::Whpx => match windows_feature_probe() {
+        MutationSpec::Whpx => match windows_feature_states() {
             Some((hypervisor_platform, _)) => present_owned(hypervisor_platform == Some(1), record),
-            None => HostProbe::Absent,
+            None => probe_unavailable("cannot read Windows optional feature state"),
         },
-        MutationSpec::HypervHypervisor => match windows_feature_probe() {
+        MutationSpec::HypervHypervisor => match windows_feature_states() {
             Some((hypervisor_platform, hyperv_hypervisor)) => present_owned(
                 hypervisor_platform == Some(1) && hyperv_hypervisor == Some(1),
                 record,
             ),
-            None => HostProbe::Absent,
+            None => probe_unavailable("cannot read Windows optional feature state"),
         },
         MutationSpec::TapWindows { .. } => {
             if let Some(record) = record {
-                let guid = tap_adapter_guid();
+                let guid = match tap_adapter_guid_probe() {
+                    Some(guid) => guid,
+                    None => {
+                        return HostProbe::Stale(String::from(
+                            "cannot inspect TAP-Windows adapters",
+                        ));
+                    }
+                };
                 let fallback_present = || {
                     exec::run_user_powershell(&tap_windows_probe_script())
-                        .is_some_and(|output| output.status.success())
+                        .map(|output| output.status.success())
                 };
                 return match guid {
                     Some(guid) => match record.previous.as_deref() {
@@ -119,20 +187,25 @@ fn probe_windows(spec: &MutationSpec, record: Option<&HostMutationRecord>) -> Ho
                             "TAP-Windows adapter identity was not recorded",
                         )),
                     },
-                    None if fallback_present() => HostProbe::Stale(String::from(
-                        "TAP-Windows device exists without a usable adapter GUID",
-                    )),
-                    None => HostProbe::Absent,
+                    None => match fallback_present() {
+                        Some(true) => HostProbe::Stale(String::from(
+                            "TAP-Windows device exists without a usable adapter GUID",
+                        )),
+                        Some(false) => HostProbe::Absent,
+                        None => {
+                            HostProbe::Stale(String::from("cannot inspect TAP-Windows devices"))
+                        }
+                    },
                 };
             }
             let Some(output) = exec::run_user_powershell(&tap_windows_probe_script()) else {
-                return HostProbe::Absent;
+                return probe_unavailable("cannot inspect TAP-Windows devices");
             };
             present_owned(output.status.success(), record)
         }
         MutationSpec::TapBridge { tap_guid } => {
             let Some(output) = exec::run_user_powershell(&tap_bridge_probe_script(tap_guid)) else {
-                return HostProbe::Absent;
+                return probe_unavailable("cannot inspect TAP bridge membership");
             };
             present_owned(output.status.success(), record)
         }
@@ -144,10 +217,13 @@ fn probe_udmabuf(record: Option<&HostMutationRecord>) -> HostProbe {
     let device = Path::new(UDMABUF_DEVICE).exists();
     let load_file = std::fs::read(UDMABUF_LOAD_FILE);
     let Some(record) = record else {
-        return if device || load_file.is_ok() {
-            HostProbe::Present
-        } else {
-            HostProbe::Absent
+        if device {
+            return HostProbe::Present;
+        }
+        return match load_file {
+            Ok(bytes) => unowned_exact_file_probe(&bytes, &udmabuf_load_content()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
+            Err(_) => HostProbe::Stale(String::from("cannot read the udmabuf persistence file")),
         };
     };
     match load_file {
@@ -156,11 +232,7 @@ fn probe_udmabuf(record: Option<&HostMutationRecord>) -> HostProbe {
             if !exec::recorded_bytes_match(record, &bytes, &expected) {
                 return HostProbe::Stale(String::from("persistence file changed"));
             }
-            if device {
-                HostProbe::Owned
-            } else {
-                HostProbe::Absent
-            }
+            HostProbe::Owned
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
         Err(_) => HostProbe::Stale(String::from("cannot read the udmabuf persistence file")),
@@ -168,31 +240,28 @@ fn probe_udmabuf(record: Option<&HostMutationRecord>) -> HostProbe {
 }
 
 fn probe_kvm_group(user: &str, record: Option<&HostMutationRecord>) -> HostProbe {
-    present_owned(system_group_has_member("kvm", user), record)
+    match system_group_has_member_checked("kvm", user) {
+        Some(member) => present_owned(member, record),
+        None if record.is_some() => HostProbe::Stale(String::from("cannot read /etc/group")),
+        None => HostProbe::Absent,
+    }
 }
 
 fn probe_raw_disks(user: &str, record: Option<&HostMutationRecord>) -> HostProbe {
-    let member = system_group_has_member("disk", user);
+    let member = match system_group_has_member_checked("disk", user) {
+        Some(member) => member,
+        None if record.is_some() => {
+            return HostProbe::Stale(String::from("cannot read /etc/group"));
+        }
+        None => false,
+    };
     let bytes = match std::fs::read(DISK_UDEV_FILE) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let Some(_) = record else {
-                return if member {
-                    HostProbe::Present
-                } else {
-                    HostProbe::Absent
-                };
-            };
             return HostProbe::Absent;
         }
         Err(_) => {
-            return if record.is_some() {
-                HostProbe::Stale(String::from("cannot read the disk udev rule"))
-            } else if member {
-                HostProbe::Present
-            } else {
-                HostProbe::Absent
-            };
+            return HostProbe::Stale(String::from("cannot read the disk udev rule"));
         }
     };
     let expected = disk_udev_content();
@@ -207,28 +276,23 @@ fn probe_raw_disks(user: &str, record: Option<&HostMutationRecord>) -> HostProbe
                 HostProbe::Stale(String::from("group membership missing"))
             }
         }
-        None => {
-            let text = String::from_utf8_lossy(&bytes);
-            let rule_present = text.lines().any(|line| line.trim() == DISK_UDEV_RULE);
-            if rule_present || member {
-                HostProbe::Present
-            } else {
-                HostProbe::Absent
-            }
-        }
+        None => unowned_rule_file_probe(&bytes, DISK_UDEV_RULE),
     }
 }
 
 fn probe_max_map_count(target: u64, record: Option<&HostMutationRecord>) -> HostProbe {
     let runtime = exec::read_u64(Path::new(MAX_MAP_COUNT_FILE));
+    let expected = sysctl_content(target);
     let Some(record) = record else {
-        return if runtime.is_some_and(|value| value >= target) {
-            HostProbe::Present
-        } else {
-            HostProbe::Absent
+        if runtime.is_some_and(|value| value >= target) {
+            return HostProbe::Present;
+        }
+        return match std::fs::read(SYSCTL_FILE) {
+            Ok(bytes) => unowned_exact_file_probe(&bytes, &expected),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
+            Err(_) => HostProbe::Stale(String::from("cannot read the sysctl persistence file")),
         };
     };
-    let expected = sysctl_content(target);
     match std::fs::read(SYSCTL_FILE) {
         Ok(bytes) => {
             if !exec::recorded_bytes_match(record, &bytes, &expected) {
@@ -247,23 +311,30 @@ fn probe_max_map_count(target: u64, record: Option<&HostMutationRecord>) -> Host
 
 fn probe_min_ttl(record: Option<&HostMutationRecord>) -> HostProbe {
     let runtime = exec::read_u64(Path::new(MIN_TTL_FILE));
+    let expected = min_ttl_tmpfiles_content();
     let Some(record) = record else {
-        return if runtime == Some(0) {
-            HostProbe::Present
-        } else {
-            HostProbe::Absent
+        if runtime == Some(0) {
+            return HostProbe::Present;
+        }
+        return match std::fs::read(MIN_TTL_TMPFILES_FILE) {
+            Ok(bytes) => match unowned_exact_file_probe(&bytes, &expected) {
+                HostProbe::Present => HostProbe::Stale(String::from(
+                    "persistence file exists but runtime value is not 0",
+                )),
+                other => other,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
+            Err(_) => HostProbe::Stale(String::from("cannot read the min_ttl persistence file")),
         };
     };
-    let expected = min_ttl_tmpfiles_content();
     match std::fs::read(MIN_TTL_TMPFILES_FILE) {
         Ok(bytes) => {
             if !exec::recorded_bytes_match(record, &bytes, &expected) {
                 return HostProbe::Stale(String::from("persistence file changed"));
             }
             match runtime {
-                Some(0) => HostProbe::Owned,
+                Some(0) | None => HostProbe::Owned,
                 Some(value) => HostProbe::Stale(format!("runtime value is {value}, expected 0")),
-                None => HostProbe::Absent,
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
@@ -274,23 +345,30 @@ fn probe_min_ttl(record: Option<&HostMutationRecord>) -> HostProbe {
 fn probe_kvm_ignore_msrs(record: Option<&HostMutationRecord>) -> HostProbe {
     let runtime = exec::read_text(Path::new(KVM_IGNORE_MSRS_FILE))
         .and_then(|text| exec::parse_ignore_msrs(&text));
+    let expected = kvm_ignore_msrs_modprobe_content();
     let Some(record) = record else {
-        return if runtime == Some(true) {
-            HostProbe::Present
-        } else {
-            HostProbe::Absent
+        if runtime == Some(true) {
+            return HostProbe::Present;
+        }
+        return match std::fs::read(KVM_IGNORE_MSRS_MODPROBE_FILE) {
+            Ok(bytes) => match unowned_exact_file_probe(&bytes, &expected) {
+                HostProbe::Present => HostProbe::Stale(String::from(
+                    "persistence file exists but kvm.ignore_msrs is not enabled",
+                )),
+                other => other,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
+            Err(_) => HostProbe::Stale(String::from("cannot read the modprobe persistence file")),
         };
     };
-    let expected = kvm_ignore_msrs_modprobe_content();
     match std::fs::read(KVM_IGNORE_MSRS_MODPROBE_FILE) {
         Ok(bytes) => {
             if !exec::recorded_bytes_match(record, &bytes, &expected) {
                 return HostProbe::Stale(String::from("persistence file changed"));
             }
             match runtime {
-                Some(true) => HostProbe::Owned,
+                Some(true) | None => HostProbe::Owned,
                 Some(false) => HostProbe::Stale(String::from("runtime parameter is not enabled")),
-                None => HostProbe::Absent,
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
@@ -309,23 +387,10 @@ fn probe_usb_udev(record: Option<&HostMutationRecord>) -> HostProbe {
                     HostProbe::Stale(String::from("udev rule changed"))
                 }
             }
-            None => {
-                let text = String::from_utf8_lossy(&bytes);
-                if text.lines().any(|line| line.trim() == UDEV_RULE) {
-                    HostProbe::Present
-                } else {
-                    HostProbe::Absent
-                }
-            }
+            None => unowned_rule_file_probe(&bytes, UDEV_RULE),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
-        Err(_) => {
-            if record.is_some() {
-                HostProbe::Stale(String::from("cannot read the USB udev rule"))
-            } else {
-                HostProbe::Absent
-            }
-        }
+        Err(_) => HostProbe::Stale(String::from("cannot read the USB udev rule")),
     }
 }
 

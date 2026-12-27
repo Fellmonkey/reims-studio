@@ -57,8 +57,9 @@ impl HostMutations {
                 )
             } else {
                 match &probe {
-                    HostProbe::Owned => (true, record.spec.remove_steps(), None),
-                    HostProbe::Absent => (true, Vec::new(), None),
+                    HostProbe::Owned | HostProbe::Absent => {
+                        (true, record.spec.remove_steps(), None)
+                    }
                     HostProbe::Stale(reason) => (false, Vec::new(), Some(reason.clone())),
                     HostProbe::Present => (false, Vec::new(), Some(skip_note_present())),
                 }
@@ -95,6 +96,7 @@ impl HostMutations {
     ///
     /// Returns manifest read, validation or write errors.
     pub fn cleanup(&self) -> Result<CleanupReport, HostMutationsError> {
+        let _lock = self.lock_manifest()?;
         let manifest_path = self.manifest_path();
         let mut manifest = Manifest::load(&manifest_path)?;
         let ordered: Vec<HostMutationRecord> = manifest.mutations.iter().rev().cloned().collect();
@@ -160,21 +162,57 @@ impl HostMutations {
                     });
                 }
                 HostProbe::Absent => {
-                    manifest.remove_record(&record.id);
-                    manifest.push_journal(journal_entry(
-                        "cleanup",
-                        &record.id,
+                    // Composed mutations can have residual owned state (a
+                    // group membership, a persistence file, an attached
+                    // uplink) while the primary probe is absent; run the
+                    // idempotent revert before considering the entry gone.
+                    let item = cleanup_item(
+                        &record,
+                        status,
                         true,
-                        "already absent",
-                    ));
-                    manifest.save(&manifest_path)?;
-                    already_absent += 1;
-                    let item = cleanup_item(&record, status, true, true, Vec::new(), None);
-                    results.push(CleanupEntryResult {
-                        item,
-                        outcome: CleanupItemOutcome::AlreadyAbsent,
-                        detail: String::from("already absent"),
-                    });
+                        true,
+                        record.spec.remove_steps(),
+                        None,
+                    );
+                    match self
+                        .runner
+                        .revert(&record.spec, Some(&record), RevertMode::Cleanup)
+                    {
+                        Ok(()) => {
+                            manifest.remove_record(&record.id);
+                            manifest.push_journal(journal_entry(
+                                "cleanup",
+                                &record.id,
+                                true,
+                                "already absent",
+                            ));
+                            manifest.save(&manifest_path)?;
+                            already_absent += 1;
+                            results.push(CleanupEntryResult {
+                                item,
+                                outcome: CleanupItemOutcome::AlreadyAbsent,
+                                detail: String::from("already absent"),
+                            });
+                        }
+                        Err(RunnerError(message)) => {
+                            if let Some(stored) = manifest.get_record_mut(&record.id) {
+                                stored.last_error = Some(message.clone());
+                            }
+                            manifest.push_journal(journal_entry(
+                                "cleanup",
+                                &record.id,
+                                false,
+                                message.clone(),
+                            ));
+                            manifest.save(&manifest_path)?;
+                            failed += 1;
+                            results.push(CleanupEntryResult {
+                                item,
+                                outcome: CleanupItemOutcome::Failed,
+                                detail: message,
+                            });
+                        }
+                    }
                 }
                 HostProbe::Owned => {
                     let item = cleanup_item(

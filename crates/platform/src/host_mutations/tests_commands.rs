@@ -7,10 +7,10 @@ use super::commands::{
     validated_interface_name, windows_autostart_script, windows_shortcut_path,
 };
 use super::revert_scripts::{
-    bridge_prepare_remove_script, hyperv_remove_command, kvm_group_remove_command,
-    kvm_ignore_msrs_remove_script, linux_tap_remove_script, max_map_count_remove_script,
-    min_ttl_remove_script, raw_disks_remove_script, tap_bridge_remove_command,
-    tap_windows_remove_command, udmabuf_remove_script, usb_udev_remove_script, whpx_remove_command,
+    bridge_prepare_remove_script, hyperv_remove_command, hyperv_remove_command_for,
+    kvm_group_remove_command, kvm_ignore_msrs_remove_script, linux_tap_remove_script,
+    max_map_count_remove_script, min_ttl_remove_script, raw_disks_remove_script,
+    tap_bridge_remove_command, udmabuf_remove_script, usb_udev_remove_script, whpx_remove_command,
 };
 use super::{
     BRIDGE_NAME, DISK_UDEV_FILE, DISK_UDEV_RULE, KVM_IGNORE_MSRS_FILE,
@@ -213,10 +213,13 @@ fn windows_apply_commands_match_pinned_fragments() {
     assert_eq!(
         MutationSpec::Whpx.command_preview(),
         format!(
-            "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command',{} | Out-Null",
+            "try {{ $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-Command',{}; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
             powershell_single_quoted(whpx_inner)
         )
     );
+    let wrapper = MutationSpec::Whpx.command_preview();
+    assert!(wrapper.contains("exit $p.ExitCode"), "{wrapper}");
+    assert!(wrapper.contains("catch { exit 1 }"), "{wrapper}");
 
     let hyperv = MutationSpec::HypervHypervisor.command_preview();
     let platform =
@@ -291,10 +294,34 @@ fn elevated_inner(command: &str) -> String {
         .split_once("'-Command',")
         .expect("elevated runner passes -Command")
         .1
-        .strip_suffix(" | Out-Null")
-        .expect("elevated runner pipes to Out-Null");
+        .strip_suffix("; if ($null -eq $p) { exit 1 }; exit $p.ExitCode } catch { exit 1 }")
+        .expect("elevated runner propagates the child exit code");
     assert!(rest.starts_with('\'') && rest.ends_with('\''), "{rest}");
     rest[1..rest.len() - 1].replace("''", "'")
+}
+
+#[test]
+fn elevated_powershell_propagates_the_child_exit_code() {
+    for command in [
+        MutationSpec::Whpx.command_preview(),
+        MutationSpec::HypervHypervisor.command_preview(),
+        MutationSpec::TapBridge {
+            tap_guid: String::from("{12345678-9ABC-DEF0-1122-334455667788}"),
+        }
+        .command_preview(),
+    ] {
+        assert!(
+            command.contains(
+                "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-Command',"
+            ),
+            "{command}"
+        );
+        assert!(
+            command.contains("if ($null -eq $p) { exit 1 }; exit $p.ExitCode } catch { exit 1 }"),
+            "{command}"
+        );
+        assert!(!command.ends_with("| Out-Null"), "{command}");
+    }
 }
 
 #[test]
@@ -417,7 +444,7 @@ fn spec_validation_and_identifiers() {
             user: String::from("alice")
         }
         .id(),
-        "kvm"
+        "kvm:alice"
     );
     assert_eq!(
         MutationSpec::MaxMapCount { target: 7 }.id(),
@@ -431,7 +458,7 @@ fn spec_validation_and_identifiers() {
             user: String::from("alice")
         }
         .id(),
-        "raw-disks"
+        "raw-disks:alice"
     );
     assert_eq!(MutationSpec::BridgePrepare.id(), "bridge-prepare");
     assert_eq!(
@@ -581,6 +608,38 @@ fn content_fingerprint_is_deterministic_and_sensitive() {
 }
 
 #[test]
+fn hyperv_cleanup_disables_only_features_the_apply_enabled() {
+    let both_enabled = "HypervisorPlatform=1;Microsoft-Hyper-V-Hypervisor=1";
+    assert_eq!(hyperv_remove_command_for(Some(both_enabled)), None);
+
+    let platform_enabled = "HypervisorPlatform=1;Microsoft-Hyper-V-Hypervisor=2";
+    let scoped = hyperv_remove_command_for(Some(platform_enabled))
+        .expect("the disabled hypervisor feature is still removed");
+    let inner = elevated_inner(&scoped);
+    assert!(
+        inner.contains("foreach ($n in 'Microsoft-Hyper-V-Hypervisor')"),
+        "already-enabled HypervisorPlatform stays untouched: {inner}"
+    );
+    assert!(!inner.contains("'HypervisorPlatform',"), "{inner}");
+
+    let hypervisor_enabled = "HypervisorPlatform=2;Microsoft-Hyper-V-Hypervisor=1";
+    let scoped = hyperv_remove_command_for(Some(hypervisor_enabled))
+        .expect("the disabled platform feature is still removed");
+    let inner = elevated_inner(&scoped);
+    assert!(
+        inner.contains("foreach ($n in 'HypervisorPlatform')"),
+        "already-enabled Hyper-V Hypervisor stays untouched: {inner}"
+    );
+    assert!(!inner.contains("Microsoft-Hyper-V-Hypervisor"), "{inner}");
+
+    assert_eq!(
+        hyperv_remove_command_for(None).as_deref(),
+        Some(hyperv_remove_command().as_str()),
+        "no captured previous state falls back to the legacy command"
+    );
+}
+
+#[test]
 fn tap_windows_removal_documents_kept_driver_packages() {
     let steps = MutationSpec::TapWindows {
         driver_dir: PathBuf::from("/d"),
@@ -589,7 +648,7 @@ fn tap_windows_removal_documents_kept_driver_packages() {
     .remove_steps();
     let text = steps.join(" ");
     assert!(text.contains("DriverStore"), "{text}");
-    assert!(text.contains("adapters"), "{text}");
+    assert!(text.contains("adapter"), "{text}");
 }
 
 #[test]
@@ -610,33 +669,6 @@ fn revert_scripts_are_idempotent_and_scoped() {
         "{hyperv}"
     );
 
-    let tap_windows_outer = tap_windows_remove_command();
-    let tap_windows = elevated_inner(&tap_windows_outer);
-    assert!(tap_windows.contains("Get-NetAdapter"), "{tap_windows}");
-    assert!(
-        tap_windows.contains("InterfaceDescription -like '*TAP-Windows*'"),
-        "{tap_windows}"
-    );
-    assert!(
-        tap_windows.contains("Remove-NetAdapter -Confirm:$false"),
-        "{tap_windows}"
-    );
-    assert!(
-        tap_windows.contains("Get-PnpDevice -Class Net"),
-        "{tap_windows}"
-    );
-    assert!(
-        tap_windows.contains("FriendlyName -like '*TAP-Windows*'"),
-        "{tap_windows}"
-    );
-    assert!(
-        tap_windows.contains("Remove-PnpDevice -Confirm:$false"),
-        "{tap_windows}"
-    );
-    assert!(
-        !tap_windows.contains("pnputil"),
-        "driver packages stay: {tap_windows}"
-    );
     let targeted_outer = super::revert_scripts::tap_windows_target_remove_command(
         "{12345678-9ABC-DEF0-1122-334455667788}",
     );
@@ -666,12 +698,15 @@ fn revert_scripts_are_idempotent_and_scoped() {
 
     assert_eq!(
         udmabuf_remove_script(),
-        "rm -f /etc/modules-load.d/reims-studio.conf; modprobe -r udmabuf 2>/dev/null || true"
+        "rm -f /etc/modules-load.d/reims-studio.conf && { modprobe -r udmabuf 2>/dev/null || true; }"
     );
-    assert_eq!(kvm_group_remove_command("alice"), "gpasswd -d 'alice' kvm");
+    assert_eq!(
+        kvm_group_remove_command("alice"),
+        "if getent group kvm 2>/dev/null | cut -d: -f4 | tr ',' '\\n' | grep -qx 'alice'; then gpasswd -d 'alice' kvm; fi"
+    );
     assert_eq!(
         bridge_prepare_remove_script(),
-        "ip link del dev reimsbr0 2>/dev/null || true"
+        "if ip link show dev reimsbr0 >/dev/null 2>&1; then ip link del dev reimsbr0; fi"
     );
     let maxmap = max_map_count_remove_script(Some("4096"));
     assert!(
@@ -683,11 +718,19 @@ fn revert_scripts_are_idempotent_and_scoped() {
         "{maxmap}"
     );
     let bogus = max_map_count_remove_script(Some("bogus"));
-    assert!(bogus.contains("if [ -n '' ]"), "{bogus}");
+    assert!(
+        bogus.contains("rm -f /etc/sysctl.d/99-reims-studio.conf"),
+        "{bogus}"
+    );
+    assert!(!bogus.contains("sysctl -w"), "{bogus}");
     assert!(!bogus.contains("bogus"), "{bogus}");
     let min_ttl = min_ttl_remove_script(Some("100"));
     assert!(
         min_ttl.contains("printf 100 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true"),
+        "{min_ttl}"
+    );
+    assert!(
+        min_ttl.contains("rm -f") && min_ttl.contains("&& {"),
         "{min_ttl}"
     );
     assert!(!min_ttl_remove_script(None).contains("printf"));
@@ -702,7 +745,7 @@ fn revert_scripts_are_idempotent_and_scoped() {
     );
     let usb = usb_udev_remove_script();
     assert!(
-        usb.contains("rm -f /etc/udev/rules.d/70-reims-ctl-usb.rules"),
+        usb.contains("if [ -e /etc/udev/rules.d/70-reims-ctl-usb.rules ]; then rm -f /etc/udev/rules.d/70-reims-ctl-usb.rules"),
         "{usb}"
     );
     assert!(
@@ -712,20 +755,76 @@ fn revert_scripts_are_idempotent_and_scoped() {
     let raw_member = raw_disks_remove_script("alice", Some("member"));
     assert!(!raw_member.contains("gpasswd"), "{raw_member}");
     let raw_absent = raw_disks_remove_script("alice", Some("absent"));
+    assert!(raw_absent.contains("getent group disk"), "{raw_absent}");
     assert!(
-        raw_absent.contains("&& { gpasswd -d 'alice' disk 2>/dev/null || true; }"),
+        raw_absent.contains("gpasswd -d 'alice' disk"),
         "{raw_absent}"
     );
-    assert_eq!(
-        linux_tap_remove_script("tap0", "eth0", false, true),
-        "ip link del dev tap0 2>/dev/null || true"
-    );
-    let cleanup = linux_tap_remove_script("tap0", "eth0", true, true);
     assert!(
-        cleanup.contains("ip link set eth0 nomaster 2>/dev/null || true"),
+        !raw_absent.contains("|| true"),
+        "group removal failure is not masked: {raw_absent}"
+    );
+    assert_eq!(
+        linux_tap_remove_script("tap0", "eth0", true, false, false),
+        "if ip link show dev tap0 >/dev/null 2>&1; then ip link del dev tap0; fi"
+    );
+    let cleanup = linux_tap_remove_script("tap0", "eth0", true, true, true);
+    assert!(
+        cleanup
+            .contains("if [ -e /sys/class/net/eth0/master ]; then ip link set eth0 nomaster; fi"),
         "{cleanup}"
     );
-    assert!(!linux_tap_remove_script("tap0", "eth0", true, false).contains("nomaster"));
+    assert!(!linux_tap_remove_script("tap0", "eth0", true, true, false).contains("nomaster"));
+    assert_eq!(
+        linux_tap_remove_script("tap0", "eth0", false, true, true),
+        "if [ -e /sys/class/net/eth0/master ]; then ip link set eth0 nomaster; fi"
+    );
+}
+
+#[test]
+fn linux_revert_scripts_propagate_failures_and_are_idempotent() {
+    for script in [
+        udmabuf_remove_script(),
+        kvm_group_remove_command("alice"),
+        max_map_count_remove_script(Some("4096")),
+        max_map_count_remove_script(None),
+        min_ttl_remove_script(Some("100")),
+        min_ttl_remove_script(None),
+        kvm_ignore_msrs_remove_script(),
+        usb_udev_remove_script(),
+        raw_disks_remove_script("alice", Some("absent")),
+        raw_disks_remove_script("alice", Some("member")),
+        bridge_prepare_remove_script(),
+        linux_tap_remove_script("tap0", "eth0", true, true, true),
+    ] {
+        assert!(
+            script.contains("if [ -e ")
+                || script.contains("if ip link show ")
+                || script.contains("if getent group ")
+                || script.contains("rm -f "),
+            "idempotent guard or explicit removal missing: {script}"
+        );
+    }
+    let bridge = bridge_prepare_remove_script();
+    assert!(
+        !bridge.contains("|| true"),
+        "bridge deletion failures must propagate: {bridge}"
+    );
+    let tap = linux_tap_remove_script("tap0", "eth0", true, true, true);
+    assert!(!tap.contains("|| true"), "{tap}");
+    assert!(
+        tap.contains("if ip link show dev tap0"),
+        "absent TAP is idempotent: {tap}"
+    );
+    let raw = raw_disks_remove_script("alice", Some("absent"));
+    assert!(
+        raw.contains("|| exit 1"),
+        "udev reload failure must fail cleanup: {raw}"
+    );
+    assert!(
+        !raw.contains("gpasswd -d 'alice' disk 2>/dev/null || true"),
+        "group removal failure must propagate: {raw}"
+    );
 }
 
 #[test]

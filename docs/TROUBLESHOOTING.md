@@ -128,7 +128,7 @@ The guest bridge answers these itself; they are request-shape errors, not VM fai
 
 ## Host integration and cleanup
 
-Persistent changes the launcher makes outside the portable folder are recorded in `<portable>/host-mutations.json` (owner-only manifest plus capped journal). The recorded operations are the launch-at-login entry, Doctor host fixes and Linux bridge-mode TAP/bridge preparation; the full list by platform is in [ARCHITECTURE.md](ARCHITECTURE.md#host-mutations-host-integration).
+Persistent changes the launcher makes outside the portable folder are recorded in `<portable>/host-mutations.json` (manifest plus capped journal; mode `0600` on Unix and the portable folder's ACL on Windows). The recorded operations are the launch-at-login entry, Doctor host fixes and Linux bridge-mode TAP/bridge preparation; the full list by platform is in [ARCHITECTURE.md](ARCHITECTURE.md#host-mutations-host-integration).
 
 Inspect from the CLI:
 
@@ -145,13 +145,13 @@ reims-studio --cli host integration cleanup
 reims-studio --cli host integration cleanup --yes
 ```
 
-Without `--yes`, cleanup prints the removal plan and exits without changing the host. With `--yes` it removes owned entries in reverse order and reports `removed`, `already_absent`, `skipped`, `failed` and `remaining` counts (the JSON report carries the same fields). `--portable <dir>` selects the portable folder as with every other command.
+Without `--yes`, cleanup prints the removal plan and exits without changing the host. With `--yes` it removes owned entries in reverse order and reports `removed`, `already_absent`, `skipped`, `failed` and `remaining` counts (the JSON report carries the same fields). `--portable <dir>` selects the portable folder as with every other command. **Stop running VMs before cleanup**: cleanup does not inspect live VM sessions, so a running bridged VM's TAP device, bridge membership or TAP-Windows adapter can be removed underneath it.
 
 | Status | Meaning | Cleanup behavior |
 |---|---|---|
 | `applied` | Recorded and owned by the launcher, present as created | Removed |
-| `present` | Present on the host but not owned or recorded | Never adopted or deleted |
-| `missing` | Recorded but no longer present on the host | Recorded as already absent |
+| `present` | Present on the host but not owned or recorded (returned by probes for a concrete mutation; `list`, `status` and Settings list recorded manifest entries only) | Never adopted or deleted |
+| `missing` | Recorded but no longer present on the host | Residual owned state is reverted, then the entry is dropped |
 | `stale` | Recorded but changed on the host since creation | Refused and left in place |
 | `failed` | Last operation failed | Kept for retry; apply the fix again or re-run cleanup |
 
@@ -160,11 +160,12 @@ The launch-at-login toggle is the exception to ownership-only display: it manage
 What cleanup cannot remove:
 
 - **Stale modified files.** A recorded file whose content changed on the host is left in place. Compare it with what the launcher wrote, restore or delete it yourself, then re-run cleanup; do not edit `host-mutations.json` by hand.
-- **Entries recorded on the other platform.** The manifest travels with the portable folder; entries from the other OS are reported but left untouched. Run cleanup on that OS to remove them.
-- **The Windows TAP driver package.** Cleanup removes the TAP adapter and bridge membership but leaves the driver package in the Windows DriverStore because other software may share it.
+- **Corrupt or hand-edited manifest.** A malformed `host-mutations.json` is reported as an error and never overwritten. Restore it from a backup or remove the file only after reviewing its recorded host changes; host-side state is not removed automatically in that case.
+- **Entries recorded on the other platform.** The manifest travels with the portable folder; entries from the other OS are reported as unsupported and left untouched. Run cleanup on that OS to remove them.
+- **The Windows TAP driver package.** Cleanup removes the recorded TAP adapter, its bridge membership and PnP device but leaves the driver package in the Windows DriverStore because other software may share it.
 - **NixOS-managed host configuration.** The Nix module configures `hostTuning` and group membership declaratively and is not recorded; change `programs.reims-studio.hostTuning` or `extraGroups` instead.
 - **The launcher executable.** A self-update replaced it in place (and extracted shipped extras beside it on Linux); it is not a host mutation. Replace the binary or bundle normally.
-- **Unowned host state.** Pre-existing features, drivers, rules and files are shown as `present` and never touched.
+- **Unowned host state.** Pre-existing features, drivers, rules and files are reported as `present` by probes and never adopted, listed as manifest records, or deleted.
 
 ## Uplink stays enslaved after the VM stops (Linux)
 

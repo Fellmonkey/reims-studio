@@ -77,7 +77,7 @@ fn manifest_roundtrip_private_permissions_and_atomic_rewrite() {
         assert!(outcome.changed);
     }
 
-    let raw_record = record(&layer, "raw-disks").expect("raw-disks recorded");
+    let raw_record = record(&layer, "raw-disks:alice").expect("raw-disks recorded");
     assert_eq!(raw_record.fingerprint.as_deref(), Some("raw-fp"));
     assert_eq!(raw_record.previous.as_deref(), Some("member"));
     let autostart_record = record(&layer, "autostart").expect("autostart recorded");
@@ -136,7 +136,13 @@ fn manifest_roundtrip_private_permissions_and_atomic_rewrite() {
         })
         .collect();
     names.sort();
-    assert_eq!(names, vec![String::from("host-mutations.json")]);
+    assert_eq!(
+        names,
+        vec![
+            String::from(".host-mutations.lock"),
+            String::from("host-mutations.json"),
+        ]
+    );
 }
 
 #[test]
@@ -243,6 +249,38 @@ fn journal_caps_at_64_newest_events() {
     assert!(last.ok);
     let value: Value = serde_json::from_slice(&manifest_raw(&layer)).expect("manifest JSON");
     assert_eq!(value["journal"].as_array().map(Vec::len), Some(64));
+}
+
+#[test]
+fn manifest_decodes_autostart_paths_from_either_platform() {
+    let root = temp_root();
+    let path = root.path().join("host-mutations.json");
+    for exe in [
+        r"C:\Users\A\Reims Studio\reims-studio.exe",
+        "/home/a/Reims Studio/reims-studio",
+    ] {
+        let workdir = if exe.starts_with('/') {
+            "/home/a/Reims Studio"
+        } else {
+            r"C:\Users\A\Reims Studio"
+        };
+        let value = json!({
+            "version": 1,
+            "mutations": [{
+                "id": "autostart",
+                "spec": {"type": "autostart", "exe": exe, "workdir": workdir},
+                "applied_at": 10,
+                "fingerprint": null,
+                "previous": null,
+                "last_error": null,
+            }],
+            "journal": [],
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).expect("encode")).expect("write");
+        let manifest = super::manifest::Manifest::load(&path).expect("cross-platform path decodes");
+        assert_eq!(manifest.mutations.len(), 1);
+        assert_eq!(manifest.mutations[0].id, "autostart");
+    }
 }
 
 #[test]
