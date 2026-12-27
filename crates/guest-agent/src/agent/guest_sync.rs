@@ -8,6 +8,19 @@ use super::*;
 /// starts the host drag while the files' bytes are still streaming.
 pub(super) const DRAG_MANIFEST_NAME: &str = "reims-drag-manifest.txt";
 
+/// True when a detection probe shows a file payload: resolved file
+/// paths or any advertised file flavour (`public.file-url` /
+/// `NSFilenamesPboardType`). Checking the advertised types keeps file
+/// copies from slipping through as plain text even when path extraction
+/// found nothing (and uploads for files/images are disabled).
+fn probe_has_files(probe: &crate::Probe) -> bool {
+    !probe.file_paths().is_empty()
+        || probe
+            .types
+            .iter()
+            .any(|ty| ty == crate::TYPE_FILE_URL || ty == crate::TYPE_FILENAMES)
+}
+
 impl Agent {
     /// Uploads a drag's manifest text before its files: the launcher's watcher
     /// stages placeholders from it at once and marks the engine request ready
@@ -75,7 +88,7 @@ impl Agent {
                 return;
             }
         };
-        self.clip_has_files = self.change_gate.record(!probe.file_paths().is_empty());
+        self.clip_has_files = self.change_gate.record(probe_has_files(&probe));
         if self.clip_has_files {
             let change_count = u64::try_from(probe.change_count).unwrap_or(0);
             let paths: Vec<String> = probe.file_paths().to_vec();

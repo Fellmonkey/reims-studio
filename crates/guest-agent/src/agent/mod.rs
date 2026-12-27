@@ -258,6 +258,21 @@ pub struct TickOutcome {
     pub legacy_guest_uploaded: bool,
 }
 
+/// Outcome of the per-tick legacy guest-to-host text upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestTextUpload {
+    /// Nothing fresh to send: the local text is the confirmed echo, a
+    /// file payload owns the pasteboard, the text is ineligible, or the
+    /// policy forbids guest uploads.
+    Skipped,
+    /// The fresh guest text was accepted by the bridge.
+    Uploaded,
+    /// A fresh eligible guest text was posted and the bridge refused
+    /// it (409/network): retry next tick instead of letting an older
+    /// host slot replace the local copy.
+    Failed,
+}
+
 /// The in-flight transfer the overlay panel renders (the shell
 /// `overlay_transfer_*` globals): set while a host-to-guest download
 /// or a guest-to-host upload runs, cleared when it ends. Downloads
@@ -711,16 +726,17 @@ impl Agent {
     }
 
     /// The legacy host-to-guest text apply (shell main loop): fetch
-    /// the plaintext mirror and, when it is new and not already the
-    /// local clipboard, write it to the pasteboard, advancing both
-    /// markers and resampling `local_clip`. Gated by the caller on a
-    /// successful longpoll tick.
+    /// the plaintext mirror and, when it differs from the actual local
+    /// pasteboard, write it, advancing both markers and resampling
+    /// `local_clip`. `last`/`seen_text` are confirmed echo state, never
+    /// proof the pasteboard still holds that text. Gated by the caller
+    /// on a successful longpoll tick.
     async fn legacy_host_text_apply(&mut self, local_clip: &mut String) -> bool {
         if !self.policy.host_apply_allowed("text") {
             return false;
         }
         let remote = self.client.get_clipboard_text().await.unwrap_or_default();
-        if remote.is_empty() || remote == self.last || remote == *local_clip {
+        if remote.is_empty() || remote == *local_clip {
             return false;
         }
         if self.pasteboard.write_text(&remote, false).is_err() {
@@ -749,24 +765,26 @@ impl Agent {
     /// unconditional per tick, policy-gated inside. File paths never
     /// upload as text (`clip_has_files` from this tick's detection,
     /// plus the existing-file check); a policy-forbidden text leaves
-    /// both markers behind so re-enabling retries it, while ineligible
-    /// text (empty, oversized, a file path) is remembered as seen.
-    async fn legacy_guest_text_upload(&mut self, local_clip: &str) -> bool {
-        if local_clip == self.last || local_clip == self.seen_text {
-            return false;
+    /// both markers behind so re-enabling retries it. Ineligible text
+    /// (empty, oversized, a file path) is noted in `seen_text` but
+    /// stays re-evaluated every tick, so a raised limit or a removed
+    /// file can upload it later without waiting for a new copy.
+    async fn legacy_guest_text_upload(&mut self, local_clip: &str) -> GuestTextUpload {
+        if local_clip == self.last {
+            return GuestTextUpload::Skipped;
         }
         if self.clip_has_files {
-            return false;
+            return GuestTextUpload::Skipped;
         }
         let eligible = !local_clip.is_empty()
             && local_clip.len() <= self.config.max_bytes
             && !Path::new(local_clip).is_file();
         if !eligible {
             self.seen_text = local_clip.to_owned();
-            return false;
+            return GuestTextUpload::Skipped;
         }
         if !self.policy.guest_upload_allowed("text") {
-            return false;
+            return GuestTextUpload::Skipped;
         }
         match self.client.post_legacy_text(local_clip).await {
             Ok(()) => {
@@ -784,9 +802,9 @@ impl Agent {
                     "copy",
                     "",
                 );
-                true
+                GuestTextUpload::Uploaded
             }
-            Err(_) => false,
+            Err(_) => GuestTextUpload::Failed,
         }
     }
 
@@ -812,28 +830,37 @@ impl Agent {
                     return;
                 }
                 let remote = self.client.get_clipboard_text().await.unwrap_or_default();
-                if !remote.is_empty() && remote != self.last {
-                    let local = self.pbpaste_safe();
-                    if remote != local && self.pasteboard.write_text(&remote, false).is_ok() {
-                        self.last.clone_from(&remote);
-                        self.seen_text.clone_from(&remote);
-                        let dest = self.pasteboard_dest();
-                        self.overlay_note_event_full(
-                            "h2g",
-                            "text",
-                            "",
-                            u64::try_from(remote.len()).unwrap_or(u64::MAX),
-                            "ok",
-                            "",
-                            "done",
-                            &dest,
-                            journal::meta_method(&meta),
-                            "",
-                        );
-                    }
+                if remote.is_empty() {
+                    return;
                 }
-                // Record the applied id so a lost write never re-applies.
-                let _ = fs::write(
+                let local = self.pbpaste_safe();
+                if remote != local {
+                    if self.pasteboard.write_text(&remote, false).is_err() {
+                        // Leave the id unrecorded so the retained meta
+                        // retries the text write on the next tick.
+                        return;
+                    }
+                    self.last.clone_from(&remote);
+                    self.seen_text.clone_from(&remote);
+                    let dest = self.pasteboard_dest();
+                    self.overlay_note_event_full(
+                        "h2g",
+                        "text",
+                        "",
+                        u64::try_from(remote.len()).unwrap_or(u64::MAX),
+                        "ok",
+                        "",
+                        "done",
+                        &dest,
+                        journal::meta_method(&meta),
+                        "",
+                    );
+                }
+                // Record the applied id only once the pasteboard is
+                // confirmed to hold the host text (written now or
+                // already matching): a failed write keeps the id for
+                // the next tick's retry.
+                typed::write_marker(
                     self.state_path("clipboard-host-last-id"),
                     meta.id.to_string(),
                 );
@@ -954,15 +981,20 @@ impl Agent {
         outcome.clip_has_files = self.clip_has_files;
 
         // 4. Guest text upload first: a fresh copy must survive host applies.
-        outcome.legacy_guest_uploaded = self.legacy_guest_text_upload(&local_clip).await;
+        let guest_upload = self.legacy_guest_text_upload(&local_clip).await;
+        outcome.legacy_guest_uploaded = guest_upload == GuestTextUpload::Uploaded;
+        // A fresh copy whose POST failed still belongs to the guest this
+        // tick: an older host slot must not overwrite it; retry next tick.
+        let guest_upload_pending = guest_upload == GuestTextUpload::Failed;
 
-        // 5. Host text apply (longpoll-gated), skipped when the copy just went out.
-        if clipboard_block_ok && !outcome.legacy_guest_uploaded {
+        // 5. Host text apply (longpoll-gated), skipped when the copy just
+        // went out or its upload is still pending.
+        if clipboard_block_ok && !outcome.legacy_guest_uploaded && !guest_upload_pending {
             outcome.legacy_host_applied = self.legacy_host_text_apply(&mut local_clip).await;
         }
 
         // 6. Typed apply over the longpoll snapshot (gated likewise).
-        if clipboard_block_ok && !outcome.legacy_guest_uploaded {
+        if clipboard_block_ok && !outcome.legacy_guest_uploaded && !guest_upload_pending {
             self.apply_typed_from_host().await;
         }
 
