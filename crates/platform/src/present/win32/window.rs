@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use reims_stream::layout::SurfacePlacement;
+use reims_stream::layout::{SurfacePlacement, WindowRole};
 use reims_stream::types::{Rect, SurfaceId};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -21,18 +21,25 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, HALFTONE, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
     PatBlt, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    DragDetect, GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HCURSOR, HICON,
-    HTCLIENT, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, HTCAPTION, HTCLIENT, HTMAXBUTTON,
+    HTMINBUTTON, IsIconic, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
+    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::super::mapping;
-use super::super::{PresentEvent, PresentedRect};
+use super::super::{HostInputEvent, PointerButton, PresentEvent, PresentedRect};
 use super::drop::SurfaceDrop;
 use super::input;
 use super::input::WM_MOUSELEAVE;
@@ -109,13 +116,6 @@ impl Dib {
         self.stride
     }
 
-    /// Read-only view of the DIB pixel memory.
-    pub(super) fn bytes(&self) -> &[u8] {
-        // SAFETY: `bits` points to `len` readable bytes allocated by GDI and
-        // owned by this DIB for its lifetime.
-        unsafe { std::slice::from_raw_parts(self.bits, self.len) }
-    }
-
     /// Mutable view of the DIB pixel memory; the exclusive borrow prevents
     /// aliasing.
     pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
@@ -150,9 +150,22 @@ pub(super) struct Window {
     pub(super) ex_style: WINDOW_EX_STYLE,
     pub(super) focusable: bool,
     pub(super) placement: Option<SurfacePlacement>,
-    pub(super) applied_logical_rect: Option<Rect>,
     pub(super) applied_logical_size: (u32, u32),
     pub(super) applied_logical_origin: (i32, i32),
+    /// Guest-derived placement rectangle in host logical pixels, without the
+    /// per-window host offset.
+    pub(super) desired_logical: Option<Rect>,
+    /// Per-window host offset in logical pixels (used by App windows and
+    /// inherited from the owner by sheets/popups).
+    pub(super) offset_logical: (i32, i32),
+    /// Last physical content target this window was positioned to.
+    pub(super) last_target_phys: Option<Rect>,
+    /// True while Windows owns a modal move/size loop for this window.
+    pub(super) in_move: bool,
+    /// Borderless rounded surface (DWM attributes and window region).
+    pub(super) rounded: bool,
+    /// Owned sheet/popup windows that move with this window.
+    pub(super) owned: Vec<*mut Window>,
     pub(super) client_phys: (u32, u32),
     pub(super) presented: Rect,
     pub(super) title: String,
@@ -205,6 +218,131 @@ impl Window {
             presented: self.presented,
         }
     }
+
+    pub(super) fn is_app(&self) -> bool {
+        matches!(
+            self.placement.as_ref().map(|placement| &placement.role),
+            Some(WindowRole::App)
+        )
+    }
+
+    fn emit_pointer_move(&self, x: f64, y: f64) {
+        let (surface_w, surface_h) = self.client_phys;
+        self.emit(PresentEvent::Input(HostInputEvent::PointerMove {
+            surface: self.surface,
+            x,
+            y,
+            surface_w,
+            surface_h,
+        }));
+    }
+
+    fn emit_pointer_button(&self, button: PointerButton, down: bool) {
+        self.emit(PresentEvent::Input(HostInputEvent::PointerButton {
+            surface: self.surface,
+            button,
+            down,
+        }));
+    }
+
+    /// Synthesizes `clicks` left-button click pairs at client `(x, y)` through
+    /// the normal input flow.
+    fn emit_client_clicks(&self, x: f64, y: f64, clicks: usize) {
+        self.emit_pointer_move(x, y);
+        for _ in 0..clicks {
+            self.emit_pointer_button(PointerButton::Left, true);
+            self.emit_pointer_button(PointerButton::Left, false);
+        }
+    }
+}
+
+/// How a window client pixel is painted from its DIB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PaintMode {
+    BitBlt,
+    StretchBlt,
+    Clear,
+}
+
+/// Chooses the paint path for a client area and optional DIB dimensions.
+pub(super) fn paint_mode(dib: Option<(u32, u32)>, client_w: u32, client_h: u32) -> PaintMode {
+    if client_w == 0 || client_h == 0 {
+        return PaintMode::Clear;
+    }
+    match dib {
+        Some((dib_w, dib_h)) if dib_w == client_w && dib_h == client_h => PaintMode::BitBlt,
+        Some(_) => PaintMode::StretchBlt,
+        None => PaintMode::Clear,
+    }
+}
+
+/// Radius, in guest points, of the traffic-light hit circles.
+pub(super) const TRAFFIC_LIGHT_RADIUS_PT: f64 = 9.0;
+/// Title-bar band height in guest points.
+pub(super) const TITLE_BAND_PT: f64 = 28.0;
+/// Guest-point x below which points are forwarded to the guest (traffic
+/// lights and their surrounding cluster).
+pub(super) const TRAFFIC_CLUSTER_RIGHT_PT: f64 = 76.0;
+
+/// Hit-test classification of a point in guest window points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TitlebarHit {
+    Client,
+    Caption,
+    Minimize,
+    Zoom,
+}
+
+fn distance_squared(x: f64, y: f64, cx: f64, cy: f64) -> f64 {
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy
+}
+
+/// Classifies a point in guest window-local points for an App window.
+///
+/// Traffic-light circles of radius 9 pt sit at close (16, 14), minimize
+/// (35, 14) and zoom (55, 14). Minimize and zoom map to `HTMINBUTTON` and
+/// `HTMAXBUTTON`; the close circle and every other point left of x = 76 pt
+/// stay client input forwarded to the guest. The top title band (y < 28 pt,
+/// x >= 76 pt) is the caption; everything else is client input.
+pub(super) fn app_titlebar_hit(x: f64, y: f64) -> TitlebarHit {
+    let radius_sq = TRAFFIC_LIGHT_RADIUS_PT * TRAFFIC_LIGHT_RADIUS_PT;
+    if distance_squared(x, y, 35.0, 14.0) <= radius_sq {
+        return TitlebarHit::Minimize;
+    }
+    if distance_squared(x, y, 55.0, 14.0) <= radius_sq {
+        return TitlebarHit::Zoom;
+    }
+    if distance_squared(x, y, 16.0, 14.0) <= radius_sq || x < TRAFFIC_CLUSTER_RIGHT_PT {
+        return TitlebarHit::Client;
+    }
+    if (0.0..TITLE_BAND_PT).contains(&y) {
+        return TitlebarHit::Caption;
+    }
+    TitlebarHit::Client
+}
+
+/// Maps a client pixel to guest window-local points using the visible guest
+/// rectangle (the ratio of guest points to the framebuffer/client extent).
+pub(super) fn client_to_guest_local(
+    client_x: f64,
+    client_y: f64,
+    client_size: (u32, u32),
+    visible: Rect,
+) -> (f64, f64) {
+    let (w, h) = client_size;
+    let local_x = if w == 0 {
+        0.0
+    } else {
+        client_x * f64::from(visible.w) / f64::from(w)
+    };
+    let local_y = if h == 0 {
+        0.0
+    } else {
+        client_y * f64::from(visible.h) / f64::from(h)
+    };
+    (local_x, local_y)
 }
 
 impl Drop for Window {
@@ -232,35 +370,49 @@ unsafe fn paint(win: &mut Window, hwnd: HWND) {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         if width > 0 && height > 0 {
-            if let Some(dib) = win.dib.as_ref() {
-                // SAFETY: `hdc` is the paint DC; the DIB memory DC holds a
-                // selected bitmap of the dimensions read from `dib`.
-                unsafe {
-                    let _ = SetStretchBltMode(hdc, HALFTONE);
-                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                    let dib_w = i32::try_from(dib.width()).unwrap_or(i32::MAX);
-                    let dib_h = i32::try_from(dib.height()).unwrap_or(i32::MAX);
-                    if dib_w == width && dib_h == height {
-                        let _ = BitBlt(hdc, 0, 0, width, height, Some(dib.hdc), 0, 0, SRCCOPY);
-                    } else {
-                        let _ = StretchBlt(
-                            hdc,
-                            0,
-                            0,
-                            width,
-                            height,
-                            Some(dib.hdc),
-                            0,
-                            0,
-                            dib_w,
-                            dib_h,
-                            SRCCOPY,
-                        );
+            let client_w = u32::try_from(width).unwrap_or(0);
+            let client_h = u32::try_from(height).unwrap_or(0);
+            let dib_dims = win.dib.as_ref().map(|dib| (dib.width(), dib.height()));
+            match paint_mode(dib_dims, client_w, client_h) {
+                PaintMode::BitBlt => {
+                    if let Some(dib) = win.dib.as_ref() {
+                        // SAFETY: `hdc` is the paint DC; the DIB memory DC
+                        // holds a selected bitmap matching the client size.
+                        let _ = unsafe {
+                            BitBlt(hdc, 0, 0, width, height, Some(dib.hdc), 0, 0, SRCCOPY)
+                        };
                     }
                 }
-            } else {
-                // SAFETY: `hdc` is valid and BLACKNESS needs no GDI object.
-                let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
+                PaintMode::StretchBlt => {
+                    if let Some(dib) = win.dib.as_ref() {
+                        // SAFETY: `hdc` is the paint DC; the DIB memory DC
+                        // holds a selected bitmap of the dimensions read from
+                        // `dib`.
+                        unsafe {
+                            let _ = SetStretchBltMode(hdc, HALFTONE);
+                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                            let dib_w = i32::try_from(dib.width()).unwrap_or(i32::MAX);
+                            let dib_h = i32::try_from(dib.height()).unwrap_or(i32::MAX);
+                            let _ = StretchBlt(
+                                hdc,
+                                0,
+                                0,
+                                width,
+                                height,
+                                Some(dib.hdc),
+                                0,
+                                0,
+                                dib_w,
+                                dib_h,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                }
+                PaintMode::Clear => {
+                    // SAFETY: `hdc` is valid and BLACKNESS needs no GDI object.
+                    let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
+                }
             }
         }
     }
@@ -268,7 +420,7 @@ unsafe fn paint(win: &mut Window, hwnd: HWND) {
     let _ = unsafe { EndPaint(hwnd, &paint) };
 }
 
-fn handle_size(win: &mut Window, wparam: WPARAM, lparam: LPARAM) {
+fn handle_size(win: &mut Window, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let kind = mapping::low_word(wparam.0);
     let packed = usize::try_from(lparam.0).unwrap_or(0);
     let width = mapping::low_word(packed);
@@ -277,6 +429,9 @@ fn handle_size(win: &mut Window, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     win.client_phys = (width, height);
+    if win.rounded {
+        system::apply_rounded_region(hwnd, win.host_scale, width, height);
+    }
     let presented = win.drop_presented();
     if let Some(drop) = win.drop.as_ref() {
         drop.update_presented(presented);
@@ -305,8 +460,61 @@ fn handle_size(win: &mut Window, wparam: WPARAM, lparam: LPARAM) {
     });
 }
 
+fn primary_button_down() -> bool {
+    // SAFETY: querying system metrics and async key state have no pointer
+    // preconditions.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = if swapped { VK_RBUTTON.0 } else { VK_LBUTTON.0 };
+    // SAFETY: plain key-state query for a fixed virtual-key code.
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    (u16::from_ne_bytes(state.to_ne_bytes()) & 0x8000) != 0
+}
+
+/// Moves owned sheet/popup windows by `(dx, dy)` physical pixels so they
+/// follow the owner during a native move.
+fn move_owned_windows(win: &mut Window, dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let owned = win.owned.clone();
+    for child in owned {
+        // SAFETY: every pointer in `owned` is a live owned Window until it is
+        // destroyed, and destruction removes it from this list first.
+        unsafe {
+            let child_win = &mut *child;
+            if child_win.hwnd.0.is_null() {
+                continue;
+            }
+            let mut rect = RECT::default();
+            // SAFETY: `child_win.hwnd` is live and `rect` is a valid output.
+            if GetWindowRect(child_win.hwnd, &mut rect).is_err() {
+                continue;
+            }
+            let previous_suppress = child_win.suppress_user_events;
+            child_win.suppress_user_events = true;
+            // SAFETY: the owned window is live; moving it by the owner delta
+            // keeps its size and z-order without activation.
+            let _ = SetWindowPos(
+                child_win.hwnd,
+                None,
+                rect.left.saturating_add(dx),
+                rect.top.saturating_add(dy),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            child_win.suppress_user_events = previous_suppress;
+            child_win.last_target_phys = None;
+        }
+    }
+}
+
 fn handle_move(win: &mut Window, hwnd: HWND) {
     if win.suppress_user_events {
+        return;
+    }
+    // SAFETY: `hwnd` is live; minimized windows have stale move geometry.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
         return;
     }
     let mut origin = POINT { x: 0, y: 0 };
@@ -317,6 +525,28 @@ fn handle_move(win: &mut Window, hwnd: HWND) {
     let scale = mapping::sanitize_scale(win.host_scale);
     let logical_x = mapping::physical_to_logical(origin.x, scale);
     let logical_y = mapping::physical_to_logical(origin.y, scale);
+    if win.is_app()
+        && let Some(desired) = win.desired_logical
+    {
+        let new_offset = (logical_x - desired.x, logical_y - desired.y);
+        if new_offset != win.offset_logical {
+            let old_target = win.last_target_phys;
+            win.offset_logical = new_offset;
+            let target_logical = Rect::new(
+                desired.x.saturating_add(new_offset.0),
+                desired.y.saturating_add(new_offset.1),
+                desired.w,
+                desired.h,
+            );
+            let target_phys = mapping::logical_rect_to_physical(target_logical, scale);
+            win.last_target_phys = Some(target_phys);
+            if let Some(old) = old_target {
+                let dx = target_phys.x.saturating_sub(old.x);
+                let dy = target_phys.y.saturating_sub(old.y);
+                move_owned_windows(win, dx, dy);
+            }
+        }
+    }
     if (logical_x, logical_y) == win.applied_logical_origin {
         return;
     }
@@ -356,8 +586,124 @@ fn handle_dpi_changed(win: &mut Window, hwnd: HWND, lparam: LPARAM) {
         let height = u32::try_from(rect.bottom - rect.top).unwrap_or(0);
         if width > 0 && height > 0 {
             win.client_phys = (width, height);
+            if win.rounded {
+                system::apply_rounded_region(hwnd, win.host_scale, width, height);
+            }
         }
     }
+}
+
+fn client_point_from_screen(hwnd: HWND, lparam: LPARAM) -> Option<(f64, f64)> {
+    let (screen_x, screen_y) = mapping::split_lparam(lparam.0);
+    system::screen_to_client(hwnd, screen_x, screen_y)
+}
+
+fn nc_caption_hit(win: &Window, hwnd: HWND, lparam: LPARAM) -> bool {
+    if !win.is_app() {
+        return false;
+    }
+    let Some(placement) = win.placement.as_ref() else {
+        return false;
+    };
+    let (w, h) = win.client_phys;
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let Some((client_x, client_y)) = client_point_from_screen(hwnd, lparam) else {
+        return false;
+    };
+    let (guest_x, guest_y) =
+        client_to_guest_local(client_x, client_y, (w, h), placement.visible_rect);
+    app_titlebar_hit(guest_x, guest_y) == TitlebarHit::Caption
+}
+
+fn forward_screen_click(
+    win: &Window,
+    hwnd: HWND,
+    lparam: LPARAM,
+    button: PointerButton,
+    clicks: usize,
+) -> bool {
+    let Some((client_x, client_y)) = client_point_from_screen(hwnd, lparam) else {
+        return false;
+    };
+    if button == PointerButton::Left {
+        win.emit_client_clicks(client_x, client_y, clicks);
+    } else {
+        win.emit_pointer_move(client_x, client_y);
+        for _ in 0..clicks.max(1) {
+            win.emit_pointer_button(button, true);
+            win.emit_pointer_button(button, false);
+        }
+    }
+    true
+}
+
+fn handle_nc_lbutton_down(
+    win: &mut Window,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    if !win.is_app() {
+        return None;
+    }
+    let hit = mapping::low_word(wparam.0);
+    if hit == HTMINBUTTON {
+        // SAFETY: `hwnd` is a live window; minimizing is handled by the host
+        // taskbar and never forwarded to the guest.
+        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        return Some(LRESULT(0));
+    }
+    if hit == HTMAXBUTTON {
+        forward_screen_click(win, hwnd, lparam, PointerButton::Left, 2);
+        return Some(LRESULT(0));
+    }
+    if hit == HTCAPTION {
+        let (screen_x, screen_y) = mapping::split_lparam(lparam.0);
+        let point = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        // SAFETY: `hwnd` is live; DragDetect blocks until the mouse moves
+        // past the drag threshold or the button is released.
+        let dragged = unsafe { DragDetect(hwnd, point) }.as_bool();
+        if dragged && primary_button_down() {
+            // SAFETY: forwards to the default procedure, which runs the
+            // native modal move loop; nothing is sent to the guest first.
+            return Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
+        }
+        forward_screen_click(win, hwnd, lparam, PointerButton::Left, 1);
+        return Some(LRESULT(0));
+    }
+    None
+}
+
+fn handle_nc_other_button(win: &Window, hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
+    if !nc_caption_hit(win, hwnd, lparam) {
+        return None;
+    }
+    let (button, down, double) = match msg {
+        WM_NCRBUTTONDOWN => (PointerButton::Right, true, false),
+        WM_NCRBUTTONUP => (PointerButton::Right, false, false),
+        WM_NCRBUTTONDBLCLK => (PointerButton::Right, true, true),
+        WM_NCMBUTTONDOWN => (PointerButton::Middle, true, false),
+        WM_NCMBUTTONUP => (PointerButton::Middle, false, false),
+        WM_NCMBUTTONDBLCLK => (PointerButton::Middle, true, true),
+        _ => return None,
+    };
+    let Some((client_x, client_y)) = client_point_from_screen(hwnd, lparam) else {
+        return Some(LRESULT(0));
+    };
+    win.emit_pointer_move(client_x, client_y);
+    if double {
+        win.emit_pointer_button(button, true);
+        win.emit_pointer_button(button, false);
+    } else {
+        win.emit_pointer_button(button, down);
+    }
+    Some(LRESULT(0))
 }
 
 /// Handles one message for a live surface window.
@@ -388,12 +734,69 @@ unsafe fn handle_message(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
-            handle_size(win, wparam, lparam);
+            handle_size(win, hwnd, wparam, lparam);
             LRESULT(0)
         }
         WM_MOVE => {
             handle_move(win, hwnd);
             LRESULT(0)
+        }
+        WM_ENTERSIZEMOVE => {
+            win.in_move = true;
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            win.in_move = false;
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            if win.is_app()
+                && let Some(placement) = win.placement.as_ref()
+            {
+                let (w, h) = win.client_phys;
+                if w > 0
+                    && h > 0
+                    && let Some((client_x, client_y)) = client_point_from_screen(hwnd, lparam)
+                {
+                    let (guest_x, guest_y) =
+                        client_to_guest_local(client_x, client_y, (w, h), placement.visible_rect);
+                    let hit = match app_titlebar_hit(guest_x, guest_y) {
+                        TitlebarHit::Client => HTCLIENT,
+                        TitlebarHit::Caption => HTCAPTION,
+                        TitlebarHit::Minimize => HTMINBUTTON,
+                        TitlebarHit::Zoom => HTMAXBUTTON,
+                    };
+                    return LRESULT(isize::try_from(hit).unwrap_or(0));
+                }
+            }
+            // SAFETY: forwards the message to the default procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCLBUTTONDOWN => {
+            if let Some(result) = handle_nc_lbutton_down(win, hwnd, msg, wparam, lparam) {
+                result
+            } else {
+                // SAFETY: forwards the message to the default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_NCLBUTTONDBLCLK => {
+            if win.is_app() && mapping::low_word(wparam.0) == HTCAPTION {
+                forward_screen_click(win, hwnd, lparam, PointerButton::Left, 1);
+                LRESULT(0)
+            } else {
+                // SAFETY: forwards the message to the default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK | WM_NCMBUTTONDOWN
+        | WM_NCMBUTTONUP | WM_NCMBUTTONDBLCLK => {
+            if let Some(result) = handle_nc_other_button(win, hwnd, msg, lparam) {
+                result
+            } else {
+                // SAFETY: forwards the message to the default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_CLOSE => {
             win.emit(PresentEvent::ClosedByUser(win.surface));
@@ -494,4 +897,43 @@ pub(super) unsafe extern "system" fn wnd_proc(
     // SAFETY: the pointer was stored at creation and remains alive until
     // after DestroyWindow returns.
     unsafe { handle_message(raw, hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_uses_bitblt_only_when_dib_matches_client() {
+        assert_eq!(paint_mode(Some((603, 505)), 603, 505), PaintMode::BitBlt);
+        assert_eq!(
+            paint_mode(Some((603, 505)), 754, 631),
+            PaintMode::StretchBlt
+        );
+        assert_eq!(paint_mode(Some((603, 505)), 0, 505), PaintMode::Clear);
+        assert_eq!(paint_mode(None, 603, 505), PaintMode::Clear);
+    }
+
+    #[test]
+    fn app_titlebar_hit_matches_guest_traffic_lights_and_title_band() {
+        assert_eq!(app_titlebar_hit(16.0, 14.0), TitlebarHit::Client);
+        assert_eq!(app_titlebar_hit(35.0, 14.0), TitlebarHit::Minimize);
+        assert_eq!(app_titlebar_hit(55.0, 14.0), TitlebarHit::Zoom);
+        assert_eq!(app_titlebar_hit(75.0, 10.0), TitlebarHit::Client);
+        assert_eq!(app_titlebar_hit(76.0, 10.0), TitlebarHit::Caption);
+        assert_eq!(app_titlebar_hit(200.0, 27.9), TitlebarHit::Caption);
+        assert_eq!(app_titlebar_hit(200.0, 28.0), TitlebarHit::Client);
+        assert_eq!(app_titlebar_hit(200.0, 200.0), TitlebarHit::Client);
+        assert_eq!(app_titlebar_hit(16.0, 40.0), TitlebarHit::Client);
+    }
+
+    #[test]
+    fn client_to_guest_local_scales_by_visible_rect() {
+        let visible = Rect::new(100, 80, 400, 300);
+        let (x, y) = client_to_guest_local(200.0, 150.0, (800, 600), visible);
+        assert!((x - 100.0).abs() < 1e-9);
+        assert!((y - 75.0).abs() < 1e-9);
+        let (x, y) = client_to_guest_local(10.0, 20.0, (0, 0), visible);
+        assert_eq!((x, y), (0.0, 0.0));
+    }
 }

@@ -238,6 +238,8 @@ fn is_retryable_io(error: &io::Error) -> bool {
 struct Connection {
     stream: RfbStream,
     client: RfbClient,
+    /// Reused receive buffer for every socket read slice.
+    read_buffer: Vec<u8>,
     /// A full refresh was requested while requests were disabled; the next
     /// enable must send it even when an older request is still in flight.
     full_refresh_armed: bool,
@@ -273,6 +275,7 @@ impl Connection {
         Ok(Self {
             stream,
             client,
+            read_buffer: vec![0_u8; READ_BUFFER],
             full_refresh_armed: false,
         })
     }
@@ -289,12 +292,11 @@ impl Connection {
     }
 
     fn read_step(&mut self) -> Step {
-        let mut buffer = vec![0_u8; READ_BUFFER];
-        match self.stream.read(&mut buffer) {
+        match self.stream.read(&mut self.read_buffer) {
             Ok(0) => Step::Closed(RfbFailure::Transport(String::from(
                 "RFB server closed the connection",
             ))),
-            Ok(count) => match self.client.push_bytes(&buffer[..count]) {
+            Ok(count) => match self.client.push_bytes(&self.read_buffer[..count]) {
                 Ok(events) => {
                     let notices = events
                         .into_iter()

@@ -343,7 +343,7 @@ impl PresentBackend for Win32Backend {
     }
 
     fn policy(&self) -> GeometryPolicy {
-        GeometryPolicy::Mirror
+        GeometryPolicy::Native
     }
 
     fn start(

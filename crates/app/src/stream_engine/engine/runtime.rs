@@ -1,6 +1,6 @@
 //! Engine thread runtime: state, event loop and shutdown.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,18 +9,15 @@ use std::time::{Duration, Instant};
 
 use reims_platform::present::{
     CursorCommand, GeometryPolicy, HostGeometry, PresentChannels, PresentCommand, PresentEvent,
+    SurfacePlacement,
 };
 use reims_stream::damage::DamageRegion;
-use reims_stream::layout::{
-    CacheLimits, Layout, OcclusionCache, SurfaceLimits, SurfaceRegistry, WindowTree,
-};
+use reims_stream::layout::{Layout, SurfaceLimits, SurfaceRegistry, WindowTree};
 use reims_stream::rfb::SharedFrame;
 use reims_stream::session_sm::{
     IdlePower, PowerConfig, SessionEvent, SessionMachine, SessionPhase, StreamUiSnapshot,
 };
-use reims_stream::types::{
-    FrameBuffer, Rect, Size, StreamView, SurfaceId, WindowEvent, WindowSnapshot,
-};
+use reims_stream::types::{FrameBuffer, Size, StreamView, SurfaceId, WindowEvent, WindowSnapshot};
 
 use super::input_router::InputRouter;
 use super::rfb_io::{RfbCommand, RfbNotice};
@@ -42,6 +39,23 @@ pub(super) enum EngineInput {
     Command(EngineCommand),
     /// Wake-up after an RFB notice was queued.
     RfbWake,
+}
+
+/// A guest-driven placement change waiting for bounds to settle and/or fresh
+/// frame damage before it is applied to the host surface.
+#[derive(Debug, Clone)]
+pub(super) struct PendingGeometry {
+    pub(super) target: SurfacePlacement,
+    pub(super) changed_at_ms: u64,
+    pub(super) fresh_damage: bool,
+}
+
+/// Synthetic titlebar activation click scheduled when a surface gains host
+/// focus without a forwarded click.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingFocusActivation {
+    pub(super) surface: SurfaceId,
+    pub(super) due_ms: u64,
 }
 
 /// Input item buffered while the session is paused or waking.
@@ -123,9 +137,12 @@ pub(super) struct Engine {
     pub(super) last_activate: Option<WindowEvent>,
     pub(super) tree: WindowTree,
     pub(super) registry: SurfaceRegistry,
-    pub(super) occlusion: OcclusionCache,
     pub(super) layout: Option<Layout>,
-    pub(super) last_snapshot_seq: u64,
+    pub(super) settled_placements: BTreeMap<SurfaceId, SurfacePlacement>,
+    pub(super) pending_geometry: BTreeMap<SurfaceId, PendingGeometry>,
+    pub(super) geometry_immediate: bool,
+    pub(super) presented_placements: Vec<SurfacePlacement>,
+    pub(super) last_stack_ids: Vec<u32>,
     pub(super) damage: DamageRegion,
     pub(super) frame_dirty: bool,
     pub(super) redraw_all: bool,
@@ -137,9 +154,9 @@ pub(super) struct Engine {
     pub(super) titles: BTreeMap<SurfaceId, String>,
     pub(super) icons: BTreeMap<SurfaceId, Option<PathBuf>>,
     pub(super) visible_surfaces: BTreeSet<SurfaceId>,
-    pub(super) surface_geometry: HashMap<u32, Rect>,
     pub(super) surfaces_visible: bool,
     pub(super) focused_surface: Option<SurfaceId>,
+    pub(super) focus_activation: Option<PendingFocusActivation>,
     pub(super) input: InputRouter,
     pub(super) pending_input: VecDeque<PendingInput>,
     pub(super) last_input_ms: Option<u64>,
@@ -223,9 +240,12 @@ impl Engine {
             last_activate: None,
             tree: WindowTree::default(),
             registry: SurfaceRegistry::new(SurfaceLimits::default()),
-            occlusion: OcclusionCache::new(CacheLimits::default()),
             layout: None,
-            last_snapshot_seq: 0,
+            settled_placements: BTreeMap::new(),
+            pending_geometry: BTreeMap::new(),
+            geometry_immediate: false,
+            presented_placements: Vec::new(),
+            last_stack_ids: Vec::new(),
             damage: DamageRegion::empty(),
             frame_dirty: false,
             redraw_all: false,
@@ -237,9 +257,9 @@ impl Engine {
             titles: BTreeMap::new(),
             icons: BTreeMap::new(),
             visible_surfaces: BTreeSet::new(),
-            surface_geometry: HashMap::new(),
             surfaces_visible: false,
             focused_surface: None,
+            focus_activation: None,
             input: InputRouter::new(config.keymap),
             pending_input: VecDeque::new(),
             last_input_ms: None,
@@ -310,10 +330,12 @@ impl Engine {
         self.poll_qmp_ready(now);
         self.poll_password(now);
         self.poll_lifecycle_replies(now);
+        self.advance_focus_activation(now);
         self.drain_input_batches(now);
         self.feed_session(SessionEvent::Tick { now_ms: now }, now);
         self.check_windows_stale(now);
         self.evaluate_idle_power(now);
+        self.advance_geometry_settle(now);
         self.maybe_present(now);
         self.publish_snapshot_if_due(now);
         self.prune_input_replies();
@@ -337,6 +359,7 @@ impl Engine {
             EngineCommand::Reconfigure(host) => {
                 self.host = host.clone();
                 let _ = self.present_tx.send(PresentCommand::Reconfigure(host));
+                self.geometry_immediate = true;
                 self.mark_redraw_all();
                 self.snapshot_dirty = true;
             }
@@ -417,7 +440,11 @@ impl Engine {
         self.window_snapshot = None;
         self.tree = WindowTree::default();
         self.registry = SurfaceRegistry::new(SurfaceLimits::default());
-        self.occlusion = OcclusionCache::new(CacheLimits::default());
+        self.settled_placements.clear();
+        self.pending_geometry.clear();
+        self.presented_placements.clear();
+        self.last_stack_ids.clear();
+        self.focus_activation = None;
         self.damage = DamageRegion::empty();
         self.pending_input.clear();
         self.frame = Arc::new(Mutex::new(FrameBuffer::new(0, 0)));

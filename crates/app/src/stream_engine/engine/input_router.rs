@@ -38,7 +38,8 @@ impl InputRouter {
     }
 
     /// Updates the focus context used to resolve smart modifiers.
-    pub(super) fn set_context(&mut self, context: ModifierContext) {
+    pub(super) fn set_context(&mut self, mut context: ModifierContext) {
+        context.is_terminal = self.smart.is_terminal(&context);
         self.context = context;
     }
 

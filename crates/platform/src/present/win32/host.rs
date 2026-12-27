@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 
-use reims_stream::blit::{FrameSet, SurfaceBlits, blit_in_bounds, copy_blit};
+use reims_stream::blit::{BlitOp, FrameSet, SurfaceBlits, blit_in_bounds, copy_blit};
 use reims_stream::layout::{HostGeometry, WindowRole};
 use reims_stream::types::{Rect, Size, SurfaceId};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -37,9 +37,43 @@ use super::surface;
 use super::system;
 use super::window::Window;
 
+/// Copies `ops` from the frames into a destination buffer and returns the
+/// dirty destination rectangles. Ops whose source or geometry is out of bounds
+/// are skipped without touching the destination.
+pub(super) fn apply_ops_to_buffer(
+    dest: &mut [u8],
+    dest_stride: u32,
+    ops: &[BlitOp],
+    frames: &FrameSet,
+) -> Vec<Rect> {
+    let mut dirty = Vec::new();
+    for op in ops {
+        let Some(shared) = frames.source(op.source) else {
+            continue;
+        };
+        let source = reims_core::sync::lock_unpoisoned(shared);
+        let source_pixels = source.pixels();
+        if op.dst_stride != dest_stride {
+            continue;
+        }
+        if !blit_in_bounds(op, source_pixels.len(), dest.len()) {
+            continue;
+        }
+        copy_blit(op, source_pixels, dest);
+        if let (Ok(x), Ok(y)) = (i32::try_from(op.dst_x), i32::try_from(op.dst_y)) {
+            let rect = Rect::new(x, y, op.src.w, op.src.h);
+            if !rect.is_empty() {
+                dirty.push(rect);
+            }
+        }
+    }
+    dirty
+}
+
 /// State living on the Surface Host Thread.
 pub(super) struct HostState {
     pub(super) host_scale: f32,
+    pub(super) work_area: Rect,
     pub(super) display: Size,
     pub(super) windows: HashMap<SurfaceId, *mut Window>,
     pub(super) coordinator: Arc<DropCoordinator>,
@@ -60,6 +94,7 @@ impl HostState {
         let arrow = system::arrow_cursor();
         Self {
             host_scale: mapping::sanitize_scale(host.host_scale),
+            work_area: host.work_area,
             display: Size::default(),
             windows: HashMap::new(),
             coordinator: Arc::new(DropCoordinator::new()),
@@ -109,24 +144,7 @@ impl HostState {
         loop {
             let next = {
                 let mut pending = reims_core::sync::lock_unpoisoned(&queue.queue);
-                loop {
-                    let front_present =
-                        matches!(pending.front(), Some(PresentCommand::Present { .. }));
-                    let next_present =
-                        matches!(pending.get(1), Some(PresentCommand::Present { .. }));
-                    if front_present && next_present {
-                        let has_clears = matches!(
-                            pending.front(),
-                            Some(PresentCommand::Present { plan, .. })
-                                if plan.blits.iter().any(|blits| blits.clears)
-                        );
-                        if !has_clears {
-                            pending.pop_front();
-                            continue;
-                        }
-                    }
-                    break pending.pop_front();
-                }
+                pending.pop_front()
             };
             let Some(command) = next else {
                 if queue.closed.load(Ordering::Relaxed) {
@@ -197,6 +215,7 @@ impl HostState {
 
     fn reconfigure(&mut self, host: HostGeometry) {
         self.host_scale = mapping::sanitize_scale(host.host_scale);
+        self.work_area = host.work_area;
         for &raw in self.windows.values() {
             // SAFETY: `raw` is a live Window owned by `self.windows`.
             unsafe {
@@ -286,42 +305,17 @@ impl HostState {
         if dib_w == 0 || dib_h == 0 {
             return;
         }
-        let mut dirty = Vec::new();
+        // SAFETY: `raw` is a live Window owned by `self.windows` and is only
+        // accessed on this thread.
+        let win = unsafe { &mut *raw };
+        let Some(dib) = win.dib.as_mut() else {
+            return;
+        };
         if surface_blits.clears {
-            // SAFETY: `raw` is a live Window owned by `self.windows`.
-            if let Some(dib) = unsafe { (*raw).dib.as_mut() } {
-                dib.bytes_mut().fill(0);
-            }
+            dib.bytes_mut().fill(0);
         }
-        for op in &surface_blits.ops {
-            let Some(shared) = frames.source(op.source) else {
-                continue;
-            };
-            let source = reims_core::sync::lock_unpoisoned(shared);
-            let source_pixels = source.pixels();
-            // SAFETY: `raw` is a live Window owned by `self.windows` and is
-            // only accessed on this thread.
-            let win = unsafe { &mut *raw };
-            let Some(dib) = win.dib.as_mut() else {
-                continue;
-            };
-            if op.dst_stride != dib.stride() {
-                continue;
-            }
-            let dest_len = dib.bytes().len();
-            if !blit_in_bounds(op, source_pixels.len(), dest_len) {
-                continue;
-            }
-            copy_blit(op, source_pixels, dib.bytes_mut());
-            if let (Ok(x), Ok(y)) = (i32::try_from(op.dst_x), i32::try_from(op.dst_y)) {
-                let w = op.src.w;
-                let h = op.src.h;
-                let rect = Rect::new(x, y, w, h);
-                if !rect.is_empty() {
-                    dirty.push(rect);
-                }
-            }
-        }
+        let stride = dib.stride();
+        let dirty = apply_ops_to_buffer(dib.bytes_mut(), stride, &surface_blits.ops, frames);
         if surface_blits.clears {
             // SAFETY: `hwnd` is the live window of the surface; the whole
             // client area is invalidated without erasing background.

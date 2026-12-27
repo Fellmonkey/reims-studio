@@ -690,6 +690,130 @@ fn degenerate_inputs_do_not_panic() {
     assert_eq!(valid.fit.origin_y, 450.0);
 }
 
+#[test]
+fn native_policy_keeps_app_windows_one_to_one_without_fit_shrink() {
+    let snapshot = snap([1920, 1080], vec![win(10, 100, 0, 100, 60, 603, 505)], None);
+    let (tree, registry) = setup(&snapshot, StreamView::AppWindows);
+    let layout = LayoutSolver::solve(
+        &tree,
+        &registry,
+        GeometryPolicy::Native,
+        StreamView::AppWindows,
+        &host(Rect::new(0, 0, 1920, 1032), 1.0),
+        (1920, 1080),
+    );
+    // The fit transform is still computed for callers that inspect it, but
+    // Native placements ignore it.
+    assert!(layout.fit.scale < 1.0);
+    let placement = &layout.placements[0];
+    assert_eq!(placement.visible_rect, Rect::new(100, 60, 603, 505));
+    assert_eq!(placement.fb_rect, Rect::new(100, 60, 603, 505));
+    assert_eq!(
+        placement.geometry,
+        PlacementGeometry::Mirrored {
+            rect: Rect::new(100, 60, 603, 505)
+        }
+    );
+}
+
+#[test]
+fn native_policy_clips_to_display_and_never_shrinks_oversized_windows() {
+    let snapshot = snap(
+        [1920, 1080],
+        vec![
+            win(10, 100, 0, -100, -50, 300, 200),
+            win(11, 100, 0, 0, 0, 1920, 1080),
+        ],
+        None,
+    );
+    let (tree, registry) = setup(&snapshot, StreamView::AppWindows);
+    let layout = LayoutSolver::solve(
+        &tree,
+        &registry,
+        GeometryPolicy::Native,
+        StreamView::AppWindows,
+        &host(Rect::new(10, 20, 1920, 1032), 1.0),
+        (1920, 1080),
+    );
+    let clipped = layout
+        .placements
+        .iter()
+        .find(|p| p.surface == app_surface_id(10))
+        .unwrap();
+    assert_eq!(clipped.visible_rect, Rect::new(0, 0, 200, 150));
+    assert_eq!(clipped.fb_rect, Rect::new(0, 0, 200, 150));
+    assert_eq!(
+        clipped.geometry,
+        PlacementGeometry::Mirrored {
+            rect: Rect::new(10, 20, 200, 150)
+        }
+    );
+    let oversized = layout
+        .placements
+        .iter()
+        .find(|p| p.surface == app_surface_id(11))
+        .unwrap();
+    assert_eq!(oversized.visible_rect, Rect::new(0, 0, 1920, 1080));
+    assert_eq!(oversized.fb_rect, Rect::new(0, 0, 1920, 1080));
+    assert_eq!(
+        oversized.geometry,
+        PlacementGeometry::Mirrored {
+            rect: Rect::new(10, 20, 1920, 1080)
+        }
+    );
+}
+
+#[test]
+fn native_policy_maps_guest_points_to_host_logical_pixels_at_any_fb_density() {
+    let snapshot = snap([960, 540], vec![win(10, 100, 0, 100, 50, 300, 200)], None);
+    let (tree, registry) = setup(&snapshot, StreamView::AppWindows);
+    let layout = LayoutSolver::solve(
+        &tree,
+        &registry,
+        GeometryPolicy::Native,
+        StreamView::AppWindows,
+        &host(Rect::new(0, 0, 1920, 1032), 1.25),
+        (1920, 1080),
+    );
+    let placement = &layout.placements[0];
+    assert_eq!(placement.visible_rect, Rect::new(100, 50, 300, 200));
+    assert_eq!(placement.fb_rect, Rect::new(200, 100, 600, 400));
+    assert_eq!(
+        placement.geometry,
+        PlacementGeometry::Mirrored {
+            rect: Rect::new(100, 50, 300, 200)
+        }
+    );
+}
+
+#[test]
+fn native_policy_keeps_mac_mode_fit_geometry() {
+    let snapshot = snap([800, 600], vec![win(10, 100, 0, 10, 10, 100, 100)], None);
+    let (tree, registry) = setup(&snapshot, StreamView::MacMode);
+    let host_geometry = host(Rect::new(0, 0, 400, 300), 1.0);
+    let mirror = LayoutSolver::solve(
+        &tree,
+        &registry,
+        GeometryPolicy::Mirror,
+        StreamView::MacMode,
+        &host_geometry,
+        (1600, 1200),
+    );
+    let native = LayoutSolver::solve(
+        &tree,
+        &registry,
+        GeometryPolicy::Native,
+        StreamView::MacMode,
+        &host_geometry,
+        (1600, 1200),
+    );
+    let mirror_desktop = mirror.mac_desktop.as_ref().unwrap();
+    let native_desktop = native.mac_desktop.as_ref().unwrap();
+    assert_eq!(native_desktop.geometry, mirror_desktop.geometry);
+    assert_eq!(native_desktop.fb_rect, mirror_desktop.fb_rect);
+    assert_eq!(native_desktop.visible_rect, mirror_desktop.visible_rect);
+}
+
 fn prop_window_strategy() -> impl Strategy<Value = WindowInfo> {
     (
         1_i32..4,

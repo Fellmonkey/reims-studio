@@ -118,7 +118,10 @@ impl LayoutSolver {
     /// Under [`GeometryPolicy::Mirror`] sheets and popups are ordered directly
     /// above their owner (`[... owned, owner ...]` in front-to-back order) and
     /// their mirrored rectangle is the fit-mapped `visible_rect`. Under
-    /// [`GeometryPolicy::FocusLive`] tree order is kept and geometry is
+    /// [`GeometryPolicy::Native`] app windows keep that ordering and their
+    /// mirrored rectangle is `visible_rect` translated to the work-area origin
+    /// without fit scaling; the Mac-mode desktop still uses the fit transform.
+    /// Under [`GeometryPolicy::FocusLive`] tree order is kept and geometry is
     /// [`PlacementGeometry::Managed`] with `parent = owner`.
     ///
     /// In [`StreamView::MacMode`] the layout has no regular placements and one
@@ -161,9 +164,11 @@ impl LayoutSolver {
                 let visible_rect = display_rect;
                 let fb_rect = points_to_fb(visible_rect, display, fb_dims);
                 let geometry = match policy {
-                    GeometryPolicy::Mirror => PlacementGeometry::Mirrored {
-                        rect: mirrored_rect(&fit, visible_rect),
-                    },
+                    GeometryPolicy::Mirror | GeometryPolicy::Native => {
+                        PlacementGeometry::Mirrored {
+                            rect: mirrored_rect(&fit, visible_rect),
+                        }
+                    }
                     GeometryPolicy::FocusLive => PlacementGeometry::Managed {
                         size_points: display,
                         parent: None,
@@ -211,17 +216,25 @@ impl LayoutSolver {
                     }
                 };
                 let ordered: Vec<&WindowNode> = match policy {
-                    GeometryPolicy::Mirror => order_owned_above_owner(tree, &include),
+                    GeometryPolicy::Mirror | GeometryPolicy::Native => {
+                        order_owned_above_owner(tree, &include)
+                    }
                     GeometryPolicy::FocusLive => {
                         tree.nodes.iter().filter(|node| include(node)).collect()
                     }
                 };
+                let context = BuildContext {
+                    policy,
+                    display,
+                    display_rect,
+                    fb_dims,
+                    fit: &fit,
+                    work_area: host.work_area,
+                };
                 layout.placements = ordered
                     .into_iter()
                     .enumerate()
-                    .map(|(index, node)| {
-                        build_placement(node, index, policy, display, display_rect, fb_dims, &fit)
-                    })
+                    .map(|(index, node)| build_placement(node, index, &context))
                     .collect();
             }
         }
@@ -259,20 +272,28 @@ pub fn visible_fb_region(layout: &Layout, surface: SurfaceId) -> DamageRegion {
     region
 }
 
-fn build_placement(
-    node: &WindowNode,
-    index: usize,
+struct BuildContext<'a> {
     policy: GeometryPolicy,
     display: Size,
     display_rect: Rect,
     fb_dims: (u16, u16),
-    fit: &FitTransform,
+    fit: &'a FitTransform,
+    work_area: Rect,
+}
+
+fn build_placement(
+    node: &WindowNode,
+    index: usize,
+    context: &BuildContext<'_>,
 ) -> SurfacePlacement {
-    let visible_rect = node.bounds.intersection(display_rect);
-    let fb_rect = points_to_fb(visible_rect, display, fb_dims);
-    let geometry = match policy {
+    let visible_rect = node.bounds.intersection(context.display_rect);
+    let fb_rect = points_to_fb(visible_rect, context.display, context.fb_dims);
+    let geometry = match context.policy {
         GeometryPolicy::Mirror => PlacementGeometry::Mirrored {
-            rect: mirrored_rect(fit, visible_rect),
+            rect: mirrored_rect(context.fit, visible_rect),
+        },
+        GeometryPolicy::Native => PlacementGeometry::Mirrored {
+            rect: native_rect(context.work_area, visible_rect),
         },
         GeometryPolicy::FocusLive => PlacementGeometry::Managed {
             size_points: Size {
@@ -380,6 +401,15 @@ fn mirrored_rect(fit: &FitTransform, rect: Rect) -> Rect {
     let x1 = round_i32(origin_x + f64::from(rect.right()) * scale);
     let y1 = round_i32(origin_y + f64::from(rect.bottom()) * scale);
     Rect::from_corners(x0, y0, x1, y1)
+}
+
+fn native_rect(work_area: Rect, rect: Rect) -> Rect {
+    Rect::new(
+        work_area.x.saturating_add(rect.x),
+        work_area.y.saturating_add(rect.y),
+        rect.w,
+        rect.h,
+    )
 }
 
 fn points_to_fb(rect: Rect, display: Size, fb_dims: (u16, u16)) -> Rect {
