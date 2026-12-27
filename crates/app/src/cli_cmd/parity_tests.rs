@@ -187,6 +187,7 @@ const ROWS: &[Row] = &[
         Route::Served,
     ),
     row(&["app", "sync"], &[], plain, true, Route::Served),
+    row(&["windows", "list"], &[], plain, true, Route::Local),
     row(&["data", "migrate"], &[], plain, true, Route::Local),
     row(&["compact"], &[], plain, true, Route::Served),
     row(&["disk", "compact"], &[], plain, true, Route::Served),

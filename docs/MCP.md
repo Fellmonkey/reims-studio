@@ -23,8 +23,9 @@ The server speaks newline-delimited JSON-RPC 2.0 on stdin/stdout:
 `ping`, `tools/list`, `tools/call`. `tools/*` before `initialize` is
 refused with `-32002`. Stdout carries JSON-RPC only; audit lines
 (`tool=… vm=… len=…`, and `tool=qmp … command=…` with only the QMP
-`execute` name — never typed text, pixels, snapshot names, or QMP
-arguments) go to stderr. The server exits cleanly at stdin EOF.
+`execute` name — never typed text, pixels, snapshot names, installer
+paths, bundle identifiers, app names, window titles, or QMP arguments)
+go to stderr. The server exits cleanly at stdin EOF.
 
 Input lines may also be **batch arrays**: one line holding a JSON array
 of JSON-RPC messages is processed element by element, and the replies
@@ -100,6 +101,17 @@ an MCP host provides are used as-is.
 | `qmp` | `command` (required object), `vm?` | Sends one raw QMP command, e.g. `{"execute":"query-status"}`, and returns the reply verbatim. `command.execute` must be a non-empty string; audit logs only that name, never the arguments. |
 | `session_clone` | `vm?` (source), `name?` | Clones a stopped VM as a copy-on-write session clone and marks it MCP-owned (see *CoW session clones*). Returns `name`, `source`, `marker: true`, `mac`, `backing_file`, `virtual_bytes`. |
 | `session_delete` | `vm` (required) | Deletes a marked session clone: whole folder, marker included, via `vm delete --yes` without `--keep-files`. Refuses (`isError`, nothing deleted) unless the marker is present and valid. |
+| `stream_status` | `vm?` | Stream session phase/status/view/framebuffer/error, via `stream status`. Works without a running GUI (reads the on-disk session state). |
+| `stream_start` | `vm?`, `view?` (`app_windows`/`mac_mode`) | Starts a stopped VM in the Stream profile, optionally setting the initial view, or switches the active session's view. Synchronous; needs the running GUI instance (like `--cli stream start`). |
+| `stream_view` | `view` (required, `app_windows`/`mac_mode`), `vm?` | Switches the active Stream session's view without restarting the VM. Needs the running GUI instance. |
+| `stream_pause` | `vm?` | Pauses the guest of the Stream session with QMP stop. Needs the running GUI instance. |
+| `stream_resume` | `vm?` | Resumes a paused Stream session. Needs the running GUI instance. |
+| `app_list` | `vm?` | Lists the apps recorded for a VM in `vms/<vm>/runtime/apps.json` (`count`, `apps`, `guest_arch`, `updated_at_ms`). Works without a running GUI. |
+| `app_install` | `path` (required, non-empty, no control characters), `vm?` | Installs a `.dmg`/`.pkg` file or `.app` bundle into the guest through the running GUI instance. `path` is passed verbatim to `app install` (relative paths resolve against the serving process's working directory). |
+| `app_open` | `target` (required, non-empty, no control characters), `vm?` | Opens a bundle identifier or absolute `.app` path in the guest's App windows through the running GUI instance. `target` is passed verbatim. |
+| `app_sync` | `vm?` | Refreshes a VM's app registry from the guest through the running GUI instance. |
+| `app_remove` | `bundle` (required, non-empty, ≤ 128 bytes, no control characters), `confirm: true`, `vm?` | Uninstalls a managed app through the running GUI instance. Destructive: without `confirm: true` the call is `-32602` and nothing runs (same gate as `snapshot_restore`/`snapshot_delete`); with it the underlying `app remove --yes` runs. |
+| `windows_list` | `vm?` | Reads the guest bridge `/windows` v2 snapshot for a VM: `seq`, `disp`, `scale`, `front_pid`, `windows[]` (id/pid/layer/z/bundle/app/title/geometry/on_screen/minimized), `stale`, `age_ms`, `revision`, plus `vm`. Local-only (`windows list`): works without a running GUI when the VM's bridge is up; `isError` when the bridge is not running, rejects the token, has the feed disabled, or has no snapshot yet (404). |
 
 Operational failures (VM stopped, QMP refused, …) come back as tool
 results with `isError: true`, the human-readable message as text
@@ -335,6 +347,45 @@ forwards renumbered onto free ports.
   `session_delete` leaves the clone and its marker behind; remove it
   explicitly with `session_delete`, or with `--cli vm delete --vm
   <clone> --yes` like any other VM.
+
+## Stream profile, App windows and `windows_list`
+
+The Stream and App tools dispatch the same commands as their `--cli`
+counterparts, so behavior and failure messages agree:
+
+- **Needs the running GUI instance:** `stream_start`, `stream_view`,
+  `stream_pause`, `stream_resume`, `app_install`, `app_open`,
+  `app_remove` and `app_sync` are answered by the running launcher's
+  reducer/worker (the `--cli stream start|view|pause|resume` and
+  `--cli app install|open|remove|sync` commands). Without a running
+  instance they return an `isError` result saying the running launcher
+  instance is needed.
+- **Work without a running GUI:** `stream_status` reads the on-disk
+  Stream session state (`--cli stream status`), `app_list` reads
+  `vms/<vm>/runtime/apps.json` (`--cli app list`), and `windows_list`
+  performs the local `--cli windows list [--vm <name>] [--json]` request
+  against the VM's guest bridge loopback endpoint. `stream_start` is
+  synchronous like `vm_start` (no `job_id`).
+- **`app_remove` is destructive.** `confirm` must be exactly boolean
+  `true`; a missing or false `confirm` is `-32602` before anything is
+  dispatched, and only a confirmed call reaches `app remove` with `--yes`.
+- **`windows_list`** reads `vms/<vm>/bridge.port` and
+  `vms/<vm>/bridge.token` and issues `GET /windows` with
+  `Authorization: Bearer <token>` on loopback. It returns the bridge's
+  full snapshot object verbatim plus `"vm"` in `structuredContent`
+  (including `stale` and `age_ms`, so a frozen list is never mistaken
+  for a live one), and a human-readable list of windows (app/title,
+  bundle or pid, `WxH+X+Y`, on-screen/minimized/front flags). Because the
+  endpoint always serves the merged snapshot, an empty `windows` array
+  is a valid answer. A missing `bridge.port`/`bridge.token`, refused or
+  failed connection, HTTP 401/404/503 or malformed/oversized/non-UTF-8
+  body is an `isError` result with a clear message (for example "guest
+  bridge is not running for VM `<vm>`; start the VM first").
+- **Audit log.** Like every tool, the audit line is only
+  `tool=<name> vm=<vm> len=<n>` (len is 0 for these tools); installer
+  paths, targets, bundle identifiers, app names and window titles are
+  never written to the audit log or echoed beyond the command's own
+  result.
 
 ## Known limitations
 

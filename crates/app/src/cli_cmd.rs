@@ -30,6 +30,7 @@ mod runtime;
 mod snapshot;
 pub(crate) mod stream;
 mod vm;
+mod windows;
 
 pub(crate) use input::{pointer_commands, release_all_local};
 pub(crate) use options::CommandOptions;
@@ -394,6 +395,7 @@ fn is_local_only(path: &[String]) -> bool {
         || path == ["data", "migrate"]
         || path == ["host", "integration"]
         || path == ["app", "list"]
+        || path == ["windows", "list"]
 }
 
 /// [`is_local_only`] plus the argument-dependent local case: `vm provision
@@ -567,6 +569,7 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
             | "guest"
             | "stream"
             | "app"
+            | "windows"
     ) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
@@ -682,6 +685,7 @@ fn execute_with(
         ["app", "open"] => app::app_open_outcome(root, args, flags, served),
         ["app", "remove"] => app::app_remove_outcome(root, args, flags, served),
         ["app", "sync"] => app::app_sync_outcome(root, args, flags, served),
+        ["windows", "list"] => windows::windows_list_outcome(root, flags),
         ["data", "migrate", ..] => datamigrate::data_migrate_outcome(root, args, flags),
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root, flags),
         ["vm", "resize", ..] | ["disk", "resize", ..] => {
@@ -998,6 +1002,7 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   app open <bundle|path>  open an app in App windows (running GUI; --vm picks the VM)
   app remove <bundle>     uninstall a managed app in the guest (running GUI; needs --yes)
   app sync                refresh the app list from the guest (running GUI; --vm picks the VM)
+  windows list            guest window snapshot from the bridge /windows feed (local; --vm picks the VM)
   data migrate <DST>      copy the whole data folder to DST and repair its stored paths there
                           --check plans only (gates+sizes, copies nothing); --skip-cache drops cache/*.tar.zst
                           --delete-old removes the old folder's data after verification (needs --yes)
@@ -1047,6 +1052,7 @@ fn help_outcome() -> CmdOutcome {
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
                 "host raw-disks", "host integration", "data migrate",
                 "app list", "app install", "app open", "app remove", "app sync",
+                "windows list",
                 "shot", "qmp", "key", "type",
                 "click", "mouse", "drag", "focus", "update check"
             ]
