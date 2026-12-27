@@ -410,6 +410,15 @@ impl SessionMachine {
                 }
                 self.check_wake_complete()
             }
+            SessionEvent::AquaSessionSeen { .. } => {
+                // A live window-feed message (snapshot, event or heartbeat)
+                // after wake proves the feed is fresh even when the merged
+                // snapshot sequence did not advance. The full frame is still
+                // required before wake completes.
+                self.aqua_ok = true;
+                self.wake_fresh_windows = true;
+                self.check_wake_complete()
+            }
             SessionEvent::ResyncComplete => self.check_wake_complete(),
             SessionEvent::Tick { .. } => self.check_wake_timeout(tick_now),
             SessionEvent::RfbFailed { .. } | SessionEvent::RfbDisconnected => {

@@ -8,7 +8,7 @@ use reims_stream::session_sm::{PauseReason, SessionStatus, WakeReason};
 use reims_stream::types::StreamView;
 
 use super::harness::{FakeRfbAuth, Rig, default_snapshot, demo_surface, wait_until};
-use crate::stream_engine::engine::EngineEffect;
+use crate::stream_engine::engine::{EngineEffect, WindowUpdate};
 
 const T: Duration = Duration::from_secs(5);
 
@@ -175,6 +175,65 @@ fn input_while_paused_wakes_and_is_delivered_after_live() {
                 })
         }),
         "buffered input is delivered after Live"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn resume_completes_with_heartbeat_and_forced_full_refresh_without_stale_update() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    rig.windows.send_snapshot(default_snapshot(1));
+    assert!(
+        rig.wait_snapshot(T, |snapshot| snapshot.status == SessionStatus::Connected)
+            .is_some()
+    );
+    assert!(
+        rig.backend
+            .wait_present(T, |plan| super::harness::placements_with_surface(
+                plan,
+                demo_surface()
+            ))
+            .is_some()
+    );
+    assert!(
+        rig.wait_effect(T, |effect| matches!(effect, EngineEffect::ResyncComplete))
+            .is_some(),
+        "initial resync complete"
+    );
+    assert!(wait_until(T, || rig.rfb.full_requests() >= 1));
+    assert!(wait_until(T, || rig.rfb.incremental_requests() >= 1));
+    assert!(rig.engine.pause(PauseReason::User));
+    assert!(rig.qmp.wait_for_command(T, "stop", 1));
+    assert!(
+        rig.wait_snapshot(T, |snapshot| snapshot.status == SessionStatus::Paused)
+            .is_some()
+    );
+    // Let the RFB thread apply SetRequestsEnabled(false). The pre-pause
+    // incremental request stays unanswered (no update is queued).
+    std::thread::sleep(Duration::from_millis(350));
+    let full_before = rig.rfb.full_requests();
+    assert!(rig.engine.resume(WakeReason::Tray));
+    assert!(rig.qmp.wait_for_command(T, "cont", 1));
+    // The guest feed is alive but only sends a heartbeat: the snapshot seq
+    // does not advance.
+    assert!(rig.windows.send(WindowUpdate {
+        revision: 0,
+        snapshot: None,
+        snapshot_changed: false,
+        event: None,
+    }));
+    assert!(
+        wait_until(T, || rig.rfb.full_requests() > full_before),
+        "resume must force a full request despite the stale in-flight request"
+    );
+    let live = rig
+        .wait_snapshot(T, |snapshot| snapshot.status == SessionStatus::Connected)
+        .expect("live after heartbeat resume");
+    assert_eq!(live.failure, None);
+    assert!(
+        rig.wait_effect(T, |effect| matches!(effect, EngineEffect::ResyncComplete))
+            .is_some(),
+        "resume resync complete"
     );
     rig.shutdown();
 }

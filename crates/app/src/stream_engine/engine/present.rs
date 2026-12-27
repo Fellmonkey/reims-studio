@@ -305,17 +305,18 @@ impl Engine {
             let guard = lock_frame(&self.frame);
             (guard.width, guard.height)
         };
+        let frame_rect = Rect::new(0, 0, i32::from(fb_w), i32::from(fb_h));
+        let covers_frame = !frame_rect.is_empty() && region_covers_frame(&region, frame_rect);
         self.damage.union_assign(&region);
-        if full && fb_w > 0 && fb_h > 0 {
-            self.damage
-                .add(Rect::new(0, 0, i32::from(fb_w), i32::from(fb_h)));
+        if full && !frame_rect.is_empty() {
+            self.damage.add(frame_rect);
         }
         self.frame_dirty = true;
         self.frame_times.push_back(now);
         while self.frame_times.len() > 256 {
             self.frame_times.pop_front();
         }
-        let event = if full {
+        let event = if full || covers_frame {
             SessionEvent::FullFrame { at_ms: now }
         } else {
             SessionEvent::DamageFrame
@@ -625,6 +626,23 @@ impl Engine {
             self.drop_targets.insert(surface, self.drop_to_guest);
         }
     }
+}
+
+fn region_covers_frame(region: &DamageRegion, frame: Rect) -> bool {
+    let mut bounds = Rect::EMPTY;
+    let mut area: i64 = 0;
+    for &rect in region.rects() {
+        let clipped = rect.intersection(frame);
+        if clipped.is_empty() {
+            continue;
+        }
+        if clipped == frame {
+            return true;
+        }
+        bounds = bounds.union_bounds(clipped);
+        area = area.saturating_add(clipped.area());
+    }
+    bounds == frame && area >= frame.area()
 }
 
 fn surface_window_id(surface: SurfaceId) -> Option<u32> {

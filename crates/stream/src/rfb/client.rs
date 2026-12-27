@@ -160,6 +160,24 @@ impl RfbClient {
         self.maybe_send_next();
     }
 
+    /// Requests a full (non-incremental, whole-screen) frame immediately,
+    /// superseding any update request still in flight.
+    ///
+    /// When the handshake is complete and requests are enabled, the
+    /// non-incremental request is queued right away even when an earlier
+    /// update request has not completed. Servers that keep only the latest
+    /// request state (QEMU VNC) answer the new request; this recovers a
+    /// paused session when the request sent before the pause is never
+    /// answered. When requests are disabled or the handshake is not complete
+    /// it behaves like [`RfbClient::request_full_refresh`].
+    pub fn request_full_refresh_now(&mut self) {
+        if self.state == RfbState::Normal && self.config.requests_enabled {
+            self.send_request(false);
+        } else {
+            self.request_full_refresh();
+        }
+    }
+
     /// Returns the shared master framebuffer handle.
     #[must_use]
     pub fn frame(&self) -> &SharedFrame {
