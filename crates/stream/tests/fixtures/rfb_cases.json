@@ -1,0 +1,625 @@
+{
+  "generated_by": "gen_fixtures.py",
+  "provenance": "synthetic RFC 6143 RFB 3.8 + QEMU wire shapes; live 5 s capture deferred to Phase 0 S0.1",
+  "limits": {
+    "max_width": 5120,
+    "max_height": 2160,
+    "max_server_name": 4096,
+    "max_rects_per_update": 1024,
+    "max_cursor_dim": 512,
+    "max_cut_text_bytes": 65536
+  },
+  "pixel_format_hex": "2018000100ff00ff00ff100800000000",
+  "set_pixel_format_hex": "000000002018000100ff00ff00ff100800000000",
+  "encodings": [
+    0,
+    -223,
+    -308,
+    -314,
+    -239
+  ],
+  "set_encodings_hex": "0200000500000000ffffff21fffffeccfffffec6ffffff11",
+  "vnc_auth": {
+    "password": "reims123",
+    "challenge_hex": "000102030405060708090a0b0c0d0e0f",
+    "key_munged_hex": "4ea696b6ce8c4ccc",
+    "response_hex": "461b44f12047d5118cda7f856f9324eb"
+  },
+  "client_prefixes": {
+    "client_prefix_none_hex": "524642203030332e3030380a0101000000002018000100ff00ff00ff1008000000000200000500000000ffffff21fffffeccfffffec6ffffff11",
+    "none_requests_disabled_prefix_hex": "524642203030332e3030380a0101000000002018000100ff00ff00ff1008000000000200000500000000ffffff21fffffeccfffffec6ffffff11",
+    "client_prefix_vnc_hex": "524642203030332e3030380a02461b44f12047d5118cda7f856f9324eb01000000002018000100ff00ff00ff1008000000000200000500000000ffffff21fffffeccfffffec6ffffff11"
+  },
+  "valid": [
+    {
+      "name": "rfb_none_session",
+      "file": "rfb_none_session.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "feed": "whole",
+      "byte_by_byte_same_events": true,
+      "events": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        },
+        {
+          "kind": "damage",
+          "full": false,
+          "bounds": [
+            0,
+            0,
+            64,
+            48
+          ]
+        },
+        {
+          "kind": "cursor",
+          "encoding": "rich",
+          "width": 16,
+          "height": 16,
+          "hotspot": [
+            3,
+            2
+          ],
+          "rgba_sha256": "df82c8a777d940b623c945d00ce16c602e36894ae50b9b2d81ed60aaf8025738"
+        },
+        {
+          "kind": "damage",
+          "full": true,
+          "bounds": [
+            0,
+            0,
+            80,
+            60
+          ]
+        },
+        {
+          "kind": "damage",
+          "full": false,
+          "bounds": [
+            0,
+            0,
+            80,
+            60
+          ]
+        },
+        {
+          "kind": "bell"
+        },
+        {
+          "kind": "cut_text",
+          "text": "hello"
+        },
+        {
+          "kind": "damage",
+          "full": false,
+          "bounds": [
+            10,
+            10,
+            4,
+            4
+          ]
+        }
+      ],
+      "outgoing_hex": "524642203030332e3030380a0101000000002018000100ff00ff00ff1008000000000200000500000000ffffff21fffffeccfffffec6ffffff110300000000000040003003010000000000400030030100000000004000300301000000000050003c0301000000000050003c0301000000000050003c",
+      "final_fb": {
+        "width": 80,
+        "height": 60,
+        "bytes": 19200,
+        "sha256": "5dfa73d6c0b1928e778ec15ea9be2ea68a8cbc4b0b1b0cdea87ebf5301db77a3"
+      },
+      "cursor_final": {
+        "width": 16,
+        "height": 16,
+        "hotspot": [
+          3,
+          2
+        ],
+        "rgba_sha256": "df82c8a777d940b623c945d00ce16c602e36894ae50b9b2d81ed60aaf8025738"
+      }
+    },
+    {
+      "name": "rfb_vnc_auth_session",
+      "file": "rfb_vnc_auth_session.bin",
+      "config": {
+        "password": "reims123",
+        "requests_enabled": true,
+        "shared": true
+      },
+      "feed": "whole",
+      "byte_by_byte_same_events": true,
+      "events": [
+        {
+          "kind": "ready",
+          "width": 32,
+          "height": 24,
+          "name": "Reims VNC Auth"
+        },
+        {
+          "kind": "damage",
+          "full": false,
+          "bounds": [
+            0,
+            0,
+            32,
+            24
+          ]
+        },
+        {
+          "kind": "cursor",
+          "encoding": "alpha",
+          "width": 8,
+          "height": 8,
+          "hotspot": [
+            1,
+            1
+          ],
+          "rgba_sha256": "f18870c6ea5756abae3f6176f3b1b2691a0443ba7767a9f0cd29370178ee53a2"
+        },
+        {
+          "kind": "damage",
+          "full": false,
+          "bounds": [
+            4,
+            4,
+            8,
+            8
+          ]
+        },
+        {
+          "kind": "damage",
+          "full": true,
+          "bounds": [
+            0,
+            0,
+            40,
+            32
+          ]
+        },
+        {
+          "kind": "damage",
+          "full": false,
+          "bounds": [
+            0,
+            0,
+            40,
+            32
+          ]
+        }
+      ],
+      "outgoing_hex": "524642203030332e3030380a02461b44f12047d5118cda7f856f9324eb01000000002018000100ff00ff00ff1008000000000200000500000000ffffff21fffffeccfffffec6ffffff110300000000000020001803010000000000200018030100000000002000180301000000000028002003010000000000280020",
+      "final_fb": {
+        "width": 40,
+        "height": 32,
+        "bytes": 5120,
+        "sha256": "cf4ba6c452177579966a33c3a3e42a0aee972734a82bbd7ee70210344e78a593"
+      },
+      "cursor_final": {
+        "width": 8,
+        "height": 8,
+        "hotspot": [
+          1,
+          1
+        ],
+        "rgba_sha256": "f18870c6ea5756abae3f6176f3b1b2691a0443ba7767a9f0cd29370178ee53a2"
+      }
+    }
+  ],
+  "vnc_auth_reject": {
+    "name": "rfb_vnc_auth_reject",
+    "file": "rfb_vnc_auth_reject.bin",
+    "config": {
+      "password": "reims123",
+      "requests_enabled": true,
+      "shared": true
+    },
+    "error": "AuthFailed",
+    "error_detail": "Authentication failed",
+    "outgoing_before_error_hex": "524642203030332e3030380a02461b44f12047d5118cda7f856f9324eb"
+  },
+  "invalid": [
+    {
+      "name": "banner_bad_prefix",
+      "file": "invalid/banner_bad_prefix.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "UnsupportedVersion",
+      "error_detail": "XFB 003.008\\n"
+    },
+    {
+      "name": "banner_version_3_3",
+      "file": "invalid/banner_version_3_3.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "UnsupportedVersion",
+      "error_detail": "RFB 003.003\\n"
+    },
+    {
+      "name": "security_failure_zero",
+      "file": "invalid/security_failure_zero.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "SecurityFailure",
+      "error_detail": "no security"
+    },
+    {
+      "name": "security_only_tight",
+      "file": "invalid/security_only_tight.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "UnsupportedSecurityTypes",
+      "error_detail": [
+        16
+      ]
+    },
+    {
+      "name": "security_none_only_with_password",
+      "file": "invalid/security_none_only_with_password.bin",
+      "config": {
+        "password": "reims123",
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "AuthUnavailable"
+    },
+    {
+      "name": "security_vnc_only_without_password",
+      "file": "invalid/security_vnc_only_without_password.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "PasswordRequired"
+    },
+    {
+      "name": "serverinit_name_too_long",
+      "file": "invalid/serverinit_name_too_long.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "ServerNameTooLong",
+      "error_detail": 5000
+    },
+    {
+      "name": "serverinit_zero_size",
+      "file": "invalid/serverinit_zero_size.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "FramebufferTooLarge",
+      "error_detail": {
+        "width": 0,
+        "height": 48
+      }
+    },
+    {
+      "name": "serverinit_too_tall",
+      "file": "invalid/serverinit_too_tall.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "FramebufferTooLarge",
+      "error_detail": {
+        "width": 64,
+        "height": 3000
+      }
+    },
+    {
+      "name": "fbupdate_oob_rect",
+      "file": "invalid/fbupdate_oob_rect.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "InvalidRect",
+      "error_detail": {
+        "x": 60,
+        "y": 40,
+        "w": 8,
+        "h": 8
+      },
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "fbupdate_zero_width",
+      "file": "invalid/fbupdate_zero_width.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "InvalidRect",
+      "error_detail": {
+        "x": 0,
+        "y": 0,
+        "w": 0,
+        "h": 4
+      },
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "fbupdate_unknown_encoding",
+      "file": "invalid/fbupdate_unknown_encoding.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "UnsupportedEncoding",
+      "error_detail": 5,
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "fbupdate_too_many_rects",
+      "file": "invalid/fbupdate_too_many_rects.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "TooManyRects",
+      "error_detail": 1025,
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "cursor_too_large",
+      "file": "invalid/cursor_too_large.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "CursorTooLarge",
+      "error_detail": {
+        "width": 600,
+        "height": 8
+      },
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "richcursor_bad_hotspot",
+      "file": "invalid/richcursor_bad_hotspot.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "InvalidCursor",
+      "error_detail": "hotspot",
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "alphacursor_bad_inner",
+      "file": "invalid/alphacursor_bad_inner.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "InvalidCursor",
+      "error_detail": "alpha inner encoding",
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "extdesktopsize_zero_screens",
+      "file": "invalid/extdesktopsize_zero_screens.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "BadScreenLayout",
+      "error_detail": "zero_screens",
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "extdesktopsize_screen_outside",
+      "file": "invalid/extdesktopsize_screen_outside.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "BadScreenLayout",
+      "error_detail": "screen_bounds",
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "message_unknown_type",
+      "file": "invalid/message_unknown_type.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "UnsupportedServerMessage",
+      "error_detail": 9,
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "colourmap_too_many_entries",
+      "file": "invalid/colourmap_too_many_entries.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "Limit",
+      "error_detail": "colourmap entries",
+      "events_before_error": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ]
+    },
+    {
+      "name": "random_bytes",
+      "file": "invalid/random_bytes.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "error": "UnsupportedVersion"
+    }
+  ],
+  "incomplete": [
+    {
+      "name": "banner_partial",
+      "file": "incomplete/banner_partial.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "events": [],
+      "note": "feeding the whole file must not return an error and must not emit events beyond this list"
+    },
+    {
+      "name": "serverinit_name_partial",
+      "file": "incomplete/serverinit_name_partial.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "events": [],
+      "note": "feeding the whole file must not return an error and must not emit events beyond this list"
+    },
+    {
+      "name": "raw_rect_partial",
+      "file": "incomplete/raw_rect_partial.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "events": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ],
+      "note": "feeding the whole file must not return an error and must not emit events beyond this list"
+    },
+    {
+      "name": "cuttext_skip_partial",
+      "file": "incomplete/cuttext_skip_partial.bin",
+      "config": {
+        "password": null,
+        "requests_enabled": true,
+        "shared": true
+      },
+      "events": [
+        {
+          "kind": "ready",
+          "width": 64,
+          "height": 48,
+          "name": "Reims Test VNC"
+        }
+      ],
+      "note": "feeding the whole file must not return an error and must not emit events beyond this list"
+    }
+  ]
+}
