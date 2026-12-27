@@ -371,6 +371,16 @@ pub(crate) enum Message {
     /// validates and runs it, then answers through `reply` (the same
     /// command layer GUI actions use).
     PipeCommand(crate::pipe_bridge::PipeRequest),
+    /// Result of a Stream background task (Unicode typing post or a
+    /// cleanup VM stop).
+    StreamTaskDone {
+        /// Short English label of what the task did.
+        action: &'static str,
+        /// VM the task belonged to.
+        vm: String,
+        /// Outcome of the background action.
+        result: Result<(), String>,
+    },
     /// A pipe command finished on its worker: apply its GUI state effects
     /// and send the response back to the waiting connection.
     PipeCommandFinished {

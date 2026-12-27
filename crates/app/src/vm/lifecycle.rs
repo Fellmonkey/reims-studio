@@ -69,6 +69,22 @@ fn resolved_for_start(config: &VmConfig) -> VmConfig {
 /// Registration runs `reims-ctl` subprocesses and the launch spawns QEMU, so
 /// both must never run inside an `update` tick on the UI thread.
 pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
+    start_vm_sync_with_view(job, None)
+}
+
+/// Starts the VM in the Stream display profile even when its saved
+/// `default_view_mode` is Window (the one-shot `stream start` override).
+pub(crate) fn start_vm_stream_sync(
+    job: &VmStartJob,
+    view: reims_core::prelude::StreamView,
+) -> Result<VmConfig, String> {
+    start_vm_sync_with_view(job, Some(view))
+}
+
+fn start_vm_sync_with_view(
+    job: &VmStartJob,
+    stream_view_override: Option<reims_core::prelude::StreamView>,
+) -> Result<VmConfig, String> {
     // The x86_64 engine path is the only VM path the launcher starts itself;
     // an ARM host runs arm64 macOS VMs through reims-ctl instead.
     super::ensure_x86_64_vm_host(super::x86_64_vm_supported())?;
@@ -79,6 +95,13 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     // start (before the stale check and registration read it), never
     // in `VmConfig::new`. NAT configs are untouched.
     ensure_network_mgmt_mac(&job.root, &job.name, &mut config)?;
+    // The Stream display profile is the saved preference or the one-shot
+    // override. A missing engine capability refuses before any registration
+    // mutation, with no silent fallback to the Window profile.
+    let stream_view = stream_view_override.or_else(|| config.default_view_mode.stream_view());
+    if stream_view.is_some() {
+        crate::stream_session::ensure_stream_supported(&job.root, &job.engine_id)?;
+    }
     // A VM whose disk clone overlays back onto must not boot: starts would
     // write into the shared backing image and diverge it from the clones.
     // Checked before any registration or start mutation.
@@ -158,9 +181,15 @@ pub(crate) fn start_vm_sync(job: &VmStartJob) -> Result<VmConfig, String> {
     // failed start closes the just-opened session again, by its token:
     // a newer start's session must survive this one's failure.
     let network_token = open_network_session(&job.root, &job.name, &start_config)?;
-    if let Err(error) = client.start(&job.name, set_legacy_aspect_lock_env) {
+    let start_result = match stream_view {
+        Some(view) => crate::stream_session::start_vm_stream(&client, &job.root, &job.name, view),
+        None => client
+            .start(&job.name, set_legacy_aspect_lock_env)
+            .map_err(|error| error.to_string()),
+    };
+    if let Err(error) = start_result {
         close_network_session_if(&job.name, network_token);
-        return Err(error.to_string());
+        return Err(error);
     }
     // Launcher-owned runtime record (pid, engine, start time) for cold
     // adoption by a later launcher session; best effort, never fails a

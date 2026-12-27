@@ -26,6 +26,7 @@ pub(crate) mod options;
 mod provision;
 mod runtime;
 mod snapshot;
+pub(crate) mod stream;
 mod vm;
 
 pub(crate) use input::{pointer_commands, release_all_local};
@@ -545,6 +546,7 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
             | "host"
             | "data"
             | "guest"
+            | "stream"
     ) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
@@ -583,6 +585,28 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// remainder. This is the single implementation behind both the pipe
 /// server and direct `--cli` runs, so behavior cannot drift between them.
 pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Flags) -> CmdOutcome {
+    execute_with(root, path, args, flags, false)
+}
+
+/// [`execute`] for a request served by the running GUI instance: commands
+/// that need the live session (a `stream start` VM launch) may run here,
+/// while a direct invocation refuses them.
+pub(crate) fn execute_served(
+    root: &Path,
+    path: &[String],
+    args: &[String],
+    flags: &Flags,
+) -> CmdOutcome {
+    execute_with(root, path, args, flags, true)
+}
+
+fn execute_with(
+    root: &Path,
+    path: &[String],
+    args: &[String],
+    flags: &Flags,
+    served: bool,
+) -> CmdOutcome {
     if let Some(message) = flags.options.usage_error() {
         return CmdOutcome::usage(message);
     }
@@ -638,6 +662,11 @@ pub(crate) fn execute(root: &Path, path: &[String], args: &[String], flags: &Fla
             snapshot::resize_outcome(root, args, flags)
         }
         ["shot", ..] => capture::shot_outcome(root, target_vm(flags), args),
+        ["stream", "start", ..] => stream::stream_start_outcome(root, args, flags, served),
+        ["stream", "status"] => stream::stream_status_outcome(root, flags),
+        ["stream", "view", ..] => stream::stream_control_outcome("view", served),
+        ["stream", "pause"] => stream::stream_control_outcome("pause", served),
+        ["stream", "resume"] => stream::stream_control_outcome("resume", served),
         ["qmp", ..] => input::qmp_outcome(root, target_vm(flags), args),
         ["key", ..] => input::key_outcome(root, target_vm(flags), args, flags),
         ["key-down", ..] => input::key_down_outcome(root, target_vm(flags), args, flags),
@@ -914,6 +943,13 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   vm suspend | resume     suspend to disk / resume a sealed snapshot
   vm discard-suspend      delete a sealed suspend snapshot
   vm fullscreen           toggle the guest window between borderless fullscreen and windowed
+  stream start [app_windows|mac_mode]
+                          start the VM in the Stream profile (running GUI; --vm picks the VM;
+                          one-shot override of default_view_mode; switches view if already active)
+  stream status           Stream session phase/status/view/framebuffer/error (--json)
+  stream view <app_windows|mac_mode>
+                          switch the active Stream session view without restarting the VM
+  stream pause | resume   pause the guest with QMP stop / wake it again (running GUI)
   vm autoinstall SUB      unattended install: start|status|pause|resume|stop|preflight
                           (start/resume need the running GUI; status/stop read the checkpoint)
   vm provision [<name>]   stage the offline first-boot provision image (--full-name/--account/
@@ -966,6 +1002,7 @@ fn help_outcome() -> CmdOutcome {
                 "vm delete", "vm clone", "vm create", "vm import", "vm set",
                 "vm suspend", "vm resume",
                 "vm discard-suspend", "vm fullscreen", "vm autoinstall", "vm provision",
+                "stream start", "stream status", "stream view", "stream pause", "stream resume",
                 "guest status", "guest reinstall", "guest enable", "guest disable",
                 "installer eject", "installer attach",
                 "snapshot list", "snapshot create", "snapshot restore",

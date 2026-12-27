@@ -577,6 +577,7 @@ pub(super) fn boot_from_with_probe(
             prefs.github_starred,
             prefs.star_popup_dismissed_unix,
         ),
+        stream: crate::stream_session::StreamUiState::default(),
     };
     // A newer subscribed build already in the boot cache is offered on
     // the first frame; the background refresh re-evaluates when it lands.

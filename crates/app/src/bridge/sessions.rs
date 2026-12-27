@@ -195,13 +195,6 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
 
 /// The `/windows` v2 feed attached to `vm_name`'s running bridge session,
 /// when the session exists and was built with a feed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the stream engine integration for per-VM window state"
-    )
-)]
 pub(crate) fn windows_feed(
     studio: &Studio,
     vm_name: &str,
@@ -226,13 +219,6 @@ pub(crate) fn active_windows_feed(
 /// The drag-in relay wired to `vm_name`'s live bridge session, when its
 /// coordinator is installed. Only the active VM starts a coordinator today;
 /// other VMs' bridges run a handler-less relay and return `None` here.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the stream engine integration for per-VM drag-in"
-    )
-)]
 pub(crate) fn drag_in_relay(
     studio: &Studio,
     vm_name: &str,
@@ -403,6 +389,9 @@ pub(crate) fn sync_with_running_vms(studio: &mut Studio) -> Vec<Task<Message>> {
         .cloned()
         .collect();
     for name in dead {
+        if studio.stream.is_active_for(&name) {
+            crate::stream_session::shutdown_for(studio, &name);
+        }
         stop_for_vm(studio, &name);
     }
     tasks

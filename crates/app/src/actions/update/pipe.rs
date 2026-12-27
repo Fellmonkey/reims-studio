@@ -32,6 +32,7 @@ enum VmPipeOp {
     Create,
     Import,
     Set,
+    StreamStart,
 }
 
 /// The lifecycle operation a request asks for, if any: `vm delete`,
@@ -52,8 +53,104 @@ fn vm_pipe_op(cmd: &[String], force: bool) -> Option<VmPipeOp> {
         [verb, sub] if verb == "vm" && sub == "create" => Some(VmPipeOp::Create),
         [verb, sub] if verb == "vm" && sub == "import" => Some(VmPipeOp::Import),
         [verb, sub] if verb == "vm" && sub == "set" => Some(VmPipeOp::Set),
+        [verb, sub] if verb == "stream" && sub == "start" => Some(VmPipeOp::StreamStart),
         _ => None,
     }
+}
+
+fn reply_outcome(request: &Request, reply: &ReplySender, outcome: &CmdOutcome) {
+    let _ = reply.send(response_for(request, outcome));
+}
+
+/// Stream subcommands answered inline by the reducer: status, view, pause,
+/// resume and `start` when no VM launch is needed (already active, running
+/// without a session, suspended, or another session owns the slot). Returns
+/// `None` only when `stream start` must launch a stopped VM on the worker.
+fn stream_pipe_inline(
+    studio: &mut Studio,
+    request: &Request,
+    reply: &ReplySender,
+) -> Option<Task<Message>> {
+    let vm = request
+        .vm
+        .as_deref()
+        .unwrap_or(reims_engine_mgr::DEFAULT_VM)
+        .to_owned();
+    let outcome = match request.cmd.as_slice() {
+        [verb, sub] if verb == "stream" => match sub.as_str() {
+            "status" => Some(crate::cli_cmd::stream::status_outcome(studio, &vm)),
+            "view" => Some(crate::cli_cmd::stream::view_outcome(
+                studio,
+                &vm,
+                &request.args,
+            )),
+            "pause" => Some(crate::cli_cmd::stream::pause_outcome(studio, &vm)),
+            "resume" => Some(crate::cli_cmd::stream::resume_outcome(studio, &vm)),
+            "start" => crate::cli_cmd::stream::start_inline_outcome(studio, &vm, &request.args),
+            other => Some(CmdOutcome::usage(format!(
+                "unknown stream command: stream {other}\n{}",
+                crate::cli_cmd::HELP
+            ))),
+        },
+        _ => Some(CmdOutcome::usage(format!(
+            "unknown stream command: {}\n{}",
+            request.cmd.join(" "),
+            crate::cli_cmd::HELP
+        ))),
+    };
+    match outcome {
+        Some(outcome) => {
+            reply_outcome(request, reply, &outcome);
+            Some(Task::none())
+        }
+        None => None,
+    }
+}
+
+/// Refuses `vm suspend` while the named VM's Stream session is active; the
+/// QMP socket belongs to the stream engine and suspend is not supported in
+/// the Stream profile.
+fn guard_pipe_vm_suspend(
+    studio: &Studio,
+    request: &Request,
+    reply: &ReplySender,
+) -> Option<Task<Message>> {
+    if request.cmd.as_slice() != ["vm", "suspend"] {
+        return None;
+    }
+    let vm = request
+        .vm
+        .as_deref()
+        .unwrap_or(reims_engine_mgr::DEFAULT_VM);
+    if !studio.stream.is_active_for(vm) {
+        return None;
+    }
+    let message =
+        format!("cannot suspend VM {vm} while its Stream session is active; stop the VM first");
+    let outcome = CmdOutcome::fail_with(
+        json!({ "error": message, "suspended": false, "vm": vm }),
+        message,
+    );
+    reply_outcome(request, reply, &outcome);
+    Some(Task::none())
+}
+
+/// Stream sessions are torn down before a VM lifecycle worker touches QMP
+/// or the VM folder.
+fn shutdown_stream_before_pipe(studio: &mut Studio, request: &Request) {
+    let touches_vm = matches!(
+        request.cmd.as_slice(),
+        [verb, sub]
+            if verb == "vm" && matches!(sub.as_str(), "stop" | "force-stop" | "restart" | "delete")
+    );
+    if !touches_vm {
+        return;
+    }
+    let vm = request
+        .vm
+        .as_deref()
+        .unwrap_or(reims_engine_mgr::DEFAULT_VM);
+    crate::stream_session::shutdown_for(studio, vm);
 }
 
 /// Routes one pipe-domain message.
@@ -136,6 +233,21 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
     {
         return task;
     }
+    if request.cmd.first().map(String::as_str) == Some("stream") {
+        if let Some(task) = stream_pipe_inline(studio, &request, &reply) {
+            return task;
+        }
+        studio.pipe.op_inflight = studio.pipe.op_inflight.saturating_add(1);
+        return Task::future(run_pipe_command(
+            studio.portable_root.clone(),
+            request,
+            reply,
+        ));
+    }
+    if let Some(task) = guard_pipe_vm_suspend(studio, &request, &reply) {
+        return task;
+    }
+    shutdown_stream_before_pipe(studio, &request);
     if vm_pipe_op(&request.cmd, request.force).is_some() {
         studio.pipe.op_inflight = studio.pipe.op_inflight.saturating_add(1);
     }
@@ -275,7 +387,7 @@ pub(crate) async fn run_pipe_command(
     let flags = crate::cli_cmd::flags_from_request(&request);
     let worker = request.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        crate::cli_cmd::execute(&root, &worker.cmd, &worker.args, &flags)
+        crate::cli_cmd::execute_served(&root, &worker.cmd, &worker.args, &flags)
     })
     .await
     .unwrap_or_else(|error| CmdOutcome::fail(format!("pipe command worker failed: {error}")));
@@ -290,7 +402,7 @@ pub(crate) async fn run_pipe_command(
 fn on_pipe_command_finished(
     studio: &mut Studio,
     request: Request,
-    outcome: CmdOutcome,
+    mut outcome: CmdOutcome,
     reply: ReplySender,
 ) -> Task<Message> {
     let flags = crate::cli_cmd::flags_from_request(&request);
@@ -303,6 +415,28 @@ fn on_pipe_command_finished(
     }
     let target = flags.vm.as_deref().unwrap_or(reims_engine_mgr::DEFAULT_VM);
     let mut task = Task::none();
+    if request.cmd.as_slice() == ["stream", "start"] {
+        if outcome.code == 0 {
+            match crate::stream_session::complete_pipe_start(studio, target, &outcome.data) {
+                Ok(bridge_task) => {
+                    crate::cli_cmd::stream::merge_status(&mut outcome, studio, target);
+                    task = bridge_task;
+                }
+                Err(error) => {
+                    let message =
+                        format!("VM {target} started but the Stream engine failed: {error}");
+                    let stop = crate::stream_session::fail_stream_start(studio, target, &error);
+                    outcome = CmdOutcome::fail_with(
+                        json!({ "error": message, "name": target, "started": false }),
+                        message,
+                    );
+                    task = stop;
+                }
+            }
+        }
+        reply_outcome(&request, &reply, &outcome);
+        return task;
+    }
     if outcome.code == 0 {
         // First-launch automation: a successful pipe-driven start of a VM
         // whose saved config carries an accepted autoinstall intent (and
@@ -330,16 +464,41 @@ fn on_pipe_command_finished(
                         &studio.vm.name,
                         studio.installed_engine_id.as_deref(),
                     );
-                    let outcome = crate::adopted_vm_started_at(
+                    let adoption = crate::adopted_vm_started_at(
                         &studio.portable_root,
                         &studio.vm.name,
                         engine.as_deref(),
                     );
-                    if let Some(notice) = outcome.notice {
+                    if let Some(notice) = adoption.notice {
                         studio.push_log(notice);
                     }
-                    let started = outcome.started_at.unwrap_or_else(std::time::Instant::now);
+                    let started = adoption.started_at.unwrap_or_else(std::time::Instant::now);
                     task = super::vm::adopt_running_vm(studio, started);
+                    if matches!(op, Some(VmPipeOp::Start | VmPipeOp::Restart))
+                        && let Ok(config) =
+                            crate::vm::read_vm_config(&studio.portable_root, &studio.vm.name)
+                        && let Some(view) = config.default_view_mode.stream_view()
+                    {
+                        let vm_name = studio.vm.name.clone();
+                        match crate::stream_session::attach_session(studio, &vm_name, &config, view)
+                        {
+                            Ok(bridge_task) => task = Task::batch([task, bridge_task]),
+                            Err(error) => {
+                                let stop = crate::stream_session::fail_stream_start(
+                                    studio, &vm_name, &error,
+                                );
+                                outcome = CmdOutcome::fail_with(
+                                    json!({
+                                        "error": error,
+                                        "name": vm_name,
+                                        "started": false,
+                                    }),
+                                    error,
+                                );
+                                task = Task::batch([task, stop]);
+                            }
+                        }
+                    }
                 }
                 Some(VmPipeOp::Create | VmPipeOp::Import | VmPipeOp::Set) => {
                     // The command rewrote vm.toml under the cached state:
@@ -347,7 +506,7 @@ fn on_pipe_command_finished(
                     studio.vm_config =
                         crate::load_vm_config(&studio.portable_root, &studio.vm.name);
                 }
-                Some(VmPipeOp::ForceStop) | None => {}
+                Some(VmPipeOp::ForceStop | VmPipeOp::StreamStart) | None => {}
             }
         }
     }

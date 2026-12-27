@@ -7,7 +7,7 @@ use reims_engine_mgr::{Tool, tool};
 
 use crate::snapshot::{SnapshotOp, list_snapshots, run_snapshot_op_in, validate_snapshot_name};
 use crate::state::Load;
-use crate::ui::theme::Notice;
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio, vm_is_running, vm_qmp_socket};
 
 /// Resolves the bundled `qemu-img` and one VM's disk for snapshot work.
@@ -142,6 +142,11 @@ pub(super) fn on_snapshot_op(studio: &mut Studio, op: SnapshotOp, name: String) 
 /// Suspends the running VM to disk over QMP, on a worker thread.
 pub(super) fn on_suspend_vm(studio: &mut Studio) -> Task<Message> {
     if !studio.vm.launched || studio.suspend.busy || studio.suspend.info.is_some() {
+        return Task::none();
+    }
+    if studio.stream.is_active_for(&studio.vm.name) {
+        studio.status = Notice::key(Tone::Error, "act-stream-suspend-refused");
+        studio.push_log(studio.locale.tr("act-stream-suspend-refused"));
         return Task::none();
     }
     if !studio.suspend.supported {

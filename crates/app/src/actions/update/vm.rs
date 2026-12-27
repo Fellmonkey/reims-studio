@@ -213,7 +213,8 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                         .toasts
                         .retitle(toast, studio.locale.tr("act-vm-started-title"), None);
                     let message = studio.locale.tr("act-qemu-running-installer");
-                    vm_started_effects(studio, &config, &message)
+                    let stream_view = config.default_view_mode.stream_view();
+                    vm_started_effects(studio, &config, &message, stream_view)
                 }
                 Err(error) => {
                     studio.vm.mark_stopped();
@@ -356,7 +357,7 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
                     let config = load_vm_config(&studio.portable_root, &studio.vm.name)
                         .unwrap_or_else(|| VmConfig::new(studio.vm.name.clone()));
                     let message = studio.locale.tr("act-vm-resumed-msg");
-                    vm_started_effects(studio, &config, &message)
+                    vm_started_effects(studio, &config, &message, None)
                 }
                 Err(error) => {
                     studio.vm.launch_error = Some(error.clone());
@@ -479,6 +480,10 @@ pub(super) fn on_vm(studio: &mut Studio, message: Message) -> Task<Message> {
             }
         }
         Message::VmCommandDone { kind, result } => on_vm_command_done(studio, kind, result),
+        Message::StreamTaskDone { action, vm, result } => {
+            crate::stream_session::on_task_done(studio, action, &vm, result);
+            Task::none()
+        }
         Message::CreateArmVm => on_create_arm_vm(studio),
         Message::ToggleAutoInstall(_)
         | Message::ToggleAutoInstallSla(_)
@@ -518,6 +523,7 @@ fn vm_tuning_task(studio: &Studio) -> Task<Message> {
 /// one spawn path for both stop kinds, the reply kind riding along so the
 /// completion handler resets the run state either way.
 fn on_stop_vm(studio: &mut Studio, kind: CtlReplyKind) -> Task<Message> {
+    crate::stream_session::shutdown_active(studio);
     let client = CtlClient::at(
         studio.portable_root.clone(),
         studio.installed_engine_id.clone().unwrap_or_default(),
@@ -567,6 +573,7 @@ fn on_restart_vm(studio: &mut Studio) -> Task<Message> {
             register: false,
         },
     };
+    crate::stream_session::shutdown_active(studio);
     let was_running = studio.vm.launched;
     studio.pending_action = Some(Job::start(ActionKind::Restart));
     studio.toasts.busy(
@@ -605,7 +612,8 @@ fn on_vm_restarted(
                 .toasts
                 .retitle(toast, studio.locale.tr("act-vm-started-title"), None);
             let message = studio.locale.tr("act-vm-started-title");
-            vm_started_effects(studio, &outcome.config, &message)
+            let stream_view = outcome.config.default_view_mode.stream_view();
+            vm_started_effects(studio, &outcome.config, &message, stream_view)
         }
         Err(error) => {
             if error.stopped || !error.was_running {
@@ -653,6 +661,7 @@ fn on_delete_vm(studio: &mut Studio) -> Task<Message> {
         studio.vm.vm_confirm = None;
         return Task::none();
     }
+    crate::stream_session::shutdown_active(studio);
     stop_bridge(studio);
     studio.vm.vm_confirm = None;
     studio.vm.deleting = true;
@@ -771,6 +780,7 @@ fn on_resize_finished(
 /// the dashboard's own deletion and a CLI deletion reconciled over the
 /// pipe (`Message::PipeCommandFinished`).
 pub(super) fn apply_vm_deleted(studio: &mut Studio, keep_files: bool) -> Task<Message> {
+    crate::stream_session::shutdown_active(studio);
     stop_bridge(studio);
     studio.vm.mark_stopped();
     studio.reset_vm_run_state();
@@ -831,8 +841,14 @@ fn on_vm_status(studio: &mut Studio) -> Task<Message> {
     )
 }
 
-/// Marks a started or resumed VM running and starts its bridge and tuning.
-fn vm_started_effects(studio: &mut Studio, config: &VmConfig, message: &str) -> Task<Message> {
+/// Marks a started or resumed VM running and starts its bridge, Stream
+/// session (when the VM was started in the Stream profile) and tuning.
+fn vm_started_effects(
+    studio: &mut Studio,
+    config: &VmConfig,
+    message: &str,
+    stream_view: Option<reims_core::prelude::StreamView>,
+) -> Task<Message> {
     studio.vm_config = Some(config.clone());
     studio.vm.launched = true;
     studio.vm.started_at = Some(std::time::Instant::now());
@@ -847,7 +863,16 @@ fn vm_started_effects(studio: &mut Studio, config: &VmConfig, message: &str) -> 
     studio.github_star.milestone_seen = true;
     maybe_show_github_star_popup(studio);
     let bridge = start_bridge(studio);
-    Task::batch([bridge, vm_tuning_task(studio)])
+    let mut tasks = vec![bridge, vm_tuning_task(studio)];
+    if let Some(view) = stream_view {
+        let vm_name = studio.vm.name.clone();
+        if let Err(error) = crate::stream_session::attach_session(studio, &vm_name, config, view) {
+            tasks.push(crate::stream_session::fail_stream_start(
+                studio, &vm_name, &error,
+            ));
+        }
+    }
+    Task::batch(tasks)
 }
 
 /// Reports a finished `reims-ctl` or snapshot command.
@@ -875,6 +900,7 @@ fn on_vm_command_done(
                 studio.vm.status = Some(reply.clone());
             }
             if matches!(kind, CtlReplyKind::Stop | CtlReplyKind::ForceStop) {
+                crate::stream_session::shutdown_active(studio);
                 stop_bridge(studio);
                 studio.vm.mark_stopped();
                 // The last frame stays visible; a QMP error from the shutdown

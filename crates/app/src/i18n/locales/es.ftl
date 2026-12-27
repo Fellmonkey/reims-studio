@@ -1880,3 +1880,7 @@ dash-guest-tools-off = Herramientas del invitado desactivadas
 dash-guest-tools-off-hint = No se sirven herramientas ni actualizaciones para esta VM. El agente ya instalado en el invitado sigue funcionando; reactive las herramientas para gestionarlo.
 act-guest-agent-reinstall-disabled = Las herramientas del invitado están desactivadas para esta VM; actívelas antes de reinstalar el agente.
 act-bridge-folder-tools-overlap-log = La carpeta compartida { $id } se solapa con el directorio guest-tools y no se montó: el invitado nunca debe poder reemplazar las herramientas que ejecuta.
+
+act-stream-failed = Error de la sesión Stream: { $error }
+act-stream-waiting-login = Esperando el inicio de sesión de macOS: cambia a Mac mode e inicia sesión
+act-stream-suspend-refused = La suspensión no está disponible mientras la sesión Stream está activa. Detén la VM primero.

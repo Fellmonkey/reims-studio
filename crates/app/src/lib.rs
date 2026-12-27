@@ -55,6 +55,7 @@ mod snapshot;
 mod state;
 pub mod stream_engine;
 mod stream_profile;
+mod stream_session;
 mod suspend;
 mod tray;
 mod ui;

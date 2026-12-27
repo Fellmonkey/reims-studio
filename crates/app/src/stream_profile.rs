@@ -6,14 +6,6 @@
 //! view and the stale VNC socket. `apps.json` and `app-icons/` outlive a
 //! stop and are left untouched by [`cleanup_stream_runtime`].
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "stream runtime helpers are consumed by the Stream display profile start flow"
-    )
-)]
-
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -240,7 +232,7 @@ impl StreamRuntime {
     /// The Unix-socket endpoint this runtime prepared.
     #[must_use]
     pub(crate) fn endpoint(&self) -> StreamEndpoint {
-        StreamEndpoint::Unix(self.socket_path.clone())
+        StreamEndpoint::unix(self.socket_path.clone())
     }
 
     /// Builds the per-start Stream fragment for this runtime.
@@ -257,6 +249,13 @@ impl StreamRuntime {
     /// # Errors
     ///
     /// Returns `InvalidData` when the password file is missing or malformed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "typed runtime accessor kept for the Stream lifecycle API"
+        )
+    )]
     pub(crate) fn read_password(&self) -> io::Result<String> {
         read_stream_password(&self.runtime_dir).ok_or_else(|| {
             io::Error::new(
@@ -283,6 +282,13 @@ impl StreamRuntime {
     /// # Errors
     ///
     /// Returns the read failure or `InvalidData` for an unparsable line.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "typed runtime accessor kept for the Stream lifecycle API"
+        )
+    )]
     pub(crate) fn read_endpoint(&self) -> io::Result<Option<StreamEndpoint>> {
         read_stream_endpoint(&self.runtime_dir)
     }

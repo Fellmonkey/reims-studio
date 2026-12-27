@@ -310,13 +310,6 @@ impl CtlClient {
     ///
     /// Returns the tool's failure text and writes the same text to
     /// `vms/<name>/vm-launch.log`.
-    #[cfg_attr(
-        not(all(test, unix)),
-        expect(
-            dead_code,
-            reason = "consumed by the Stream display profile start flow"
-        )
-    )]
     pub(crate) fn start_stream(
         &self,
         name: &str,
@@ -328,10 +321,6 @@ impl CtlClient {
     /// [`Self::start_stream`] under an explicit deadline (a parameter so
     /// tests can prove the shared timeout reconciliation without waiting the
     /// action budget).
-    #[cfg_attr(
-        not(all(test, unix)),
-        expect(dead_code, reason = "called by start_stream")
-    )]
     fn start_stream_bounded(
         &self,
         name: &str,

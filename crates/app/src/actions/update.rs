@@ -308,6 +308,7 @@ fn domain(message: &Message) -> Domain {
         | Message::ResizeFinished(_)
         | Message::MarkGuestExpanded
         | Message::VmCommandDone { .. }
+        | Message::StreamTaskDone { .. }
         | Message::CreateArmVm
         | Message::ToggleAutoInstall(_)
         | Message::ToggleAutoInstallSla(_)

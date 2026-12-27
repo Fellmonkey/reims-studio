@@ -212,6 +212,11 @@ fn every_message() -> Vec<Message> {
             kind: CtlReplyKind::Status,
             result: Ok(String::new()),
         },
+        Message::StreamTaskDone {
+            action: "stop stream VM",
+            vm: String::from("macos-tahoe"),
+            result: Ok(()),
+        },
         Message::CreateArmVm,
         Message::ToggleAutoInstall(true),
         Message::ToggleAutoInstallSla(true),
@@ -583,6 +588,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::ResumeFinished(_)
         | Message::DiscardSuspend
         | Message::VmCommandDone { .. }
+        | Message::StreamTaskDone { .. }
         | Message::CreateArmVm
         | Message::ToggleAutoInstall(_)
         | Message::ToggleAutoInstallSla(_)
