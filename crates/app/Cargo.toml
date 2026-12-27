@@ -23,6 +23,7 @@ reims-platform = { version = "0.6.6", path = "../platform" }
 reims-engine-mgr = { version = "0.6.6", path = "../engine-mgr" }
 reims-guest-bridge = { version = "0.6.6", path = "../guest-bridge" }
 reims-packetbridge = { version = "0.6.6", path = "../packetbridge" }
+reims-stream = { version = "0.6.6", path = "../stream" }
 rand.workspace = true
 sha2.workspace = true
 toml.workspace = true

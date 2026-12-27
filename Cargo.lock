@@ -3841,6 +3841,7 @@ version = "0.6.6"
 dependencies = [
  "proptest",
  "reims-core",
+ "reims-stream",
  "reims-testkit",
  "serde",
  "serde_json",
@@ -3867,6 +3868,7 @@ dependencies = [
  "image",
  "proptest",
  "reims-core",
+ "reims-stream",
  "reims-testkit",
  "serde_json",
  "sysinfo",
@@ -3906,6 +3908,7 @@ dependencies = [
  "reims-guest-bridge",
  "reims-packetbridge",
  "reims-platform",
+ "reims-stream",
  "reims-testkit",
  "resvg 0.51.0",
  "rfd",

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 reims-core = { version = "0.6.6", path = "../core" }
+reims-stream = { version = "0.6.6", path = "../stream" }
 serde_json.workspace = true
 thiserror.workspace = true
 sysinfo.workspace = true

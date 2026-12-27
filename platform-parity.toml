@@ -26,6 +26,7 @@ schema = 1
 "crates/engine-mgr" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
 "crates/guest-agent" = { os = ["macos"], arch = ["x86_64"] }
 "crates/guest-bridge" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
+"crates/stream" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
 "crates/packetbridge" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
 "crates/platform" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
 "crates/testkit" = { os = ["windows", "linux"], arch = ["x86_64", "aarch64"] }
