@@ -155,3 +155,123 @@ async fn host_drag_route_requires_the_host_only_drag_token() {
         String::from_utf8_lossy(&response)
     );
 }
+
+/// One valid host drag event of `phase` for in-process relay submission.
+fn host_drag_event(phase: crate::HostDragPhase) -> crate::HostDragEvent {
+    crate::HostDragEvent {
+        session: 9,
+        phase,
+        display_index: 0,
+        norm_x: 0.25,
+        norm_y: 0.75,
+        in_image: true,
+        paths: if phase == crate::HostDragPhase::Enter {
+            vec![String::from("C:\\drop.txt")]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// In-process submission forwards every valid phase to an installed handler
+/// unchanged and carries the handler's drop answer back through the reply
+/// channel.
+#[tokio::test]
+async fn submit_host_event_forwards_valid_events_to_the_handler() {
+    let relay = crate::DragInRelay::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handler_seen = std::sync::Arc::clone(&seen);
+    relay.set_host_handler(std::sync::Arc::new(move |event, reply| {
+        handler_seen.lock().expect("events").push(event);
+        if let Some(reply) = reply {
+            let _ = reply.send(crate::DragEffect::Copy);
+        }
+    }));
+    let enter = host_drag_event(crate::HostDragPhase::Enter);
+    let over = host_drag_event(crate::HostDragPhase::Over);
+    let leave = host_drag_event(crate::HostDragPhase::Leave);
+    for event in [enter.clone(), over.clone(), leave.clone()] {
+        assert!(relay.submit_host_event(event, None));
+    }
+    let drop = host_drag_event(crate::HostDragPhase::Drop);
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    assert!(relay.submit_host_event(drop.clone(), Some(reply_tx)));
+    assert_eq!(
+        reply_rx.await.expect("handler answers the drop"),
+        crate::DragEffect::Copy
+    );
+    assert_eq!(
+        *seen.lock().expect("events"),
+        vec![enter, over, leave, drop]
+    );
+}
+
+/// Invalid events are refused before the handler, answer `DragEffect::None`
+/// on a supplied drop reply and never reach the handler.
+#[tokio::test]
+async fn submit_host_event_rejects_invalid_events_before_the_handler() {
+    let relay = crate::DragInRelay::new();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_calls = std::sync::Arc::clone(&calls);
+    relay.set_host_handler(std::sync::Arc::new(move |_, reply| {
+        handler_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(reply) = reply {
+            let _ = reply.send(crate::DragEffect::Copy);
+        }
+    }));
+    let mut zero_session = host_drag_event(crate::HostDragPhase::Enter);
+    zero_session.session = 0;
+    let mut out_of_range = host_drag_event(crate::HostDragPhase::Over);
+    out_of_range.norm_x = 1.5;
+    let mut not_finite = host_drag_event(crate::HostDragPhase::Over);
+    not_finite.norm_y = f64::NAN;
+    let mut enter_without_paths = host_drag_event(crate::HostDragPhase::Enter);
+    enter_without_paths.paths.clear();
+    let mut over_with_paths = host_drag_event(crate::HostDragPhase::Over);
+    over_with_paths.paths.push(String::from("C:\\late.txt"));
+    let invalid = [
+        zero_session,
+        out_of_range,
+        not_finite,
+        enter_without_paths,
+        over_with_paths,
+    ];
+    for event in invalid {
+        assert!(!event.is_valid());
+        assert!(!relay.submit_host_event(event.clone(), None));
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        assert!(!relay.submit_host_event(event, Some(reply_tx)));
+        assert_eq!(
+            reply_rx
+                .await
+                .expect("invalid event still answers the reply"),
+            crate::DragEffect::None
+        );
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "invalid events must never reach the handler"
+    );
+}
+
+/// A relay with no handler declines a valid event and answers
+/// `DragEffect::None` on any supplied reply.
+#[tokio::test]
+async fn submit_host_event_without_a_handler_declines_and_answers_none() {
+    let relay = crate::DragInRelay::new();
+    let enter = host_drag_event(crate::HostDragPhase::Enter);
+    assert!(!relay.submit_host_event(enter.clone(), None));
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    assert!(!relay.submit_host_event(enter, Some(reply_tx)));
+    assert_eq!(
+        reply_rx.await.expect("no handler answers"),
+        crate::DragEffect::None
+    );
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+    assert!(!relay.submit_host_event(host_drag_event(crate::HostDragPhase::Drop), Some(drop_tx)));
+    assert_eq!(
+        drop_rx.await.expect("handler-less relay answers"),
+        crate::DragEffect::None
+    );
+}

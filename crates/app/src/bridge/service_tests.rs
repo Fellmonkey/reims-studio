@@ -132,6 +132,7 @@ fn retune_updates_a_non_active_vms_live_policy_handles() {
             clipboard_policy_handle: Some(std::sync::Arc::clone(&clipboard)),
             dns_policy_handle: Some(std::sync::Arc::clone(&dns)),
             windows_feed: None,
+            drag_in: None,
         },
     );
     let policy = reims_core::prelude::ClipboardPolicy {

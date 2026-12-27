@@ -289,6 +289,31 @@ impl DragInRelay {
         self.inner.notify.notify_waiters();
     }
 
+    /// Delivers one host drag event from an in-process source, such as a
+    /// streamed surface's drop target, without an HTTP hop.
+    ///
+    /// The event is validated first: an invalid event never reaches the
+    /// handler, answers [`DragEffect::None`] on `reply` when one is given,
+    /// and returns `false`. A valid event with no handler installed is
+    /// answered the same way and also returns `false`; otherwise the
+    /// installed handler receives the event and `true` is returned. A drop
+    /// never waits for the guest here: the caller keeps the OS drop answer
+    /// synchronous and may observe `reply` asynchronously.
+    #[must_use]
+    pub fn submit_host_event(
+        &self,
+        event: HostDragEvent,
+        reply: Option<oneshot::Sender<DragEffect>>,
+    ) -> bool {
+        if !event.is_valid() {
+            if let Some(reply) = reply {
+                let _ = reply.send(DragEffect::None);
+            }
+            return false;
+        }
+        self.handle_host_event(event, reply)
+    }
+
     /// Delivers one engine drag event; returns whether a host handler is
     /// installed. A drop with no handler is answered `None` at once.
     pub(crate) fn handle_host_event(

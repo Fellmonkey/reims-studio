@@ -171,6 +171,7 @@ mod exit_identity_tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: None,
+                drag_in: None,
             },
         );
         (directory, studio)
@@ -261,6 +262,7 @@ mod exit_identity_tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: None,
+                drag_in: None,
             },
         );
         let _ = on_bridge(

@@ -98,6 +98,24 @@ pub(crate) fn start(root: &Path, vm: &str, relay: &DragInRelay) -> Result<(), St
         .map_err(|error| format!("drag-in coordinator did not start: {error}"))
 }
 
+/// Creates a fresh relay with its drag-in coordinator installed for `vm`.
+///
+/// A stream session whose VM bridge has no coordinator (a non-active VM
+/// today) uses this to wire its own relay; the coordinator thread lives for
+/// the rest of the process.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the stream engine integration for non-active stream VMs"
+    )
+)]
+pub(crate) fn start_drag_in_for(root: &Path, vm: &str) -> Result<DragInRelay, String> {
+    let relay = DragInRelay::new();
+    start(root, vm, &relay)?;
+    Ok(relay)
+}
+
 fn run(root: &Path, vm: &str, relay: DragInRelay, receiver: Receiver<Message>) {
     let share = crate::vm::share_dir(root, vm);
     let socket = crate::actions::ctl::qmp_socket_path(root, vm);
