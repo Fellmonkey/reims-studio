@@ -27,8 +27,16 @@ const DROP_WAIT: Duration = Duration::from_secs(6);
 /// the panel is ordered front from the helper's timer and AppKit commits the
 /// window order only after that run-loop turn returns, so a click that arrives
 /// immediately can pass through to the app underneath and leave the source
-/// waiting until its `no-press` timeout.
-const PANEL_SETTLE: Duration = Duration::from_millis(120);
+/// waiting until its `no-press` timeout. A missed press is retried with a fresh
+/// panel (up to [`MAX_PANEL_RETRIES`] times).
+const PANEL_SETTLE: Duration = Duration::from_millis(200);
+/// How many fresh panels a drag-in session may ask for after the guest
+/// reported `no-press` (a missed first press or a QMP-busy start). Each retry
+/// resets the ready wait; a genuinely wedged guest still gives up.
+const MAX_PANEL_RETRIES: u32 = 3;
+/// How long a QMP release/cancel may keep retrying while another launcher
+/// operation briefly owns the socket (`QmpBusy`).
+const BUSY_RELEASE_WAIT: Duration = Duration::from_secs(3);
 /// How long accepted drags stay readable for the target's copy from `~/ReimsShare`.
 const ACCEPTED_CLEANUP_DELAY: Duration = Duration::from_secs(600);
 /// How long a cancelled or rejected staging dir is kept.
@@ -48,6 +56,13 @@ struct Active {
     id: u64,
     staged_dir: PathBuf,
     ready_at: Instant,
+    /// The host pointer's place at the enter, as the guest panel's normalized
+    /// start position (re-sent when a missed panel is retried).
+    start: (f64, f64),
+    /// The guest share paths of the staged files (re-sent on a panel retry).
+    files: Vec<String>,
+    /// Fresh panels this session has asked for after a `no-press`.
+    tries: u32,
     /// The host pointer's latest place over the guest image.
     position: (f64, f64),
     in_image: bool,
@@ -160,11 +175,19 @@ fn handle_engine(
             match stage_files(share, id, &event.paths) {
                 Ok((staged_dir, files)) => {
                     let (x, y) = (event.norm_x, event.norm_y);
-                    relay.send_command(DragInCommand::Start { id, x, y, files });
+                    relay.send_command(DragInCommand::Start {
+                        id,
+                        x,
+                        y,
+                        files: files.clone(),
+                    });
                     *active = Some(Active {
                         id,
                         staged_dir,
                         ready_at: Instant::now(),
+                        start: (x, y),
+                        files,
+                        tries: 0,
                         position: (x, y),
                         in_image: event.in_image,
                         started: false,
@@ -206,7 +229,7 @@ fn handle_engine(
             let Some(session) = active.as_mut() else {
                 // No guest source is under the pointer: make sure no button
                 // from an earlier missed press stays held, and refuse the drop.
-                let _ = send_button(socket, false);
+                let _ = with_busy_retry(BUSY_RELEASE_WAIT, || send_button(socket, false));
                 crate::qmp::invalidate_qmp_session();
                 if let Some(reply) = reply {
                     let _ = reply.send(DragEffect::None);
@@ -218,7 +241,9 @@ fn handle_engine(
             session.drop_reply = reply;
             if session.started
                 && session.confirmed
-                && let Err(error) = move_and_release(socket, session.position)
+                && let Err(error) = with_busy_retry(BUSY_RELEASE_WAIT, || {
+                    move_and_release(socket, session.position)
+                })
             {
                 log_line(
                     log_path,
@@ -267,6 +292,16 @@ fn handle_guest(
                     session.started = true;
                     session.pressed_at = Some(Instant::now());
                 }
+                Err(error) if error == crate::qmp::QmpBusy::MESSAGE => {
+                    // The press was not sent: a preview dump or another
+                    // operation owns QMP right now. Leave the session waiting;
+                    // overlayd's `no-press` timeout clears this panel and the
+                    // retry below asks for a fresh one once QMP is free.
+                    log_line(
+                        log_path,
+                        &format!("drag-in: guest drag start deferred: {error}"),
+                    );
+                }
                 Err(error) => {
                     log_line(
                         log_path,
@@ -288,7 +323,7 @@ fn handle_guest(
             session.confirmed = true;
             let target = session.position;
             let result = if session.dropped_at.is_some() {
-                move_and_release(socket, target)
+                with_busy_retry(BUSY_RELEASE_WAIT, || move_and_release(socket, target))
             } else {
                 move_pointer(socket, target)
             };
@@ -313,7 +348,7 @@ fn handle_guest(
             // button up (or releases one that was pressed and then ended);
             // never let it stay held in the guest.
             if session.started {
-                let _ = send_button(socket, false);
+                let _ = with_busy_retry(BUSY_RELEASE_WAIT, || send_button(socket, false));
             }
             let effect = if accepted {
                 DragEffect::Copy
@@ -340,13 +375,50 @@ fn handle_guest(
                 log_path,
                 &format!("drag-in: guest source failed ({id}): {reason}"),
             );
-            if active.as_ref().is_some_and(|session| session.id == id)
+            let retry = active.as_ref().is_some_and(|session| {
+                session.id == id && panel_retry_allowed(session.tries, &reason)
+            });
+            if retry {
+                if let Some(session) = active.as_mut() {
+                    session.tries += 1;
+                    // A press that missed the panel may still be held over the
+                    // app underneath; lift it before asking for a fresh panel.
+                    if session.started {
+                        let _ = with_busy_retry(BUSY_RELEASE_WAIT, || send_button(socket, false));
+                    }
+                    session.started = false;
+                    session.confirmed = false;
+                    session.pressed_at = None;
+                    session.ready_at = Instant::now();
+                    let (x, y) = session.start;
+                    relay.send_command(DragInCommand::Start {
+                        id: session.id,
+                        x,
+                        y,
+                        files: session.files.clone(),
+                    });
+                    log_line(
+                        log_path,
+                        &format!(
+                            "drag-in: retrying guest drag ({}/{MAX_PANEL_RETRIES}) after {reason}",
+                            session.tries
+                        ),
+                    );
+                }
+            } else if active.as_ref().is_some_and(|session| session.id == id)
                 && let Some(old) = active.take()
             {
                 finish_without_guest(relay, socket, old, DragEffect::None);
             }
         }
     }
+}
+
+/// Whether a guest source failure `reason` after `tries` retries earns a fresh
+/// panel: only a missed press (`no-press`), and only below the cap. A missing
+/// file or a genuinely failed drag is not retried.
+fn panel_retry_allowed(tries: u32, reason: &str) -> bool {
+    reason == "no-press" && tries < MAX_PANEL_RETRIES
 }
 
 fn expire(relay: &DragInRelay, socket: &Path, active: &mut Option<Active>) {
@@ -600,9 +672,30 @@ fn move_and_release(socket: &Path, position: (f64, f64)) -> Result<(), String> {
     qmp_commands(socket, &[pointer_move(position), pointer_button(false)])
 }
 
+/// Runs `op`, retrying while QMP is owned by another launcher operation
+/// (`QmpBusy`) until `deadline` has passed since the first attempt. Any other
+/// error returns at once. The bounded wait keeps a drop release or cancel from
+/// failing silently just because the preview held QMP for a moment.
+fn with_busy_retry<T>(
+    deadline: Duration,
+    mut op: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let started = Instant::now();
+    loop {
+        match op() {
+            Err(error) if error == crate::qmp::QmpBusy::MESSAGE && started.elapsed() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn cancel_pointer(socket: &Path) {
     let escape = crate::qmp::send_key_command(&["esc"]);
-    let _ = qmp_commands(socket, &[escape, pointer_button(false)]);
+    let _ = with_busy_retry(BUSY_RELEASE_WAIT, || {
+        qmp_commands(socket, &[escape.clone(), pointer_button(false)])
+    });
 }
 
 #[cfg(test)]
@@ -654,5 +747,36 @@ mod tests {
         let error = stage_files(&share, 8, &paths).expect_err("over cap");
         assert!(error.contains("entries"), "{error}");
         assert!(!share.join(".drag-in/8").exists());
+    }
+
+    #[test]
+    fn a_missed_panel_is_retried_only_for_no_press_and_below_the_cap() {
+        assert!(panel_retry_allowed(0, "no-press"));
+        assert!(panel_retry_allowed(MAX_PANEL_RETRIES - 1, "no-press"));
+        assert!(!panel_retry_allowed(MAX_PANEL_RETRIES, "no-press"));
+        assert!(!panel_retry_allowed(0, "missing-file"));
+        assert!(!panel_retry_allowed(0, ""));
+    }
+
+    #[test]
+    fn a_busy_qmp_operation_is_retried_until_it_succeeds() {
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result = with_busy_retry(Duration::from_millis(500), || {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if attempt < 2 {
+                Err(crate::qmp::QmpBusy.to_string())
+            } else {
+                Ok(attempt)
+            }
+        });
+        assert_eq!(result, Ok(2));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_busy_qmp_operation_gives_up_after_the_deadline() {
+        let result: Result<(), String> =
+            with_busy_retry(Duration::ZERO, || Err(crate::qmp::QmpBusy.to_string()));
+        assert_eq!(result, Err(crate::qmp::QmpBusy.to_string()));
     }
 }
