@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::apps::backend::BackendConfig;
 use crate::apps::core_backend::{
-    CoreBackend, bundle_archs, clean, read_info_plist, scan_bundles, sha256_file,
+    CoreBackend, bundle_archs, clean, read_info_plist, scan_user_bundles, sha256_file,
     valid_executable_name,
 };
 use crate::apps::macho::{guest_arch, has_x86_64};
@@ -226,7 +226,7 @@ impl CoreBackend {
         }
         let target = target_root.join(file_name);
         let target_string = clean(&target.to_string_lossy(), MAX_PATH_BYTES);
-        let mut conflicts: Vec<PathBuf> = scan_bundles(self.platform.as_ref(), &self.config)
+        let mut conflicts: Vec<PathBuf> = scan_user_bundles(self.platform.as_ref(), &self.config)
             .into_iter()
             .filter(|app| {
                 (app.bundle == source.bundle && !source.bundle.is_empty()) || app.path == target

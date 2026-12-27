@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::apps::core_backend::{
-    CoreBackend, app_roots, clean, read_info_plist, scan_bundles, sort_bundles, too_large,
-    valid_icon_png,
+    CoreBackend, app_roots, clean, read_info_plist, scan_bundles, scan_system_bundles,
+    scan_user_bundles, sort_bundles, too_large, user_app_roots, valid_icon_png,
 };
 use crate::apps::protocol::{
     ErrorCode, GuestError, LaunchArgs, LaunchTarget, ListAppsArgs, MAX_APPS, MAX_ICON_BASE64_BYTES,
@@ -231,9 +231,18 @@ impl CoreBackend {
         let _guard = self
             .acquire_busy()
             .ok_or_else(|| GuestError::busy("uninstall"))?;
-        let mut bundles = scan_bundles(self.platform.as_ref(), &self.config);
-        sort_bundles(&mut bundles);
+        let bundles = scan_user_bundles(self.platform.as_ref(), &self.config);
         let Some(found) = bundles.iter().find(|app| app.bundle == args.bundle) else {
+            if let Some(system_app) = scan_system_bundles(self.platform.as_ref(), &self.config)
+                .into_iter()
+                .find(|app| app.bundle == args.bundle)
+            {
+                return Err(GuestError::new(
+                    ErrorCode::InvalidPath,
+                    "system applications cannot be uninstalled",
+                )
+                .with_detail(json!({"path": system_app.path_string})));
+            }
             return Err(GuestError::not_found_bundle(&args.bundle));
         };
         let original_path = found.path.clone();
@@ -282,7 +291,7 @@ impl CoreBackend {
         }
         let canon =
             std::fs::canonicalize(path).map_err(|_| GuestError::invalid_path(path_string))?;
-        for root in app_roots(&self.config) {
+        for root in user_app_roots(&self.config) {
             let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
             if let Some(parent) = canon.parent()
                 && parent == canon_root

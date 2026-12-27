@@ -7,6 +7,7 @@
 //! roots, so the full list/install/uninstall/launch/window/shrink logic
 //! runs on any host.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -258,7 +259,8 @@ pub(crate) fn bundle_archs(
     archs
 }
 
-pub(crate) fn app_roots(config: &BackendConfig) -> Vec<PathBuf> {
+/// User-writable application roots in priority order.
+pub(crate) fn user_app_roots(config: &BackendConfig) -> Vec<PathBuf> {
     let mut roots = vec![config.applications_dir.clone()];
     if config.user_applications_dir != config.applications_dir {
         roots.push(config.user_applications_dir.clone());
@@ -266,60 +268,139 @@ pub(crate) fn app_roots(config: &BackendConfig) -> Vec<PathBuf> {
     roots
 }
 
-/// Lists top-level `.app` directories under the two app roots.
-pub(crate) fn scan_bundles(platform: &dyn Platform, config: &BackendConfig) -> Vec<AppBundle> {
-    let mut bundles = Vec::new();
-    for root in app_roots(config) {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".app")
-                || name.len() <= 4
-                || name.starts_with('.')
-                || !entry.path().is_dir()
-            {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                continue;
-            }
-            let info = read_info_plist(platform, config, &path).unwrap_or_default();
-            let bundle = clean(&info.bundle, MAX_BUNDLE_BYTES);
-            let stem = name.strip_suffix(".app").unwrap_or(&name);
-            let mut resolved_name = info
-                .name
-                .as_deref()
-                .map(|value| clean(value, MAX_BUNDLE_BYTES))
-                .unwrap_or_default();
-            if resolved_name.is_empty() {
-                resolved_name = clean(stem, MAX_BUNDLE_BYTES);
-            }
-            if resolved_name.is_empty() {
-                resolved_name = String::from("App");
-            }
-            let version = info
-                .version
-                .as_deref()
-                .map(|value| clean(value, MAX_BUNDLE_BYTES))
-                .filter(|value| !value.is_empty());
-            let arch = bundle_archs(platform, config, &path, &info);
-            let path_string = clean(&path.to_string_lossy(), MAX_PATH_BYTES);
-            bundles.push(AppBundle {
-                path,
-                path_string,
-                bundle,
-                name: resolved_name,
-                version,
-                arch,
-            });
+/// Read-only system application roots in configured order.
+pub(crate) fn system_app_roots(config: &BackendConfig) -> Vec<PathBuf> {
+    config.system_applications_dirs.clone()
+}
+
+/// Every list/launch search root: user roots first, then system roots.
+pub(crate) fn app_roots(config: &BackendConfig) -> Vec<PathBuf> {
+    let mut roots = user_app_roots(config);
+    for root in system_app_roots(config) {
+        if !roots.contains(&root) {
+            roots.push(root);
         }
     }
+    roots
+}
+
+fn make_bundle(
+    platform: &dyn Platform,
+    config: &BackendConfig,
+    path: PathBuf,
+    name: &str,
+) -> AppBundle {
+    let info = read_info_plist(platform, config, &path).unwrap_or_default();
+    let bundle = clean(&info.bundle, MAX_BUNDLE_BYTES);
+    let stem = name.strip_suffix(".app").unwrap_or(name);
+    let mut resolved_name = info
+        .name
+        .as_deref()
+        .map(|value| clean(value, MAX_BUNDLE_BYTES))
+        .unwrap_or_default();
+    if resolved_name.is_empty() {
+        resolved_name = clean(stem, MAX_BUNDLE_BYTES);
+    }
+    if resolved_name.is_empty() {
+        resolved_name = String::from("App");
+    }
+    let version = info
+        .version
+        .as_deref()
+        .map(|value| clean(value, MAX_BUNDLE_BYTES))
+        .filter(|value| !value.is_empty());
+    let arch = bundle_archs(platform, config, &path, &info);
+    let path_string = clean(&path.to_string_lossy(), MAX_PATH_BYTES);
+    AppBundle {
+        path,
+        path_string,
+        bundle,
+        name: resolved_name,
+        version,
+        arch,
+    }
+}
+
+/// Collects `.app` bundles under `dir`. System roots may descend one level
+/// into plain subdirectories (for example `Utilities`); `.app` bundles are
+/// never descended into.
+fn collect_bundles(
+    platform: &dyn Platform,
+    config: &BackendConfig,
+    dir: &Path,
+    nested_depth: u8,
+    out: &mut Vec<AppBundle>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if name.ends_with(".app") {
+            if name.len() > 4 {
+                out.push(make_bundle(platform, config, path, &name));
+            }
+            continue;
+        }
+        if nested_depth > 0 {
+            collect_bundles(platform, config, &path, nested_depth - 1, out);
+        }
+    }
+}
+
+/// Raw bundles from the user-writable roots (top level only), in priority
+/// order and without deduplication. Used for install conflicts and
+/// uninstall, where system roots must never be touched.
+pub(crate) fn scan_user_bundles(platform: &dyn Platform, config: &BackendConfig) -> Vec<AppBundle> {
+    let mut bundles = Vec::new();
+    for root in user_app_roots(config) {
+        collect_bundles(platform, config, &root, 0, &mut bundles);
+    }
+    bundles
+}
+
+/// Raw bundles from the read-only system roots (one nested directory
+/// level, e.g. `Utilities`), without deduplication.
+pub(crate) fn scan_system_bundles(
+    platform: &dyn Platform,
+    config: &BackendConfig,
+) -> Vec<AppBundle> {
+    let mut bundles = Vec::new();
+    for root in system_app_roots(config) {
+        collect_bundles(platform, config, &root, 1, &mut bundles);
+    }
+    bundles
+}
+
+/// Lists deduplicated `.app` bundles from user and system roots. User
+/// roots win on duplicate bundle ids or paths; system entries are
+/// read-only (list/launch only).
+pub(crate) fn scan_bundles(platform: &dyn Platform, config: &BackendConfig) -> Vec<AppBundle> {
+    let mut bundles = scan_user_bundles(platform, config);
+    bundles.extend(scan_system_bundles(platform, config));
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_bundles: HashSet<String> = HashSet::new();
+    bundles.retain(|app| {
+        if !seen_paths.insert(app.path_string.clone()) {
+            return false;
+        }
+        if !app.bundle.is_empty() && !seen_bundles.insert(app.bundle.clone()) {
+            return false;
+        }
+        true
+    });
     bundles
 }
 

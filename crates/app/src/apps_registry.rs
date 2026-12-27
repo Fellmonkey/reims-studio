@@ -186,10 +186,9 @@ pub(crate) fn registry_path(root: &Path, vm: &str) -> PathBuf {
     crate::vm_paths::runtime_dir(root, vm).join("apps.json")
 }
 
-/// Whether `path` is an acceptable guest app bundle path: absolute POSIX,
-/// `.app` suffix, no `..`/control/backslash, under `/Applications` or a
-/// per-user `.../Applications` directory.
-pub(crate) fn valid_guest_app_path(path: &str) -> bool {
+/// Common shape check for a guest app bundle path: absolute POSIX, `.app`
+/// suffix, no `..`/control/backslash and a non-empty bundle name.
+fn guest_app_path_shape(path: &str) -> bool {
     if path.is_empty()
         || path.len() > MAX_PATH_BYTES
         || !path.starts_with('/')
@@ -204,9 +203,12 @@ pub(crate) fn valid_guest_app_path(path: &str) -> bool {
     }
     let trimmed = path.trim_end_matches(".app");
     let component = trimmed.rsplit('/').next().unwrap_or_default();
-    if component.is_empty() {
-        return false;
-    }
+    !component.is_empty()
+}
+
+/// Whether `path` is under the two writable install roots: `/Applications`
+/// or a per-user `.../Applications` directory.
+fn under_install_roots(path: &str) -> bool {
     let under_user_apps = path
         .strip_prefix("/Users/")
         .and_then(|rest| rest.split_once("/Applications/"))
@@ -214,6 +216,27 @@ pub(crate) fn valid_guest_app_path(path: &str) -> bool {
             !user.is_empty() && !user.contains('/') && tail.ends_with(".app") && tail.len() > 4
         });
     path.starts_with("/Applications/") || under_user_apps
+}
+
+/// Whether `path` is under a read-only system applications root.
+fn under_system_app_roots(path: &str) -> bool {
+    path.starts_with("/System/Applications/")
+        || path.starts_with("/System/Cryptexes/App/System/Applications/")
+}
+
+/// Whether `path` is a writable guest app bundle destination: `/Applications`
+/// or a per-user `.../Applications` directory. Install results and managed
+/// (uninstallable) registry entries must use this shape.
+pub(crate) fn valid_guest_install_path(path: &str) -> bool {
+    guest_app_path_shape(path) && under_install_roots(path)
+}
+
+/// Whether `path` is an acceptable guest app bundle path: absolute POSIX,
+/// `.app` suffix, no `..`/control/backslash, under a writable install root
+/// or a read-only system applications root (`/System/Applications`,
+/// `/System/Applications/Utilities`, `/System/Cryptexes/App/System/Applications`).
+pub(crate) fn valid_guest_app_path(path: &str) -> bool {
+    guest_app_path_shape(path) && (under_install_roots(path) || under_system_app_roots(path))
 }
 
 fn valid_bundle_shape(bundle: &str) -> bool {
@@ -274,6 +297,7 @@ fn sanitize_record(mut record: AppRecord) -> Option<AppRecord> {
         if record.source != AppSource::Installed
             || record.installed_at_ms.is_none()
             || !record.bundle.contains('.')
+            || !valid_guest_install_path(&record.path)
         {
             return None;
         }
@@ -374,7 +398,7 @@ impl AppsRegistry {
         if parsed.bundle.is_empty()
             || !valid_bundle_shape(&parsed.bundle)
             || !valid_text_field(&parsed.name, MAX_NAME_BYTES)
-            || !valid_guest_app_path(&parsed.installed_path)
+            || !valid_guest_install_path(&parsed.installed_path)
         {
             return Err(String::from("install result failed validation"));
         }
@@ -733,11 +757,86 @@ mod tests {
         assert!(valid_guest_app_path(
             "/Users/fellmonkey/Applications/Foo.app"
         ));
-        assert!(!valid_guest_app_path("/System/Applications/Notes.app"));
+        assert!(valid_guest_app_path("/System/Applications/Notes.app"));
+        assert!(valid_guest_app_path(
+            "/System/Applications/Utilities/Terminal.app"
+        ));
+        assert!(valid_guest_app_path(
+            "/System/Cryptexes/App/System/Applications/Safari.app"
+        ));
+        assert!(valid_guest_install_path("/Applications/Safari.app"));
+        assert!(valid_guest_install_path(
+            "/Users/fellmonkey/Applications/Foo.app"
+        ));
+        assert!(!valid_guest_install_path("/System/Applications/Notes.app"));
+        assert!(!valid_guest_install_path(
+            "/System/Cryptexes/App/System/Applications/Safari.app"
+        ));
         assert!(!valid_guest_app_path("/Applications/../etc/Foo.app"));
         assert!(!valid_guest_app_path("/Applications/.app"));
         assert!(!valid_guest_app_path("Applications/Foo.app"));
         assert!(!valid_guest_app_path("/Applications/Foo.App"));
+        assert!(!valid_guest_app_path("/System/Applications/.app"));
+        assert!(!valid_guest_app_path(
+            "/System/Applications/../Applications/Foo.app"
+        ));
+        assert!(!valid_guest_install_path("/Applications/../etc/Foo.app"));
+    }
+
+    #[test]
+    fn system_apps_merge_as_unmanaged_and_cannot_be_managed() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        let result = json!({
+            "apps": [
+                {"bundle": "com.apple.Notes", "name": "Notes", "path": "/System/Applications/Notes.app", "version": "4.0", "arch": ["x86_64"]},
+                {"bundle": "com.apple.Terminal", "name": "Terminal", "path": "/System/Applications/Utilities/Terminal.app", "version": "2.14", "arch": ["arm64", "x86_64"]},
+                {"bundle": "com.apple.Safari", "name": "Safari", "path": "/System/Cryptexes/App/System/Applications/Safari.app", "version": "26.0", "arch": ["x86_64"]}
+            ],
+            "guest_arch": "x86_64",
+            "icons": [],
+            "icons_truncated": false
+        });
+        let mut registry = AppsRegistry::default();
+        let summary = registry
+            .apply_list_result(root, "vm", &result, 1_700_000_000_000)
+            .expect("merge");
+        assert_eq!(summary.apps, 3);
+        assert_eq!(summary.missing_icons.len(), 3);
+        assert!(registry.apps.iter().all(|record| !record.managed));
+        assert!(registry.managed("com.apple.Notes").is_none());
+        // A crafted managed system entry is rejected on load.
+        let bad = json!({
+            "schema_version": 1,
+            "updated_at_ms": 1,
+            "guest_arch": "x86_64",
+            "apps": [{
+                "bundle": "com.apple.Notes",
+                "name": "Notes",
+                "path": "/System/Applications/Notes.app",
+                "arch": ["x86_64"],
+                "source": "installed",
+                "managed": true,
+                "installed_at_ms": 1
+            }]
+        });
+        let runtime = crate::vm_paths::runtime_dir(root, "vm");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::write(
+            registry_path(root, "vm"),
+            serde_json::to_vec(&bad).expect("json"),
+        )
+        .expect("write registry");
+        assert!(AppsRegistry::load(root, "vm").apps.is_empty());
+        // Install results may only target writable roots.
+        let system_result = json!({
+            "bundle": "com.apple.Notes",
+            "name": "Notes",
+            "installed_path": "/System/Applications/Notes.app",
+            "arch": ["x86_64"],
+            "replaced": false
+        });
+        assert!(AppsRegistry::parse_install_result(&system_result).is_err());
     }
 
     #[test]
