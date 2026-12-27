@@ -203,13 +203,17 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     // window on the Apps page and start the launch flow after boot state is
     // ready. `--tray`/`--background` keep the normal page.
     let launch_app_intent = flags.launch_app.clone();
-    if launch_app_intent.is_some() && studio.stage == Stage::Dashboard {
+    let install_app_intent = flags.install_app.clone();
+    if (launch_app_intent.is_some() || install_app_intent.is_some())
+        && studio.stage == Stage::Dashboard
+    {
         studio.stage = Stage::Apps;
         studio.vm_config = load_vm_config(&studio.portable_root, &studio.vm.name);
     }
-    let launch_app_task = match launch_app_intent {
-        Some(intent) => Task::done(Message::LaunchApp(intent)),
-        None => Task::none(),
+    let launch_app_task = match (launch_app_intent, install_app_intent) {
+        (Some(intent), _) => Task::done(Message::LaunchApp(intent)),
+        (None, Some(intent)) => Task::done(Message::InstallApp(intent)),
+        (None, None) => Task::none(),
     };
     (
         studio,
@@ -598,6 +602,7 @@ pub(super) fn boot_from_with_probe(
         stream: crate::stream_session::StreamUiState::default(),
         apps: crate::state::AppsUiState::default(),
         launch_app: crate::launch_app::LaunchAppState::default(),
+        shortcuts: crate::state::ShortcutsUiState::default(),
     };
     // A newer subscribed build already in the boot cache is offered on
     // the first frame; the background refresh re-evaluates when it lands.

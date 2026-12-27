@@ -26,8 +26,9 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// channel, `compact` extended-L2 choice and the `data migrate` switches),
 /// replacing the older per-field encoding that silently dropped options
 /// the client had parsed. Version 4 adds the additive `launch_app` request
-/// (`cmd: ["launch_app"]`, optional `vm` and the `target` app); older
-/// command requests keep their exact shape.
+/// (`cmd: ["launch_app"]`, optional `vm` and the `target` app) and the
+/// `install_app` request (`cmd: ["install_app"]`, installer path in `args`,
+/// optional `vm`); older command requests keep their exact shape.
 /// [`Request::decode`] accepts every version from
 /// [`MIN_PROTOCOL_VERSION`] to this one (older requests simply lack the
 /// newer fields), while an older GUI rejects a newer request with its

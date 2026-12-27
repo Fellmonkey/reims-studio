@@ -602,6 +602,33 @@ fn launch_app_v4_round_trips_and_v3_requests_still_decode() {
     assert!(Request::decode(&future.encode().expect("encodes")).is_err());
 }
 
+/// Protocol v4 carries the additive `install_app` request: the installer
+/// path rides the standard `args` array with the optional `vm`, and older
+/// requests keep their exact shape.
+#[test]
+fn install_app_v4_request_round_trips_without_changing_other_requests() {
+    let mut request = Request::new(
+        &["install_app"],
+        vec![String::from("/Users/u/Downloads/Foo.dmg")],
+        false,
+        false,
+    );
+    request.vm = Some(String::from("macos-tahoe"));
+    let encoded = request.encode().expect("encodes");
+    assert!(encoded.contains(r#""v":4"#), "{encoded}");
+    assert!(!encoded.contains("\"target\""), "{encoded}");
+    assert_eq!(Request::decode(&encoded).expect("decodes"), request);
+
+    // A v3 request with the same shape still decodes without newer fields.
+    let v3 = Request::decode(
+        r#"{"v":3,"id":2,"cmd":["install_app"],"args":["C:\\Installer.pkg"],"vm":"vm"}"#,
+    )
+    .expect("legacy request decodes");
+    assert_eq!(v3.v, 3);
+    assert_eq!(v3.args, vec![String::from("C:\\Installer.pkg")]);
+    assert_eq!(v3.target, None);
+}
+
 /// The client refuses a request past the shared cap before writing a
 /// byte, with a clear message (the server would otherwise see a
 /// truncated line).

@@ -265,6 +265,35 @@ fn every_message() -> Vec<Message> {
         Message::SetVmIdlePause(true),
         Message::SetVmIdlePauseDelay(300),
         Message::SetVmPkgHelper(true),
+        Message::RefreshShortcuts,
+        Message::ShortcutsLoaded(Ok(crate::app_integration::ShortcutSummary {
+            platform_supported: true,
+            launcher: None,
+            apps: Vec::new(),
+            associations: crate::app_integration::IntegrationRow {
+                state: crate::app_integration::IntegrationState::Off,
+                message: String::new(),
+                recorded: false,
+            },
+            overall: crate::app_integration::OverallState::None,
+            repairable: false,
+            removable: 0,
+        })),
+        Message::ShortcutsSetShortcuts(true),
+        Message::ShortcutsSetAppShortcut {
+            bundle: String::from("com.apple.Safari"),
+            create: true,
+        },
+        Message::ShortcutsSetAssociations(true),
+        Message::ShortcutsAskRemoveAll,
+        Message::ShortcutsRemoveAllCancel,
+        Message::ShortcutsRemoveAllConfirm,
+        Message::ShortcutsRepair,
+        Message::ShortcutsActionDone {
+            action: crate::state::ShortcutAction::ApplyAll,
+            result: Ok(crate::app_integration::BatchReport::default()),
+        },
+        Message::AppsShortcutRetired { result: Ok(true) },
         Message::LaunchApp(crate::launch_app::LaunchIntent {
             vm: None,
             target: String::from("com.apple.Safari"),
@@ -273,6 +302,10 @@ fn every_message() -> Vec<Message> {
             vm: String::from("macos-tahoe"),
             result: Ok(()),
         },
+        Message::InstallApp(crate::launch_app::InstallIntent {
+            vm: None,
+            path: String::from("C:/installers/Foo.dmg"),
+        }),
         Message::CreateArmVm,
         Message::ToggleAutoInstall(true),
         Message::ToggleAutoInstallSla(true),
@@ -834,8 +867,21 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SetVmHeadlessRes(_)
         | Message::SetVmIdlePause(_)
         | Message::SetVmIdlePauseDelay(_)
-        | Message::SetVmPkgHelper(_) => Domain::Apps,
-        Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } => Domain::LaunchApp,
+        | Message::SetVmPkgHelper(_)
+        | Message::RefreshShortcuts
+        | Message::ShortcutsLoaded(_)
+        | Message::ShortcutsSetShortcuts(_)
+        | Message::ShortcutsSetAppShortcut { .. }
+        | Message::ShortcutsSetAssociations(_)
+        | Message::ShortcutsAskRemoveAll
+        | Message::ShortcutsRemoveAllCancel
+        | Message::ShortcutsRemoveAllConfirm
+        | Message::ShortcutsRepair
+        | Message::ShortcutsActionDone { .. }
+        | Message::AppsShortcutRetired { .. } => Domain::Apps,
+        Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } | Message::InstallApp(_) => {
+            Domain::LaunchApp
+        }
     }
 }
 

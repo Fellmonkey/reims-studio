@@ -938,4 +938,43 @@ pub(crate) enum Message {
         /// Worker outcome (the attach runs in the handler).
         result: Result<(), String>,
     },
+    /// Install a host installer into a VM (`--install-app` flag or the
+    /// `install_app` pipe request): `vm: None` targets the active VM.
+    InstallApp(crate::launch_app::InstallIntent),
+    /// Refresh the Settings "Shortcuts and file types" card summary.
+    RefreshShortcuts,
+    /// Result of loading the shortcut/association summary.
+    ShortcutsLoaded(Result<crate::app_integration::ShortcutSummary, String>),
+    /// Enable or disable per-app host shortcuts (enable applies all, disable
+    /// removes every owned app shortcut; file associations are untouched).
+    ShortcutsSetShortcuts(bool),
+    /// Create (`create = true`) or remove one app's shortcut.
+    ShortcutsSetAppShortcut {
+        /// App bundle identifier.
+        bundle: String,
+        /// Whether to create (true) or remove (false) the shortcut.
+        create: bool,
+    },
+    /// Apply or remove installer file associations.
+    ShortcutsSetAssociations(bool),
+    /// Ask to confirm removing every manifest-owned shortcut and association.
+    ShortcutsAskRemoveAll,
+    /// Dismiss the remove-all confirmation.
+    ShortcutsRemoveAllCancel,
+    /// Remove every manifest-owned shortcut and association after confirming.
+    ShortcutsRemoveAllConfirm,
+    /// Re-apply recorded entries with the current launcher and icons.
+    ShortcutsRepair,
+    /// Result of a shortcut/association action.
+    ShortcutsActionDone {
+        /// Which action ran (drives the success notice).
+        action: crate::state::ShortcutAction,
+        /// Batch result or a fatal error message.
+        result: crate::state::ShortcutActionOutcome,
+    },
+    /// Owned shortcut cleanup after an app uninstall finished.
+    AppsShortcutRetired {
+        /// Whether a record was removed, or the cleanup failure.
+        result: Result<bool, String>,
+    },
 }

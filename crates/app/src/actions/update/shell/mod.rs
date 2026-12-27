@@ -93,7 +93,11 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
                 Task::none()
             };
             if settings {
-                Task::batch([base, Task::done(Message::RefreshHostIntegration)])
+                Task::batch([
+                    base,
+                    Task::done(Message::RefreshHostIntegration),
+                    Task::done(Message::RefreshShortcuts),
+                ])
             } else {
                 base
             }

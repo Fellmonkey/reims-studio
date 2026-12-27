@@ -15,6 +15,7 @@
 #![allow(unsafe_code, reason = "select the iced backend before window init")]
 
 mod actions;
+mod app_integration;
 mod apps_registry;
 mod args;
 mod autoinstall;

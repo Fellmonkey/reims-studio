@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use reims_core::prelude::{Channel, Settings as StudioSettings, VmConfig, load_toml};
 
+mod app;
 mod autoinstall;
 mod capture;
 mod create;
@@ -225,6 +226,15 @@ fn dispatch_with(
     if flags.vm_invalid {
         return CmdOutcome::usage("--vm requires a VM folder name (a safe single path component)");
     }
+    // Resolve a relative installer argument against the caller's working
+    // directory before it is handed to the pipe: the GUI's cwd differs.
+    let normalized_args: Vec<String>;
+    let args = if path == ["app", "install"] && args.len() == 1 {
+        normalized_args = vec![crate::app_integration::absolutize_install_path(&args[0])];
+        normalized_args.as_slice()
+    } else {
+        args
+    };
     let local_only = routes_locally(path, args);
     // A live GUI instance owns the VM lifecycle state; ask it first so
     // status/start/stop/suspend agree with the window the user sees.
@@ -383,6 +393,7 @@ fn is_local_only(path: &[String]) -> bool {
         || path == ["vm", "clone"]
         || path == ["data", "migrate"]
         || path == ["host", "integration"]
+        || path == ["app", "list"]
 }
 
 /// [`is_local_only`] plus the argument-dependent local case: `vm provision
@@ -555,6 +566,7 @@ fn split_command(mut positionals: Vec<String>) -> (Vec<String>, Vec<String>) {
             | "data"
             | "guest"
             | "stream"
+            | "app"
     ) {
         usize::from(positionals.len() >= 2) + 1
     } else if matches!(
@@ -665,6 +677,11 @@ fn execute_with(
         }
         ["host", "raw-disks"] => snapshot::raw_disks_outcome(root),
         ["host", "integration"] => host_integration::host_integration_outcome(root, args, flags),
+        ["app", "list"] => app::app_list_outcome(root, flags),
+        ["app", "install"] => app::app_install_outcome(root, args, flags, served),
+        ["app", "open"] => app::app_open_outcome(root, args, flags, served),
+        ["app", "remove"] => app::app_remove_outcome(root, args, flags, served),
+        ["app", "sync"] => app::app_sync_outcome(root, args, flags, served),
         ["data", "migrate", ..] => datamigrate::data_migrate_outcome(root, args, flags),
         ["compact"] | ["disk", "compact"] => snapshot::compact_outcome(root, flags),
         ["vm", "resize", ..] | ["disk", "resize", ..] => {
@@ -976,6 +993,11 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
   host integration list   recorded host-side changes outside the portable folder with live status
   host integration status same entries plus counts and manifest/journal summary
   host integration cleanup show what cleanup would remove; pass --yes to remove only manifest-owned entries
+  app list                apps recorded for a VM (--vm picks the VM; reads apps.json)
+  app install <path>      install a .dmg/.pkg file or .app bundle (running GUI; --vm picks the VM)
+  app open <bundle|path>  open an app in App windows (running GUI; --vm picks the VM)
+  app remove <bundle>     uninstall a managed app in the guest (running GUI; needs --yes)
+  app sync                refresh the app list from the guest (running GUI; --vm picks the VM)
   data migrate <DST>      copy the whole data folder to DST and repair its stored paths there
                           --check plans only (gates+sizes, copies nothing); --skip-cache drops cache/*.tar.zst
                           --delete-old removes the old folder's data after verification (needs --yes)
@@ -1000,7 +1022,9 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
 Without --cli the GUI opens; a second launch focuses the running instance
 instead. --tray starts hidden in the tray, and --launch-app <target> (bundle
 id or absolute .app path, optional --vm <name>) opens an app in the guest
-through App windows. The portable folder comes from --portable, REIMS_PORTABLE_DIR,
+through App windows. --install-app <path> (a .dmg/.pkg file or .app bundle,
+optional --vm <name>) installs it into the guest the same way and is the
+handler registered for file associations. The portable folder comes from --portable, REIMS_PORTABLE_DIR,
 the folder next to the executable (when it holds settings.toml, engines/
 or vms/), or otherwise the current directory.
 
@@ -1022,6 +1046,7 @@ fn help_outcome() -> CmdOutcome {
                 "snapshot list", "snapshot create", "snapshot restore",
                 "snapshot delete", "compact", "disk compact", "vm resize", "disk resize",
                 "host raw-disks", "host integration", "data migrate",
+                "app list", "app install", "app open", "app remove", "app sync",
                 "shot", "qmp", "key", "type",
                 "click", "mouse", "drag", "focus", "update check"
             ]

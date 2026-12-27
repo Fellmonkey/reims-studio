@@ -426,6 +426,7 @@ pub(super) fn on_uninstall_confirm(studio: &mut Studio, bundle: String) -> Task<
     let kind = PendingJobKind::Uninstall {
         bundle: bundle.clone(),
         name: name.clone(),
+        external: false,
     };
     match submit_job(
         studio,
@@ -463,6 +464,91 @@ pub(super) fn on_uninstall_confirm(studio: &mut Studio, bundle: String) -> Task<
             Task::none()
         }
     }
+}
+
+/// Starts an uninstall requested from outside the Apps page (pipe/CLI).
+/// Validates the managed registry entry and submits the guest job; errors
+/// are returned as a localized message for the pipe reply.
+pub(crate) fn start_uninstall_external(
+    studio: &mut Studio,
+    vm: &str,
+    bundle: &str,
+) -> Result<Task<Message>, String> {
+    let registry = AppsRegistry::load(&studio.portable_root, vm);
+    let Some(record) = registry.managed(bundle) else {
+        return Err(format!(
+            "app {bundle} is not installed through Reims Studio in VM {vm}"
+        ));
+    };
+    let name = record.name.clone();
+    if !apps_registry::valid_guest_app_path(&record.path) {
+        return Err(format!("app {bundle} has no valid installed path"));
+    }
+    let pending_busy = studio.apps.pending.values().any(|job| {
+        job.vm == vm
+            && matches!(
+                job.kind,
+                PendingJobKind::Install { .. }
+                    | PendingJobKind::Uninstall { .. }
+                    | PendingJobKind::Refresh { .. }
+            )
+    });
+    if (vm == studio.vm.name && studio.apps.active_job.is_some()) || pending_busy {
+        return Err(String::from("another app job is running"));
+    }
+    let kind = PendingJobKind::Uninstall {
+        bundle: bundle.to_owned(),
+        name: name.clone(),
+        external: true,
+    };
+    let (token, task) = submit_job(
+        studio,
+        vm,
+        AppsChannel::User,
+        AppOp::Uninstall,
+        crate::bridge::apps::uninstall_args(bundle),
+        kind,
+    )
+    .map_err(|problem| problem.localized(&studio.locale.translator))?;
+    if vm == studio.vm.name {
+        studio.apps.clear_banner();
+        studio.apps.active_job = Some(AppJobView {
+            id: token,
+            op: String::from("uninstall"),
+            label: studio.locale.tr_args(
+                "apps-tile-removing-name",
+                &make_args([("name", crate::i18n::str_arg(&name))]),
+            ),
+            bundle: Some(bundle.to_owned()),
+            started: Instant::now(),
+        });
+    }
+    announce_key(
+        studio,
+        vm,
+        "apps-toast-uninstall-started",
+        "app",
+        name,
+        Tone::Info,
+        Kind::Default,
+    );
+    Ok(task)
+}
+
+/// Spawns the off-thread cleanup that removes an owned shortcut after its
+/// app was uninstalled.
+pub(crate) fn retire_shortcut_task(root: std::path::PathBuf, bundle: String) -> Task<Message> {
+    Task::perform(
+        async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::app_integration::remove_shortcut_for_uninstalled(&root, &bundle)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("shortcut cleanup task failed: {error}")));
+            Message::AppsShortcutRetired { result }
+        },
+        |message| message,
+    )
 }
 
 /// Enqueues a `launch` job for the `--launch-app` hook without blocking; the
@@ -595,6 +681,15 @@ pub(crate) fn tick_apps(studio: &mut Studio) -> Task<Message> {
     for wait in std::mem::take(&mut studio.apps.deferred_waits) {
         tasks.push(spawn_wait(wait.service, wait.receipt, wait.token, wait.vm));
     }
+    let root = studio.portable_root.clone();
+    for install in std::mem::take(&mut studio.apps.deferred_installs) {
+        tasks.push(super::install::staging_task(
+            root.clone(),
+            install.vm,
+            install.token,
+            install.selection.path,
+        ));
+    }
     let live = session_live(studio, &vm);
     if !live && studio.apps.auto_synced_vm.as_deref() == Some(vm.as_str()) {
         studio.apps.auto_synced_vm = None;
@@ -672,7 +767,11 @@ pub(super) fn on_job_done(
             }
             Task::none()
         }
-        PendingJobKind::Install { name, staged } => {
+        PendingJobKind::Install {
+            name,
+            staged,
+            external,
+        } => {
             cleanup_staged_for(studio, &vm, staged.as_ref());
             if active_vm {
                 clear_active_job(&mut studio.apps, token);
@@ -704,21 +803,35 @@ pub(super) fn on_job_done(
                         Err(error) => {
                             let problem =
                                 AppProblem::local_failed("Failed", "apps-error-failed", error);
-                            if active_vm {
+                            if active_vm || external {
                                 report_problem(studio, &vm, &problem, None, true);
+                            }
+                            if external {
+                                crate::launch_app::report_external_app_failure(
+                                    studio,
+                                    &vm,
+                                    problem.notice.clone(),
+                                );
                             }
                         }
                     }
                 }
                 Err(error) => {
                     let problem = AppProblem::from_client(&error);
-                    if active_vm {
+                    if active_vm || external {
                         report_problem(studio, &vm, &problem, None, true);
                     } else {
                         studio.push_log(format!(
                             "apps: {vm}: install of {name} failed: {}",
                             problem.localized(&studio.locale.translator)
                         ));
+                    }
+                    if external {
+                        crate::launch_app::report_external_app_failure(
+                            studio,
+                            &vm,
+                            problem.notice.clone(),
+                        );
                     }
                 }
             }
@@ -767,7 +880,11 @@ pub(super) fn on_job_done(
             }
             Task::none()
         }
-        PendingJobKind::Uninstall { bundle, name } => {
+        PendingJobKind::Uninstall {
+            bundle,
+            name,
+            external,
+        } => {
             if active_vm {
                 clear_active_job(&mut studio.apps, token);
             }
@@ -780,8 +897,8 @@ pub(super) fn on_job_done(
                         .unwrap_or(&bundle);
                     let removed = registry.remove_bundle(&root, &vm, &bundle, now)
                         | registry.remove_bundle(&root, &vm, result_bundle, now);
-                    if active_vm {
-                        if removed {
+                    if active_vm || external {
+                        if active_vm && removed {
                             apply_registry_to_ui(studio, &vm, &registry);
                         }
                         studio.apps.clear_banner();
@@ -794,10 +911,13 @@ pub(super) fn on_job_done(
                             Tone::Success,
                             Kind::Success,
                         );
-                        if session_live(studio, &vm) && studio.apps.active_job.is_none() {
-                            return start_refresh(studio, &vm, false);
-                        }
                     }
+                    let retire = retire_shortcut_task(root.clone(), bundle.clone());
+                    let mut tasks = vec![retire];
+                    if active_vm && session_live(studio, &vm) && studio.apps.active_job.is_none() {
+                        tasks.push(start_refresh(studio, &vm, false));
+                    }
+                    return Task::batch(tasks);
                 }
                 Err(error) => {
                     let problem = AppProblem::from_client(&error);
@@ -814,7 +934,7 @@ pub(super) fn on_job_done(
                             apply_registry_to_ui(studio, &vm, &registry);
                         }
                     }
-                    if active_vm {
+                    if active_vm || external {
                         let tile = (!not_found).then(|| (bundle.clone(), name.clone()));
                         report_problem(studio, &vm, &problem, tile, true);
                     } else {
@@ -822,6 +942,16 @@ pub(super) fn on_job_done(
                             "apps: {vm}: uninstall of {name} failed: {}",
                             problem.localized(&studio.locale.translator)
                         ));
+                    }
+                    if external {
+                        crate::launch_app::report_external_app_failure(
+                            studio,
+                            &vm,
+                            problem.notice.clone(),
+                        );
+                    }
+                    if not_found {
+                        return retire_shortcut_task(root.clone(), bundle.clone());
                     }
                 }
             }
@@ -1154,6 +1284,7 @@ mod tests {
                 kind: PendingJobKind::Uninstall {
                     bundle: String::from("com.example.Keep"),
                     name: String::from("Keep"),
+                    external: false,
                 },
             },
         );
@@ -1166,6 +1297,7 @@ mod tests {
                 kind: PendingJobKind::Uninstall {
                     bundle: String::from("com.example.Keep"),
                     name: String::from("Keep"),
+                    external: false,
                 },
             },
         );

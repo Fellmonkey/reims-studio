@@ -136,7 +136,7 @@ fn stopped_vm_starts_in_stream_waits_for_live_and_submits() {
                 vm: String::from("vm"),
                 target: String::from("com.apple.Safari"),
             }),
-            LaunchEffect::Pump(intent("com.apple.Notes")),
+            LaunchEffect::Pump(RequestKind::Open(intent("com.apple.Notes"))),
         ]
     );
     assert!(!state.has_attention(), "success needs no notification");

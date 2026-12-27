@@ -8,7 +8,10 @@ use iced::Task;
 use crate::apps_registry::StageError;
 use crate::bridge::apps::AppsJobClient;
 use crate::i18n::{make_args, num_arg, str_arg};
-use crate::state::{AppJobView, InstallKind, InstallModal, InstallSelection, PendingJobKind};
+use crate::state::{
+    AppJobView, DeferredInstall, InstallKind, InstallModal, InstallSelection, PendingJob,
+    PendingJobKind,
+};
 use crate::ui::theme::{Notice, NoticeArg, NoticeText, Tone};
 use crate::{Kind, Message, Studio};
 
@@ -78,15 +81,139 @@ fn select_path(studio: &mut Studio, path: std::path::PathBuf) {
 }
 
 fn pkg_helper_enabled(studio: &Studio) -> bool {
-    studio
-        .vm_config
-        .as_ref()
-        .map(|config| config.pkg_helper)
-        .unwrap_or_else(|| {
-            crate::read_vm_config(&studio.portable_root, &studio.vm.name)
-                .ok()
-                .is_some_and(|config| config.pkg_helper)
-        })
+    pkg_helper_enabled_for(studio, &studio.vm.name)
+}
+
+fn pkg_helper_enabled_for(studio: &Studio, vm: &str) -> bool {
+    if vm == studio.vm.name {
+        studio
+            .vm_config
+            .as_ref()
+            .map(|config| config.pkg_helper)
+            .unwrap_or_else(|| {
+                crate::read_vm_config(&studio.portable_root, vm)
+                    .ok()
+                    .is_some_and(|config| config.pkg_helper)
+            })
+    } else {
+        crate::read_vm_config(&studio.portable_root, vm)
+            .ok()
+            .is_some_and(|config| config.pkg_helper)
+    }
+}
+
+/// Builds the off-thread staging task for one selected installer.
+pub(super) fn staging_task(
+    root: std::path::PathBuf,
+    vm: String,
+    token: u64,
+    source: std::path::PathBuf,
+) -> Task<Message> {
+    let share_root = crate::vm::share_dir(&root, &vm);
+    Task::perform(
+        async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::apps_registry::staging::stage_install(&share_root, &source, &|path| {
+                    reims_platform::free_bytes_at(path)
+                })
+            })
+            .await
+            .unwrap_or_else(|error| Err(StageError::Io(format!("staging task failed: {error}"))));
+            Message::AppsInstallStaged { token, vm, result }
+        },
+        |message| message,
+    )
+}
+
+/// Accepts an installer requested from outside the Apps page (`--install-app`,
+/// the `install_app` pipe request or `app install`): validates the local
+/// path, gates on a live session/busy/package helper and queues staging for
+/// the next Apps tick.
+///
+/// # Errors
+///
+/// Returns a short detail for the launch/install flow (`Busy`,
+/// `PkgHelperOff` or `Failed: ...`).
+pub(crate) fn start_external_install(
+    studio: &mut Studio,
+    vm: &str,
+    raw: &str,
+) -> Result<(), String> {
+    let installer = crate::app_integration::validate_installer_path(raw)
+        .map_err(|error| format!("Failed: {error}"))?;
+    let pending_busy = studio.apps.pending.values().any(|job| {
+        job.vm == vm
+            && matches!(
+                job.kind,
+                PendingJobKind::Install { .. }
+                    | PendingJobKind::Uninstall { .. }
+                    | PendingJobKind::Refresh { .. }
+            )
+    });
+    let busy = (vm == studio.vm.name && studio.apps.active_job.is_some()) || pending_busy;
+    if busy {
+        return Err(String::from("Busy"));
+    }
+    if installer.kind.needs_pkg_helper() && !pkg_helper_enabled_for(studio, vm) {
+        return Err(String::from("PkgHelperOff"));
+    }
+    if !session_live(studio, vm) {
+        return Err(String::from(
+            "Failed: the VM is not running in the App windows view",
+        ));
+    }
+    if crate::bridge::sessions::apps_jobs(studio, vm).is_none() {
+        return Err(String::from(
+            "Failed: the guest app service for this VM is not connected",
+        ));
+    }
+    let name = crate::app_integration::installer_display_name(&installer.path);
+    let selection = InstallSelection {
+        path: installer.path,
+        name: name.clone(),
+        kind: installer.kind,
+    };
+    let token = studio.apps.next_token();
+    studio.apps.pending.insert(
+        token,
+        PendingJob {
+            vm: vm.to_owned(),
+            kind: PendingJobKind::Install {
+                name: name.clone(),
+                staged: None,
+                external: true,
+            },
+        },
+    );
+    if vm == studio.vm.name {
+        studio.apps.clear_banner();
+        let op = if installation_uses_root(installer.kind) {
+            "install_pkg"
+        } else {
+            "install"
+        };
+        studio.apps.active_job = Some(AppJobView {
+            id: token,
+            op: String::from(op),
+            label: studio.locale.tr_args(
+                "apps-tile-installing-name",
+                &make_args([("name", str_arg(&name))]),
+            ),
+            bundle: None,
+            started: Instant::now(),
+        });
+        studio.apps.pending_install_name = Some(name);
+    }
+    studio.apps.deferred_installs.push(DeferredInstall {
+        token,
+        vm: vm.to_owned(),
+        selection,
+    });
+    Ok(())
+}
+
+fn installation_uses_root(kind: InstallKind) -> bool {
+    matches!(kind, InstallKind::Pkg)
 }
 
 /// Pure gate for starting a staged install: single-flight, live session and
@@ -168,34 +295,20 @@ pub(super) fn on_install_start(studio: &mut Studio) -> Task<Message> {
     studio.apps.pending_install_name = Some(selection.name.clone());
     studio.apps.pending.insert(
         token,
-        crate::state::PendingJob {
+        PendingJob {
             vm: vm.clone(),
             kind: PendingJobKind::Install {
                 name: selection.name.clone(),
                 staged: None,
+                external: false,
             },
         },
     );
-    let root = studio.portable_root.clone();
-    let share_root = crate::vm::share_dir(&root, &vm);
-    let source = selection.path.clone();
-    let task_vm = vm.clone();
-    Task::perform(
-        async move {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::apps_registry::staging::stage_install(&share_root, &source, &|path| {
-                    reims_platform::free_bytes_at(path)
-                })
-            })
-            .await
-            .unwrap_or_else(|error| Err(StageError::Io(format!("staging task failed: {error}"))));
-            Message::AppsInstallStaged {
-                token,
-                vm: task_vm,
-                result,
-            }
-        },
-        |message| message,
+    staging_task(
+        studio.portable_root.clone(),
+        vm,
+        token,
+        selection.path.clone(),
     )
 }
 
@@ -220,32 +333,42 @@ pub(super) fn on_install_staged(
     result: Result<crate::apps_registry::StagedInstall, StageError>,
 ) -> Task<Message> {
     let active_vm = studio.vm.name == vm;
+    let external = matches!(
+        studio.apps.pending.get(&token).map(|pending| &pending.kind),
+        Some(PendingJobKind::Install { external: true, .. })
+    );
     let root = studio.portable_root.clone();
     let share_root = crate::vm::share_dir(&root, &vm);
     let staged = match result {
         Ok(staged) => staged,
         Err(error) => {
             studio.apps.pending.remove(&token);
-            if active_vm {
-                super::problem::clear_active_job(&mut studio.apps, token);
-                let problem = AppProblem::from_stage(&error);
-                report_problem(studio, &vm, &problem, None, true);
-            }
+            fail_staged(
+                studio,
+                token,
+                &vm,
+                active_vm,
+                external,
+                &AppProblem::from_stage(&error),
+            );
             return Task::none();
         }
     };
     let Some(service) = crate::bridge::sessions::apps_jobs(studio, &vm) else {
         cleanup_or_log(studio, &share_root, &staged);
         studio.apps.pending.remove(&token);
-        if active_vm {
-            super::problem::clear_active_job(&mut studio.apps, token);
-            let problem = AppProblem::local_failed(
+        fail_staged(
+            studio,
+            token,
+            &vm,
+            active_vm,
+            external,
+            &AppProblem::local_failed(
                 "Failed",
                 "apps-error-failed",
                 String::from("the guest app service for this VM is not connected"),
-            );
-            report_problem(studio, &vm, &problem, None, true);
-        }
+            ),
+        );
         return Task::none();
     };
     super::jobs::wake_if_paused(studio, &vm);
@@ -260,11 +383,14 @@ pub(super) fn on_install_staged(
         Err(error) => {
             cleanup_or_log(studio, &share_root, &staged);
             studio.apps.pending.remove(&token);
-            if active_vm {
-                super::problem::clear_active_job(&mut studio.apps, token);
-                let problem = AppProblem::from_client(&error);
-                report_problem(studio, &vm, &problem, None, true);
-            }
+            fail_staged(
+                studio,
+                token,
+                &vm,
+                active_vm,
+                external,
+                &AppProblem::from_client(&error),
+            );
             return Task::none();
         }
     };
@@ -272,6 +398,7 @@ pub(super) fn on_install_staged(
         pending.kind = PendingJobKind::Install {
             name: staged.source_name.clone(),
             staged: Some(staged.clone()),
+            external,
         };
     }
     if active_vm {
@@ -306,6 +433,25 @@ pub(super) fn on_install_staged(
         studio.toasts.push_notice(started, None, Kind::Default);
     }
     super::jobs::spawn_wait(service, receipt, token, vm)
+}
+
+fn fail_staged(
+    studio: &mut Studio,
+    token: u64,
+    vm: &str,
+    active_vm: bool,
+    external: bool,
+    problem: &AppProblem,
+) {
+    if active_vm {
+        super::problem::clear_active_job(&mut studio.apps, token);
+    }
+    if active_vm || external {
+        report_problem(studio, vm, problem, None, true);
+    }
+    if external {
+        crate::launch_app::report_external_app_failure(studio, vm, problem.notice.clone());
+    }
 }
 
 fn cleanup_or_log(
@@ -398,6 +544,7 @@ mod tests {
                 kind: PendingJobKind::Install {
                     name: staged.source_name.clone(),
                     staged: None,
+                    external: false,
                 },
             },
         );
@@ -507,6 +654,61 @@ mod tests {
     }
 
     #[test]
+    fn external_install_gate_checks_paths_busy_helper_and_live_session() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = boot_with_root(directory.path());
+        let vm = studio.vm.name.clone();
+        let dmg = directory.path().join("Foo.dmg");
+        std::fs::write(&dmg, b"dmg").expect("dmg");
+        let pkg = directory.path().join("Bar.pkg");
+        std::fs::write(&pkg, b"pkg").expect("pkg");
+        let dmg_text = dmg.to_string_lossy().into_owned();
+        let pkg_text = pkg.to_string_lossy().into_owned();
+
+        let missing = directory.path().join("Missing.dmg");
+        let error = super::start_external_install(&mut studio, &vm, &missing.to_string_lossy())
+            .expect_err("missing installer refused");
+        assert!(error.starts_with("Failed:"), "{error}");
+        let error = super::start_external_install(&mut studio, &vm, "relative.dmg")
+            .expect_err("relative path refused");
+        assert!(error.starts_with("Failed:"), "{error}");
+
+        // The package helper gate runs before the live-session check.
+        studio.vm_config = Some(reims_core::prelude::VmConfig::new(vm.clone()));
+        let error = super::start_external_install(&mut studio, &vm, &pkg_text)
+            .expect_err("pkg helper off refused");
+        assert_eq!(error, "PkgHelperOff");
+
+        if let Some(config) = studio.vm_config.as_mut() {
+            config.pkg_helper = true;
+        }
+        let error = super::start_external_install(&mut studio, &vm, &pkg_text)
+            .expect_err("no live session refused");
+        assert!(
+            error.contains("not running in the App windows view"),
+            "{error}"
+        );
+
+        studio.apps.active_job = Some(AppJobView {
+            id: 1,
+            op: String::from("install"),
+            label: String::from("Installing"),
+            bundle: None,
+            started: Instant::now(),
+        });
+        let error =
+            super::start_external_install(&mut studio, &vm, &dmg_text).expect_err("busy refused");
+        assert_eq!(error, "Busy");
+        studio.apps.active_job = None;
+        let error =
+            super::start_external_install(&mut studio, &vm, &dmg_text).expect_err("still not live");
+        assert!(
+            error.contains("not running in the App windows view"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn staging_failure_clears_the_active_job_without_submitting() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = boot_with_root(directory.path());
@@ -519,6 +721,7 @@ mod tests {
                 kind: PendingJobKind::Install {
                     name: String::from("Bad.dmg"),
                     staged: None,
+                    external: false,
                 },
             },
         );

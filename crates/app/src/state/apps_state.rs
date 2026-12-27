@@ -144,6 +144,9 @@ pub(crate) enum PendingJobKind {
         name: String,
         /// Staged inbox folder to remove after the job completes.
         staged: Option<crate::apps_registry::StagedInstall>,
+        /// Requested outside the Apps page (`--install-app`, pipe or CLI):
+        /// failures also raise the tray attention badge and log.
+        external: bool,
     },
     /// `launch` job from the library or the `--launch-app` hook.
     Launch {
@@ -162,6 +165,9 @@ pub(crate) enum PendingJobKind {
         bundle: String,
         /// App display name.
         name: String,
+        /// Requested outside the Apps page (pipe/CLI): failures also raise
+        /// the tray attention badge and log.
+        external: bool,
     },
     /// `raise_window` job for a running app.
     Raise {
@@ -179,6 +185,19 @@ pub(crate) struct PendingJob {
     pub(crate) vm: String,
     /// What to do when the job finishes.
     pub(crate) kind: PendingJobKind,
+}
+
+/// An external install accepted by the launch/install flow whose staging
+/// task is spawned by the next Apps tick (the flow hand-off cannot return a
+/// task).
+#[derive(Clone)]
+pub(crate) struct DeferredInstall {
+    /// Internal job token.
+    pub(crate) token: u64,
+    /// VM folder name.
+    pub(crate) vm: String,
+    /// Validated installer selection to stage.
+    pub(crate) selection: InstallSelection,
 }
 
 /// A job receipt waiting for its wait task to be spawned (used by the
@@ -234,6 +253,8 @@ pub(crate) struct AppsUiState {
     pub(crate) pending: HashMap<u64, PendingJob>,
     /// Receipts waiting for their wait task to be spawned.
     pub(crate) deferred_waits: Vec<DeferredWait>,
+    /// External installs waiting for their staging task to be spawned.
+    pub(crate) deferred_installs: Vec<DeferredInstall>,
 }
 
 impl Default for AppsUiState {
@@ -257,6 +278,7 @@ impl Default for AppsUiState {
             next_token: 1,
             pending: HashMap::new(),
             deferred_waits: Vec::new(),
+            deferred_installs: Vec::new(),
         }
     }
 }
@@ -297,6 +319,7 @@ impl AppsUiState {
     pub(crate) fn forget_vm_jobs(&mut self, vm: &str) {
         self.pending.retain(|_, job| job.vm != vm);
         self.deferred_waits.retain(|wait| wait.vm != vm);
+        self.deferred_installs.retain(|install| install.vm != vm);
         if self.vm.as_deref() == Some(vm) {
             self.active_job = None;
             self.pending_install_name = None;

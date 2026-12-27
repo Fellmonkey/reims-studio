@@ -206,6 +206,21 @@ fn on_pipe_command(studio: &mut Studio, pipe_request: PipeRequest) -> Task<Messa
     if request.cmd.as_slice() == ["launch_app"] {
         return on_pipe_launch_app(studio, request, &reply);
     }
+    if request.cmd.as_slice() == ["install_app"] {
+        return super::apps::pipe::on_pipe_install_app(studio, request, &reply);
+    }
+    if request.cmd.as_slice() == ["app", "install"] {
+        return super::apps::pipe::on_pipe_install_app(studio, request, &reply);
+    }
+    if request.cmd.as_slice() == ["app", "open"] {
+        return super::apps::pipe::on_pipe_app_open(studio, request, &reply);
+    }
+    if request.cmd.as_slice() == ["app", "remove"] {
+        return super::apps::pipe::on_pipe_app_remove(studio, request, &reply);
+    }
+    if request.cmd.as_slice() == ["app", "sync"] {
+        return super::apps::pipe::on_pipe_app_sync(studio, request, &reply);
+    }
     // `vm autoinstall start|resume`: the worker thread must live in this
     // (the GUI) process, so spawn it here and answer at once — the direct
     // execution path refuses GUI-less starts honestly. The spawn itself
