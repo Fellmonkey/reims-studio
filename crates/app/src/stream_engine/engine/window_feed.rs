@@ -96,10 +96,6 @@ pub fn window_feed_channel() -> (WindowFeedSender, ChannelWindowSource) {
 
 /// Polls the in-process bridge `/windows` feed for snapshot and workspace
 /// event changes (including heartbeat-only freshness updates).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wrapped by the Stream lifecycle integration")
-)]
 pub(crate) struct BridgeWindowSource {
     feed: BridgeWindowsFeed,
     cursor: crate::bridge::windows::WindowsFeedCursor,
@@ -107,10 +103,6 @@ pub(crate) struct BridgeWindowSource {
     last_rx_unix_ms: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wrapped by the Stream lifecycle integration")
-)]
 impl BridgeWindowSource {
     /// Wraps an existing bridge feed handle.
     pub(crate) fn from_feed(feed: BridgeWindowsFeed) -> Self {

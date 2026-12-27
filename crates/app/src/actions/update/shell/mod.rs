@@ -470,6 +470,7 @@ pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Exit => {
+            crate::stream_session::shutdown(studio);
             crate::bridge::stop_all_bridges(studio);
             iced::exit()
         }

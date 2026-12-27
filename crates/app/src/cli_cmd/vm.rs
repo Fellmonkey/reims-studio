@@ -82,7 +82,7 @@ fn inventory_entry(root: &Path, name: &str) -> Option<crate::vm_inventory::VmEnt
 /// Engine id a `--vm` command acts through: the default VM keeps the
 /// historic settings-channel resolution, any other VM uses the installed
 /// bundle its own `engine.id` recorded.
-fn engine_for_vm(root: &Path, name: &str) -> Result<String, String> {
+pub(super) fn engine_for_vm(root: &Path, name: &str) -> Result<String, String> {
     if name == reims_engine_mgr::DEFAULT_VM {
         let settings = settings(root)?;
         return resolve_engine(root, settings.channel).ok_or_else(|| {

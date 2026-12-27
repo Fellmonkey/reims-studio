@@ -53,13 +53,6 @@ pub(crate) struct VmBridgeSession {
     pub(crate) install_secret: Option<(String, String)>,
     /// Live drag-in relay wired to this VM's drag-in coordinator when one
     /// runs (the active VM's bridge session today).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the bridge session accessor consumed by the stream engine"
-        )
-    )]
     pub(crate) drag_in: Option<reims_guest_bridge::DragInRelay>,
     /// Live guest-tools switch handle for this VM's bridge.
     pub(crate) guest_tools_handle: Option<Arc<std::sync::RwLock<bool>>>,
@@ -70,12 +63,5 @@ pub(crate) struct VmBridgeSession {
     pub(crate) dns_policy_handle: Option<Arc<std::sync::RwLock<reims_core::contracts::DnsConfig>>>,
     /// `/windows` v2 feed attached to this VM's bridge, for in-process
     /// consumers (`StreamEngine`, diagnostics, CLI/MCP read paths).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the bridge session accessors consumed by the stream engine"
-        )
-    )]
     pub(crate) windows_feed: Option<crate::bridge::windows::BridgeWindowsFeed>,
 }

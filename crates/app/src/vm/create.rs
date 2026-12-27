@@ -77,13 +77,6 @@ pub(crate) fn engine_supports_host_drag(root: &Path, engine_id: &str) -> bool {
 /// without the capability advertises `false`. The `reims-ctl start` flag
 /// probe (`CtlClient::stream_start_supported`) is the second half of the
 /// start gate.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the Stream display profile start flow"
-    )
-)]
 pub(crate) fn engine_supports_window_stream(root: &Path, engine_id: &str) -> bool {
     engine_has_capability(root, engine_id, "window-stream")
 }

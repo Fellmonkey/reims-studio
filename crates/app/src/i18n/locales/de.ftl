@@ -1884,3 +1884,7 @@ dash-guest-tools-off = Gastwerkzeuge aus
 dash-guest-tools-off-hint = Für diese VM werden keine Werkzeuge oder Updates geliefert. Der bereits installierte Agent läuft weiter; schalten Sie die Gastwerkzeuge wieder ein, um ihn zu verwalten.
 act-guest-agent-reinstall-disabled = Gastwerkzeuge sind für diese VM aus; schalten Sie sie vor einer Neuinstallation des Agenten ein.
 act-bridge-folder-tools-overlap-log = Der freigegebene Ordner { $id } überschneidet sich mit dem guest-tools-Verzeichnis und wurde nicht eingebunden: der Gast darf die Werkzeuge, die er ausführt, niemals ersetzen können.
+
+act-stream-failed = Stream-Sitzung fehlgeschlagen: { $error }
+act-stream-waiting-login = Warten auf die macOS-Anmeldung: zu Mac mode wechseln und anmelden
+act-stream-suspend-refused = Suspendieren ist nicht verfügbar, solange die Stream-Sitzung aktiv ist. VM zuerst stoppen.

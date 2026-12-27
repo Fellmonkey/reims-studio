@@ -192,13 +192,6 @@ pub(crate) fn start_args(name: &str) -> Vec<String> {
 /// `reims-ctl start <name> --headless --extra-args <extra> [--env KEY=VALUE]...`:
 /// the Stream profile's per-start invocation. Nothing here
 /// is persisted into `vm.toml` or the registration's `extra_args`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the Stream display profile start flow"
-    )
-)]
 pub(crate) fn start_stream_args(name: &str, extra_args: &str, env: &[String]) -> Vec<String> {
     let mut args = vec![
         String::from("start"),

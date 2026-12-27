@@ -98,6 +98,8 @@ pub(crate) struct Studio {
     pub(crate) data_migrate: DataMigrateUiState,
     /// GitHub-star header button and floating popup state.
     pub(crate) github_star: GithubStarUiState,
+    /// Active Stream session (Stream display profile) and last status.
+    pub(crate) stream: crate::stream_session::StreamUiState,
 }
 
 /// The single blocking overlay the launcher can show.

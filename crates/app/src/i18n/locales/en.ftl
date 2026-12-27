@@ -1868,3 +1868,7 @@ dash-guest-tools-off = Guest tools off
 dash-guest-tools-off-hint = No tools or updates are served for this VM. The agent already in the guest keeps running; turn guest tools back on to manage it.
 act-guest-agent-reinstall-disabled = Guest tools are off for this VM; turn them on before reinstalling the agent.
 act-bridge-folder-tools-overlap-log = Shared folder { $id } overlaps the guest-tools directory and was not mounted: the guest must never be able to replace the tools it runs.
+
+act-stream-failed = Stream session failed: { $error }
+act-stream-waiting-login = Waiting for macOS login: switch to Mac mode and sign in
+act-stream-suspend-refused = Suspend is unavailable while the Stream session is active. Stop the VM first.

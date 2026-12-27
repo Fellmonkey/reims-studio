@@ -369,6 +369,7 @@ pub(super) fn tick_liveness_and_preview(
                         studio.vm.liveness_misses = studio.vm.liveness_misses.saturating_add(1);
                     }
                     if studio.vm.liveness_misses >= crate::constants::VM_LIVENESS_MISSES_TO_STOP {
+                        crate::stream_session::shutdown_active(studio);
                         stop_bridge(studio);
                         studio.vm.mark_stopped();
                         studio.reset_vm_run_state();

@@ -103,13 +103,6 @@ pub(crate) fn start(root: &Path, vm: &str, relay: &DragInRelay) -> Result<(), St
 /// A stream session whose VM bridge has no coordinator (a non-active VM
 /// today) uses this to wire its own relay; the coordinator thread lives for
 /// the rest of the process.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the stream engine integration for non-active stream VMs"
-    )
-)]
 pub(crate) fn start_drag_in_for(root: &Path, vm: &str) -> Result<DragInRelay, String> {
     let relay = DragInRelay::new();
     start(root, vm, &relay)?;

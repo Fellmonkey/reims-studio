@@ -41,10 +41,6 @@ pub use types::{
     EngineCommand, EngineEffect, GuestDragHandler, KeymapConfig, RfbEndpoint, RfbTarget,
     StreamEngineConfig, StreamEngineError, convert_host_drag_event, drag_sink_from_handler,
 };
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "wrapped by the Stream lifecycle integration")
-)]
 pub(crate) use window_feed::BridgeWindowSource;
 pub use window_feed::{
     ChannelWindowSource, WindowFeedSender, WindowSource, WindowUpdate, window_feed_channel,

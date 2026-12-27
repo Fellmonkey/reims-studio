@@ -1998,3 +1998,7 @@ dash-guest-tools-off = أدوات الضيف متوقفة
 dash-guest-tools-off-hint = لا تُقدَّم أدوات أو تحديثات لهذه الآلة. الوكيل المثبّت في الضيف يظل يعمل؛ أعد تفعيل أدوات الضيف لإدارته.
 act-guest-agent-reinstall-disabled = أدوات الضيف متوقفة لهذه الآلة؛ فعّلها قبل إعادة تثبيت الوكيل.
 act-bridge-folder-tools-overlap-log = المجلد المشترك { $id } يتداخل مع دليل guest-tools ولم يُوصَل: لا يجوز أن يتمكن الضيف أبدًا من استبدال الأدوات التي يشغّلها.
+
+act-stream-failed = فشلت جلسة Stream: { $error }
+act-stream-waiting-login = في انتظار تسجيل الدخول إلى macOS: بدّل إلى وضع Mac وسجّل الدخول
+act-stream-suspend-refused = التعليق غير متاح أثناء نشاط جلسة Stream. أوقف الجهاز الافتراضي أولاً.

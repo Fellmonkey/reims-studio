@@ -195,13 +195,6 @@ pub(super) fn stream_netdev_supported(help_text: &str) -> bool {
 
 /// The per-start flags a Stream-profile `reims-ctl start` needs, read from
 /// `start --help`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the Stream display profile start flow"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct StartFlagSupport {
     /// `start --headless` is advertised.
@@ -212,13 +205,6 @@ pub(super) struct StartFlagSupport {
     pub(super) env: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the Stream display profile start flow"
-    )
-)]
 impl StartFlagSupport {
     /// Whether every flag the Stream fragment relies on is present.
     pub(super) fn supports_stream(self) -> bool {
@@ -228,13 +214,6 @@ impl StartFlagSupport {
 
 /// Derives [`StartFlagSupport`] from a `start --help` text with the same
 /// substring logic as [`flag_support`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the Stream display profile start flow"
-    )
-)]
 pub(super) fn start_flag_support(help_text: &str) -> StartFlagSupport {
     StartFlagSupport {
         headless: help_text.contains("--headless"),
@@ -258,13 +237,6 @@ fn stream_supported_from(caps: Option<CtlCapabilities>, qemu_help: &str) -> bool
 }
 
 /// Which `reims-ctl` help probe a cached entry belongs to.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Start probe is consumed by the Stream display profile start flow"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpProbe {
     Create,
@@ -470,25 +442,11 @@ impl CtlClient {
     /// The effective `start --help` text. Stream's per-start flags follow
     /// the cached `--help` probe; the manifest's `reims-ctl-*` namespace
     /// describes create/set/usb flags only.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by the Stream display profile start flow"
-        )
-    )]
     pub(super) fn start_help_text(&self) -> String {
         self.probe_help_text(HelpProbe::Start)
     }
 
     /// The `reims-ctl start` flags the installed bundle advertises.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by the Stream display profile start flow"
-        )
-    )]
     pub(super) fn start_flag_support(&self) -> StartFlagSupport {
         start_flag_support(&self.start_help_text())
     }
@@ -496,13 +454,6 @@ impl CtlClient {
     /// Whether `reims-ctl start` accepts `--headless`, `--extra-args` and
     /// `--env` — the per-start Stream invocation's flags (engine builds
     /// from `39e3e38a3e` onward).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by the Stream display profile start flow"
-        )
-    )]
     pub(crate) fn stream_start_supported(&self) -> bool {
         self.start_flag_support().supports_stream()
     }
@@ -510,13 +461,6 @@ impl CtlClient {
     /// Whether the installed engine bundle can run the Stream display
     /// profile: the manifest advertises `window-stream` (authoritative for
     /// the profile gate) and `reims-ctl start` accepts the per-start flags.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by the Stream display profile start flow"
-        )
-    )]
     pub(crate) fn window_stream_supported(&self) -> bool {
         crate::vm::engine_supports_window_stream(&self.root, &self.engine_id)
             && self.stream_start_supported()
