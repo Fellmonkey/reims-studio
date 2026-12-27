@@ -1917,3 +1917,36 @@ dash-guest-tools-off = Гостевые инструменты выключен�
 dash-guest-tools-off-hint = Для этой ВМ инструменты и обновления не раздаются. Уже установленный агент продолжает работать; включите гостевые инструменты, чтобы управлять им.
 act-guest-agent-reinstall-disabled = Гостевые инструменты для этой ВМ выключены; включите их перед переустановкой агента.
 act-bridge-folder-tools-overlap-log = Общая папка { $id } пересекается с каталогом guest-tools и не смонтирована: гость не должен иметь возможности подменить инструменты, которые выполняет.
+
+# --- Host integration ---
+
+set-host-integration-eyebrow = Интеграция с системой
+set-host-integration-title = Изменения на стороне системы
+set-host-integration-meta = Изменения вне портативной папки
+set-host-integration-note = Изменения на стороне системы, внесённые Reims Studio (автозапуск, права и подобное), записываются в host-mutations.json, чтобы очистка удаляла только созданное этим лаунчером.
+set-host-integration-refresh = Обновить
+set-host-integration-loading = Проверка записанной интеграции с системой…
+set-host-integration-empty = Записей об интеграции с системой нет.
+set-host-integration-summary = Можно удалить: { $removable }; пропущено: { $skipped }.
+set-host-integration-cleanup-action = Очистить интеграцию с системой
+set-host-integration-running = Очистка интеграции с системой…
+set-host-integration-confirm-note = Удалить перечисленные ниже записанные изменения на стороне системы? Удаляются только записи, принадлежащие манифесту; это действие нельзя отменить.
+set-host-integration-confirm-cancel = Отмена
+set-host-integration-confirm-apply = Удалить записанные изменения
+set-host-integration-report = Очистка завершена: удалено { $removed }, уже отсутствовало { $already_absent }, пропущено { $skipped }, ошибок { $failed }.
+set-host-integration-report-failed = Некоторые записи не удалось удалить. Подробности в журнале.
+set-host-integration-status-applied = Применено
+set-host-integration-status-present = Присутствует
+set-host-integration-status-missing = Отсутствует
+set-host-integration-status-stale = Устарело
+set-host-integration-status-failed = Ошибка
+set-host-integration-error = Не удалось проверить интеграцию с системой: { $error }
+act-host-integration-load-failed = Не удалось загрузить интеграцию с системой: { $error }
+act-host-integration-load-failed-log = не удалось загрузить интеграцию с системой: { $error }
+act-host-integration-clean-failed = Не удалось очистить интеграцию с системой: { $error }
+act-host-integration-clean-failed-log = не удалось очистить интеграцию с системой: { $error }
+act-host-integration-nothing = Очищать нечего.
+act-host-integration-cleaned = Интеграция с системой очищена: удалено { $removed }, пропущено { $skipped }, уже отсутствовало { $already_absent }.
+act-host-integration-cleaned-with-failures = Очистка интеграции с системой завершилась с ошибками: удалено { $removed }, пропущено { $skipped }, ошибок { $failed }.
+act-host-integration-cleaned-log = интеграция с системой очищена: удалено { $removed }, пропущено { $skipped }, уже отсутствовало { $already_absent }
+act-host-integration-cleaned-with-failures-log = очистка интеграции с системой завершилась с ошибками: удалено { $removed }, пропущено { $skipped }, ошибок { $failed }

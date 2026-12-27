@@ -420,3 +420,5 @@ local/419	Editing another VM's clipboard policy over the pipe left its running b
 local/420	Linux clipboard sync on GNOME Wayland spawned wl-paste every poll, whose helper window stole keyboard focus and cancelled drags; the helper now prefers X11/XWayland when DISPLAY is reachable	prefers_native_x11_whenever_the_x_server_is_reachable
 local/421	A guest drag-in whose source panel missed the synthetic press (no-press) failed instead of asking for a fresh panel	a_missed_panel_is_retried_only_for_no_press_and_below_the_cap
 local/422	A QMP busy socket made drag-in drop release/cancel or button release fail instead of waiting; a busy drag start aborted instead of deferring	a_busy_qmp_operation_is_retried_until_it_succeeds
+local/423	Reversible host mutations cleanup removed only manifest-owned entries and left user-modified or unowned host state alone	host_integration_cleanup_removes_only_manifest_owned_entries
+local/424	A failed host-mutation apply left a partial host change or a manifest entry instead of rolling back and recording only the failure	host_integration_failed_apply_rolls_back_and_records_no_entry

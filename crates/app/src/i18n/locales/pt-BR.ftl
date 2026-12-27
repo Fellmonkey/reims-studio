@@ -1884,3 +1884,36 @@ dash-guest-tools-off = Ferramentas do convidado desativadas
 dash-guest-tools-off-hint = Nenhuma ferramenta ou atualização é servida para esta VM. O agente já instalado no convidado continua funcionando; reative as ferramentas para gerenciá-lo.
 act-guest-agent-reinstall-disabled = As ferramentas do convidado estão desativadas para esta VM; ative-as antes de reinstalar o agente.
 act-bridge-folder-tools-overlap-log = A pasta compartilhada { $id } se sobrepõe ao diretório guest-tools e não foi montada: o convidado nunca deve poder substituir as ferramentas que executa.
+
+# --- Host integration ---
+
+set-host-integration-eyebrow = Integração com o sistema
+set-host-integration-title = Alterações no sistema
+set-host-integration-meta = Alterações registradas fora da pasta portátil
+set-host-integration-note = As alterações no sistema feitas pelo Reims Studio (inicialização automática, privilégios e similares) são registradas em host-mutations.json para que a limpeza remova apenas o que este iniciador criou.
+set-host-integration-refresh = Atualizar
+set-host-integration-loading = Verificando a integração com o sistema registrada…
+set-host-integration-empty = Nenhuma integração com o sistema registrada.
+set-host-integration-summary = Removíveis: { $removable }; ignorados: { $skipped }.
+set-host-integration-cleanup-action = Limpar integração com o sistema
+set-host-integration-running = Limpando a integração com o sistema…
+set-host-integration-confirm-note = Remover as alterações registradas no sistema listadas abaixo? Apenas entradas pertencentes ao manifesto são removidas; isso não pode ser desfeito.
+set-host-integration-confirm-cancel = Cancelar
+set-host-integration-confirm-apply = Remover alterações registradas
+set-host-integration-report = Limpeza concluída: removidos { $removed }, já ausentes { $already_absent }, ignorados { $skipped }, falharam { $failed }.
+set-host-integration-report-failed = Algumas entradas não puderam ser removidas. Veja o registro para detalhes.
+set-host-integration-status-applied = Aplicado
+set-host-integration-status-present = Presente
+set-host-integration-status-missing = Ausente
+set-host-integration-status-stale = Desatualizado
+set-host-integration-status-failed = Falhou
+set-host-integration-error = Falha na verificação da integração com o sistema: { $error }
+act-host-integration-load-failed = Não foi possível carregar a integração com o sistema: { $error }
+act-host-integration-load-failed-log = falha ao carregar a integração com o sistema: { $error }
+act-host-integration-clean-failed = Falha na limpeza da integração com o sistema: { $error }
+act-host-integration-clean-failed-log = falha na limpeza da integração com o sistema: { $error }
+act-host-integration-nothing = Não há nada para limpar.
+act-host-integration-cleaned = Integração com o sistema limpa: removidos { $removed }, ignorados { $skipped }, já ausentes { $already_absent }.
+act-host-integration-cleaned-with-failures = A limpeza da integração com o sistema terminou com falhas: removidos { $removed }, ignorados { $skipped }, falharam { $failed }.
+act-host-integration-cleaned-log = integração com o sistema limpa: removidos { $removed }, ignorados { $skipped }, já ausentes { $already_absent }
+act-host-integration-cleaned-with-failures-log = a limpeza da integração com o sistema terminou com falhas: removidos { $removed }, ignorados { $skipped }, falharam { $failed }

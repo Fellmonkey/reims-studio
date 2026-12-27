@@ -8,6 +8,7 @@ use super::create::load_vm_config;
 #[cfg(any(target_os = "linux", test))]
 use crate::host_setup;
 use reims_core::prelude::{NetworkMode, VmConfig, effective_network_config};
+use reims_platform::host_mutations::{HostMutations, MutationSpec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,13 +30,15 @@ const CLOSE_OP_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// One VM's open packetbridge endpoints: the main bridge (bridge mode
 /// only, Windows capture path). On Linux bridge mode there is no
 /// `Bridge` at all: the main NIC is a kernel TAP device prepared at
-/// open and owned through `linux_tap`/`linux_tap_created` below
-/// (always `None`/`false` off Linux).
+/// open and owned through `linux_tap`/`linux_tap_spec` below.
 struct PacketBridgeSession {
     /// Registry generation this session was opened under. A close
     /// carrying an older token must never touch it: a start's failure
     /// path can race a newer start for the same VM.
     generation: u64,
+    /// Portable root owning the host-mutation manifest for the Linux
+    /// TAP this session removes at close.
+    root: PathBuf,
     bridge: Option<reims_packetbridge::Bridge>,
     /// Windows direct-TAP holder key (the normalized TAP adapter
     /// GUID) when this session's main NIC is a QEMU tap netdev on
@@ -46,9 +49,10 @@ struct PacketBridgeSession {
     /// The TAP interface this session prepared for the VM (Linux
     /// bridge mode only).
     linux_tap: Option<String>,
-    /// Whether this session created `linux_tap` (a pre-existing TAP
-    /// from a crashed launcher is reused and left in place at close).
-    linux_tap_created: bool,
+    /// The Linux TAP mutation this session owns when it created the
+    /// TAP (`None` for a pre-existing TAP reused by the start: it is
+    /// left in place at close).
+    linux_tap_spec: Option<MutationSpec>,
 }
 
 /// Opaque identity of one successfully opened packetbridge session,
@@ -63,16 +67,18 @@ impl PacketBridgeSession {
         if let Some(mut bridge) = self.bridge.take() {
             bridge.close();
         }
-        // Best-effort TAP cleanup, only for a TAP this session created:
-        // a manually removed device (or a dismissed elevation prompt)
-        // must never fail the VM stop. The shared bridge (`reimsbr0`)
-        // is host state and is never torn down here.
-        if let Some(tap) = self.linux_tap.take()
-            && self.linux_tap_created
-        {
-            delete_linux_tap(&tap);
+        // Best-effort TAP cleanup, only for a TAP this session created
+        // (its mutation spec is stored): a manually removed device, a
+        // dismissed elevation prompt or a failed manifest write must
+        // never fail the VM stop. A leftover manifest entry can be
+        // pruned by the host-mutation cleanup. The shared bridge
+        // (`reimsbr0`) is host state and is never torn down here.
+        self.linux_tap = None;
+        if let Some(spec) = self.linux_tap_spec.take() {
+            // Ignored on purpose: stop must not fail because cleanup
+            // could not run (see above).
+            let _ = HostMutations::new(&self.root).remove(&spec);
         }
-        self.linux_tap_created = false;
     }
 }
 
@@ -431,10 +437,11 @@ pub(super) fn open_network_session(
 
     let mut session = PacketBridgeSession {
         generation,
+        root: root.to_path_buf(),
         bridge: None,
         windows_tap: None,
         linux_tap: None,
-        linux_tap_created: false,
+        linux_tap_spec: None,
     };
     if matches!(network.mode, NetworkMode::Bridge) {
         // Linux: the main NIC is a kernel TAP device on a host bridge.
@@ -448,9 +455,13 @@ pub(super) fn open_network_session(
                 ));
             }
             let stored_key = network.uplink_guid.as_deref().unwrap_or_default();
-            let (tap, created) = prepare_linux_bridge_tap(name, stored_key)?;
+            let (tap, created, spec) = prepare_linux_bridge_tap(root, name, stored_key)?;
             session.linux_tap = Some(tap);
-            session.linux_tap_created = created;
+            // Manifest ownership exists only when this start created
+            // the TAP: a reused pre-existing TAP stays untouched.
+            if created {
+                session.linux_tap_spec = Some(spec);
+            }
         }
         // Windows (and every other non-Linux host): a TAP-Windows
         // uplink renders the direct tap netdev — QEMU opens the TAP
@@ -485,11 +496,12 @@ pub(super) fn open_network_session(
                 match tap_prepare_decision(crate::host_facts::tap_adapter_bridged()) {
                     TapPrepare::Skip => {}
                     TapPrepare::Prepare => {
-                        crate::host_setup::ensure_tap_bridged(stored_key).map_err(|error| {
-                            format!(
-                                "cannot start bridge networking for {name}: joining the TAP-Windows adapter to the physical adapter failed: {error}"
-                            )
-                        })?;
+                        crate::host_setup::ensure_tap_bridged(root, stored_key)
+                            .map_err(|error| {
+                                format!(
+                                    "cannot start bridge networking for {name}: joining the TAP-Windows adapter to the physical adapter failed: {error}"
+                                )
+                            })?;
                     }
                 }
                 session.windows_tap = Some(reims_packetbridge::normalize_adapter_key(stored_key));
@@ -824,62 +836,11 @@ pub(super) fn linux_tap_decision(
     ))
 }
 
-/// Runs one elevated shell line through the desktop privilege helper
-/// (`pkexec`, falling back to `sudo` — the `host_setup::apply` pattern),
-/// bounded so a dismissed prompt cannot hang the start worker forever.
-///
-/// # Errors
-///
-/// Returns the helper's failure detail (empty output, spawn failure, or
-/// the 300 s bound) for the caller to wrap with the manual command.
-#[cfg(target_os = "linux")]
-fn run_linux_pkexec(shell: &str) -> Result<(), String> {
-    let helper = reims_platform::elevation_helper();
-    let output = reims_platform::run_bounded_output_path(
-        Path::new(helper),
-        &["sh", "-c", shell],
-        std::time::Duration::from_secs(300),
-    )
-    .ok_or_else(|| format!("{helper} did not answer within 300 seconds"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(crate::output::detail(&output))
-    }
-}
-
-/// Deletes a TAP device this session created, elevated and best-effort:
-/// every failure (already gone, prompt dismissed, timeout) is ignored —
-/// a stale TAP is reused by the next start's deterministic name, while
-/// a failed VM stop would be the worse outcome. Linux only: off Linux
-/// no session ever carries a `linux_tap`, and running the elevated
-/// `ip` shell there would be nonsense (the platform's Windows
-/// elevation helper is the latent `sudo` fallback), so the body is a
-/// no-op everywhere else.
-fn delete_linux_tap(tap: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        if !linux_safe_iface_name(tap) {
-            return;
-        }
-        let helper = reims_platform::elevation_helper();
-        let shell = format!("ip link del dev {tap}");
-        let _ = reims_platform::run_bounded_output_path(
-            Path::new(helper),
-            &["sh", "-c", &shell],
-            std::time::Duration::from_secs(60),
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = tap;
-    }
-}
-
 /// Prepares the kernel TAP device for `name`'s Linux bridge mode and
-/// returns `(tap_ifname, created)`: the deterministic per-VM TAP name
-/// (see `reims_packetbridge::tap_ifname_for`) and whether this call
-/// created it (only then does the session delete it at close).
+/// returns `(tap_ifname, created, spec)`: the deterministic per-VM TAP
+/// name (see `reims_packetbridge::tap_ifname_for`), whether this call
+/// created it (only then does the session remove it at close), and the
+/// host mutation spec applied through the platform layer.
 ///
 /// Steps, each refused before QEMU exists with the manual command in
 /// the sentence: the TAP prerequisites (iproute2 + `/dev/net/tun`), the
@@ -898,7 +859,11 @@ fn delete_linux_tap(tap: &str) {
 /// *chosen uplink* to the existing bridge at start is the one
 /// documented exception (it is the VM's own selection taking effect).
 #[cfg(target_os = "linux")]
-fn prepare_linux_bridge_tap(name: &str, stored_key: &str) -> Result<(String, bool), String> {
+fn prepare_linux_bridge_tap(
+    root: &Path,
+    name: &str,
+    stored_key: &str,
+) -> Result<(String, bool, MutationSpec), String> {
     let fail = |detail: String| format!("cannot start bridge networking for {name}: {detail}");
 
     let prerequisites = reims_packetbridge::linux_prerequisites();
@@ -930,16 +895,28 @@ fn prepare_linux_bridge_tap(name: &str, stored_key: &str) -> Result<(String, boo
         user_raw.as_deref(),
     )
     .map_err(fail)?;
+    let spec = MutationSpec::LinuxTap {
+        vm: name.to_owned(),
+        tap: plan.tap.clone(),
+        bridge: plan.bridge.clone(),
+        uplink: plan.uplink.clone(),
+        user: plan.user.clone(),
+        create_tap: plan.create_tap,
+        attach_uplink: plan.attach_uplink,
+        bridge_up: plan.bridge_up,
+        attach_tap: plan.attach_tap,
+        tap_up: plan.tap_up,
+    };
     let shell = plan.shell();
     if !shell.is_empty() {
-        run_linux_pkexec(&shell).map_err(|detail| {
+        HostMutations::new(root).apply(&spec).map_err(|error| {
             fail(format!(
-                "preparing the TAP device failed ({detail}); run manually: {}",
+                "preparing the TAP device failed ({error}); run manually: {}",
                 plan.manual()
             ))
         })?;
     }
-    Ok((plan.tap.clone(), created))
+    Ok((plan.tap.clone(), created, spec))
 }
 
 /// Mints a management MAC for `config` when its network mode needs one
@@ -1046,10 +1023,11 @@ mod superseded_open_tests {
     fn fake_session(generation: u64) -> PacketBridgeSession {
         PacketBridgeSession {
             generation,
+            root: PathBuf::from("unused"),
             bridge: None,
             windows_tap: None,
             linux_tap: None,
-            linux_tap_created: false,
+            linux_tap_spec: None,
         }
     }
 

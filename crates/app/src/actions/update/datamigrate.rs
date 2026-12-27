@@ -219,7 +219,7 @@ fn finish_data_migration(
             {
                 let new_exe = dst.join(name);
                 if new_exe.is_file() {
-                    return crate::tray::autostart_apply_task(true, new_exe, dst.clone());
+                    return crate::tray::autostart_apply_task(true, new_exe, dst.clone(), dst);
                 }
             }
             Task::none()

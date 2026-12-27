@@ -21,8 +21,9 @@ use crate::state::Load;
 use crate::state::{
     BridgeSession, BridgeUiState, DataMigrateUiState, DiskImportUiState, DoctorUiState,
     EngineInstallState, EngineUpdateState, EngineUpdateUiState, FullscreenHotkeyState, GpuUiState,
-    InstallerUiState, LocaleState, MetricsState, PipeUiState, PreviewState, SnapshotUiState,
-    SuspendUiState, ThemeState, TrayState, UpdateUiState, VmManagerUiState, VmRuntimeState,
+    HostIntegrationUiState, InstallerUiState, LocaleState, MetricsState, PipeUiState, PreviewState,
+    SnapshotUiState, SuspendUiState, ThemeState, TrayState, UpdateUiState, VmManagerUiState,
+    VmRuntimeState,
 };
 use crate::tray;
 use crate::ui;
@@ -180,8 +181,8 @@ pub(crate) fn boot_with_flags(flags: super::GuiFlags) -> (Studio, Task<Message>)
     let autostart_heal_task = if studio.tray.autostart_app {
         match crate::fsutil::launch_target() {
             Ok(exe) => {
-                let workdir = studio.portable_root.clone();
-                tray::autostart_apply_task(true, exe, workdir)
+                let root = studio.portable_root.clone();
+                tray::autostart_apply_task(true, exe, root.clone(), root)
             }
             Err(error) => {
                 studio.push_log(
@@ -573,6 +574,7 @@ pub(super) fn boot_from_with_probe(
             done_dst: None,
             error: None,
         },
+        host_integration: HostIntegrationUiState::default(),
         github_star: crate::state::GithubStarUiState::new(
             prefs.github_starred,
             prefs.star_popup_dismissed_unix,

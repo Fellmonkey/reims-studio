@@ -4,24 +4,12 @@
 
 use std::path::Path;
 
+use reims_platform::host_mutations::MutationSpec;
+pub(crate) use reims_platform::host_mutations::{DISK_UDEV_FILE, DISK_UDEV_RULE};
 use reims_platform::map_count_target;
 
 use super::HostFix;
-use crate::host_facts::{
-    KVM_IGNORE_MSRS_FILE, MIN_TTL_FILE, UDEV_FILE, UDEV_RULE, udev_rule_present,
-};
-
-/// The raw-disk udev rule file (the USB rule's sibling; see
-/// `host_facts::UDEV_FILE`): disk devices join the `disk` group with
-/// read/write for the group, so the account added to that group by
-/// the `raw-disks` fix can open them without root.
-pub(crate) const DISK_UDEV_FILE: &str = "/etc/udev/rules.d/71-reims-ctl-disk.rules";
-
-/// The raw-disk udev rule itself (mirrors the USB rule's shape):
-/// block devices of the disk families, group `disk`, mode `0660`,
-/// plus the session `uaccess` tag.
-pub(crate) const DISK_UDEV_RULE: &str = "SUBSYSTEM==\"block\", KERNEL==\"sd*|hd*|nvme*|mmcblk*\", \
-     GROUP=\"disk\", MODE=\"0660\", TAG+=\"uaccess\"";
+use crate::host_facts::{MIN_TTL_FILE, udev_rule_present};
 
 /// Whether the raw-disk udev rule is installed (same line-equality
 /// check the USB rule uses).
@@ -29,12 +17,6 @@ fn disk_udev_rule_present() -> bool {
     std::fs::read_to_string(DISK_UDEV_FILE)
         .is_ok_and(|text| text.lines().any(|line| line.trim() == DISK_UDEV_RULE))
 }
-
-const MIN_TTL_TMPFILES: &str = "w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0";
-
-/// The modprobe.d line persisting `kvm.ignore_msrs=Y` across reboots
-/// (the min_ttl fix's tmpfiles.d persistence, in its modprobe.d form).
-const KVM_IGNORE_MSRS_MODPROBE: &str = "options kvm ignore_msrs=Y";
 
 pub(super) fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
     // Capture the invoking user before any elevation: under `pkexec` the
@@ -50,18 +32,10 @@ pub(super) fn linux_fixes(memory_mib: u64) -> Vec<HostFix> {
 /// Usernames are practically `[a-z0-9_-]`; anything else (spaces, quotes,
 /// shell metacharacters, a leading `-` that `usermod` would read as an
 /// option) is rejected so the quoted interpolation stays inert. Returns
-/// the name unchanged when valid.
+/// the name unchanged when valid. Delegates to the platform layer's
+/// validator.
 pub(crate) fn validated_username(raw: Option<&str>) -> Option<String> {
-    let raw = raw?;
-    if raw.is_empty()
-        || raw.starts_with('-')
-        || !raw
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-    {
-        return None;
-    }
-    Some(raw.to_owned())
+    reims_platform::host_mutations::validated_username(raw)
 }
 
 /// Builds the elevated `kvm`-group command for a pre-elevation captured
@@ -72,12 +46,7 @@ pub(crate) fn validated_username(raw: Option<&str>) -> Option<String> {
 /// `None` when no safely validated name is available.
 pub(super) fn kvm_group_command(captured_user: Option<&str>) -> Option<String> {
     let user = validated_username(captured_user)?;
-    // `validated_username` admits no `'`, so single-quoting cannot break out.
-    Some(format!(
-        "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
-         [ -n \"$invoking_user\" ] || invoking_user='{user}'; \
-         usermod -aG kvm \"$invoking_user\""
-    ))
+    Some(MutationSpec::KvmGroup { user }.command_preview())
 }
 
 /// Builds the elevated raw-disk access command for a pre-elevation
@@ -89,16 +58,7 @@ pub(super) fn kvm_group_command(captured_user: Option<&str>) -> Option<String> {
 /// is available (the caller then offers the manual step instead).
 pub(super) fn disk_group_command(captured_user: Option<&str>) -> Option<String> {
     let user = validated_username(captured_user)?;
-    // `validated_username` admits no `'`, so single-quoting is inert;
-    // the rule constant carries no `'` either.
-    Some(format!(
-        "invoking_user=$(getent passwd \"$PKEXEC_UID\" | cut -d: -f1); \
-         [ -n \"$invoking_user\" ] || invoking_user='{user}'; \
-         usermod -aG disk \"$invoking_user\" && \
-         printf '# reims-studio: raw disks for VMs\\n%s\\n' '{DISK_UDEV_RULE}' \
-         > {DISK_UDEV_FILE} && udevadm control --reload && \
-         udevadm trigger --subsystem-match=block"
-    ))
+    Some(MutationSpec::RawDisks { user }.command_preview())
 }
 
 /// Host state the Linux fixes react to, probed once per call.
@@ -141,6 +101,8 @@ pub(super) fn linux_fixes_for(
 ) -> Vec<HostFix> {
     let mut out = Vec::new();
 
+    let udmabuf = MutationSpec::Udmabuf;
+    let command = udmabuf.command_preview();
     out.push(HostFix {
         code: "udmabuf",
         title: String::from("Load udmabuf"),
@@ -149,9 +111,8 @@ pub(super) fn linux_fixes_for(
         ),
         variant: "",
         params: Vec::new(),
-        command: String::from(
-            "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf",
-        ),
+        command,
+        mutation: Some(udmabuf),
         done: state.udmabuf,
         restart: false,
     });
@@ -163,16 +124,21 @@ pub(super) fn linux_fixes_for(
         // to offer, so the fix is skipped (and logged) instead of adding
         // the wrong account to the group.
         match kvm_group_command(captured_user) {
-            Some(command) => out.push(HostFix {
-                code: "kvm",
-                title: String::from("Add this user to kvm"),
-                detail: String::from("Log in again after this change for /dev/kvm access."),
-                variant: "",
-                params: Vec::new(),
-                command,
-                done: false,
-                restart: false,
-            }),
+            Some(command) => {
+                let mutation =
+                    validated_username(captured_user).map(|user| MutationSpec::KvmGroup { user });
+                out.push(HostFix {
+                    code: "kvm",
+                    title: String::from("Add this user to kvm"),
+                    detail: String::from("Log in again after this change for /dev/kvm access."),
+                    variant: "",
+                    params: Vec::new(),
+                    command,
+                    mutation,
+                    done: false,
+                    restart: false,
+                });
+            }
             // No validated name: offer a manual-guidance row instead of an
             // automated fix. The empty command marks it non-actionable —
             // the UI hides the Apply button for empty commands and
@@ -189,6 +155,7 @@ pub(super) fn linux_fixes_for(
                 variant: "",
                 params: Vec::new(),
                 command: String::new(),
+                mutation: None,
                 done: false,
                 restart: false,
             }),
@@ -198,6 +165,8 @@ pub(super) fn linux_fixes_for(
     let (want, raise) = map_count_target(memory_mib);
     let maps = state.maps;
     if maps < want {
+        let spec = MutationSpec::MaxMapCount { target: raise };
+        let command = spec.command_preview();
         out.push(HostFix {
             code: "vm.max_map_count",
             title: String::from("Raise vm.max_map_count"),
@@ -209,9 +178,8 @@ pub(super) fn linux_fixes_for(
                 (String::from("current"), maps.to_string()),
                 (String::from("want"), want.to_string()),
             ],
-            command: format!(
-                "sysctl -w vm.max_map_count={raise} && printf 'vm.max_map_count={raise}\\n' > /etc/sysctl.d/99-reims-studio.conf"
-            ),
+            command,
+            mutation: Some(spec),
             done: false,
             restart: false,
         });
@@ -219,6 +187,8 @@ pub(super) fn linux_fixes_for(
 
     let min_ttl = state.min_ttl;
     if min_ttl > 0 {
+        let spec = MutationSpec::MinTtl;
+        let command = spec.command_preview();
         out.push(HostFix {
             code: "lru_gen min_ttl_ms",
             title: String::from("Disable MGLRU thrashing guard"),
@@ -227,9 +197,8 @@ pub(super) fn linux_fixes_for(
             ),
             variant: "",
             params: vec![(String::from("value"), min_ttl.to_string())],
-            command: format!(
-                "printf 0 > {MIN_TTL_FILE} && printf '{MIN_TTL_TMPFILES}\\n' > /etc/tmpfiles.d/reims-studio-min-ttl.conf"
-            ),
+            command,
+            mutation: Some(spec),
             done: false,
             restart: false,
         });
@@ -244,6 +213,8 @@ pub(super) fn linux_fixes_for(
     // the write could not land, so an unverifiable host gets no fix
     // to fail halfway.
     if state.kvm_ignore_msrs == Some(false) {
+        let spec = MutationSpec::KvmIgnoreMsrs;
+        let command = spec.command_preview();
         out.push(HostFix {
             code: "kvm_ignore_msrs",
             title: String::from("Enable kvm.ignore_msrs"),
@@ -254,15 +225,16 @@ pub(super) fn linux_fixes_for(
             ),
             variant: "",
             params: Vec::new(),
-            command: format!(
-                "printf Y > {KVM_IGNORE_MSRS_FILE} && printf '{KVM_IGNORE_MSRS_MODPROBE}\\n' > /etc/modprobe.d/reims-studio-kvm-ignore-msrs.conf"
-            ),
+            command,
+            mutation: Some(spec),
             done: false,
             restart: false,
         });
     }
 
     if !state.udev {
+        let spec = MutationSpec::UsbUdev;
+        let command = spec.command_preview();
         out.push(HostFix {
             code: "usb",
             title: String::from("USB passthrough rule"),
@@ -271,9 +243,8 @@ pub(super) fn linux_fixes_for(
             ),
             variant: "",
             params: Vec::new(),
-            command: format!(
-                "printf '# reims-studio: USB devices for VMs\\n%s\\n' '{UDEV_RULE}' > {UDEV_FILE} && udevadm control --reload && udevadm trigger --subsystem-match=usb"
-            ),
+            command,
+            mutation: Some(spec),
             done: false,
             restart: false,
         });
@@ -288,20 +259,25 @@ pub(super) fn linux_fixes_for(
         // empty and the detail spells out the manual step, mirroring
         // the kvm fix above.
         match disk_group_command(captured_user) {
-            Some(command) => out.push(HostFix {
-                code: "raw-disks",
-                title: String::from("Raw disk access rule"),
-                detail: String::from(
-                    "Lets QEMU open raw disks without root: adds your account to the \
-                     disk group and installs a udev rule for disk devices. Log in \
-                     again after this change.",
-                ),
-                variant: "",
-                params: Vec::new(),
-                command,
-                done: false,
-                restart: false,
-            }),
+            Some(command) => {
+                let mutation =
+                    validated_username(captured_user).map(|user| MutationSpec::RawDisks { user });
+                out.push(HostFix {
+                    code: "raw-disks",
+                    title: String::from("Raw disk access rule"),
+                    detail: String::from(
+                        "Lets QEMU open raw disks without root: adds your account to the \
+                         disk group and installs a udev rule for disk devices. Log in \
+                         again after this change.",
+                    ),
+                    variant: "",
+                    params: Vec::new(),
+                    command,
+                    mutation,
+                    done: false,
+                    restart: false,
+                });
+            }
             None => out.push(HostFix {
                 code: "raw-disks",
                 title: String::from("Raw disk access rule"),
@@ -315,6 +291,7 @@ pub(super) fn linux_fixes_for(
                 variant: "",
                 params: Vec::new(),
                 command: String::new(),
+                mutation: None,
                 done: false,
                 restart: false,
             }),
@@ -331,6 +308,8 @@ pub(super) fn linux_fixes_for(
         // in `vm.rs`), so one host-wide fix stays valid for every VM.
         // The `add` tolerates an existing device (a race with another
         // launcher instance); the `set up` is the success signal.
+        let spec = MutationSpec::BridgePrepare;
+        let command = spec.command_preview();
         out.push(HostFix {
             code: "bridge-prepare",
             title: String::from("Create bridge reimsbr0"),
@@ -342,10 +321,8 @@ pub(super) fn linux_fixes_for(
             ),
             variant: "",
             params: Vec::new(),
-            command: String::from(
-                "ip link add name reimsbr0 type bridge 2>/dev/null || true; \
-                 ip link set reimsbr0 up",
-            ),
+            command,
+            mutation: Some(spec),
             done: false,
             restart: false,
         });

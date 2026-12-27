@@ -516,7 +516,7 @@ pub(crate) fn apply_fix_task(
                 if fix.code == "tap-windows" {
                     host_setup::extract_tap_driver(&root)?;
                 }
-                host_setup::apply(os, &fix)
+                host_setup::apply(os, &fix, &root)
             })
             .await
             {

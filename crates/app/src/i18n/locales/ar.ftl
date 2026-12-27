@@ -1998,3 +1998,36 @@ dash-guest-tools-off = أدوات الضيف متوقفة
 dash-guest-tools-off-hint = لا تُقدَّم أدوات أو تحديثات لهذه الآلة. الوكيل المثبّت في الضيف يظل يعمل؛ أعد تفعيل أدوات الضيف لإدارته.
 act-guest-agent-reinstall-disabled = أدوات الضيف متوقفة لهذه الآلة؛ فعّلها قبل إعادة تثبيت الوكيل.
 act-bridge-folder-tools-overlap-log = المجلد المشترك { $id } يتداخل مع دليل guest-tools ولم يُوصَل: لا يجوز أن يتمكن الضيف أبدًا من استبدال الأدوات التي يشغّلها.
+
+# --- Host integration ---
+
+set-host-integration-eyebrow = تكامل النظام
+set-host-integration-title = تغييرات جانب النظام
+set-host-integration-meta = تغييرات مسجّلة خارج المجلد المحمول
+set-host-integration-note = تُسجَّل تغييرات جانب النظام التي يجريها Reims Studio (التشغيل التلقائي والصلاحيات وما شابه) في host-mutations.json حتى لا يزيل التنظيف إلا ما أنشأه هذا المشغّل.
+set-host-integration-refresh = تحديث
+set-host-integration-loading = جارٍ فحص تكامل النظام المسجّل…
+set-host-integration-empty = لا توجد تغييرات تكامل مع النظام مسجّلة.
+set-host-integration-summary = قابل للإزالة: { $removable }؛ متجاوز: { $skipped }.
+set-host-integration-cleanup-action = تنظيف تكامل النظام
+set-host-integration-running = جارٍ تنظيف تكامل النظام…
+set-host-integration-confirm-note = هل تريد إزالة تغييرات جانب النظام المسجّلة أدناه؟ لا تُزال إلا الإدخالات المملوكة للبيان؛ لا يمكن التراجع عن هذا الإجراء.
+set-host-integration-confirm-cancel = إلغاء
+set-host-integration-confirm-apply = إزالة التغييرات المسجّلة
+set-host-integration-report = اكتمل التنظيف: أُزيل { $removed }، كان غائبًا { $already_absent }، تم تجاوز { $skipped }، فشل { $failed }.
+set-host-integration-report-failed = تعذّر إزالة بعض الإدخالات. راجع السجل للتفاصيل.
+set-host-integration-status-applied = مُطبَّق
+set-host-integration-status-present = موجود
+set-host-integration-status-missing = مفقود
+set-host-integration-status-stale = قديم
+set-host-integration-status-failed = فشل
+set-host-integration-error = فشل فحص تكامل النظام: { $error }
+act-host-integration-load-failed = تعذّر تحميل تكامل النظام: { $error }
+act-host-integration-load-failed-log = تعذّر تحميل تكامل النظام: { $error }
+act-host-integration-clean-failed = فشل تنظيف تكامل النظام: { $error }
+act-host-integration-clean-failed-log = فشل تنظيف تكامل النظام: { $error }
+act-host-integration-nothing = لا يوجد ما يمكن تنظيفه.
+act-host-integration-cleaned = تم تنظيف تكامل النظام: أُزيل { $removed }، تم تجاوز { $skipped }، كان غائبًا { $already_absent }.
+act-host-integration-cleaned-with-failures = اكتمل تنظيف تكامل النظام مع أخطاء: أُزيل { $removed }، تم تجاوز { $skipped }، فشل { $failed }.
+act-host-integration-cleaned-log = تم تنظيف تكامل النظام: أُزيل { $removed }، تم تجاوز { $skipped }، كان غائبًا { $already_absent }
+act-host-integration-cleaned-with-failures-log = اكتمل تنظيف تكامل النظام مع أخطاء: أُزيل { $removed }، تم تجاوز { $skipped }، فشل { $failed }

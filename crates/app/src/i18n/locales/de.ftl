@@ -1884,3 +1884,36 @@ dash-guest-tools-off = Gastwerkzeuge aus
 dash-guest-tools-off-hint = Für diese VM werden keine Werkzeuge oder Updates geliefert. Der bereits installierte Agent läuft weiter; schalten Sie die Gastwerkzeuge wieder ein, um ihn zu verwalten.
 act-guest-agent-reinstall-disabled = Gastwerkzeuge sind für diese VM aus; schalten Sie sie vor einer Neuinstallation des Agenten ein.
 act-bridge-folder-tools-overlap-log = Der freigegebene Ordner { $id } überschneidet sich mit dem guest-tools-Verzeichnis und wurde nicht eingebunden: der Gast darf die Werkzeuge, die er ausführt, niemals ersetzen können.
+
+# --- Host integration ---
+
+set-host-integration-eyebrow = Systemintegration
+set-host-integration-title = Änderungen am System
+set-host-integration-meta = Änderungen außerhalb des portablen Ordners
+set-host-integration-note = Von Reims Studio vorgenommene Änderungen am System (Autostart, Berechtigungen und Ähnliches) werden in host-mutations.json aufgezeichnet, damit die Bereinigung nur entfernt, was dieser Launcher angelegt hat.
+set-host-integration-refresh = Aktualisieren
+set-host-integration-loading = Aufgezeichnete Systemintegration wird geprüft…
+set-host-integration-empty = Keine Systemintegration aufgezeichnet.
+set-host-integration-summary = Entfernbar: { $removable }; übersprungen: { $skipped }.
+set-host-integration-cleanup-action = Systemintegration bereinigen
+set-host-integration-running = Systemintegration wird bereinigt…
+set-host-integration-confirm-note = Die unten aufgeführten aufgezeichneten Änderungen am System entfernen? Nur Einträge im Besitz des Manifests werden entfernt; dies kann nicht rückgängig gemacht werden.
+set-host-integration-confirm-cancel = Abbrechen
+set-host-integration-confirm-apply = Aufgezeichnete Änderungen entfernen
+set-host-integration-report = Bereinigung abgeschlossen: entfernt { $removed }, bereits fehlend { $already_absent }, übersprungen { $skipped }, fehlgeschlagen { $failed }.
+set-host-integration-report-failed = Einige Einträge konnten nicht entfernt werden. Details stehen im Protokoll.
+set-host-integration-status-applied = Angewendet
+set-host-integration-status-present = Vorhanden
+set-host-integration-status-missing = Fehlend
+set-host-integration-status-stale = Veraltet
+set-host-integration-status-failed = Fehlgeschlagen
+set-host-integration-error = Prüfung der Systemintegration fehlgeschlagen: { $error }
+act-host-integration-load-failed = Systemintegration konnte nicht geladen werden: { $error }
+act-host-integration-load-failed-log = Laden der Systemintegration fehlgeschlagen: { $error }
+act-host-integration-clean-failed = Bereinigung der Systemintegration fehlgeschlagen: { $error }
+act-host-integration-clean-failed-log = Bereinigung der Systemintegration fehlgeschlagen: { $error }
+act-host-integration-nothing = Es gibt nichts zu bereinigen.
+act-host-integration-cleaned = Systemintegration bereinigt: entfernt { $removed }, übersprungen { $skipped }, bereits fehlend { $already_absent }.
+act-host-integration-cleaned-with-failures = Bereinigung der Systemintegration mit Fehlern abgeschlossen: entfernt { $removed }, übersprungen { $skipped }, fehlgeschlagen { $failed }.
+act-host-integration-cleaned-log = Systemintegration bereinigt: entfernt { $removed }, übersprungen { $skipped }, bereits fehlend { $already_absent }
+act-host-integration-cleaned-with-failures-log = Bereinigung der Systemintegration mit Fehlern abgeschlossen: entfernt { $removed }, übersprungen { $skipped }, fehlgeschlagen { $failed }
