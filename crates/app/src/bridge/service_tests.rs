@@ -131,6 +131,7 @@ fn retune_updates_a_non_active_vms_live_policy_handles() {
             guest_tools_handle: Some(std::sync::Arc::clone(&tools)),
             clipboard_policy_handle: Some(std::sync::Arc::clone(&clipboard)),
             dns_policy_handle: Some(std::sync::Arc::clone(&dns)),
+            windows_feed: None,
         },
     );
     let policy = reims_core::prelude::ClipboardPolicy {

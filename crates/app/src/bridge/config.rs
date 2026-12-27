@@ -44,6 +44,8 @@ pub(crate) struct BridgeSetup {
     pub config: reims_guest_bridge::BridgeConfig,
     /// Shared-folder ids refused because they overlap the tools root.
     pub skipped_folders: Vec<String>,
+    /// `/windows` v2 feed attached to `config`, for in-process consumers.
+    pub windows_feed: crate::bridge::windows::BridgeWindowsFeed,
 }
 
 /// Builds one VM's bridge configuration and stages its guest-tools payload.
@@ -66,6 +68,7 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
     let share_root = root.join("share");
     let share_dir = crate::vm::share_dir(root, vm_name);
     let _ = std::fs::create_dir_all(&share_dir);
+    let windows_feed = crate::bridge::windows::BridgeWindowsFeed::new();
     let mut config = reims_guest_bridge::BridgeConfig::new(params.port, token.trim(), share_dir)
         .with_tools_dir(tools_dir)
         .with_tools_root(&tools_root)
@@ -79,7 +82,8 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
         ))
         .with_drag_token(params.drag_token.clone())
         .with_drag_in(params.drag_in.clone())
-        .with_install_secret(params.install_secret.clone());
+        .with_install_secret(params.install_secret.clone())
+        .with_windows_feed(Some(windows_feed.handle()));
     let mut skipped_folders = Vec::new();
     for folder in &params.shared_folders {
         let dir = &folder.dir;
@@ -117,6 +121,7 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
     Ok(BridgeSetup {
         config,
         skipped_folders,
+        windows_feed,
     })
 }
 

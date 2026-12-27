@@ -17,7 +17,7 @@ pub(crate) mod sessions;
 mod tasks;
 mod typed_body;
 mod typing;
-
+pub(crate) mod windows;
 pub(crate) use headless::{HeadlessBridge, start_headless};
 pub(crate) use sessions::stop_all as stop_all_bridges;
 

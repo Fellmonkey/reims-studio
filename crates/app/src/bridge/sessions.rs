@@ -130,6 +130,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         }
     }
     let session = studio.bridge.fresh_session(vm_name);
+    let windows_feed = setup.windows_feed.clone();
     let guest_tools_handle = setup.config.guest_tools_handle();
     let clipboard_policy_handle = setup.config.clipboard_policy_handle();
     let dns_policy_handle = setup.config.dns_policy_handle();
@@ -147,6 +148,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         guest_tools_handle: Some(guest_tools_handle.clone()),
         clipboard_policy_handle: Some(clipboard_policy_handle.clone()),
         dns_policy_handle: Some(dns_policy_handle.clone()),
+        windows_feed: Some(windows_feed),
     };
     studio.bridge.vms.insert(vm_name.to_owned(), entry);
     if active {
@@ -182,6 +184,36 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
             })
         },
     )
+}
+
+/// The `/windows` v2 feed attached to `vm_name`'s running bridge session,
+/// when the session exists and was built with a feed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the stream engine integration for per-VM window state"
+    )
+)]
+pub(crate) fn windows_feed(
+    studio: &Studio,
+    vm_name: &str,
+) -> Option<crate::bridge::windows::BridgeWindowsFeed> {
+    studio.bridge.vms.get(vm_name)?.windows_feed.clone()
+}
+
+/// The `/windows` v2 feed attached to the active VM's bridge session.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the stream engine integration for the active VM"
+    )
+)]
+pub(crate) fn active_windows_feed(
+    studio: &Studio,
+) -> Option<crate::bridge::windows::BridgeWindowsFeed> {
+    windows_feed(studio, &studio.vm.name)
 }
 
 /// Mirrors `vm_name`'s registry entry onto the active dashboard fields.

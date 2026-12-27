@@ -44,7 +44,7 @@ fixture literals).
 | `rfb_vnc_auth_reject.bin` | VNC auth handshake followed by `SecurityResult = 1` and reason `Authentication failed` (expect `AuthFailed(Some("Authentication failed"))`). |
 | `invalid/*.bin` | One malformed message per file; `rfb_cases.json.invalid` names the expected `RfbError` variant and, where useful, the first error detail. |
 | `incomplete/*.bin` | Valid prefixes that end mid-message. Feeding the whole file must return `Ok`, never error, and emit only the listed events. |
-| `wingeom.ndjson` | 16 NDJSON lines (seq 0..15) covering `hello`, `snap`, `delta`, `hb`, `activate`, `launch`, `terminate`, `space`; schema-exact samples for window/stream tests. |
+| `wingeom.ndjson` | 16 NDJSON lines (seq 0..15) covering `hello`, `snap`, `delta`, `hb`, `activate`, `launch`, `terminate`, `space`; schema-exact samples for stream consumers. |
 
 Committed total is well under the 1 MiB budget (~90 KiB at the time of
 writing).
@@ -95,7 +95,7 @@ writing).
   512×512, max buffered ServerCutText 65536 bytes (longer text is skipped by
   streaming and emits no event).
 
-### How the client tests consume `rfb_cases.json`
+### How the stream crate consumes `rfb_cases.json`
 
 1. Build `RfbClient::new(config, SharedFrame::new(0,0))` from each case's
    `config` (`password`, `requests_enabled`, `shared: true`).
@@ -134,8 +134,9 @@ writing).
 
 16 lines, one JSON object per line, `v: 2`, contiguous `seq` 0..15, a single
 `inst` (`3fa9c2d1`). `gen_fixtures.py` checks the invariants (seq contiguity,
-`z == index` on `snap`, delta `put`/`del`/`order` consistency, required
-fields, ≤256 windows).
+`z == index` on `snap`, delta `put`/`del`/`order` consistency, each delta
+`put` entry carrying its current order index in `z`, required fields,
+at most 256 windows).
 
 Sequence summary:
 
@@ -149,7 +150,7 @@ Sequence summary:
 | 5 | `delta` | order change only (`put: []`, `order: [...]`) |
 | 6 | `launch` | app launch event (Demo pid 730) |
 | 7 | `delta` | new window 1060 inserted at the front + Notes title appears after `sr` flips to `true`; `order` includes the new id |
-| 8 | `delta` | iTerm2 1044 minimized (`on_screen=false`, `minimized=true`), no `order` (existing id only) |
+| 8 | `delta` | iTerm2 1044 minimized (`on_screen=false`, `minimized=true`), no `order` (existing id only); `front_pid` stays 730 while Demo (1060) is still frontmost |
 | 9 | `terminate` | Demo terminates |
 | 10 | `delta` | window removal (`del: [1060]`) + `order` shrinking the list |
 | 11 | `hb` | heartbeat |
@@ -158,7 +159,7 @@ Sequence summary:
 | 14 | `hb` | heartbeat before keyframe |
 | 15 | `snap` | periodic keyframe: titles present for 1042/1043/1045 (one with an em dash to exercise UTF-8), others omitted |
 
-Expected `WindowTree::build` for `AppWindows` (useful for layout/stream-test
+Expected `WindowTree::build` for `AppWindows` (useful for integration
 assertions):
 
 - `Dock` (1050) and `Control Center` (1051) are classified/filtered out.
@@ -173,7 +174,7 @@ assertions):
 - `title` falls back to `app` whenever omitted.
 - `MacMode` yields a single full-display `MAC_DESKTOP_SURFACE_ID` placement.
 
-The bridge `/windows` merge semantics can be
-replayed line by line over this file: seq 0–15 are gap-free, seq 2's `order`
+The bridge `/windows` v2 merge contract can be
+replayed line by line over this file: seq 0-15 are gap-free, seq 2's `order`
 is a permutation of the live ids, seq 7's `order` adds 1060, seq 10 removes
 it, and seq 8/13 are existing-id-only updates without `order`.

@@ -21,11 +21,13 @@
 
 mod clipboard_meta;
 mod clipboard_state;
+mod config_traits;
 mod dav;
 mod dav_propfind;
 mod host_drag;
 mod http;
 mod server;
+mod windows;
 
 #[cfg(test)]
 mod clipboard_limits_tests;
@@ -47,6 +49,9 @@ pub use reims_core::contracts::{
 };
 pub use server::dns::{DnsError, DnsResolver};
 pub use server::{serve, serve_on};
+pub use windows::{
+    MAX_WINDOWS_BYTES, WINDOWS_STALE_AFTER_MS, WindowsApply, WindowsFeed, WindowsFeedView,
+};
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -313,33 +318,9 @@ pub struct BridgeConfig {
     /// route `503`; the launcher injects its system/DoH resolver
     /// through [`BridgeConfig::with_dns_resolver`].
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
-}
-
-// Manual `Debug`: a trait-object resolver has no `Debug` spelling of
-// its own, so the field renders as presence only.
-impl std::fmt::Debug for BridgeConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BridgeConfig")
-            .field("port", &self.port)
-            .field("token", &self.token)
-            .field("drag_token", &self.drag_token)
-            .field("drag_in", &self.drag_in)
-            .field("install_secret", &self.install_secret)
-            .field("share_dir", &self.share_dir)
-            .field("tools_dir", &self.tools_dir)
-            .field("guest_tools", &self.guest_tools)
-            .field("previous_tokens", &self.previous_tokens.len())
-            .field("extra_ports", &self.extra_ports)
-            .field("folders", &self.folders)
-            .field("clipboard_policy", &self.clipboard_policy)
-            .field("dns_policy", &self.dns_policy)
-            .field(
-                "dns_resolver",
-                &self.dns_resolver.as_ref().map_or("none", |_| "some"),
-            )
-            .finish()
-    }
+    /// `/windows` v2 feed (see [`BridgeConfig::with_windows_feed`]);
+    /// `None` makes both `/windows` routes answer `503`.
+    pub windows_feed: Option<WindowsFeed>,
 }
 
 /// The default tools directory: a `guest-tools` sibling of the share root,
@@ -406,6 +387,7 @@ impl BridgeConfig {
             })),
             dns_policy: Arc::new(RwLock::new(DnsConfig::off())),
             dns_resolver: None,
+            windows_feed: None,
         }
     }
 
@@ -660,59 +642,6 @@ impl BridgeConfig {
     }
 }
 
-// Manual equality: the shared policy handle has no `Eq` of its own, and
-// two configs are equal when the policies behind their handles are.
-impl PartialEq for BridgeConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.port == other.port
-            && self.token == other.token
-            && self.drag_token == other.drag_token
-            && match (&self.drag_in, &other.drag_in) {
-                (None, None) => true,
-                (Some(left), Some(right)) => left.ptr_eq(right),
-                _ => false,
-            }
-            && self.install_secret == other.install_secret
-            && self.share_dir == other.share_dir
-            && self.tools_dir == other.tools_dir
-            && self.guest_tools == other.guest_tools
-            && *self
-                .guest_tools_handle
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                == *other
-                    .guest_tools_handle
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            && self.previous_tokens == other.previous_tokens
-            && self.extra_ports == other.extra_ports
-            && self.folders == other.folders
-            && *self
-                .clipboard_policy
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                == *other
-                    .clipboard_policy
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            && *self
-                .dns_policy
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                == *other
-                    .dns_policy
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            && match (&self.dns_resolver, &other.dns_resolver) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-    }
-}
-
-impl Eq for BridgeConfig {}
-
 /// Kind of a typed clipboard payload, as named on the wire: the `kind`
 /// field of `GET`/`POST /clipboard.json` and the `kind=` line of
 /// `GET /clipboard/meta`. The serde renames pin the wire spellings
@@ -931,6 +860,8 @@ struct State {
     dns_policy: Arc<RwLock<DnsConfig>>,
     /// Host resolver behind `POST /dns-query`; `None` answers `503`.
     dns_resolver: Option<Arc<dyn DnsResolver>>,
+    /// `/windows` v2 feed; `None` answers both `/windows` routes `503`.
+    windows_feed: Option<crate::WindowsFeed>,
 }
 
 impl State {
