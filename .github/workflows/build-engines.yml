@@ -79,8 +79,8 @@ env:
   # upstream, drop the fork-pointing steps and restore the pins above.
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
   QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
-  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '562e53aefe5a2410e6f3db37afa53bb048c9f14f' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'abda115eac03b325df306ad7ba1151ce3d801a9c' }}
+  VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || 'e1365c569af83eb4ac450546edca9860b8faa153' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '687b2f64092c32a9b79b4c479b27bb1f681c9d66' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
