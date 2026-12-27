@@ -2,7 +2,7 @@
 //!
 //! The engine owns the per-VM runtime for the Stream profile: the
 //! prioritized QMP multiplexer ([`qmp_mux`]), the session machine, the RFB
-//! pump and the surface orchestration. This module starts with the QMP
-//! multiplexer; the engine loop lands on top of it.
+//! pump and the surface orchestration ([`engine`]).
 
+pub mod engine;
 pub mod qmp_mux;
