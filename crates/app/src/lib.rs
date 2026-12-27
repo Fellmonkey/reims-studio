@@ -39,6 +39,7 @@ mod host_setup;
 mod http;
 pub mod i18n;
 mod installer;
+mod launch_app;
 mod log_view;
 mod macos_version;
 mod mcp;

@@ -701,10 +701,10 @@ fn close_action_table() {
 fn tray_render_signature_changes_with_status() {
     let (_directory, studio) = test_studio();
     let items = tray_menu_model(&studio);
-    let stopped = tray_render_signature(&items, TrayVmStatus::Stopped);
+    let stopped = tray_render_signature(&items, TrayVmStatus::Stopped, false);
     assert_eq!(
         stopped,
-        tray_render_signature(&items, TrayVmStatus::Stopped)
+        tray_render_signature(&items, TrayVmStatus::Stopped, false)
     );
     for status in [
         TrayVmStatus::Running,
@@ -713,10 +713,15 @@ fn tray_render_signature_changes_with_status() {
     ] {
         assert_ne!(
             stopped,
-            tray_render_signature(&items, status),
+            tray_render_signature(&items, status, false),
             "{status:?} must re-render the icon"
         );
     }
+    // The attention badge re-renders too even when menu and status match.
+    assert_ne!(
+        stopped,
+        tray_render_signature(&items, TrayVmStatus::Stopped, true)
+    );
 }
 
 /// One pixel of a composited icon.
@@ -742,24 +747,31 @@ fn status_overlay_pixel_matrix() {
 
     let blank = vec![0_u8; 32 * 32 * 4];
 
-    let running = apply_status_overlay(&blank, TrayVmStatus::Running);
+    let running = apply_status_overlay(&blank, TrayVmStatus::Running, false);
     assert_eq!(overlay_pixel(&running, 25, 25), [0x30, 0xD1, 0x58, 255]);
     assert_eq!(overlay_pixel(&running, 26, 26), [0x30, 0xD1, 0x58, 255]);
     // Far from the dot the base is untouched.
     assert_eq!(overlay_pixel(&running, 2, 2), [0, 0, 0, 0]);
 
-    let busy = apply_status_overlay(&blank, TrayVmStatus::Busy);
+    let busy = apply_status_overlay(&blank, TrayVmStatus::Busy, false);
     assert_eq!(overlay_pixel(&busy, 25, 25), [0xFF, 0x9F, 0x0A, 255]);
 
-    let suspended = apply_status_overlay(&blank, TrayVmStatus::Suspended);
+    let suspended = apply_status_overlay(&blank, TrayVmStatus::Suspended, false);
     assert_eq!(overlay_pixel(&suspended, 22, 25), [0xFF, 0x9F, 0x0A, 255]);
     assert_eq!(overlay_pixel(&suspended, 28, 25), [0xFF, 0x9F, 0x0A, 255]);
     assert_eq!(overlay_pixel(&suspended, 25, 25), [0, 0, 0, 0], "pause gap");
 
-    let stopped = apply_status_overlay(&blank, TrayVmStatus::Stopped);
+    let stopped = apply_status_overlay(&blank, TrayVmStatus::Stopped, false);
     assert_eq!(overlay_pixel(&stopped, 25, 25), [0, 0, 0, 0], "ring centre");
     assert_eq!(overlay_pixel(&stopped, 26, 26), [0, 0, 0, 0], "ring centre");
     assert_eq!(overlay_pixel(&stopped, 25, 19), [0x8E, 0x8E, 0x93, 255]);
+
+    // The attention badge is a red dot in the top-right corner, clear of
+    // the status mark.
+    let alert = apply_status_overlay(&blank, TrayVmStatus::Running, true);
+    assert_eq!(overlay_pixel(&alert, 25, 6), [0xEF, 0x44, 0x44, 255]);
+    assert_eq!(overlay_pixel(&alert, 25, 25), [0x30, 0xD1, 0x58, 255]);
+    assert_eq!(overlay_pixel(&alert, 2, 2), [0, 0, 0, 0]);
 }
 
 /// The same asserts on the real rendered icon: the stopped hole
@@ -769,7 +781,7 @@ fn status_overlay_pixel_matrix() {
 fn status_icons_render_and_cache_per_status() {
     use crate::tray::icon::tray_icon_rgba_for_status;
 
-    let running = tray_icon_rgba_for_status(TrayVmStatus::Running).expect("running icon");
+    let running = tray_icon_rgba_for_status(TrayVmStatus::Running, false).expect("running icon");
     assert_eq!(
         running.len(),
         (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize
@@ -777,10 +789,10 @@ fn status_icons_render_and_cache_per_status() {
     assert_eq!(overlay_pixel(running, 25, 25), [0x30, 0xD1, 0x58, 255]);
     assert!(std::ptr::eq(
         running,
-        tray_icon_rgba_for_status(TrayVmStatus::Running).expect("cached")
+        tray_icon_rgba_for_status(TrayVmStatus::Running, false).expect("cached")
     ));
 
-    let stopped = tray_icon_rgba_for_status(TrayVmStatus::Stopped).expect("stopped icon");
+    let stopped = tray_icon_rgba_for_status(TrayVmStatus::Stopped, false).expect("stopped icon");
     assert_eq!(
         overlay_pixel(stopped, 25, 25)[3],
         0,
@@ -789,9 +801,28 @@ fn status_icons_render_and_cache_per_status() {
     assert_ne!(running, stopped);
 
     for status in [TrayVmStatus::Suspended, TrayVmStatus::Busy] {
-        let icon = tray_icon_rgba_for_status(status).expect("status icon");
+        let icon = tray_icon_rgba_for_status(status, false).expect("status icon");
         assert_eq!(icon.len(), (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize);
     }
+
+    // The attention badge sits in the top-right corner on its own layer and
+    // is cached separately per status.
+    let alert = tray_icon_rgba_for_status(TrayVmStatus::Running, true).expect("alert icon");
+    assert_eq!(
+        overlay_pixel(alert, 25, 6),
+        [0xEF, 0x44, 0x44, 255],
+        "attention badge is opaque red"
+    );
+    assert_eq!(
+        overlay_pixel(alert, 25, 25),
+        [0x30, 0xD1, 0x58, 255],
+        "the status dot is unchanged"
+    );
+    assert_ne!(running, alert);
+    assert!(std::ptr::eq(
+        alert,
+        tray_icon_rgba_for_status(TrayVmStatus::Running, true).expect("cached alert")
+    ));
 }
 
 #[cfg(any(windows, target_os = "linux"))]

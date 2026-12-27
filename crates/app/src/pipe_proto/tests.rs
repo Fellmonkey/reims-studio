@@ -543,6 +543,65 @@ fn response_exit_code_is_optional_and_round_trips() {
     assert_eq!(Response::decode(&encoded).expect("decodes"), usage);
 }
 
+/// Protocol v4 carries `launch_app`: the canonical envelope round-trips
+/// with `target` and `vm`, the compact contract spelling decodes to the
+/// same request, and v3 requests (no target) still decode with
+/// `target: None`.
+#[test]
+fn launch_app_v4_round_trips_and_v3_requests_still_decode() {
+    assert_eq!(PROTOCOL_VERSION, 4);
+    let mut request = Request::new(&["launch_app"], Vec::new(), false, false);
+    request.vm = Some(String::from("macos-tahoe"));
+    request.target = Some(String::from("com.apple.Safari"));
+    let encoded = request.encode().expect("encodes");
+    assert!(
+        encoded.contains(r#""target":"com.apple.Safari""#),
+        "{encoded}"
+    );
+    assert_eq!(Request::decode(&encoded).expect("decodes"), request);
+
+    let alias = Request::decode(
+        r#"{"version":4,"request":"launch_app","vm":"macos-tahoe","target":"com.apple.Safari"}"#,
+    )
+    .expect("contract spelling decodes");
+    assert_eq!(alias.cmd, vec![String::from("launch_app")]);
+    assert_eq!(alias.vm.as_deref(), Some("macos-tahoe"));
+    assert_eq!(alias.target.as_deref(), Some("com.apple.Safari"));
+    assert_eq!(alias.v, PROTOCOL_VERSION);
+
+    let alias_no_vm = Request::decode(
+        r#"{"version":4,"request":"launch_app","vm":null,"target":"/Applications/Safari.app"}"#,
+    )
+    .expect("null vm decodes");
+    assert_eq!(alias_no_vm.vm, None);
+    assert_eq!(
+        alias_no_vm.target.as_deref(),
+        Some("/Applications/Safari.app")
+    );
+
+    // A v3 command request has no target and decodes unchanged.
+    let v3 = Request::decode(r#"{"v":3,"id":7,"cmd":["vm","status"],"args":[],"vm":"other-vm"}"#)
+        .expect("v3 request decodes");
+    assert_eq!(v3.v, 3);
+    assert_eq!(v3.target, None);
+    assert_eq!(v3.vm.as_deref(), Some("other-vm"));
+    // Command requests never grow a target field on the wire.
+    let bare = Request::new(&["ping"], Vec::new(), false, false)
+        .encode()
+        .expect("encodes");
+    assert!(!bare.contains("\"target\""), "{bare}");
+
+    // The alias only accepts the current protocol version.
+    assert!(
+        Request::decode(r#"{"version":3,"request":"launch_app","target":"com.apple.Safari"}"#)
+            .is_err()
+    );
+    // Future protocol versions are still rejected.
+    let mut future = request.clone();
+    future.v = PROTOCOL_VERSION + 1;
+    assert!(Request::decode(&future.encode().expect("encodes")).is_err());
+}
+
 /// The client refuses a request past the shared cap before writing a
 /// byte, with a clear message (the server would otherwise see a
 /// truncated line).

@@ -94,6 +94,7 @@ pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
         || studio.snapshots.compacting
         || studio.update.state.is_downloading()
         || studio.pending_action.is_some()
+        || studio.launch_app.is_active()
 }
 
 /// The tick period for the current state.
@@ -103,7 +104,10 @@ pub(crate) fn needs_fast_tick(studio: &Studio) -> bool {
 /// with a sub-second deadline is in flight ([`HIDDEN_BUSY_TICK`]).
 pub(crate) fn tick_interval(studio: &Studio) -> std::time::Duration {
     if studio.tray.hidden {
-        return if bridge_deadline_pending(studio) || studio.stream.is_active() {
+        return if bridge_deadline_pending(studio)
+            || studio.stream.is_active()
+            || studio.launch_app.is_active()
+        {
             HIDDEN_BUSY_TICK
         } else {
             HIDDEN_TICK

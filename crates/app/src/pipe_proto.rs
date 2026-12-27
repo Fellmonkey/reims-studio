@@ -12,6 +12,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::Duration;
 
+pub(crate) mod launch;
+
 /// Per-request cap shared by the pipe client and the server: one JSON
 /// request line. The client refuses to send more and the server answers a
 /// dedicated "request too large" error instead of parsing a truncated line.
@@ -23,12 +25,14 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// [`crate::cli_cmd::CommandOptions`] (`keymap` preset, `update check`
 /// channel, `compact` extended-L2 choice and the `data migrate` switches),
 /// replacing the older per-field encoding that silently dropped options
-/// the client had parsed.
+/// the client had parsed. Version 4 adds the additive `launch_app` request
+/// (`cmd: ["launch_app"]`, optional `vm` and the `target` app); older
+/// command requests keep their exact shape.
 /// [`Request::decode`] accepts every version from
 /// [`MIN_PROTOCOL_VERSION`] to this one (older requests simply lack the
 /// newer fields), while an older GUI rejects a newer request with its
 /// existing version-gate error.
-pub(crate) const PROTOCOL_VERSION: u32 = 3;
+pub(crate) const PROTOCOL_VERSION: u32 = 4;
 /// The oldest pipe protocol version this build accepts on decode.
 pub(crate) const MIN_PROTOCOL_VERSION: u32 = 1;
 /// How long a client waits for the pipe to appear before giving up and
@@ -146,6 +150,10 @@ pub(crate) struct Request {
         skip_serializing_if = "crate::cli_cmd::CommandOptions::is_none"
     )]
     pub options: crate::cli_cmd::CommandOptions,
+    /// Target app of a `launch_app` request (protocol v4): a bundle id or
+    /// an absolute `.app` path. Absent on every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// Wire shape of [`Request`]: the envelope fields plus the protocol-v2 flat
@@ -170,6 +178,8 @@ struct RequestWire {
     vm: Option<String>,
     #[serde(default)]
     options: crate::cli_cmd::CommandOptions,
+    #[serde(default)]
+    target: Option<String>,
     /// Protocol-v2 spelling of `--keymap`: a flat optional preset.
     #[serde(default)]
     keymap: Option<reims_core::prelude::KeymapConfig>,
@@ -210,6 +220,7 @@ impl<'de> serde::Deserialize<'de> for Request {
             keep_files: wire.keep_files,
             vm: wire.vm,
             options,
+            target: wire.target,
         })
     }
 }
@@ -262,6 +273,7 @@ impl Request {
             keep_files: false,
             vm: None,
             options: crate::cli_cmd::CommandOptions::None,
+            target: None,
         }
     }
 
@@ -279,6 +291,9 @@ impl Request {
     /// (`MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION`) are rejected. A v1
     /// request carries no `vm` field and decodes with `vm: None`.
     pub(crate) fn decode(line: &str) -> Result<Request, String> {
+        if let Some(alias) = launch::decode_alias(line) {
+            return Ok(alias);
+        }
         let request: Request =
             serde_json::from_str(line).map_err(|error| format!("invalid request: {error}"))?;
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&request.v) {

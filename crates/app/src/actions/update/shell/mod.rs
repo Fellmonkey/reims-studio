@@ -60,7 +60,7 @@ fn write_setup_done_flag(studio: &mut Studio) {
 /// Window, navigation, logs and the setup wizard.
 pub(super) fn on_shell(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
-        Message::Tick => on_tick(studio),
+        Message::Tick => Task::batch([crate::launch_app::tick(studio), on_tick(studio)]),
         Message::AdoptProbed(outcome) => super::tick::on_adopt_probed(studio, outcome),
         Message::GuestWindowDiscovered(generation, pid, window) => {
             on_guest_window_discovered(studio, generation, pid, window)

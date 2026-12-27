@@ -62,6 +62,8 @@ enum Domain {
     Pipe,
     /// Apps page, Stream view controls and app-window defaults.
     Apps,
+    /// `--launch-app` orchestration flow.
+    LaunchApp,
 }
 
 /// Routes one message to its domain handler.
@@ -80,6 +82,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::HostIntegration => host_integration::on_host_integration(studio, message),
         Domain::Pipe => pipe::on_pipe(studio, message),
         Domain::Apps => apps::on_apps(studio, message),
+        Domain::LaunchApp => crate::launch_app::on_message(studio, message),
     }
 }
 
@@ -477,6 +480,7 @@ fn domain(message: &Message) -> Domain {
         | Message::SetVmHeadlessRes(_)
         | Message::SetVmIdlePause(_)
         | Message::SetVmIdlePauseDelay(_) => Domain::Apps,
+        Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } => Domain::LaunchApp,
     }
 }
 

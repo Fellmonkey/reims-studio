@@ -98,6 +98,8 @@ pub(crate) struct TrayRenderKey {
     pending_lifecycle: bool,
     /// A preview capture is in flight (Screenshot disabled).
     preview_busy: bool,
+    /// The launch-app notification badge is showing (icon + tooltip).
+    attention: bool,
     /// Active locale: every menu label and the tooltip are localized.
     locale: crate::i18n::Locale,
 }
@@ -122,17 +124,24 @@ pub(crate) fn tray_render_key(studio: &Studio) -> TrayRenderKey {
             )
         }),
         preview_busy: studio.preview.busy,
+        attention: studio.launch_app.has_attention(),
         locale: studio.locale.active,
     }
 }
 
-/// The tray tooltip for `status`: `Reims Studio — {state}`, localized.
+/// The tray tooltip for `status`: `Reims Studio — {state}`, localized, with
+/// the attention suffix while a launch-app notification awaits the user.
 #[must_use]
 pub(crate) fn tray_tooltip(studio: &Studio, status: TrayVmStatus) -> String {
-    format!(
+    let base = format!(
         "Reims Studio — {}",
         studio.locale.tr(tray_vm_status_label_key(status))
-    )
+    );
+    if studio.launch_app.has_attention() {
+        format!("{base} — {}", studio.locale.tr("tray-state-attention"))
+    } else {
+        base
+    }
 }
 
 /// Whether the Screenshot tray item may run now: a VM must be launched,
@@ -418,8 +427,15 @@ pub(crate) fn tray_menu_signature(items: &[TrayItem]) -> String {
 /// tick handler compares this before rebuilding, so a pure status flip
 /// (same menu labels, different dot) still re-renders the icon, and it
 /// only advances after the platform rebuild reports success.
-pub(crate) fn tray_render_signature(items: &[TrayItem], status: TrayVmStatus) -> String {
-    format!("{}\nstatus:{status:?}", tray_menu_signature(items))
+pub(crate) fn tray_render_signature(
+    items: &[TrayItem],
+    status: TrayVmStatus,
+    attention: bool,
+) -> String {
+    format!(
+        "{}\nstatus:{status:?}\nattention:{attention}",
+        tray_menu_signature(items)
+    )
 }
 
 /// Translates a tray interaction into the existing message that performs

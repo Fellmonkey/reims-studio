@@ -178,6 +178,7 @@ pub(crate) fn flags_from_request(request: &crate::pipe_proto::Request) -> Flags 
         keep_files,
         vm,
         options,
+        target: _,
     } = request;
     Flags {
         json: *json,
@@ -997,7 +998,9 @@ Usage: reims-studio --cli [--json] [--yes] [--force] [--keep-files] [--check] [-
                           launcher release channel (default: the saved one)
 
 Without --cli the GUI opens; a second launch focuses the running instance
-instead. The portable folder comes from --portable, REIMS_PORTABLE_DIR,
+instead. --tray starts hidden in the tray, and --launch-app <target> (bundle
+id or absolute .app path, optional --vm <name>) opens an app in the guest
+through App windows. The portable folder comes from --portable, REIMS_PORTABLE_DIR,
 the folder next to the executable (when it holds settings.toml, engines/
 or vms/), or otherwise the current directory.
 

@@ -460,10 +460,11 @@ pub(super) fn tick_tray(studio: &mut Studio, tasks: &mut Vec<Task<Message>>) {
 fn render_tray(studio: &mut Studio, key: crate::tray::TrayRenderKey) {
     let tray_model = crate::tray::tray_menu_model(studio);
     let tray_status = crate::tray::vm_tray_status(studio);
+    let tray_attention = studio.launch_app.has_attention();
     let tray_tooltip = crate::tray::tray_tooltip(studio, tray_status);
-    let signature = crate::tray::tray_render_signature(&tray_model, tray_status);
+    let signature = crate::tray::tray_render_signature(&tray_model, tray_status, tray_attention);
     if signature != studio.tray.menu_signature {
-        if !crate::tray::rebuild_tray(&tray_model, tray_status, &tray_tooltip) {
+        if !crate::tray::rebuild_tray(&tray_model, tray_status, &tray_tooltip, tray_attention) {
             return;
         }
         studio.tray.menu_signature = signature;
@@ -491,11 +492,18 @@ fn retry_tray_init(
     };
     let tray_model = crate::tray::tray_menu_model(studio);
     let tray_status = crate::tray::vm_tray_status(studio);
+    let tray_attention = studio.launch_app.has_attention();
     let tray_tooltip = crate::tray::tray_tooltip(studio, tray_status);
-    studio.tray.available =
-        crate::tray::init_tray_with_watcher(&tray_model, tray_status, &tray_tooltip, watcher);
+    studio.tray.available = crate::tray::init_tray_with_watcher(
+        &tray_model,
+        tray_status,
+        &tray_tooltip,
+        watcher,
+        tray_attention,
+    );
     if studio.tray.available {
-        studio.tray.menu_signature = crate::tray::tray_render_signature(&tray_model, tray_status);
+        studio.tray.menu_signature =
+            crate::tray::tray_render_signature(&tray_model, tray_status, tray_attention);
         studio.tray.init_retry_ticks = 0;
         memo(|memo| {
             memo.tray_key = Some(key);

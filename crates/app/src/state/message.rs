@@ -888,4 +888,14 @@ pub(crate) enum Message {
     },
     /// The window was resized; carries the new size for responsive layouts.
     WindowResized(iced::Size),
+    /// Open an app for a VM (`--launch-app` flag or the `launch_app` pipe
+    /// request): `vm: None` targets the active VM.
+    LaunchApp(crate::launch_app::LaunchIntent),
+    /// The one-shot Stream VM start worker of a launch-app flow finished.
+    LaunchAppVmStarted {
+        /// Target VM folder name.
+        vm: String,
+        /// Worker outcome (the attach runs in the handler).
+        result: Result<(), String>,
+    },
 }

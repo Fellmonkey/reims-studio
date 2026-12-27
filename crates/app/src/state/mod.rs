@@ -116,6 +116,9 @@ pub(crate) struct Studio {
     pub(crate) stream: crate::stream_session::StreamUiState,
     /// App library screen: list, icons, search and per-app activity.
     pub(crate) apps: AppsUiState,
+    /// `--launch-app` orchestrator: active flow, queue, dedup and tray
+    /// attention flag.
+    pub(crate) launch_app: crate::launch_app::LaunchAppState,
 }
 
 /// The single blocking overlay the launcher can show.

@@ -13,37 +13,131 @@ fn write_vm_folder(root: &std::path::Path, name: &str) {
     std::fs::write(dir.join("vm.toml"), format!("name = \"{name}\"\n")).expect("vm.toml");
 }
 
+fn gui(hidden: bool, start_vm: bool) -> BootArgs {
+    BootArgs::Gui(GuiFlags {
+        start_hidden: hidden,
+        start_vm_once: start_vm,
+        launch_app: None,
+        portable: None,
+    })
+}
+
 #[test]
 fn parses_gui_flags_alone_and_combined() {
     assert_eq!(parse_boot_args(&[]), Ok(BootArgs::Gui(GuiFlags::default())));
     assert_eq!(
         parse_boot_args(&words(&["--background"])),
-        Ok(BootArgs::Gui(GuiFlags {
-            start_hidden: true,
-            start_vm_once: false
-        }))
+        Ok(gui(true, false))
     );
+    assert_eq!(parse_boot_args(&words(&["--tray"])), Ok(gui(true, false)));
     assert_eq!(
         parse_boot_args(&words(&["--start-vm"])),
-        Ok(BootArgs::Gui(GuiFlags {
-            start_hidden: false,
-            start_vm_once: true
-        }))
+        Ok(gui(false, true))
     );
     assert_eq!(
         parse_boot_args(&words(&["--background", "--start-vm"])),
-        Ok(BootArgs::Gui(GuiFlags {
-            start_hidden: true,
-            start_vm_once: true
-        }))
+        Ok(gui(true, true))
     );
     assert_eq!(
         parse_boot_args(&words(&["--start-vm", "--background"])),
-        Ok(BootArgs::Gui(GuiFlags {
-            start_hidden: true,
-            start_vm_once: true
-        }))
+        Ok(gui(true, true))
     );
+    assert_eq!(
+        parse_boot_args(&words(&["--tray", "--start-vm"])),
+        Ok(gui(true, true))
+    );
+}
+
+/// `--launch-app` takes a bundle id or absolute `.app` path, optional
+/// `--vm` (plus `--background`/`--tray`/`--portable`), and always implies a
+/// hidden start.
+#[test]
+fn parses_launch_app_with_optional_vm() {
+    let bundle =
+        parse_boot_args(&words(&["--launch-app", "com.apple.Safari"])).expect("bundle id parses");
+    assert_eq!(
+        bundle,
+        BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: false,
+            launch_app: Some(crate::launch_app::LaunchIntent {
+                vm: None,
+                target: String::from("com.apple.Safari"),
+            }),
+            portable: None,
+        })
+    );
+
+    let with_vm = parse_boot_args(&words(&[
+        "--launch-app",
+        "com.apple.Safari",
+        "--vm",
+        "macos-tahoe",
+    ]))
+    .expect("launch-app with --vm parses");
+    assert_eq!(
+        with_vm,
+        BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: false,
+            launch_app: Some(crate::launch_app::LaunchIntent {
+                vm: Some(String::from("macos-tahoe")),
+                target: String::from("com.apple.Safari"),
+            }),
+            portable: None,
+        })
+    );
+
+    let path = parse_boot_args(&words(&[
+        "--tray",
+        "--launch-app=/Applications/Safari.app",
+        "--vm=macos-tahoe",
+        "--portable",
+        "D:/Reims",
+    ]))
+    .expect("inline forms parse");
+    assert_eq!(
+        path,
+        BootArgs::Gui(GuiFlags {
+            start_hidden: true,
+            start_vm_once: false,
+            launch_app: Some(crate::launch_app::LaunchIntent {
+                vm: Some(String::from("macos-tahoe")),
+                target: String::from("/Applications/Safari.app"),
+            }),
+            portable: Some(std::path::PathBuf::from("D:/Reims")),
+        })
+    );
+}
+
+/// Conflicting, incomplete and malformed GUI options are usage errors.
+#[test]
+fn launch_app_rejects_conflicts_and_bad_values() {
+    for args in [
+        words(&["--launch-app"]),
+        words(&["--launch-app", "--vm", "x"]),
+        words(&["--launch-app="]),
+        words(&["--vm", "macos-tahoe"]),
+        words(&["--launch-app", "a", "--vm"]),
+        words(&["--launch-app", "a", "--vm", "../escape"]),
+        words(&["--launch-app", "a", "--vm", "b", "--vm", "c"]),
+        words(&["--launch-app", "a", "--start-vm"]),
+        words(&["--start-vm", "--launch-app", "a"]),
+        words(&["--launch-app", "a", "--launch-app", "b"]),
+        words(&["--launch-app", "a", "--cli", "vm", "start"]),
+        words(&["--launch-app", "a", "--help"]),
+        words(&["--tray", "--check"]),
+        words(&["--launch-app", "Safari.app"]),
+        words(&["--launch-app", "com.apple.Safari", "--bogus"]),
+        words(&["--launch-app", "bad target"]),
+        words(&["--launch-app", "a\nb"]),
+        words(&["--portable"]),
+    ] {
+        assert!(
+            parse_boot_args(&args).is_err(),
+            "{args:?} must be a usage error"
+        );
+    }
 }
 
 #[test]

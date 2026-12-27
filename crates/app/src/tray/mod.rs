@@ -128,8 +128,9 @@ pub(crate) fn init_tray_status(
     items: &[TrayItem],
     status: TrayVmStatus,
     tooltip: &str,
+    attention: bool,
 ) -> TrayInit {
-    platform::init_status(items, status, tooltip)
+    platform::init_status(items, status, tooltip, attention)
 }
 
 /// Creates the platform tray icon like [`init_tray_status`], with the
@@ -142,8 +143,9 @@ pub(crate) fn init_tray_with_watcher(
     status: TrayVmStatus,
     tooltip: &str,
     watcher: Option<bool>,
+    attention: bool,
 ) -> bool {
-    platform::init_status_with_watcher(items, status, tooltip, watcher).available()
+    platform::init_status_with_watcher(items, status, tooltip, watcher, attention).available()
 }
 
 /// First retry delay after a failed tray creation, in ticks; each further
@@ -251,8 +253,13 @@ mod linux_probe {
 /// previous menu stays in place, so a caller can retry instead of
 /// advancing its rebuild signature past a menu that never landed.
 /// Silent like [`init_tray_status`]: the tray exposes no log channel.
-pub(crate) fn rebuild_tray(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> bool {
-    platform::rebuild(items, status, tooltip)
+pub(crate) fn rebuild_tray(
+    items: &[TrayItem],
+    status: TrayVmStatus,
+    tooltip: &str,
+    attention: bool,
+) -> bool {
+    platform::rebuild(items, status, tooltip, attention)
 }
 
 /// The sink the platform listener threads push [`TrayEvent`]s into; set

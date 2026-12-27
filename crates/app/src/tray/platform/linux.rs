@@ -36,8 +36,8 @@ struct LinuxTray {
 
 /// Converts the rendered RGBA icon for `status` to ksni's ARGB32
 /// pixmap format.
-fn argb_icon(status: TrayVmStatus) -> Option<ksni::Icon> {
-    let rgba = tray_icon_rgba_for_status(status)?;
+fn argb_icon(status: TrayVmStatus, attention: bool) -> Option<ksni::Icon> {
+    let rgba = tray_icon_rgba_for_status(status, attention)?;
     let mut data = rgba.to_vec();
     for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
@@ -141,6 +141,7 @@ fn init_inner(
     status: TrayVmStatus,
     tooltip: &str,
     has_watcher: Option<bool>,
+    attention: bool,
 ) -> TrayInit {
     STATE.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -163,7 +164,7 @@ fn init_inner(
         let tray = LinuxTray {
             sender,
             items: items.to_vec(),
-            icon: argb_icon(status),
+            icon: argb_icon(status, attention),
             tooltip: tooltip.to_owned(),
         };
         // Keep the service alive across a not-yet-ready desktop
@@ -191,8 +192,13 @@ fn init_inner(
 
 /// Creates the tray item, probing the session bus for a watcher inline
 /// (the boot path, before the window exists).
-pub(super) fn init_status(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> TrayInit {
-    init_inner(items, status, tooltip, probe_watcher())
+pub(super) fn init_status(
+    items: &[TrayItem],
+    status: TrayVmStatus,
+    tooltip: &str,
+    attention: bool,
+) -> TrayInit {
+    init_inner(items, status, tooltip, probe_watcher(), attention)
 }
 
 /// [`init_status`] with the watcher probe already answered on a worker.
@@ -201,21 +207,27 @@ pub(super) fn init_status_with_watcher(
     status: TrayVmStatus,
     tooltip: &str,
     watcher: Option<bool>,
+    attention: bool,
 ) -> TrayInit {
-    init_inner(items, status, tooltip, watcher)
+    init_inner(items, status, tooltip, watcher, attention)
 }
 
 /// Pushes the new menu model, status icon and tooltip into the
 /// running ksni service. `false` (no service, or the update
 /// failed) keeps the old render.
-pub(super) fn rebuild(items: &[TrayItem], status: TrayVmStatus, tooltip: &str) -> bool {
+pub(super) fn rebuild(
+    items: &[TrayItem],
+    status: TrayVmStatus,
+    tooltip: &str,
+    attention: bool,
+) -> bool {
     STATE.with(|slot| {
         let slot = slot.borrow();
         let Some(state) = slot.as_ref() else {
             return false;
         };
         let items = items.to_vec();
-        let icon = argb_icon(status);
+        let icon = argb_icon(status, attention);
         let tooltip = tooltip.to_owned();
         state
             .handle

@@ -54,6 +54,16 @@ const DOT_ORANGE: [u8; 3] = [0xFF, 0x9F, 0x0A];
 /// Grey of the stopped ring.
 #[cfg(any(windows, target_os = "linux"))]
 const DOT_STOPPED: [u8; 3] = [0x8E, 0x8E, 0x93];
+/// Red of the attention badge drawn while a launch-app notification awaits
+/// the user (the tray backends have no native notification API).
+#[cfg(any(windows, target_os = "linux"))]
+const DOT_ATTENTION: [u8; 3] = [0xEF, 0x44, 0x44];
+/// Centre of the attention badge: top-right corner, clear of the status dot.
+#[cfg(any(windows, target_os = "linux"))]
+const ATTENTION_CENTER: (f32, f32) = (25.5, 6.5);
+/// Radius of the attention badge in pixels.
+#[cfg(any(windows, target_os = "linux"))]
+const ATTENTION_RADIUS: f32 = 4.5;
 
 /// How much of pixel `(x, y)` the status mark covers, per
 /// classification, from 4x4 supersampling: `(filled, ring, hole)`.
@@ -149,11 +159,13 @@ fn blend_dot(pixel: &mut [u8], color: [u8; 3], coverage: f32) {
     pixel[3] = blend_byte(out_a * 255.0);
 }
 
-/// Composites the status mark for `status` onto a copy of the base
-/// 32x32 icon. A base of the wrong length is returned unchanged (the
-/// caller only ever passes [`render_tray_icon_rgba`]'s output).
+/// Composites the status mark for `status` and, when `attention` is set,
+/// the attention badge (a solid red dot in the top-right corner) onto a
+/// copy of the base 32x32 icon. A base of the wrong length is returned
+/// unchanged (the caller only ever passes [`render_tray_icon_rgba`]'s
+/// output).
 #[cfg(any(windows, target_os = "linux"))]
-pub(super) fn apply_status_overlay(base: &[u8], status: TrayVmStatus) -> Vec<u8> {
+pub(super) fn apply_status_overlay(base: &[u8], status: TrayVmStatus, attention: bool) -> Vec<u8> {
     let mut pixels = base.to_vec();
     let expected = (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize;
     if pixels.len() != expected {
@@ -188,32 +200,71 @@ pub(super) fn apply_status_overlay(base: &[u8], status: TrayVmStatus) -> Vec<u8>
             }
         }
     }
+    if attention {
+        for y in 0..size {
+            for x in 0..size {
+                let mut inside = 0_u32;
+                for sub_y in 0..4_u32 {
+                    for sub_x in 0..4_u32 {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "pixel coordinates and quarter offsets are tiny integers exactly representable in f32"
+                        )]
+                        let (px, py) = (
+                            x as f32 + (sub_x as f32 + 0.5) / 4.0,
+                            y as f32 + (sub_y as f32 + 0.5) / 4.0,
+                        );
+                        let dx = px - ATTENTION_CENTER.0;
+                        let dy = py - ATTENTION_CENTER.1;
+                        if dx * dx + dy * dy <= ATTENTION_RADIUS * ATTENTION_RADIUS {
+                            inside += 1;
+                        }
+                    }
+                }
+                if inside == 0 {
+                    continue;
+                }
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "subsample counts are 0..=16, exactly representable in f32"
+                )]
+                let coverage = inside as f32 / 16.0;
+                let start = ((y * size + x) * 4) as usize;
+                blend_dot(&mut pixels[start..start + 4], DOT_ATTENTION, coverage);
+            }
+        }
+    }
     pixels
 }
 
-/// Cache of the per-status composited icons (Stopped, Running,
-/// Suspended, Busy), each rendered at most once from the cached base.
+/// Cache of the composited icons: four statuses without and four with the
+/// attention badge, each rendered at most once from the cached base.
 #[cfg(any(windows, target_os = "linux"))]
-static TRAY_STATUS_ICONS: OnceLock<[Option<Vec<u8>>; 4]> = OnceLock::new();
+static TRAY_STATUS_ICONS: OnceLock<[Option<Vec<u8>>; 8]> = OnceLock::new();
 
-/// The tray icon pixels for `status` (base icon plus status dot),
-/// cached per status.
+/// The tray icon pixels for `status` (base icon plus status dot) and the
+/// optional attention badge, cached per combination.
 #[cfg(any(windows, target_os = "linux"))]
-pub(super) fn tray_icon_rgba_for_status(status: TrayVmStatus) -> Option<&'static [u8]> {
+pub(super) fn tray_icon_rgba_for_status(
+    status: TrayVmStatus,
+    attention: bool,
+) -> Option<&'static [u8]> {
     let cache = TRAY_STATUS_ICONS.get_or_init(|| {
-        [
+        let statuses = [
             TrayVmStatus::Stopped,
             TrayVmStatus::Running,
             TrayVmStatus::Suspended,
             TrayVmStatus::Busy,
-        ]
-        .map(|one| tray_icon_rgba().map(|base| apply_status_overlay(base, one)))
+        ];
+        std::array::from_fn(|index| {
+            tray_icon_rgba().map(|base| apply_status_overlay(base, statuses[index % 4], index >= 4))
+        })
     });
-    let index = match status {
+    let base = match status {
         TrayVmStatus::Stopped => 0,
         TrayVmStatus::Running => 1,
         TrayVmStatus::Suspended => 2,
         TrayVmStatus::Busy => 3,
     };
-    cache[index].as_deref()
+    cache[base + if attention { 4 } else { 0 }].as_deref()
 }
