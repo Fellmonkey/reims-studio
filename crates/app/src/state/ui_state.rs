@@ -164,6 +164,32 @@ pub(crate) struct BridgeUiState {
     /// Host text read in the same tick as a typed capture; the text
     /// decision is deferred until the capture answers.
     pub(crate) clipboard_pending_text: Option<String>,
+    /// Host capture round generation: stale read/capture/post answers are ignored.
+    pub(crate) clipboard_capture_generation: u64,
+    /// Guest-write sequence probe generation: stale probe answers are ignored.
+    pub(crate) clipboard_probe_generation: u64,
+    /// Sequence probe after our own guest-write is in flight (holds host capture).
+    pub(crate) clipboard_probe_pending: bool,
+    /// Guest text OS write is in flight (holds host capture and guest longpoll).
+    pub(crate) clipboard_guest_write_pending: bool,
+    /// Host text POST in flight: optimistic echo guard for the guest longpoll.
+    pub(crate) clipboard_expected_host_text: Option<String>,
+    /// Failed guest files/image apply attempts `(payload id, attempts)`.
+    pub(crate) clipboard_guest_typed_retry: Option<(u64, u32)>,
+    /// Consecutive guest longpoll transport failures.
+    pub(crate) clipboard_guest_failures: u32,
+    /// Tick before which no new guest longpoll may start (0 = now).
+    pub(crate) clipboard_guest_retry_tick: u64,
+    /// Consecutive host post failures (including status 409).
+    pub(crate) clipboard_host_failures: u32,
+    /// Tick before which no new host capture round may start (0 = now).
+    pub(crate) clipboard_host_retry_tick: u64,
+    /// Consecutive host text-read failures (log once per streak).
+    pub(crate) clipboard_capture_failures: u32,
+    /// Guest payload skipped as policy-forbidden `(id, kind)`, re-polled when allowed.
+    pub(crate) clipboard_forbidden_skip: Option<(u64, reims_core::prelude::ClipKind)>,
+    /// Last clipboard policy seen by the host capture gates.
+    pub(crate) clipboard_host_policy_seen: reims_core::prelude::ClipboardPolicy,
     /// Whether the guest agent proved itself by pushing clipboard text that
     /// originated in the guest. Until then clipboard sync is not proven to
     /// work, whatever the bridge badge says.

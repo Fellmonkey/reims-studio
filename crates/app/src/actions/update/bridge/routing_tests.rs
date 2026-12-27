@@ -6,7 +6,20 @@ use crate::Message;
 #[test]
 fn bridge_messages_route_to_their_group() {
     for (message, expected) in [
-        (Message::HostClipboardRead(None), BridgeGroup::Clipboard),
+        (
+            Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+                generation: 0,
+                result: Ok(None),
+            }),
+            BridgeGroup::Clipboard,
+        ),
+        (
+            Message::HostClipboardSequence(crate::bridge::HostSequenceProbe {
+                generation: 0,
+                sequence: 0,
+            }),
+            BridgeGroup::Clipboard,
+        ),
         (
             Message::GuestNetworkRead(Ok(String::new())),
             BridgeGroup::Guest,

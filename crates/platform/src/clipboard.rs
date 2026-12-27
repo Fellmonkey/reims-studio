@@ -37,6 +37,23 @@
 
 use std::path::PathBuf;
 
+/// Outcome of reading one optional clipboard payload format.
+///
+/// `Absent` is a settled answer: the clipboard was readable and did not
+/// offer the requested format (or its content was empty/unsupported), so
+/// callers may advance their clipboard sequence. `Unavailable` means the
+/// clipboard could not be opened or read (busy/contended or a backend
+/// failure): callers keep the previous sequence and retry later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardRead<T> {
+    /// The format was present and decoded to its payload.
+    Present(T),
+    /// The format is not offered on the clipboard (settled).
+    Absent,
+    /// The clipboard could not be opened or read (retry later).
+    Unavailable,
+}
+
 /// Returns the clipboard change counter.
 ///
 /// Wrapping values are fine: callers compare for inequality, not order.
@@ -69,7 +86,7 @@ use std::path::PathBuf;
 pub fn clipboard_sequence() -> u32 {
     #[cfg(windows)]
     {
-        windows_impl::clipboard_sequence()
+        windows::clipboard_sequence()
     }
     #[cfg(target_os = "linux")]
     {
@@ -83,19 +100,23 @@ pub fn clipboard_sequence() -> u32 {
 
 /// Reads the file list from the clipboard (`CF_HDROP`).
 ///
-/// Returns `None` when no file list is present, the clipboard cannot be
-/// opened, or the payload parses to no paths.
+/// Returns [`ClipboardRead::Present`] for a non-empty list,
+/// [`ClipboardRead::Absent`] when no file list is present (or it parses to
+/// no paths), and [`ClipboardRead::Unavailable`] when the clipboard could
+/// not be opened or read (another application holds it, or the backend
+/// failed): callers distinguish a settled absent format from a retryable
+/// busy clipboard and must not advance their sequence on the latter.
 ///
 /// On Linux this reads `text/uri-list` via the bundled
 /// `reims-clip-tool` helper (which delegates to the session's
 /// `wl-paste` on Wayland); a missing helper or a failed/empty read
-/// yields `None` as before. (The app's host-capture loop that would
+/// yields `Absent` as before. (The app's host-capture loop that would
 /// call this is sequence-gated — see [`clipboard_sequence`], which
 /// fingerprints the selection on Linux when the helper answers.)
-pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
+pub fn read_clipboard_files() -> ClipboardRead<Vec<PathBuf>> {
     #[cfg(windows)]
     {
-        windows_impl::read_clipboard_files()
+        windows::read_clipboard_files()
     }
     #[cfg(target_os = "linux")]
     {
@@ -103,7 +124,7 @@ pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        None
+        ClipboardRead::Absent
     }
 }
 
@@ -112,15 +133,17 @@ pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
 /// A 32bpp `BI_RGB` or `BI_BITFIELDS` DIB (bottom-up or top-down) is
 /// converted first; when no DIB is present, a directly published `PNG`
 /// format is returned as-is after a signature check. Anything else
-/// yields `None`.
+/// yields [`ClipboardRead::Absent`]; a clipboard that could not be
+/// opened or read yields [`ClipboardRead::Unavailable`] so callers retry
+/// without advancing their sequence.
 ///
 /// On Linux this reads `image/png` via the bundled `reims-clip-tool`
 /// helper and applies the same PNG signature check; a missing helper
-/// or bad bytes yield `None` as before.
-pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
+/// or bad bytes yield `Absent` as before.
+pub fn read_clipboard_image_png() -> ClipboardRead<Vec<u8>> {
     #[cfg(windows)]
     {
-        windows_impl::read_clipboard_image_png()
+        windows::read_clipboard_image_png()
     }
     #[cfg(target_os = "linux")]
     {
@@ -128,7 +151,7 @@ pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        None
+        ClipboardRead::Absent
     }
 }
 
@@ -144,7 +167,7 @@ pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
 pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
     #[cfg(windows)]
     {
-        windows_impl::write_clipboard_files(paths)
+        windows::write_clipboard_files(paths)
     }
     #[cfg(target_os = "linux")]
     {
@@ -170,7 +193,7 @@ pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
 pub fn write_clipboard_png(png: &[u8]) -> bool {
     #[cfg(windows)]
     {
-        windows_impl::write_clipboard_png(png)
+        windows::write_clipboard_png(png)
     }
     #[cfg(target_os = "linux")]
     {
@@ -907,13 +930,6 @@ mod linux_impl {
         run_read_with_timeout(tool, &read_args(mime), timeout)
     }
 
-    /// Reads `mime` through the bundled helper; `None` when it is
-    /// absent or the read fails.
-    fn read_payload(mime: &str) -> Option<Vec<u8>> {
-        let tool = bundled_clip_tool()?;
-        read_payload_with_timeout(&tool, mime, PAYLOAD_TIMEOUT)
-    }
-
     /// Content-fingerprint sequence; see the public
     /// `clipboard_sequence` docs for the contract. Branch choice
     /// comes from the targets listing, so the common text/file case
@@ -974,22 +990,41 @@ mod linux_impl {
         write_payload(png, "image/png")
     }
 
-    /// Reads and parses a `text/uri-list` file list.
-    pub(super) fn read_clipboard_files() -> Option<Vec<PathBuf>> {
-        let bytes = read_payload("text/uri-list")?;
+    /// Reads and parses a `text/uri-list` file list. The helper model
+    /// reports an unavailable target and a missing helper as a failed
+    /// read; both settle as `Absent`, matching the pre-result behavior
+    /// (the app never retries a Linux text-only selection as files).
+    pub(super) fn read_clipboard_files() -> super::ClipboardRead<Vec<PathBuf>> {
+        use super::ClipboardRead;
+        let Some(tool) = bundled_clip_tool() else {
+            return ClipboardRead::Absent;
+        };
+        let Some(bytes) = read_payload_with_timeout(&tool, "text/uri-list", PAYLOAD_TIMEOUT) else {
+            return ClipboardRead::Absent;
+        };
         let text = String::from_utf8_lossy(&bytes);
         let paths = parse_text_uri_list(&text);
-        if paths.is_empty() { None } else { Some(paths) }
+        if paths.is_empty() {
+            ClipboardRead::Absent
+        } else {
+            ClipboardRead::Present(paths)
+        }
     }
 
     /// Reads a clipboard image as PNG bytes (`image/png` target),
     /// signature-checked like the Windows PNG-format path.
-    pub(super) fn read_clipboard_image_png() -> Option<Vec<u8>> {
-        let bytes = read_payload("image/png")?;
+    pub(super) fn read_clipboard_image_png() -> super::ClipboardRead<Vec<u8>> {
+        use super::ClipboardRead;
+        let Some(tool) = bundled_clip_tool() else {
+            return ClipboardRead::Absent;
+        };
+        let Some(bytes) = read_payload_with_timeout(&tool, "image/png", PAYLOAD_TIMEOUT) else {
+            return ClipboardRead::Absent;
+        };
         if has_png_signature(&bytes) {
-            Some(bytes)
+            ClipboardRead::Present(bytes)
         } else {
-            None
+            ClipboardRead::Absent
         }
     }
 }
@@ -997,278 +1032,9 @@ mod linux_impl {
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "Win32 clipboard/HGLOBAL calls are confined to this module; each block carries a SAFETY invariant"
+    reason = "Win32 clipboard/HGLOBAL calls are confined to this module; every block carries a SAFETY invariant"
 )]
-mod windows_impl {
-    use std::path::PathBuf;
-
-    use reims_core::contracts::has_png_signature;
-    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-    };
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP};
-
-    /// RAII guard: closes the clipboard when dropped.
-    struct ClipboardGuard;
-
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            // SAFETY: the guard is constructed only after a successful
-            // `OpenClipboard` and dropped exactly once on the opening
-            // thread, so this pairs that open with its close.
-            unsafe {
-                CloseClipboard();
-            }
-        }
-    }
-
-    /// Opens the clipboard with no owning window.
-    ///
-    /// Another application may hold the clipboard open briefly, so a
-    /// failed open is retried a few times before giving up.
-    fn open_clipboard() -> Option<ClipboardGuard> {
-        for attempt in 0..10 {
-            // SAFETY: a null owner window is the documented
-            // no-owner form of `OpenClipboard`; the `ClipboardGuard`
-            // is built only when the returned BOOL is nonzero.
-            let ok = unsafe { OpenClipboard(core::ptr::null_mut()) };
-            if ok != 0 {
-                return Some(ClipboardGuard);
-            }
-            if attempt + 1 < 10 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        None
-    }
-
-    /// Copies a clipboard `HGLOBAL` payload into an owned buffer.
-    ///
-    /// The caller must hold the clipboard open. The handle stays owned by
-    /// the clipboard; this only borrows it under `GlobalLock`.
-    fn read_global(handle: HANDLE) -> Option<Vec<u8>> {
-        if handle.is_null() {
-            return None;
-        }
-        let global = handle.cast::<core::ffi::c_void>();
-        // SAFETY: `handle` is non-null (checked above) and is a
-        // borrowed clipboard `HGLOBAL` from `GetClipboardData`; the
-        // caller holds the clipboard open, so the allocation stays
-        // valid and owned by the system for this query.
-        let size = unsafe { GlobalSize(global) };
-        if size == 0 {
-            return None;
-        }
-        // SAFETY: same borrowed, clipboard-owned handle as the
-        // `GlobalSize` query above, still under the open clipboard;
-        // the null result is checked before any dereference.
-        let ptr = unsafe { GlobalLock(global) };
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: `ptr` is non-null from a successful `GlobalLock` of
-        // an allocation whose size is `size` (from `GlobalSize`); the
-        // slice is copied into an owned `Vec` before the unlock below
-        // and never outlives the lock or the open clipboard.
-        let owned = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
-        // SAFETY: this `GlobalUnlock` pairs the successful
-        // `GlobalLock` above exactly once, after the copy-out, while
-        // the clipboard is still open.
-        unsafe {
-            GlobalUnlock(global);
-        }
-        Some(owned)
-    }
-
-    /// Copies `bytes` into a fresh moveable global allocation.
-    ///
-    /// On success ownership is the caller's; on failure the allocation is
-    /// freed here and `None` is returned.
-    fn alloc_global(bytes: &[u8]) -> Option<HGLOBAL> {
-        if bytes.is_empty() {
-            return None;
-        }
-        // SAFETY: `bytes` is non-empty (checked above), so the size
-        // is nonzero; `GMEM_MOVEABLE` matches the clipboard's
-        // requirement, and a null result is checked before use.
-        let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
-        if global.is_null() {
-            return None;
-        }
-        // SAFETY: `global` is the fresh, solely-owned allocation
-        // from `GlobalAlloc` above (non-null, checked), not yet
-        // published to the clipboard; a null lock is checked next.
-        let ptr = unsafe { GlobalLock(global) };
-        if ptr.is_null() {
-            // SAFETY: lock failure means the fresh allocation was
-            // never published or handed off, so freeing it once here
-            // cannot free clipboard-owned memory.
-            unsafe {
-                GlobalFree(global);
-            }
-            return None;
-        }
-        // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` reads
-        // (it is the caller's live slice) and `ptr` is valid for
-        // `bytes.len()` writes (the locked allocation was sized to
-        // exactly that); the two allocations are distinct, so the
-        // copy cannot overlap, and the unlock pairs the lock above
-        // before ownership is returned to the caller.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            GlobalUnlock(global);
-        }
-        Some(global)
-    }
-
-    /// Publishes `bytes` under `format`; the caller must hold the
-    /// clipboard open (after `EmptyClipboard`).
-    ///
-    /// `SetClipboardData` success transfers ownership of the allocation
-    /// to the system, so it must not be freed. On failure the allocation
-    /// is still ours and is freed here.
-    fn set_clipboard_data(format: u32, bytes: &[u8]) -> bool {
-        let Some(global) = alloc_global(bytes) else {
-            return false;
-        };
-        // SAFETY: `global` is a fresh owned moveable allocation
-        // from `alloc_global`; the caller holds the clipboard open
-        // (after `EmptyClipboard`). Success transfers ownership to
-        // the system, so the handle is freed below only on the
-        // null-result path where no transfer happened.
-        let result = unsafe { SetClipboardData(format, global.cast()) };
-        if result.is_null() {
-            // SAFETY: a null `SetClipboardData` result means ownership
-            // was not transferred, so `global` is still solely ours
-            // and is freed exactly once here.
-            unsafe {
-                GlobalFree(global);
-            }
-            false
-        } else {
-            true
-        }
-    }
-
-    /// Clipboard change counter via `GetClipboardSequenceNumber`.
-    pub(super) fn clipboard_sequence() -> u32 {
-        // SAFETY: `GetClipboardSequenceNumber` takes no arguments or
-        // handles and has no caller preconditions; it only reads the
-        // system change counter.
-        unsafe { GetClipboardSequenceNumber() }
-    }
-
-    /// Reads and parses a `CF_HDROP` file list.
-    pub(super) fn read_clipboard_files() -> Option<Vec<PathBuf>> {
-        let _guard = open_clipboard()?;
-        // SAFETY: `_guard` holds the clipboard open for this whole
-        // read and `CF_HDROP` is a valid format id; the returned
-        // handle is borrowed (never freed here) and `read_global`
-        // copies it out before the guard drops.
-        let handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
-        let bytes = read_global(handle)?;
-        let paths = crate::clipboard::parse_hdrop(&bytes);
-        if paths.is_empty() { None } else { Some(paths) }
-    }
-
-    /// The registered `"PNG"` clipboard format id, 0 when unavailable.
-    fn png_format() -> u32 {
-        let format_name: Vec<u16> = "PNG".encode_utf16().chain(core::iter::once(0)).collect();
-        // SAFETY: `format_name` is a NUL-terminated UTF-16 buffer
-        // (`"PNG"` plus a trailing 0) owned by this frame and alive
-        // for the call; the API only reads the name string.
-        unsafe { RegisterClipboardFormatW(format_name.as_ptr()) }
-    }
-
-    /// Reads a clipboard image as PNG bytes: a 32bpp `BI_RGB` or
-    /// `BI_BITFIELDS` `CF_DIB` converted first, then a directly
-    /// published `PNG` format.
-    pub(super) fn read_clipboard_image_png() -> Option<Vec<u8>> {
-        let png_format = png_format();
-        let _guard = open_clipboard()?;
-        // SAFETY: `_guard` holds the clipboard open for this whole
-        // read and `CF_DIB` is a valid format id; the borrowed handle
-        // is only read via `read_global` before the guard drops.
-        let dib_handle = unsafe { GetClipboardData(u32::from(CF_DIB)) };
-        if let Some(bytes) = read_global(dib_handle)
-            && let Some(png) = dib_bytes_to_png(&bytes)
-        {
-            return Some(png);
-        }
-        if png_format != 0 {
-            // SAFETY: `png_format` is nonzero (checked above; 0 is
-            // the registration-failure sentinel), the clipboard is
-            // held open by `_guard`, and the borrowed handle is only
-            // read via `read_global` before the guard drops.
-            let handle = unsafe { GetClipboardData(png_format) };
-            let bytes = read_global(handle)?;
-            if has_png_signature(&bytes) {
-                return Some(bytes);
-            }
-        }
-        None
-    }
-
-    /// Parses a `BITMAPINFOHEADER`-family header plus 32bpp pixels
-    /// into PNG bytes. The pure parser lives at `crate::clipboard`
-    /// level (shared with the cross-platform tests); this wrapper
-    /// keeps the Windows reader's entry point.
-    fn dib_bytes_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-        crate::clipboard::dib_bytes_to_png(bytes)
-    }
-
-    /// Publishes a `CF_HDROP` file list.
-    pub(super) fn write_clipboard_files(paths: &[PathBuf]) -> bool {
-        if paths.is_empty() {
-            return false;
-        }
-        let Some(_guard) = open_clipboard() else {
-            return false;
-        };
-        // SAFETY: `_guard` holds the clipboard open, which is
-        // `EmptyClipboard`'s only precondition; it is called before
-        // any allocation is published, so no handle ownership moves.
-        if unsafe { EmptyClipboard() } == 0 {
-            return false;
-        }
-        let payload = crate::clipboard::build_hdrop(paths);
-        set_clipboard_data(u32::from(CF_HDROP), &payload)
-    }
-
-    /// Publishes PNG bytes as `CF_DIB` (decoded) and the registered
-    /// `"PNG"` format. Both are attempted; success means at least one
-    /// format reached the clipboard.
-    pub(super) fn write_clipboard_png(png: &[u8]) -> bool {
-        if png.is_empty() {
-            return false;
-        }
-        let format = png_format();
-        if format == 0 {
-            return false;
-        }
-        let dib = crate::clipboard::png_to_dib(png);
-        let Some(_guard) = open_clipboard() else {
-            return false;
-        };
-        // SAFETY: `_guard` holds the clipboard open, which is
-        // `EmptyClipboard`'s only precondition; it is called before
-        // `set_clipboard_data` publishes any allocation below.
-        if unsafe { EmptyClipboard() } == 0 {
-            return false;
-        }
-        let mut published = false;
-        if let Some(dib) = &dib {
-            published = set_clipboard_data(u32::from(CF_DIB), dib) || published;
-        }
-        published = set_clipboard_data(format, png) || published;
-        published
-    }
-}
+mod windows;
 
 #[cfg(test)]
 mod tests;

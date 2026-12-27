@@ -86,8 +86,8 @@ pub use main_window::{
 // rgba_to_dib) stay module-internal: nothing outside this crate uses them,
 // and a crate-root re-export would be dead surface.
 pub use clipboard::{
-    bundled_clip_tool_resolved, clipboard_sequence, read_clipboard_files, read_clipboard_image_png,
-    write_clipboard_files, write_clipboard_png,
+    ClipboardRead, bundled_clip_tool_resolved, clipboard_sequence, read_clipboard_files,
+    read_clipboard_image_png, write_clipboard_files, write_clipboard_png,
 };
 mod drag_out;
 pub use cpu::{AffinityMode, AffinityPlan, CpuTopology, tune_qemu_process};

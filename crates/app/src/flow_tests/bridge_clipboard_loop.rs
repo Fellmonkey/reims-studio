@@ -178,9 +178,14 @@ async fn clipboard_loop_round_trips_through_a_real_bridge() {
     // The echo guards stamp only when the bridge accepts the post (the
     // capture decision no longer pre-stamps them). Tests never run iced
     // tasks, so the post and its answer are driven by hand below.
+    studio.bridge.clipboard_capture_pending = true;
+    let generation = studio.bridge.clipboard_capture_generation;
     let host_post = update(
         &mut studio,
-        Message::HostClipboardRead(Some(String::from("host text"))),
+        Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+            generation,
+            result: Ok(Some(String::from("host text"))),
+        }),
     );
     assert!(host_post.units() > 0, "changed host text posts");
     assert_eq!(
@@ -196,7 +201,10 @@ async fn clipboard_loop_round_trips_through_a_real_bridge() {
     // The post's answer stamps both guards with the accepted text.
     let _ = update(
         &mut studio,
-        Message::ClipboardPosted(Ok(String::from("host text"))),
+        Message::ClipboardPosted(crate::bridge::HostTextPosted {
+            generation,
+            result: Ok(String::from("host text")),
+        }),
     );
     assert_eq!(studio.bridge.clipboard_local, "host text");
     assert_eq!(studio.bridge.clipboard_remote, "host text");
@@ -488,7 +496,10 @@ async fn a_forbidden_guest_payload_does_not_freeze_the_next_host_post() {
     .expect("host typed clipboard");
     assert_eq!(
         outcome,
-        crate::bridge::GuestTypedClipboard::Forbidden { id: 1 }
+        crate::bridge::GuestTypedClipboard::Forbidden {
+            id: 1,
+            kind: reims_core::prelude::ClipKind::Files,
+        }
     );
 
     // The handler only advances the longpoll position for it.

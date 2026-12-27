@@ -153,10 +153,26 @@ fn every_message() -> Vec<Message> {
             vm: String::from("other"),
             healthy: true,
         },
-        Message::HostClipboardRead(Some(String::from("text"))),
-        Message::ClipboardPosted(Ok(String::from("text"))),
-        Message::HostTypedClipboard(crate::bridge::HostTypedCapture::Unchanged(0)),
-        Message::TypedClipboardPosted(Ok((String::new(), 0))),
+        Message::HostClipboardRead(crate::bridge::HostClipboardReadAnswer {
+            generation: 0,
+            result: Ok(Some(String::from("text"))),
+        }),
+        Message::ClipboardPosted(crate::bridge::HostTextPosted {
+            generation: 0,
+            result: Ok(String::from("text")),
+        }),
+        Message::HostTypedClipboard(crate::bridge::HostTypedCaptureAnswer {
+            generation: 0,
+            capture: crate::bridge::HostTypedCapture::Unchanged(0),
+        }),
+        Message::HostClipboardSequence(crate::bridge::HostSequenceProbe {
+            generation: 0,
+            sequence: 0,
+        }),
+        Message::TypedClipboardPosted(crate::bridge::HostTypedPosted {
+            generation: 0,
+            result: Ok((String::new(), 0)),
+        }),
         Message::GuestTypedClipboard(Ok(crate::bridge::GuestTypedClipboard::Unchanged { id: 0 })),
         Message::GuestTextWritten {
             id: 1,
@@ -718,6 +734,7 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::HostClipboardRead(_)
         | Message::ClipboardPosted(_)
         | Message::HostTypedClipboard(_)
+        | Message::HostClipboardSequence(_)
         | Message::TypedClipboardPosted(_)
         | Message::GuestTypedClipboard(_)
         | Message::GuestTextWritten { .. }

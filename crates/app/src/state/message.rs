@@ -592,18 +592,18 @@ pub(crate) enum Message {
     BridgeHealth(bool),
     /// Result of a loopback health probe of a non-active VM's bridge.
     BridgeVmHealth { vm: String, healthy: bool },
-    /// Current host clipboard text, read for the host-to-guest direction.
-    HostClipboardRead(Option<String>),
-    /// Result of pushing host clipboard text to the bridge: `Ok` carries
-    /// the text the bridge accepted, stamped into the echo guards only now.
-    ClipboardPosted(Result<String, String>),
+    /// Host clipboard text read for the host-to-guest direction (with its
+    /// capture-round answer payload).
+    HostClipboardRead(crate::bridge::HostClipboardReadAnswer),
+    /// Result of pushing host clipboard text to the bridge.
+    ClipboardPosted(crate::bridge::HostTextPosted),
     /// Typed host clipboard capture (files/image), when file sync is on.
-    HostTypedClipboard(crate::bridge::HostTypedCapture),
-    /// Result of pushing a typed (files/image) payload to the bridge:
-    /// `Ok` carries `(fingerprint, sequence)` — the fingerprint to stamp
-    /// as the echo guard (empty is the `Unchanged` sentinel: stamp only
-    /// the sequence) and the clipboard sequence the post belonged to.
-    TypedClipboardPosted(Result<(String, u32), String>),
+    HostTypedClipboard(crate::bridge::HostTypedCaptureAnswer),
+    /// Sequence probe answer after our own guest-to-host write: stamps the
+    /// typed-capture sequence and never touches pending text or capture slot.
+    HostClipboardSequence(crate::bridge::HostSequenceProbe),
+    /// Result of pushing a typed (files/image) payload to the bridge.
+    TypedClipboardPosted(crate::bridge::HostTypedPosted),
     /// Typed bridge clipboard read for the guest-to-host direction.
     GuestTypedClipboard(Result<crate::bridge::GuestTypedClipboard, String>),
     /// Result of reading the guest agent's network report from the bridge.

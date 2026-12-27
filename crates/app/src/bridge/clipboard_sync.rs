@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
+use reims_platform::ClipboardRead;
 
+use super::ClipboardPostError;
 use super::drag_out::{
     DRAG_OUT_CURRENT, DRAG_OUT_FILES, exchange_generation, publish_drag_out_request,
     take_drag_out_result, write_drag_out_ready,
@@ -16,10 +18,10 @@ pub(crate) fn post_clipboard(
     seen_id: u64,
     text: &str,
     locale: crate::i18n::Locale,
-) -> Result<(), String> {
+) -> Result<(), ClipboardPostError> {
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(2));
     let url = format!("http://127.0.0.1:{port}/clipboard");
-    agent
+    let result = agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         // Causal predecessor: the newest guest payload this host had
@@ -34,18 +36,10 @@ pub(crate) fn post_clipboard(
             "X-Reims-Clip-Method",
             reims_guest_bridge::ClipboardMethod::Copy.as_str(),
         )
-        .send(text.to_owned())
+        .send(text.to_owned());
+    result
         .map(|_| ())
-        .map_err(|error| {
-            // Only a failed post needs the bundle.
-            crate::i18n::Translator::new(locale).format_args(
-                "clip-write-failed",
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            )
-        })
+        .map_err(|error| super::clipboard_post_failure(&error, locale))
 }
 
 /// What the host typed-clipboard capture found this round.
@@ -115,6 +109,13 @@ impl ClipboardWrite {
     /// Whether this outcome settles the payload: the handler may mark it
     /// consumed for `Applied` (it landed) and `Unsupported` (the staged
     /// folder is the delivery). `Failed` stays unconsumed and is retried.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the production handler matches the write variants directly; tests use this as the consumption contract"
+        )
+    )]
     pub(crate) fn is_settled(self) -> bool {
         matches!(self, Self::Applied | Self::Unsupported)
     }
@@ -203,12 +204,15 @@ pub(crate) enum GuestTypedClipboard {
         delivery: FilesDelivery,
     },
     /// The payload's kind is forbidden for the guest-to-host direction
-    /// by the current policy: nothing was downloaded or applied, and the
-    /// handler must not mark the id applied (it only advances the
-    /// longpoll `since` past it so the wait can park again).
+    /// by the current policy: nothing was downloaded or applied. The
+    /// handler advances the longpoll `since` past it (so the wait can park
+    /// again) but remembers `(id, kind)` so the payload is re-polled if
+    /// the policy later allows that kind.
     Forbidden {
         /// Bridge payload id.
         id: u64,
+        /// Payload kind the policy snapshot forbade.
+        kind: ClipKind,
     },
     /// Guest image downloaded to a staging folder; `write` says what the
     /// OS clipboard write did. The staged `image.png` is the delivery when
@@ -509,50 +513,76 @@ fn capture_files_with_cap(
 /// changed. Blocking; call on a worker. `policy` gates each branch: when
 /// neither files nor images may travel host-to-guest the sequence is not
 /// even probed (on Linux that probe spawns the clip-tool helper). The
-/// byte caps are the policy's own limits (`max_files_bytes` /
-/// `max_image_bytes`), so a retuned limit applies to the very next
-/// capture.
+/// byte caps are the policy's own limits. A format the clipboard cannot
+/// offer (`Absent`) settles at the new sequence; a busy/unreadable
+/// clipboard (`Unavailable`) or a retryable file-read failure keeps the
+/// previous sequence so the next tick retries the capture.
 pub(crate) fn capture_typed_clipboard(
     last_sequence: u32,
     policy: &ClipboardPolicy,
+) -> HostTypedCapture {
+    capture_typed_clipboard_with(
+        last_sequence,
+        policy,
+        reims_platform::clipboard_sequence,
+        reims_platform::read_clipboard_files,
+        reims_platform::read_clipboard_image_png,
+    )
+}
+
+/// [`capture_typed_clipboard`] over injected OS reads, so the
+/// absent-versus-busy table is testable without a real host clipboard.
+fn capture_typed_clipboard_with(
+    last_sequence: u32,
+    policy: &ClipboardPolicy,
+    sequence_of: impl FnOnce() -> u32,
+    read_files: impl FnOnce() -> ClipboardRead<Vec<PathBuf>>,
+    read_image: impl FnOnce() -> ClipboardRead<Vec<u8>>,
 ) -> HostTypedCapture {
     if !policy.allows_host_to_guest(ClipKind::Files)
         && !policy.allows_host_to_guest(ClipKind::Image)
     {
         return HostTypedCapture::Unchanged(last_sequence);
     }
-    let sequence = reims_platform::clipboard_sequence();
+    let sequence = sequence_of();
     if sequence == 0 || sequence == last_sequence {
         return HostTypedCapture::Unchanged(sequence);
     }
-    let clipboard_paths = if policy.allows_host_to_guest(ClipKind::Files) {
-        reims_platform::read_clipboard_files().filter(|paths| !paths.is_empty())
+    let mut retry = false;
+    if policy.allows_host_to_guest(ClipKind::Files) {
+        match read_files() {
+            ClipboardRead::Present(paths) if !paths.is_empty() => {
+                let (entries, any_read_failure) =
+                    capture_files_with_cap(&paths, policy.limits.max_files_bytes);
+                if !entries.is_empty() {
+                    return HostTypedCapture::Files { sequence, entries };
+                }
+                // Retryable file reads keep the old sequence; permanent
+                // skips are spent and fall through to the sequence commit.
+                if any_read_failure {
+                    return HostTypedCapture::Unchanged(last_sequence);
+                }
+            }
+            ClipboardRead::Unavailable => retry = true,
+            ClipboardRead::Present(_) | ClipboardRead::Absent => {}
+        }
+    }
+    if policy.allows_host_to_guest(ClipKind::Image) {
+        match read_image() {
+            ClipboardRead::Present(png) if !png.is_empty() => {
+                if u64::try_from(png.len()).unwrap_or(u64::MAX) <= policy.limits.max_image_bytes {
+                    return HostTypedCapture::Image { sequence, png };
+                }
+            }
+            ClipboardRead::Unavailable => retry = true,
+            ClipboardRead::Present(_) | ClipboardRead::Absent => {}
+        }
+    }
+    if retry {
+        HostTypedCapture::Unchanged(last_sequence)
     } else {
-        None
-    };
-    if let Some(paths) = clipboard_paths {
-        let (entries, any_read_failure) =
-            capture_files_with_cap(&paths, policy.limits.max_files_bytes);
-        if !entries.is_empty() {
-            return HostTypedCapture::Files { sequence, entries };
-        }
-        // Nothing syncable was captured. If any read actually failed,
-        // keep the old sequence so the next tick retries instead of
-        // advancing past a change whose bytes were never captured.
-        // Permanent-only emptiness advances to the new sequence below
-        // (the content is spent; re-probing it every tick would not help).
-        if any_read_failure {
-            return HostTypedCapture::Unchanged(last_sequence);
-        }
+        HostTypedCapture::Unchanged(sequence)
     }
-    if policy.allows_host_to_guest(ClipKind::Image)
-        && let Some(png) = reims_platform::read_clipboard_image_png()
-        && !png.is_empty()
-        && u64::try_from(png.len()).unwrap_or(u64::MAX) <= policy.limits.max_image_bytes
-    {
-        return HostTypedCapture::Image { sequence, png };
-    }
-    HostTypedCapture::Unchanged(sequence)
 }
 
 /// The fingerprint a capture will stamp when posted (empty for an
@@ -711,7 +741,7 @@ pub(crate) fn post_typed_clipboard(
     method: reims_guest_bridge::ClipboardMethod,
     seen_id: u64,
     locale: crate::i18n::Locale,
-) -> Result<String, String> {
+) -> Result<String, ClipboardPostError> {
     let Some(length) = typed_payload_len(capture, method) else {
         return Ok(String::new());
     };
@@ -726,7 +756,7 @@ pub(crate) fn post_typed_clipboard(
     let agent = crate::http::loopback_agent(std::time::Duration::from_secs(120));
     let url = format!("http://127.0.0.1:{port}/clipboard.json");
     let mut body = TypedPayloadBody::new(capture, method);
-    agent
+    let result = agent
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         // Same causal stamps as the legacy text post (see `post_clipboard`).
@@ -736,18 +766,10 @@ pub(crate) fn post_typed_clipboard(
         // ureq honors an explicit length and frames the streamed body with
         // it instead of chunked encoding, which the bridge does not parse.
         .header("Content-Length", length.to_string())
-        .send(ureq::SendBody::from_reader(&mut body))
+        .send(ureq::SendBody::from_reader(&mut body));
+    result
         .map(|_| fingerprint)
-        .map_err(|error| {
-            // Only a failed post needs the bundle.
-            crate::i18n::Translator::new(locale).format_args(
-                "clip-write-failed",
-                Some(&crate::i18n::make_args([(
-                    "error",
-                    crate::i18n::owned_arg(error.to_string()),
-                )])),
-            )
-        })
+        .map_err(|error| super::clipboard_post_failure(&error, locale))
 }
 
 /// Mints the opaque claim token for one press attempt: pid, a process-wide
@@ -934,15 +956,16 @@ pub(crate) fn guest_typed_clipboard(
         reims_guest_bridge::ClipboardKind::Image => ClipKind::Image,
     };
     if !policy.allows_guest_to_host(kind) {
-        return Ok(GuestTypedClipboard::Forbidden { id });
+        return Ok(GuestTypedClipboard::Forbidden { id, kind });
     }
     // Exhaustive over the typed kind: an unknown kind string now fails
     // the `ClipboardMeta` parse above instead of reaching this match.
     match meta.kind {
         reims_guest_bridge::ClipboardKind::Text => {
-            if id == since && id != 0 {
-                return Ok(GuestTypedClipboard::Unchanged { id });
-            }
+            // No `id == since` guard: the bridge answers 200 after a
+            // changed-during-wait even when a restart made the new id
+            // collide with the stale cursor, and that payload must be
+            // delivered (its echo/guards live in the handler).
             let text = meta.text.unwrap_or_default();
             Ok(GuestTypedClipboard::Text { id, text })
         }
@@ -950,8 +973,7 @@ pub(crate) fn guest_typed_clipboard(
             let files = &meta.files;
             let fingerprint =
                 files_fingerprint(files.iter().map(|entry| (entry.name.as_str(), entry.size)));
-            if id == since || (!posted_fingerprint.is_empty() && fingerprint == posted_fingerprint)
-            {
+            if !posted_fingerprint.is_empty() && fingerprint == posted_fingerprint {
                 return Ok(GuestTypedClipboard::Unchanged { id });
             }
             let is_drag = meta.method == Some(reims_guest_bridge::ClipboardMethod::Drag);
@@ -1183,9 +1205,6 @@ pub(crate) fn guest_typed_clipboard(
         }
         reims_guest_bridge::ClipboardKind::Image => {
             let size = meta.size.unwrap_or(0);
-            if id == since {
-                return Ok(GuestTypedClipboard::Unchanged { id });
-            }
             let url = format!("http://127.0.0.1:{port}/clipboard/image");
             let mut image_response = agent
                 .get(&url)

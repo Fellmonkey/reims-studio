@@ -8,6 +8,62 @@ use super::linux_clipboard::{
 };
 use super::{build_hdrop, dib_bytes_to_png, dib_to_png, parse_hdrop};
 
+/// The clipboard image reader snapshots owned raw bytes under the lock and
+/// converts them only after the guard dropped: the conversion helper runs
+/// on owned slices, prefers a convertible DIB, falls back to a directly
+/// published PNG with a valid signature, and rejects garbage.
+#[cfg(windows)]
+#[test]
+fn image_snapshot_converts_owned_bytes_outside_the_clipboard_guard() {
+    let dib = build_dib(40, 40, 1, 1, 0, &[0xFFFF_0000]);
+    let converted =
+        super::windows::image_snapshot_png(Some(&dib), None).expect("dib converts to png");
+    assert_eq!(
+        &converted[0..8],
+        &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+    let decoded = image::load_from_memory(&converted).expect("decodable png");
+    assert_eq!((decoded.width(), decoded.height()), (1, 1));
+    assert_eq!(decoded.to_rgba8().as_raw().as_slice(), &[255, 0, 0, 255]);
+
+    let direct = b"\x89PNG\r\n\x1a\ndirect".to_vec();
+    assert_eq!(
+        super::windows::image_snapshot_png(None, Some(&direct)),
+        Some(direct.clone()),
+        "a valid direct PNG snapshot passes through"
+    );
+    assert_eq!(
+        super::windows::image_snapshot_png(Some(&dib), Some(&direct)),
+        Some(converted),
+        "the DIB snapshot wins over the direct PNG"
+    );
+    assert_eq!(
+        super::windows::image_snapshot_png(Some(b"not a dib"), Some(&direct)),
+        Some(direct),
+        "an undecodable DIB falls back to the direct PNG"
+    );
+    assert_eq!(
+        super::windows::image_snapshot_png(None, Some(b"not png")),
+        None
+    );
+    assert_eq!(super::windows::image_snapshot_png(None, None), None);
+}
+
+/// The pure conversion primitives the Windows snapshot helper composes:
+/// a DIB converts to a valid PNG signature and the direct-PNG check
+/// rejects non-PNG bytes on every host.
+#[test]
+fn dib_snapshot_primitives_convert_and_validate_on_every_host() {
+    let dib = build_dib(40, 40, 1, 1, 0, &[0xFFFF_0000]);
+    let converted = dib_bytes_to_png(&dib).expect("dib converts to png");
+    assert_eq!(
+        &converted[0..8],
+        &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+    assert!(reims_core::contracts::has_png_signature(&converted));
+    assert!(!reims_core::contracts::has_png_signature(b"not png"));
+}
+
 #[test]
 fn hdrop_round_trip_including_unicode() {
     let paths = vec![
@@ -682,11 +738,17 @@ fn linux_clipboard_tools_round_trip() {
     }
     let paths = vec![PathBuf::from("/tmp/reims-clipboard-probe.txt")];
     assert!(super::write_clipboard_files(&paths), "write files via tool");
-    assert_eq!(super::read_clipboard_files(), Some(paths));
+    assert_eq!(
+        super::read_clipboard_files(),
+        super::ClipboardRead::Present(paths)
+    );
 
     let png = dib_to_png(1, 1, false, &[0, 0, 255, 255]).expect("probe png");
     assert!(super::write_clipboard_png(&png), "write png via tool");
-    assert_eq!(super::read_clipboard_image_png(), Some(png));
+    assert_eq!(
+        super::read_clipboard_image_png(),
+        super::ClipboardRead::Present(png)
+    );
 }
 
 /// Stub-helper probe for the Linux sequence fingerprint: a fake

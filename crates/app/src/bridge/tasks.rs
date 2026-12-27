@@ -72,10 +72,13 @@ fn bridge_get_text(
         .map_err(|error| cached_error_text(locale, body_key, error))
 }
 
-/// One typed host capture on a worker thread.
+/// One typed host capture on a worker thread. `generation` identifies the
+/// capture round that requested it, so a late answer from an older round
+/// is recognized and ignored by the handler.
 pub(crate) fn host_typed_capture_task(
     last_sequence: u32,
     policy: reims_core::prelude::ClipboardPolicy,
+    generation: u64,
 ) -> Task<Message> {
     // A panicked worker must fall back to the *last* sequence, not 0:
     // reporting 0 would look like "sequence unknown" and force a full
@@ -87,7 +90,12 @@ pub(crate) fn host_typed_capture_task(
                 .await
                 .unwrap_or(HostTypedCapture::Unchanged(fallback_sequence))
         },
-        Message::HostTypedClipboard,
+        move |capture| {
+            Message::HostTypedClipboard(crate::bridge::HostTypedCaptureAnswer {
+                generation,
+                capture,
+            })
+        },
     )
 }
 
@@ -101,6 +109,7 @@ pub(crate) fn typed_clipboard_post_task(
     method: reims_guest_bridge::ClipboardMethod,
     seen_id: u64,
     locale: crate::i18n::Locale,
+    generation: u64,
 ) -> Task<Message> {
     // The sequence travels with the post result: the caller stamps it
     // only on success, so a failed post re-captures/reposts next tick
@@ -119,9 +128,16 @@ pub(crate) fn typed_clipboard_post_task(
                     .map(|fingerprint| (fingerprint, sequence))
             })
             .await
-            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+            .unwrap_or_else(|error| {
+                Err(crate::bridge::ClipboardPostError {
+                    status: None,
+                    message: format!("clipboard task failed: {error}"),
+                })
+            })
         },
-        Message::TypedClipboardPosted,
+        move |result| {
+            Message::TypedClipboardPosted(crate::bridge::HostTypedPosted { generation, result })
+        },
     )
 }
 

@@ -4,7 +4,7 @@ use iced::{Task, clipboard};
 
 use reims_core::prelude::{ClipKind, ClipboardPolicy};
 
-use crate::bridge::ClipboardWrite;
+use crate::bridge::{ClipboardPostError, ClipboardWrite};
 use crate::ui::theme::Notice;
 use crate::{Message, Studio, current_clipboard_policy, post_clipboard};
 
@@ -15,44 +15,140 @@ use super::bridge_credentials;
 /// must not retry at tick speed forever and block every later payload.
 const MAX_GUEST_TEXT_WRITE_ATTEMPTS: u32 = 3;
 
+/// Failed host OS apply attempts tolerated for one guest files/image
+/// payload before its id is consumed; the staged folder stays as delivery.
+const MAX_GUEST_TYPED_APPLY_ATTEMPTS: u32 = 3;
+
+/// Upper bound of the tick backoff (eight fast ticks, about two seconds).
+const MAX_BACKOFF_TICKS: u64 = 8;
+
+/// Tick delay after `failures` consecutive failures: 2, 4, then 8 ticks.
+fn backoff_ticks(failures: u32) -> u64 {
+    (1_u64 << failures.clamp(1, 3)).min(MAX_BACKOFF_TICKS)
+}
+
+/// Closes the host capture round's slot and clears its pending text/echo.
+fn finish_capture(studio: &mut Studio) {
+    studio.bridge.clipboard_capture_pending = false;
+    studio.bridge.clipboard_pending_text = None;
+    studio.bridge.clipboard_expected_host_text = None;
+}
+
+/// Marks a guest payload applied/consumed: advances both causal cursors,
+/// resets the payload retry budget, and clears the old text echo guards so
+/// a later host text equal to the pre-files/image text is posted again.
+fn advance_guest_payload(studio: &mut Studio, id: u64) {
+    studio.bridge.clipboard_applied_id = id;
+    studio.bridge.clipboard_guest_since = id;
+    studio.bridge.clipboard_guest_typed_retry = None;
+    studio.bridge.clipboard_local.clear();
+    studio.bridge.clipboard_remote.clear();
+    clear_forbidden_skip_if_passed(studio, id);
+}
+
+/// Drops a remembered policy-forbidden payload once a newer id was consumed.
+fn clear_forbidden_skip_if_passed(studio: &mut Studio, id: u64) {
+    if studio
+        .bridge
+        .clipboard_forbidden_skip
+        .is_some_and(|(skipped, _)| id >= skipped)
+    {
+        studio.bridge.clipboard_forbidden_skip = None;
+    }
+}
+
+/// Counts one failed guest files/image apply. Returns `true` when the
+/// attempt budget is spent and the payload was consumed (the staged copy
+/// is the delivery), `false` while it will be retried after the backoff.
+fn record_failed_typed_attempt(studio: &mut Studio, id: u64) -> bool {
+    let attempts = match studio.bridge.clipboard_guest_typed_retry {
+        Some((retry_id, attempts)) if retry_id == id => attempts.saturating_add(1),
+        _ => 1,
+    };
+    if attempts < MAX_GUEST_TYPED_APPLY_ATTEMPTS {
+        studio.bridge.clipboard_guest_typed_retry = Some((id, attempts));
+        studio.bridge.clipboard_guest_retry_tick =
+            studio.ticks.saturating_add(backoff_ticks(attempts));
+        false
+    } else {
+        advance_guest_payload(studio, id);
+        true
+    }
+}
+
+/// Logs one host post failure content-free, forgets the probed sequence so
+/// the content is captured again, and backs off repeated failures (a 409
+/// stale conflict always backs off; other failures after the first).
+fn record_host_post_failure(studio: &mut Studio, error: &ClipboardPostError) {
+    studio.bridge.clipboard_probe_sequence = 0;
+    let failures = studio.bridge.clipboard_host_failures.saturating_add(1);
+    studio.bridge.clipboard_host_failures = failures;
+    if error.is_stale_conflict() || failures >= 2 {
+        studio.bridge.clipboard_host_retry_tick =
+            studio.ticks.saturating_add(backoff_ticks(failures));
+    }
+    studio.push_log(
+        studio
+            .locale
+            .tr_error("act-clipboard-push-failed-log", error),
+    );
+}
+
 /// Pushes one changed host text value to the bridge. The post carries the
 /// text back in its answer, so the echo guards are stamped only once the
 /// bridge accepted it (a failed post leaves them untouched and the next
 /// tick retries the same content).
-fn post_host_text_task(studio: &Studio, port: u16, token: String, value: String) -> Task<Message> {
+fn post_host_text_task(
+    studio: &Studio,
+    port: u16,
+    token: String,
+    value: String,
+    generation: u64,
+) -> Task<Message> {
     let locale = studio.locale.active;
     let seen_id = studio.bridge.clipboard_seen_id();
+    let accepted = value.clone();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                post_clipboard(port, &token, seen_id, &value, locale).map(|()| value)
+                post_clipboard(port, &token, seen_id, &value, locale).map(|()| accepted)
             })
             .await
-            .unwrap_or_else(|error| Err(format!("clipboard task failed: {error}")))
+            .unwrap_or_else(|error| {
+                Err(ClipboardPostError {
+                    status: None,
+                    message: format!("clipboard task failed: {error}"),
+                })
+            })
         },
-        Message::ClipboardPosted,
+        move |result| {
+            Message::ClipboardPosted(crate::bridge::HostTextPosted { generation, result })
+        },
     )
 }
 
 /// Probes the host clipboard sequence on a worker and delivers it through
-/// the existing capture-answer message, whose `Unchanged` arm stamps the
-/// sequence (and makes the one text decision the capture path already
-/// makes). On Linux the probe spawns the bundled clip-tool helper (a
-/// targets query plus at most one content read, both bounded), so it must
-/// never run on the iced update thread; on Windows it is a cheap OS call,
-/// but routing both through the worker keeps the handler uniform.
+/// its own probe message: the answer only stamps the typed-capture
+/// sequence and releases the probe slot, never consuming pending text or
+/// the capture round's pending state. On Linux the probe spawns the
+/// bundled clip-tool helper, so it must never run on the update thread.
 fn probe_host_sequence_task(studio: &mut Studio) -> Task<Message> {
-    // Hold the capture slot until the answer lands: the tick must not read
-    // the clipboard we just wrote while its sequence is still unknown (the
-    // `Unchanged` arm clears the flag when it stamps the sequence).
-    studio.bridge.clipboard_capture_pending = true;
+    studio.bridge.clipboard_probe_generation =
+        studio.bridge.clipboard_probe_generation.wrapping_add(1);
+    let generation = studio.bridge.clipboard_probe_generation;
+    studio.bridge.clipboard_probe_pending = true;
     Task::perform(
         async move {
             tokio::task::spawn_blocking(reims_platform::clipboard_sequence)
                 .await
                 .unwrap_or(0)
         },
-        |sequence| Message::HostTypedClipboard(crate::HostTypedCapture::Unchanged(sequence)),
+        move |sequence| {
+            Message::HostClipboardSequence(crate::bridge::HostSequenceProbe {
+                generation,
+                sequence,
+            })
+        },
     )
 }
 
@@ -70,11 +166,29 @@ fn guest_typed_task(studio: &mut Studio, port: u16, token: String) -> Task<Messa
     )
 }
 
+/// Re-offers a guest payload skipped as policy-forbidden when the current
+/// policy allows its kind again: rewinds the longpoll position once.
+pub(crate) fn refresh_forbidden_skip(studio: &mut Studio, policy: &ClipboardPolicy) -> bool {
+    let Some((id, kind)) = studio.bridge.clipboard_forbidden_skip else {
+        return false;
+    };
+    if !policy.allows_guest_to_host(kind) {
+        return false;
+    }
+    studio.bridge.clipboard_forbidden_skip = None;
+    if studio.bridge.clipboard_guest_since == id {
+        studio.bridge.clipboard_guest_since = id.saturating_sub(1);
+    }
+    true
+}
+
 /// Restarts the guest longpoll when the current policy still lets any
 /// kind travel guest-to-host; otherwise the contour parks until a tick
 /// (or a policy change) makes it worthwhile again.
 pub(super) fn restart_guest_longpoll(studio: &mut Studio) -> Task<Message> {
-    if !current_clipboard_policy(studio).allows_any_guest_to_host() {
+    let policy = current_clipboard_policy(studio);
+    let _ = refresh_forbidden_skip(studio, &policy);
+    if !policy.allows_any_guest_to_host() {
         return Task::none();
     }
     let Some((port, token)) = bridge_credentials(studio) else {
@@ -92,6 +206,7 @@ fn host_text_decision(
     token: String,
     text: Option<String>,
     policy: &ClipboardPolicy,
+    generation: u64,
 ) -> Task<Message> {
     let changed = policy.allows_host_to_guest(ClipKind::Text)
         && text.as_deref().is_some_and(|value| {
@@ -100,12 +215,13 @@ fn host_text_decision(
                 && value != studio.bridge.clipboard_remote
         });
     if let Some(value) = text.filter(|_| changed) {
-        // No echo stamp here: `Message::ClipboardPosted` stamps both
-        // markers with the posted text only on success, so a failed post
-        // is retried by the next capture round instead of being lost.
-        post_host_text_task(studio, port, token, value)
+        // Optimistic echo guard: the guest longpoll may return this same
+        // host-origin payload before the POST reply lands; it must not be
+        // written back to the OS clipboard. Cleared on the post result.
+        studio.bridge.clipboard_expected_host_text = Some(value.clone());
+        post_host_text_task(studio, port, token, value, generation)
     } else {
-        studio.bridge.clipboard_capture_pending = false;
+        finish_capture(studio);
         Task::none()
     }
 }
@@ -114,44 +230,97 @@ fn host_text_decision(
 /// guest longpoll answers.
 pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Message> {
     match message {
-        Message::HostClipboardRead(text) => {
+        Message::HostClipboardRead(answer) => {
+            let crate::bridge::HostClipboardReadAnswer { generation, result } = answer;
+            if generation != studio.bridge.clipboard_capture_generation
+                || !studio.bridge.clipboard_capture_pending
+            {
+                return Task::none();
+            }
             let Some((port, token)) = bridge_credentials(studio) else {
-                studio.bridge.clipboard_capture_pending = false;
-                studio.bridge.clipboard_pending_text = None;
+                studio.bridge.clipboard_probe_sequence = 0;
+                finish_capture(studio);
                 return Task::none();
             };
             let policy = current_clipboard_policy(studio);
             if !policy.enabled {
-                studio.bridge.clipboard_capture_pending = false;
-                studio.bridge.clipboard_pending_text = None;
+                studio.bridge.clipboard_probe_sequence = 0;
+                finish_capture(studio);
                 return Task::none();
             }
-            // With files or images allowed host-to-guest, the typed
-            // capture runs first in the same capture slot: files/image
-            // win over text, and the text decision is deferred to the
-            // capture's answer (its sequence guard means an unchanged
-            // clipboard costs one cheap probe). With neither typed kind
-            // allowed the capture never spawns at all.
-            if policy.allows_host_to_guest(ClipKind::Files)
-                || policy.allows_host_to_guest(ClipKind::Image)
-            {
-                studio.bridge.clipboard_pending_text = text;
-                return crate::host_typed_capture_task(studio.bridge.clipboard_sequence, policy);
+            match result {
+                Err(error) => {
+                    // Busy/unreadable clipboard: forget the probed sequence
+                    // so the next tick retries even when the OS sequence is
+                    // unchanged; log the first failure of a streak only.
+                    studio.bridge.clipboard_probe_sequence = 0;
+                    studio.bridge.clipboard_capture_failures =
+                        studio.bridge.clipboard_capture_failures.saturating_add(1);
+                    if studio.bridge.clipboard_capture_failures == 1 {
+                        studio.push_log(
+                            studio
+                                .locale
+                                .tr_error("act-clipboard-push-failed-log", error),
+                        );
+                    }
+                    finish_capture(studio);
+                    Task::none()
+                }
+                Ok(text) => {
+                    studio.bridge.clipboard_capture_failures = 0;
+                    // With files or images allowed host-to-guest, the typed
+                    // capture runs first in the same capture slot: files or
+                    // image win over text, and the text decision is deferred
+                    // to the capture's answer.
+                    if policy.allows_host_to_guest(ClipKind::Files)
+                        || policy.allows_host_to_guest(ClipKind::Image)
+                    {
+                        studio.bridge.clipboard_pending_text = text;
+                        return crate::host_typed_capture_task(
+                            studio.bridge.clipboard_sequence,
+                            policy,
+                            generation,
+                        );
+                    }
+                    host_text_decision(studio, port, token, text, &policy, generation)
+                }
             }
-            host_text_decision(studio, port, token, text, &policy)
         }
-        Message::HostTypedClipboard(capture) => {
+        Message::HostTypedClipboard(answer) => {
+            let crate::bridge::HostTypedCaptureAnswer {
+                generation,
+                capture,
+            } = answer;
+            if generation != studio.bridge.clipboard_capture_generation
+                || !studio.bridge.clipboard_capture_pending
+            {
+                return Task::none();
+            }
             let Some((port, token)) = bridge_credentials(studio) else {
-                studio.bridge.clipboard_capture_pending = false;
-                studio.bridge.clipboard_pending_text = None;
+                studio.bridge.clipboard_probe_sequence = 0;
+                finish_capture(studio);
                 return Task::none();
             };
             let policy = current_clipboard_policy(studio);
+            if !policy.enabled {
+                studio.bridge.clipboard_probe_sequence = 0;
+                finish_capture(studio);
+                return Task::none();
+            }
             match capture {
                 crate::HostTypedCapture::Unchanged(sequence) => {
+                    let previous = studio.bridge.clipboard_sequence;
                     studio.bridge.clipboard_sequence = sequence;
+                    // A busy/unreadable typed read returns the previous
+                    // sequence: keep it uncommitted and forget the probe so
+                    // the next tick retries (absent format advances to the
+                    // new sequence and needs no retry).
+                    let probe_sequence = studio.bridge.clipboard_probe_sequence;
+                    if sequence == previous && probe_sequence != 0 && sequence != probe_sequence {
+                        studio.bridge.clipboard_probe_sequence = 0;
+                    }
                     let text = studio.bridge.clipboard_pending_text.take();
-                    host_text_decision(studio, port, token, text, &policy)
+                    host_text_decision(studio, port, token, text, &policy, generation)
                 }
                 crate::HostTypedCapture::Files { sequence, entries }
                     if policy.allows_host_to_guest(ClipKind::Files) =>
@@ -161,9 +330,9 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // here: both land only when the post succeeds (see
                     // TypedClipboardPosted below), so a failed post
                     // re-captures/reposts on the next tick. The method
-                    // is decided here, while the pending frontmost
-                    // send (if this capture is its payload coming
-                    // back) still names its origin.
+                    // is decided here, while the pending frontmost send
+                    // (if this capture is its payload coming back) still
+                    // names its origin.
                     let capture = crate::HostTypedCapture::Files { sequence, entries };
                     let method = crate::method_for_capture(
                         &capture,
@@ -180,6 +349,7 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         method,
                         studio.bridge.clipboard_seen_id(),
                         studio.locale.active,
+                        generation,
                     )
                 }
                 crate::HostTypedCapture::Image { sequence, png }
@@ -205,57 +375,75 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         method,
                         studio.bridge.clipboard_seen_id(),
                         studio.locale.active,
+                        generation,
                     )
                 }
-                // The policy changed between capture and answer: spend
-                // the sequence (re-capturing would only re-find the
-                // same disallowed payload) and let the text decision run.
-                crate::HostTypedCapture::Files { sequence, .. }
-                | crate::HostTypedCapture::Image { sequence, .. } => {
-                    studio.bridge.clipboard_sequence = sequence;
+                // The policy changed between capture and answer: do not
+                // spend the sequence (the kind may be allowed again later);
+                // forget the probe so the next tick retries while the text
+                // decision still runs.
+                crate::HostTypedCapture::Files { .. } | crate::HostTypedCapture::Image { .. } => {
+                    studio.bridge.clipboard_probe_sequence = 0;
                     let text = studio.bridge.clipboard_pending_text.take();
-                    host_text_decision(studio, port, token, text, &policy)
+                    host_text_decision(studio, port, token, text, &policy, generation)
                 }
             }
         }
-        Message::TypedClipboardPosted(result) => {
+        Message::HostClipboardSequence(probe) => {
+            let crate::bridge::HostSequenceProbe {
+                generation,
+                sequence,
+            } = probe;
+            if generation == studio.bridge.clipboard_probe_generation
+                && studio.bridge.clipboard_probe_pending
+            {
+                studio.bridge.clipboard_probe_pending = false;
+                studio.bridge.clipboard_sequence = sequence;
+            }
+            Task::none()
+        }
+        Message::TypedClipboardPosted(posted) => {
+            let crate::bridge::HostTypedPosted { generation, result } = posted;
+            if generation != studio.bridge.clipboard_capture_generation
+                || !studio.bridge.clipboard_capture_pending
+            {
+                return Task::none();
+            }
             match result {
                 Ok((fingerprint, sequence)) => {
-                    // Stamp the sequence always; the fingerprint only
-                    // when the post carried a payload (empty is the
-                    // `Unchanged` sentinel — nothing was posted).
                     studio.bridge.clipboard_sequence = sequence;
                     if !fingerprint.is_empty() {
                         studio.bridge.clipboard_posted_fingerprint = fingerprint;
+                        // Typed content is now the latest sync: the text
+                        // echo guards from before the files/image round
+                        // must not swallow a later equal host text.
+                        studio.bridge.clipboard_local.clear();
+                        studio.bridge.clipboard_remote.clear();
                     }
+                    studio.bridge.clipboard_host_failures = 0;
+                    studio.bridge.clipboard_host_retry_tick = 0;
                     studio.push_log(studio.locale.tr("act-clipboard-pushed-log"));
                 }
-                // Stamp nothing: the next tick re-captures and reposts.
-                // The Windows capture probe is forgotten too: it remembered
-                // this clipboard sequence when the round started, and a
-                // failed post never delivered that content - retrying it
-                // beats waiting for the next clipboard change (a transient
-                // failure, e.g. a Windows ephemeral-port collision under the
-                // agent's longpoll storm, would otherwise lose the paste).
-                Err(error) => {
-                    studio.bridge.clipboard_probe_sequence = 0;
-                    studio.push_log(
-                        studio
-                            .locale
-                            .tr_error("act-clipboard-push-failed-log", error),
-                    );
-                }
+                Err(error) => record_host_post_failure(studio, &error),
             }
-            // The capture contour ends here; the guest contour runs on
-            // its own longpoll and is not chained from a host post.
-            studio.bridge.clipboard_capture_pending = false;
+            finish_capture(studio);
             Task::none()
         }
         Message::GuestTypedClipboard(result) => {
             studio.bridge.clipboard_guest_pending = false;
-            let Ok(outcome) = result else {
-                return Task::none();
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let failures = studio.bridge.clipboard_guest_failures.saturating_add(1);
+                    studio.bridge.clipboard_guest_failures = failures;
+                    studio.bridge.clipboard_guest_retry_tick =
+                        studio.ticks.saturating_add(backoff_ticks(failures));
+                    studio.push_log(studio.locale.tr_error("clip-read-failed", error));
+                    return Task::none();
+                }
             };
+            studio.bridge.clipboard_guest_failures = 0;
+            studio.bridge.clipboard_guest_retry_tick = 0;
             let policy = current_clipboard_policy(studio);
             match outcome {
                 // A `304` timeout (or an echo already consumed): restart
@@ -263,17 +451,25 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                 crate::GuestTypedClipboard::Unchanged { id } => {
                     // An echo or already-applied payload; move the poll
                     // position past it or the next longpoll reads the same
-                    // payload again in a tight loop (live: hundreds of
-                    // reads/s until the Windows ephemeral ports ran out).
+                    // payload again in a tight loop.
                     if id > studio.bridge.clipboard_guest_since {
                         studio.bridge.clipboard_guest_since = id;
                     }
+                    clear_forbidden_skip_if_passed(studio, id);
                     restart_guest_longpoll(studio)
                 }
-                // Policy forbids this kind guest-to-host: never applied,
-                // only the longpoll since advances past it.
-                crate::GuestTypedClipboard::Forbidden { id } => {
+                // Policy forbids this kind guest-to-host: never applied.
+                // Advance past it and remember it so the next policy that
+                // allows the kind rewinds and re-offers the payload. When
+                // the current policy already allows it again (changed
+                // mid-longpoll), park for the tick to re-poll from behind
+                // the skipped id instead of consuming it.
+                crate::GuestTypedClipboard::Forbidden { id, kind } => {
                     studio.bridge.clipboard_guest_since = id;
+                    studio.bridge.clipboard_forbidden_skip = Some((id, kind));
+                    if policy.allows_guest_to_host(kind) {
+                        return Task::none();
+                    }
                     restart_guest_longpoll(studio)
                 }
                 crate::GuestTypedClipboard::Text { id, text } => {
@@ -281,13 +477,17 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // changed between the worker's read and this answer.
                     if !policy.allows_guest_to_host(ClipKind::Text) {
                         studio.bridge.clipboard_guest_since = id;
+                        studio.bridge.clipboard_forbidden_skip = Some((id, ClipKind::Text));
                         return restart_guest_longpoll(studio);
                     }
-                    // Echo or empty: nothing to write, consume it. (The
-                    // longpoll `since` is what fences delivery.)
+                    clear_forbidden_skip_if_passed(studio, id);
+                    // Echo, empty, or the host's own text POST still in
+                    // flight: nothing to write, consume it.
                     if text.is_empty()
                         || text == studio.bridge.clipboard_remote
                         || text == studio.bridge.clipboard_local
+                        || Some(text.as_str())
+                            == studio.bridge.clipboard_expected_host_text.as_deref()
                     {
                         studio.bridge.clipboard_applied_id = id;
                         studio.bridge.clipboard_guest_since = id;
@@ -301,9 +501,8 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // The payload counts as applied and the echo guards are
                     // stamped only once the OS write confirms (see
                     // GuestTextWritten): until then the host clipboard still
-                    // holds the old content, which must not be re-captured
-                    // and posted back as a newer host copy.
-                    studio.bridge.clipboard_capture_pending = true;
+                    // holds the old content, which must not be re-captured.
+                    studio.bridge.clipboard_guest_write_pending = true;
                     let written = text.clone();
                     clipboard::write(text).map(move |result| Message::GuestTextWritten {
                         id,
@@ -314,33 +513,14 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                 crate::GuestTypedClipboard::Files { id, dir, delivery } => {
                     if !policy.allows_guest_to_host(ClipKind::Files) {
                         studio.bridge.clipboard_guest_since = id;
+                        studio.bridge.clipboard_forbidden_skip = Some((id, ClipKind::Files));
                         return restart_guest_longpoll(studio);
                     }
-                    // Only a settled outcome may mark the payload consumed:
-                    // a folder delivery landed by definition, `Applied` sits
-                    // on the OS clipboard and `Unsupported` means no backend
-                    // exists (the staged folder IS the delivery). `Failed`
-                    // keeps the payload for the next poll instead of acking
-                    // it away.
-                    let settled = match &delivery {
-                        crate::bridge::FilesDelivery::Folder { .. }
-                        | crate::bridge::FilesDelivery::Drag { .. } => true,
-                        crate::bridge::FilesDelivery::Clipboard(write) => write.is_settled(),
-                    };
-                    if settled {
-                        studio.bridge.clipboard_applied_id = id;
-                        studio.bridge.clipboard_guest_since = id;
-                    }
+                    clear_forbidden_skip_if_passed(studio, id);
                     studio.bridge.agent_active = true;
-                    // The host sequence suppresses re-capturing our own
-                    // clipboard write, but probing it on Linux spawns the
-                    // clip-tool helper (a targets query plus a content read,
-                    // both bounded): probe on a worker and deliver the value
-                    // through the existing capture-answer path, which only
-                    // stamps the sequence.
-                    let sequence_task = probe_host_sequence_task(studio);
                     match delivery {
                         crate::bridge::FilesDelivery::Folder { .. } => {
+                            advance_guest_payload(studio, id);
                             let text = studio.locale.tr_args(
                                 "act-guest-files-delivered-log",
                                 &crate::i18n::make_args([(
@@ -349,11 +529,15 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                 )]),
                             );
                             studio.push_log(text);
+                            Task::none()
                         }
                         crate::bridge::FilesDelivery::Drag { files } => {
                             let _ = files;
+                            advance_guest_payload(studio, id);
+                            Task::none()
                         }
                         crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Applied) => {
+                            advance_guest_payload(studio, id);
                             let count =
                                 std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
                             let text = studio.locale.tr_args(
@@ -364,11 +548,10 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                 ]),
                             );
                             studio.push_log(text);
-                            // Our own write is on the OS clipboard now: stamp
-                            // its fingerprint so the capture contour recognises
-                            // it as an echo instead of reposting the same files
-                            // back to the guest (a guest copy used to come back
-                            // as a host payload and land in a Desktop folder).
+                            // Our own write is on the OS clipboard now:
+                            // stamp its fingerprint so the longpoll
+                            // recognises it as an echo instead of reposting
+                            // the same files back to the guest.
                             let landed: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
                                 .map(|entries| {
                                     entries.flatten().map(|entry| entry.path()).collect()
@@ -379,8 +562,10 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                     &landed,
                                     policy.limits.max_files_bytes,
                                 );
+                            probe_host_sequence_task(studio)
                         }
                         crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Unsupported) => {
+                            advance_guest_payload(studio, id);
                             studio.status = Notice::warning(studio.locale.tr_args(
                                 "act-clipboard-files-staged",
                                 &crate::i18n::make_args([(
@@ -388,48 +573,56 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                     crate::i18n::owned_arg(dir.display().to_string()),
                                 )]),
                             ));
+                            Task::none()
                         }
                         crate::bridge::FilesDelivery::Clipboard(ClipboardWrite::Failed) => {
-                            studio.status = Notice::warning(studio.locale.tr_args(
-                                "act-clipboard-files-not-applied",
+                            let consumed = record_failed_typed_attempt(studio, id);
+                            let key = if consumed {
+                                "act-clipboard-files-staged"
+                            } else {
+                                "act-clipboard-files-not-applied"
+                            };
+                            let text = studio.locale.tr_args(
+                                key,
                                 &crate::i18n::make_args([(
                                     "path",
                                     crate::i18n::owned_arg(dir.display().to_string()),
                                 )]),
-                            ));
+                            );
+                            if consumed {
+                                studio.push_log(text.clone());
+                            }
+                            studio.status = Notice::warning(text);
+                            if consumed {
+                                restart_guest_longpoll(studio)
+                            } else {
+                                Task::none()
+                            }
                         }
                     }
-                    sequence_task
                 }
                 crate::GuestTypedClipboard::Image { id, dir, write } => {
                     if !policy.allows_guest_to_host(ClipKind::Image) {
                         studio.bridge.clipboard_guest_since = id;
+                        studio.bridge.clipboard_forbidden_skip = Some((id, ClipKind::Image));
                         return restart_guest_longpoll(studio);
                     }
-                    // Same contract as Files above: a settled write is
-                    // marked consumed; a failed one waits for the next
-                    // poll and retries.
-                    if write.is_settled() {
-                        studio.bridge.clipboard_applied_id = id;
-                        studio.bridge.clipboard_guest_since = id;
-                    }
+                    clear_forbidden_skip_if_passed(studio, id);
                     studio.bridge.agent_active = true;
-                    // Same off-thread sequence probe as the Files arm: on
-                    // Linux the probe spawns the clip-tool helper, which
-                    // must never run on the iced update thread.
-                    let sequence_task = probe_host_sequence_task(studio);
                     match write {
                         ClipboardWrite::Applied => {
+                            advance_guest_payload(studio, id);
                             studio.push_log(studio.locale.tr("act-clipboard-image-applied-log"));
                             // Same echo stamp as the files arm: the capture
                             // contour must not repost the image we just wrote.
-                            // Content-keyed, matching the capture side.
                             if let Ok(png) = std::fs::read(dir.join("image.png")) {
                                 studio.bridge.clipboard_posted_fingerprint =
                                     crate::bridge::image_fingerprint(&png);
                             }
+                            probe_host_sequence_task(studio)
                         }
                         ClipboardWrite::Unsupported => {
+                            advance_guest_payload(studio, id);
                             studio.status = Notice::warning(studio.locale.tr_args(
                                 "act-clipboard-image-staged",
                                 &crate::i18n::make_args([(
@@ -439,26 +632,50 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                                     ),
                                 )]),
                             ));
+                            Task::none()
                         }
                         ClipboardWrite::Failed => {
-                            studio.status = Notice::warning(
-                                studio.locale.tr("act-clipboard-image-not-applied"),
+                            let consumed = record_failed_typed_attempt(studio, id);
+                            let key = if consumed {
+                                "act-clipboard-image-staged"
+                            } else {
+                                "act-clipboard-image-not-applied"
+                            };
+                            let text = studio.locale.tr_args(
+                                key,
+                                &crate::i18n::make_args([(
+                                    "path",
+                                    crate::i18n::owned_arg(
+                                        dir.join("image.png").display().to_string(),
+                                    ),
+                                )]),
                             );
+                            if consumed {
+                                studio.push_log(text.clone());
+                            }
+                            studio.status = Notice::warning(text);
+                            if consumed {
+                                restart_guest_longpoll(studio)
+                            } else {
+                                Task::none()
+                            }
                         }
                     }
-                    sequence_task
                 }
             }
         }
         Message::GuestTextWritten { id, text, result } => {
-            studio.bridge.clipboard_capture_pending = false;
+            studio.bridge.clipboard_guest_write_pending = false;
             match result {
                 Ok(()) => {
                     studio.bridge.clipboard_text_retry = None;
+                    studio.bridge.clipboard_guest_failures = 0;
+                    studio.bridge.clipboard_guest_retry_tick = 0;
                     studio.bridge.clipboard_applied_id = id;
                     studio.bridge.clipboard_guest_since = id;
                     studio.bridge.clipboard_remote = text.clone();
                     studio.bridge.clipboard_local = text;
+                    clear_forbidden_skip_if_passed(studio, id);
                     // Stamp the sequence the write produced before the
                     // capture contour may read the clipboard again.
                     probe_host_sequence_task(studio)
@@ -466,8 +683,8 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                 Err(error) => {
                     // Keep the payload for a bounded number of retries:
                     // `since` stays behind so the next longpoll re-reads
-                    // it. The echo guards are untouched - the old host
-                    // content is still the real clipboard.
+                    // it after the backoff. The echo guards are untouched
+                    // - the old host content is still the real clipboard.
                     let attempts = match studio.bridge.clipboard_text_retry {
                         Some((retry_id, attempts)) if retry_id == id => attempts.saturating_add(1),
                         _ => 1,
@@ -476,6 +693,8 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         Notice::key_error("act-clipboard-text-not-applied", error.clone());
                     if attempts < MAX_GUEST_TEXT_WRITE_ATTEMPTS {
                         studio.bridge.clipboard_text_retry = Some((id, attempts));
+                        studio.bridge.clipboard_guest_retry_tick =
+                            studio.ticks.saturating_add(backoff_ticks(attempts));
                         Task::none()
                     } else {
                         // Budget exhausted: consume the id so the next
@@ -483,6 +702,9 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                         studio.bridge.clipboard_text_retry = None;
                         studio.bridge.clipboard_applied_id = id;
                         studio.bridge.clipboard_guest_since = id;
+                        clear_forbidden_skip_if_passed(studio, id);
+                        studio.bridge.clipboard_guest_failures = 0;
+                        studio.bridge.clipboard_guest_retry_tick = 0;
                         studio.push_log(studio.locale.tr_args(
                             "act-clipboard-text-skipped",
                             &crate::i18n::make_args([(
@@ -495,7 +717,13 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                 }
             }
         }
-        Message::ClipboardPosted(result) => {
+        Message::ClipboardPosted(posted) => {
+            let crate::bridge::HostTextPosted { generation, result } = posted;
+            if generation != studio.bridge.clipboard_capture_generation
+                || !studio.bridge.clipboard_capture_pending
+            {
+                return Task::none();
+            }
             match result {
                 Ok(text) => {
                     // The bridge accepted this text: stamp both echo guards
@@ -504,21 +732,13 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
                     // reposts it nor re-applies its echo.
                     studio.bridge.clipboard_local = text.clone();
                     studio.bridge.clipboard_remote = text;
+                    studio.bridge.clipboard_host_failures = 0;
+                    studio.bridge.clipboard_host_retry_tick = 0;
                     studio.push_log(studio.locale.tr("act-clipboard-pushed-log"));
                 }
-                // Same retry rule as `TypedClipboardPosted` above: a post
-                // that failed delivered nothing, so the probed sequence is
-                // forgotten and the next tick captures it again.
-                Err(error) => {
-                    studio.bridge.clipboard_probe_sequence = 0;
-                    studio.push_log(
-                        studio
-                            .locale
-                            .tr_error("act-clipboard-push-failed-log", error),
-                    );
-                }
+                Err(error) => record_host_post_failure(studio, &error),
             }
-            studio.bridge.clipboard_capture_pending = false;
+            finish_capture(studio);
             Task::none()
         }
         _ => Task::none(),
@@ -528,31 +748,49 @@ pub(super) fn on_clipboard(studio: &mut Studio, message: Message) -> Task<Messag
 #[cfg(test)]
 mod sequence_probe_tests {
     use super::probe_host_sequence_task;
-    use crate::HostTypedCapture;
+    use crate::Message;
 
-    /// The host-sequence probe runs as a worker task (never on the update
-    /// thread), holds the capture slot while it runs, and its answer lands
-    /// through the capture-answer path that stamps the sequence.
+    /// The sequence probe runs as a worker task (never on the update
+    /// thread), holds only its own probe slot (not the capture round's),
+    /// and its answer stamps the typed-capture sequence without touching
+    /// pending capture text or the capture slot.
     #[test]
-    fn a_probed_sequence_lands_through_the_capture_answer() {
+    fn a_probed_sequence_lands_through_its_own_probe_answer() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = crate::test_support::boot_with_root(directory.path());
         studio.bridge.clipboard_capture_pending = false;
+        studio.bridge.clipboard_probe_pending = false;
+        studio.bridge.clipboard_pending_text = Some(String::from("capture-text"));
 
         let task = probe_host_sequence_task(&mut studio);
         assert!(
-            studio.bridge.clipboard_capture_pending,
-            "the capture slot is held while the sequence is unknown"
+            studio.bridge.clipboard_probe_pending,
+            "the probe slot is held while the sequence is unknown"
+        );
+        assert!(
+            !studio.bridge.clipboard_capture_pending,
+            "the probe does not steal the capture round slot"
         );
         assert_eq!(task.units(), 1, "the probe runs as a worker task");
 
+        let generation = studio.bridge.clipboard_probe_generation;
         let _ = crate::update(
             &mut studio,
-            crate::Message::HostTypedClipboard(HostTypedCapture::Unchanged(77)),
+            Message::HostClipboardSequence(crate::bridge::HostSequenceProbe {
+                generation,
+                sequence: 77,
+            }),
         );
         assert_eq!(
             studio.bridge.clipboard_sequence, 77,
-            "the worker's answer stamps the sequence"
+            "the probe answer stamps the typed-capture sequence"
         );
+        assert!(!studio.bridge.clipboard_probe_pending);
+        assert_eq!(
+            studio.bridge.clipboard_pending_text.as_deref(),
+            Some("capture-text"),
+            "a probe answer never consumes the capture round's pending text"
+        );
+        assert!(!studio.bridge.clipboard_capture_pending);
     }
 }
