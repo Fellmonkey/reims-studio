@@ -532,14 +532,7 @@ guest agent:
   `qemu-img convert -c` and `compression_type=zstd` after the same host
   free-space preflight; the rewritten image still passes `qemu-img check` and
   the journaled swap, and the CLI JSON adds `"compressed"`.
-- **Guest trim first.** While the VM is running with a connected guest app
-  service, the Dashboard Snapshots card action **Reclaim free space in macOS**
-  wakes a paused Stream session, submits `shrink_preflight` and then `shrink`
-  through the guest app service (APFS `diskutil apfs trimspace` in the guest),
-  and reports the trimmed and free bytes, or why the volume cannot be trimmed
-  (non-APFS or trim unsupported). It never stops the VM or compacts
-  automatically; stop the VM afterwards and compact to return the freed space
-  to the host. The engine drive keeps `discard=unmap` with
+- **Drive discard.** The engine drive keeps `discard=unmap` with
   `discard-no-unref=on` on NVMe/virtio qcow2 v3, and the Stream profile adds
   `detect-zeroes=on`.
 - **Installer image removal** is opt-in only. Once macOS is installed the
@@ -630,11 +623,13 @@ guest agent:
 - **Disk hygiene limits.** Compressed compaction uses the conservative
   free-space preflight of the uncompressed path and needs room for a full
   second image plus the safety margin; the compression choice is per run and
-  not saved. Guest trim needs a running VM with a connected guest app service
-  and an APFS volume reporting TRIM support, and has no CLI command yet (use
-  the Dashboard Snapshots card). `installer.img` removal is refused while a
-  suspend snapshot references the installer, and removing it means a
-  reinstall needs the installer again.
+  not saved. macOS has no user-space command to force APFS TRIM (`diskutil
+  apfs` has no such verb; APFS trims automatically when a volume or device
+  supports it), so the launcher offers only offline compaction/compression;
+  the guest protocol retains reserved `shrink_preflight`/`shrink` operations
+  that are not wired. `installer.img` removal is refused while a suspend
+  snapshot references the installer, and removing it means a reinstall needs
+  the installer again.
 - **UI limits.** The Apps page is bound to the active VM; the display-profile
   conflict dialog for a suspend snapshot captured under the other profile is
   not implemented (the mismatch is reported only when resuming).

@@ -288,8 +288,9 @@ paths through `/usr/bin/open -a` (system apps included); `install` accepts
 `codesign`; `uninstall` moves user-root bundles (`/Applications`,
 `~/Applications`) to the Trash and refuses a system bundle with `InvalidPath`
 and `detail.path`; `raise_window`/`resize_window` use AppKit and Accessibility
-(`_AXUIElementGetWindow` resolved dynamically via `dlsym`), and disk trim uses
-`diskutil apfs trimspace`. Installs and uninstalls are limited to
+(`_AXUIElementGetWindow` resolved dynamically via `dlsym`); the reserved
+`shrink_preflight`/`shrink` operations remain allowlisted but are not wired by
+the launcher. Installs and uninstalls are limited to
 `/Applications` and `~/Applications`; system apps are listed read-only on the
 host side (`managed: false`) and can be launched, opened and used for host
 shortcuts. The agent validates every staged path with `lstat` and canonical

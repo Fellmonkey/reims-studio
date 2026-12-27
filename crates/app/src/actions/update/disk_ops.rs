@@ -1,5 +1,5 @@
 //! Disk-hygiene messages routed from the VM domain: compaction compression
-//! toggle, guest trim and installer-image removal.
+//! toggle and installer-image removal.
 
 use iced::Task;
 
@@ -10,9 +10,6 @@ pub(super) fn on_message(studio: &mut Studio, message: Message) -> Task<Message>
         Message::ToggleCompactCompress(on) => {
             studio.snapshots.compress = on;
             Task::none()
-        }
-        Message::TrimGuestDisk | Message::TrimGuestFinished { .. } => {
-            super::disk_trim::on_message(studio, message)
         }
         Message::AskRemoveInstaller
         | Message::CancelRemoveInstaller

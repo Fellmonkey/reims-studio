@@ -403,8 +403,6 @@ pub(super) fn boot_from_with_probe(
             pending_resize: None,
             extended_l2: false,
             compress: false,
-            trim_busy: false,
-            trim_last: None,
         },
         suspend: SuspendUiState {
             info: suspended,
