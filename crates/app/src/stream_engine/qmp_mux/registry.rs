@@ -21,13 +21,6 @@ static ACTIVE_MUXES: LazyLock<Mutex<HashMap<PathBuf, QmpMuxHandle>>> =
 /// dotted or differently-cased (Windows) spelling resolves to one entry.
 /// Re-registering the same path replaces the previous handle safely; the
 /// last registered handle wins and the old one is only dropped.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Stream session lifecycle registers its multiplexer"
-    )
-)]
 pub(crate) fn register_active_mux(socket: &Path, mux: QmpMuxHandle) {
     let previous = {
         let mut active = lock_unpoisoned(&ACTIVE_MUXES);
@@ -42,13 +35,6 @@ pub(crate) fn register_active_mux(socket: &Path, mux: QmpMuxHandle) {
 /// Removes the active multiplexer registration for `socket`. Idempotent: a
 /// path with no registration is a no-op. Never shuts the multiplexer down;
 /// the Stream session owns its lifecycle.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Stream session lifecycle unregisters its multiplexer"
-    )
-)]
 pub(crate) fn unregister_active_mux(socket: &Path) {
     let removed = lock_unpoisoned(&ACTIVE_MUXES).remove(&normalize_socket_path(socket));
     drop(removed);

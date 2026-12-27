@@ -34,7 +34,9 @@ use crate::stream_engine::engine::{
     BridgeWindowSource, HostGeometry, KeymapConfig as EngineKeymapConfig, RfbTarget, StreamEngine,
     StreamEngineConfig, StreamEngineHandle,
 };
-use crate::stream_engine::qmp_mux::{QmpMux, QmpMuxHandle};
+use crate::stream_engine::qmp_mux::{
+    QmpMux, QmpMuxHandle, register_active_mux, unregister_active_mux,
+};
 use crate::stream_profile::{
     self, StreamRuntime, cleanup_stream_runtime, read_stream_endpoint, read_stream_password,
     write_session_view,
@@ -350,6 +352,7 @@ impl StreamSession {
                 return Err(format!("cannot start the Stream engine: {error}"));
             }
         };
+        register_active_mux(&socket, mux.clone());
         let mut status = StreamStatus::stopped(vm_name, view);
         status.active = true;
         status.running = true;
@@ -470,6 +473,7 @@ impl StreamSession {
         }
         self.stopped = true;
         self.engine.shutdown();
+        unregister_active_mux(&qmp_socket_path(&self.root, &self.vm_name));
         self.mux.shutdown();
         let _ = cleanup_stream_runtime(&self.root, &self.vm_name);
     }
@@ -495,6 +499,7 @@ impl Drop for StreamSession {
         if !self.stopped {
             self.stopped = true;
             self.engine.request_shutdown();
+            unregister_active_mux(&qmp_socket_path(&self.root, &self.vm_name));
             self.mux.shutdown();
         }
     }

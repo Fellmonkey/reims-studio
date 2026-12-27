@@ -29,13 +29,6 @@ use tokio::sync::oneshot;
 use crate::qmp::{QmpStream, connect_unix};
 
 mod registry;
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "the Stream session lifecycle calls register/unregister"
-    )
-)]
 pub(crate) use registry::{active_mux, register_active_mux, unregister_active_mux};
 
 /// Maximum number of queued Input batches.
