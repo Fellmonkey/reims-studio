@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use reims_stream::blit::{BlitOp, BlitSource, FrameSet, SurfaceBlits};
-use reims_stream::layout::{HostGeometry, PlacementGeometry, WindowKey, WindowRole};
+use reims_stream::layout::{HostGeometry, PlacementGeometry, TrafficLights, WindowKey, WindowRole};
 use reims_stream::rfb::CursorImage;
 use reims_stream::types::{FrameBuffer, Rect, StreamView};
 
@@ -48,6 +48,7 @@ fn x11_backend_starts_presents_a_tiny_frame_and_shuts_down() {
         },
         focusable: true,
         show_in_taskbar: true,
+        traffic_lights: TrafficLights::STANDARD,
     };
     let master = Arc::new(Mutex::new(FrameBuffer::new(2, 2)));
     let frames = FrameSet::new(master, Vec::new());

@@ -683,6 +683,26 @@ impl TabletMapper {
             ),
         )
     }
+
+    /// Maps an absolute guest display point to `(x, y)` device units.
+    ///
+    /// Coordinates are already in guest display points, so no surface
+    /// placement or host pixel size is involved. Values outside the display
+    /// and non-finite values are clamped like [`Self::map_local`].
+    #[must_use]
+    pub fn map_guest(x: f64, y: f64, display_points: Size) -> (u16, u16) {
+        let norm_x = if display_points.w == 0 {
+            0.0
+        } else {
+            x / f64::from(display_points.w)
+        };
+        let norm_y = if display_points.h == 0 {
+            0.0
+        } else {
+            y / f64::from(display_points.h)
+        };
+        (units_from_norm(norm_x), units_from_norm(norm_y))
+    }
 }
 
 fn map_axis(origin: i32, points: u32, local: f64, surface_px: u32, display_points: u32) -> u16 {

@@ -27,6 +27,7 @@ mod input;
 mod resize;
 mod surface;
 mod system;
+mod titlebar;
 mod window;
 
 use host::HostState;

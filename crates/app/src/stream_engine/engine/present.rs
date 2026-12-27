@@ -15,6 +15,7 @@ use reims_stream::layout::{Layout, LayoutSolver, SurfaceLifecycle, WindowTree, v
 use reims_stream::session_sm::{FailureReason, SessionEvent, SessionPhase};
 use reims_stream::types::{MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent};
 
+use super::occlusion_flow::visible_region_grew;
 use super::rfb_io::{RfbFailure, RfbNotice};
 use super::runtime::{Engine, PendingGeometry, lock_frame};
 use super::types::EngineEffect;
@@ -39,12 +40,23 @@ fn cache_id(surface: SurfaceId) -> Option<u32> {
         .filter(|id| *id != 0)
 }
 
-/// Whether any rectangle of `region` intersects `rect`.
-fn region_intersects(region: &DamageRegion, rect: Rect) -> bool {
-    region
-        .rects()
-        .iter()
-        .any(|candidate| !candidate.intersection(rect).is_empty())
+/// Whether the host geometry fields of a placement changed.
+fn placement_geometry_changed(previous: &SurfacePlacement, placement: &SurfacePlacement) -> bool {
+    previous.fb_rect != placement.fb_rect
+        || previous.visible_rect != placement.visible_rect
+        || previous.geometry != placement.geometry
+}
+
+/// Placement equality for settle decisions; traffic-light centers are
+/// metadata that must not hold back or re-settle host geometry.
+fn placement_same_layout(previous: &SurfacePlacement, placement: &SurfacePlacement) -> bool {
+    previous.surface == placement.surface
+        && previous.key == placement.key
+        && previous.role == placement.role
+        && previous.z == placement.z
+        && !placement_geometry_changed(previous, placement)
+        && previous.focusable == placement.focusable
+        && previous.show_in_taskbar == placement.show_in_taskbar
 }
 
 impl Engine {
@@ -105,12 +117,6 @@ impl Engine {
         }
         self.feed_session(SessionEvent::AquaSessionSeen { at_ms: now }, now);
         self.snapshot_dirty = true;
-    }
-
-    /// Promotes pending clean captures confirmed by the latest feed update.
-    /// Later exposes use the confirmed clean regions for cache fills.
-    fn confirm_occlusion(&mut self, now: u64) {
-        let _ = self.occlusion.confirm(self.list_epoch, now);
     }
 
     /// Rebuilds the window tree, synchronizes the surface registry and the
@@ -207,6 +213,8 @@ impl Engine {
         self.settled_placements.remove(&surface);
         self.pending_geometry.remove(&surface);
         self.resize_reconcile.remove(&surface);
+        self.clear_traffic_state(surface);
+        self.visible_regions.remove(&surface);
     }
 
     /// Drops cached pixels and pending captures of `surface`.
@@ -276,6 +284,9 @@ impl Engine {
         self.geometry_immediate = true;
         self.occlusion =
             reims_stream::layout::OcclusionCache::new(reims_stream::layout::CacheLimits::default());
+        self.traffic_lights.clear();
+        self.traffic_probe.clear();
+        self.visible_regions.clear();
         self.rebuild_tree(now);
         self.mark_redraw_all();
         self.snapshot_dirty = true;
@@ -296,6 +307,9 @@ impl Engine {
                 self.invalidate_cached_surface(surface);
             }
             self.visible_surfaces.clear();
+            self.traffic_lights.clear();
+            self.traffic_probe.clear();
+            self.visible_regions.clear();
         }
         self.snapshot_dirty = true;
     }
@@ -392,6 +406,7 @@ impl Engine {
         // Fresh damage invalidates cached clean/pending pixels before the
         // next plan so the cache can never roll back newer pixels.
         self.occlusion.invalidate_region(&damaged);
+        self.mark_traffic_damage(&damaged);
         self.damage.union_assign(&damaged);
         self.frame_dirty = true;
         self.frame_times.push_back(now);
@@ -492,6 +507,7 @@ impl Engine {
     pub(super) fn on_geometry_settled(&mut self, surface: SurfaceId, now: u64) {
         self.resize_reconcile
             .insert(surface, now.saturating_add(RESIZE_RECONCILE_DELAY_MS));
+        self.occlusion.invalidate_pending();
     }
 
     /// Marks the frame dirty once a held geometry change is ready to apply
@@ -563,22 +579,30 @@ impl Engine {
         if self.geometry_immediate {
             self.geometry_immediate = false;
             self.pending_geometry.clear();
+            let previous_placements = self.settled_placements.clone();
             for placement in &new_placements {
-                let unchanged =
-                    self.settled_placements
-                        .get(&placement.surface)
-                        .is_some_and(|previous| {
-                            previous.fb_rect == placement.fb_rect
-                                && previous.visible_rect == placement.visible_rect
-                                && previous.geometry == placement.geometry
-                        });
-                if !unchanged {
+                let previous = previous_placements.get(&placement.surface);
+                let changed =
+                    previous.is_none_or(|previous| placement_geometry_changed(previous, placement));
+                if changed {
                     self.invalidate_cached_surface(placement.surface);
+                }
+                if previous.is_none_or(|previous| {
+                    previous.role != placement.role
+                        || placement_geometry_changed(previous, placement)
+                }) {
+                    self.traffic_probe.insert(placement.surface);
                 }
             }
             self.settled_placements = new_placements
                 .iter()
-                .map(|placement| (placement.surface, placement.clone()))
+                .map(|placement| {
+                    let mut settled = placement.clone();
+                    if let Some(previous) = previous_placements.get(&placement.surface) {
+                        settled.traffic_lights = previous.traffic_lights;
+                    }
+                    (placement.surface, settled)
+                })
                 .collect();
             return exposed;
         }
@@ -589,15 +613,19 @@ impl Engine {
                 self.invalidate_cached_surface(surface);
                 self.settled_placements.insert(surface, placement.clone());
                 self.pending_geometry.remove(&surface);
+                self.traffic_probe.insert(surface);
                 if !placement.fb_rect.is_empty() {
                     exposed.push((surface, placement.fb_rect));
                 }
                 applied.push(placement);
                 continue;
             };
-            if previous == placement {
+            if placement_same_layout(&previous, &placement) {
                 self.pending_geometry.remove(&surface);
-                applied.push(placement);
+                let mut merged = placement;
+                merged.traffic_lights = previous.traffic_lights;
+                self.settled_placements.insert(surface, merged.clone());
+                applied.push(merged);
                 continue;
             }
             let entry = self
@@ -616,13 +644,12 @@ impl Engine {
             let ready =
                 now.saturating_sub(entry.changed_at_ms) >= GEOMETRY_SETTLE_MS || entry.fresh_damage;
             if ready {
+                let changed = placement_geometry_changed(&previous, &placement);
                 self.settled_placements.insert(surface, placement.clone());
                 self.pending_geometry.remove(&surface);
-                if previous.fb_rect != placement.fb_rect
-                    || previous.visible_rect != placement.visible_rect
-                    || previous.geometry != placement.geometry
-                {
+                if changed {
                     self.invalidate_cached_surface(surface);
+                    self.traffic_probe.insert(surface);
                     exposed.push((surface, placement.fb_rect));
                 }
                 applied.push(placement);
@@ -666,6 +693,7 @@ impl Engine {
             return;
         }
         let geometry_exposed = self.reconcile_geometry(&mut layout, now);
+        let geometry_settled = self.pending_geometry.is_empty() && self.resize_reconcile.is_empty();
         let mut damage = std::mem::take(&mut self.damage);
         let mut expose: Vec<(SurfaceId, Rect)> = Vec::new();
         if self.redraw_all {
@@ -687,6 +715,32 @@ impl Engine {
                 expose.push((surface, rect));
             }
         }
+        let mut current_visible: Vec<(SurfaceId, Rect, DamageRegion)> = layout
+            .placements
+            .iter()
+            .map(|placement| {
+                let region = visible_fb_region(&layout, placement.surface);
+                (placement.surface, placement.fb_rect, region)
+            })
+            .collect();
+        if let Some(mac) = &layout.mac_desktop {
+            let region = visible_fb_region(&layout, mac.surface);
+            current_visible.push((mac.surface, mac.fb_rect, region));
+        }
+        for (surface, fb_rect, region) in &current_visible {
+            let reveal = match self.visible_regions.get(surface) {
+                Some(previous) => visible_region_grew(region, previous),
+                None => true,
+            };
+            if !reveal {
+                continue;
+            }
+            self.traffic_probe.insert(*surface);
+            if !fb_rect.is_empty() && !expose.iter().any(|(planned, _)| planned == surface) {
+                expose.push((*surface, *fb_rect));
+            }
+        }
+        self.refresh_traffic_lights(&mut layout, geometry_settled);
         let mut plan_placements = layout.placements.clone();
         if let Some(mac) = &layout.mac_desktop {
             plan_placements.push(mac.clone());
@@ -769,41 +823,12 @@ impl Engine {
         self.force_present = false;
         self.capture_occlusion(&layout, &damage, &expose, now);
         self.layout = Some(layout);
+        self.visible_regions = current_visible
+            .into_iter()
+            .map(|(surface, _, region)| (surface, region))
+            .collect();
         self.damage = DamageRegion::empty();
         self.frame_dirty = false;
-    }
-
-    /// Captures currently visible (uncovered) pixels of affected windows into
-    /// the occlusion cache pending state. Confirmation happens on a later
-    /// window-feed update, never in the same frame.
-    fn capture_occlusion(
-        &mut self,
-        layout: &Layout,
-        damaged: &DamageRegion,
-        exposed: &[(SurfaceId, Rect)],
-        now: u64,
-    ) {
-        let frame = Arc::clone(&self.frame);
-        let master = lock_frame(&frame);
-        if master.width == 0 || master.height == 0 {
-            return;
-        }
-        let epoch = self.list_epoch;
-        for placement in &layout.placements {
-            let id = placement.key.window_id;
-            if id == 0 || placement.fb_rect.is_empty() {
-                continue;
-            }
-            let surface = placement.surface;
-            let touched = region_intersects(damaged, placement.fb_rect)
-                || exposed.iter().any(|(planned, _)| *planned == surface);
-            if !touched {
-                continue;
-            }
-            let visible = visible_fb_region(layout, surface);
-            self.occlusion
-                .capture(id, placement.fb_rect, &visible, &master, epoch, now);
-        }
     }
 
     fn after_present(&mut self, placements: &[SurfacePlacement]) {
@@ -820,6 +845,7 @@ impl Engine {
         for surface in to_hide {
             self.present_send(PresentCommand::HideSurface(surface));
             self.visible_surfaces.remove(&surface);
+            self.clear_traffic_state(surface);
         }
         for placement in placements {
             if self.visible_surfaces.insert(placement.surface) {

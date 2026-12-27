@@ -296,6 +296,20 @@ pub enum HostInputEvent {
         /// Content height in host pixels.
         surface_h: u32,
     },
+    /// Pointer moved to an absolute guest display point.
+    ///
+    /// Coordinates are guest display points, independent of the host surface
+    /// placement and client pixels. Synthetic drags and zoom clicks use this
+    /// variant so a host placement that lags behind the guest geometry cannot
+    /// shift the target.
+    PointerMoveGuest {
+        /// Surface receiving the move.
+        surface: SurfaceId,
+        /// Horizontal guest display coordinate in guest points.
+        x: f64,
+        /// Vertical guest display coordinate in guest points.
+        y: f64,
+    },
     /// Pointer button transition on a surface.
     PointerButton {
         /// Surface receiving the transition.

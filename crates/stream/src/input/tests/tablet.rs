@@ -4,6 +4,33 @@ use super::*;
 use crate::types::Size;
 
 #[test]
+fn tablet_mapper_maps_absolute_guest_points_and_clamps() {
+    let display = Size { w: 1440, h: 900 };
+    assert_eq!(TabletMapper::map_guest(0.0, 0.0, display), (0, 0));
+    assert_eq!(
+        TabletMapper::map_guest(720.0, 450.0, display),
+        (16_384, 16_384)
+    );
+    assert_eq!(
+        TabletMapper::map_guest(1440.0, 900.0, display),
+        (32_767, 32_767)
+    );
+    assert_eq!(
+        TabletMapper::map_guest(161.5, 95.5, display),
+        (units(161.5 / 1440.0), units(95.5 / 900.0))
+    );
+    assert_eq!(TabletMapper::map_guest(-50.0, 1000.0, display), (0, 32_767));
+    assert_eq!(
+        TabletMapper::map_guest(f64::NAN, 100.0, display),
+        (0, units(100.0 / 900.0))
+    );
+    assert_eq!(
+        TabletMapper::map_guest(10.0, 10.0, Size { w: 0, h: 0 }),
+        (0, 0)
+    );
+}
+
+#[test]
 fn tablet_mapper_corners_center_and_scale() {
     let surface = SurfacePoints {
         origin_x: 0,

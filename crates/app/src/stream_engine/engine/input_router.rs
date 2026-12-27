@@ -88,6 +88,15 @@ impl InputRouter {
                     .batcher
                     .push(GuestInputEvent::MoveAbs { x: tx, y: ty }, now_ms);
             }
+            HostInputEvent::PointerMoveGuest { x, y, .. } => {
+                let Some(layout) = layout else {
+                    return;
+                };
+                let (tx, ty) = TabletMapper::map_guest(*x, *y, layout.display_points);
+                let _ = self
+                    .batcher
+                    .push(GuestInputEvent::MoveAbs { x: tx, y: ty }, now_ms);
+            }
             HostInputEvent::PointerButton { button, down, .. } => {
                 let _ = self.batcher.push(
                     GuestInputEvent::Button {

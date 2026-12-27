@@ -2,7 +2,8 @@
 
 use reims_stream::input::HostKey;
 use reims_stream::layout::{
-    GeometryPolicy, HostGeometry, PlacementGeometry, SurfacePlacement, WindowKey, WindowRole,
+    GeometryPolicy, HostGeometry, PlacementGeometry, SurfacePlacement, TrafficLights, WindowKey,
+    WindowRole,
 };
 use reims_stream::rfb::CursorImage;
 use reims_stream::types::{MAC_DESKTOP_SURFACE_ID, MENUBAR_SURFACE_ID, Rect, Size};
@@ -32,6 +33,7 @@ fn placement(geometry: PlacementGeometry, fb: Rect, role: WindowRole) -> Surface
         geometry,
         focusable: true,
         show_in_taskbar: true,
+        traffic_lights: TrafficLights::STANDARD,
     }
 }
 

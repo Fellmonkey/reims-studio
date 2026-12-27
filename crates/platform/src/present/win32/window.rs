@@ -26,16 +26,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, HTCAPTION, HTCLIENT, HTMAXBUTTON,
+    GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, HTBORDER, HTCAPTION, HTCLIENT, HTMAXBUTTON,
     HTMINBUTTON, IsIconic, IsZoomed, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCRBUTTONDBLCLK,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 use super::super::mapping;
@@ -45,6 +46,7 @@ use super::input;
 use super::input::WM_MOUSELEAVE;
 use super::resize;
 use super::system;
+use super::titlebar::{self, TitlebarHit};
 
 /// A top-down 32bpp BGRX DIBSection selected into a memory DC.
 pub(super) struct Dib {
@@ -185,6 +187,8 @@ pub(super) struct Window {
     pub(super) paint_anchor_right: bool,
     /// Paint the old frame anchored to the bottom edge while resizing.
     pub(super) paint_anchor_bottom: bool,
+    /// A deferred synthetic zoom click timer is armed for this window.
+    pub(super) zoom_timer_pending: bool,
     /// Borderless rounded surface (DWM attributes and window region).
     pub(super) rounded: bool,
     /// Owned sheet/popup windows that move with this window.
@@ -297,53 +301,6 @@ pub(super) fn paint_mode(dib: Option<(u32, u32)>, client_w: u32, client_h: u32) 
         Some(_) => PaintMode::StretchBlt,
         None => PaintMode::Clear,
     }
-}
-
-/// Radius, in guest points, of the traffic-light hit circles.
-pub(super) const TRAFFIC_LIGHT_RADIUS_PT: f64 = 9.0;
-/// Title-bar band height in guest points.
-pub(super) const TITLE_BAND_PT: f64 = 28.0;
-/// Guest-point x below which points are forwarded to the guest (traffic
-/// lights and their surrounding cluster).
-pub(super) const TRAFFIC_CLUSTER_RIGHT_PT: f64 = 76.0;
-
-/// Hit-test classification of a point in guest window points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TitlebarHit {
-    Client,
-    Caption,
-    Minimize,
-    Zoom,
-}
-
-fn distance_squared(x: f64, y: f64, cx: f64, cy: f64) -> f64 {
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy
-}
-
-/// Classifies a point in guest window-local points for an App window.
-///
-/// Traffic-light circles of radius 9 pt sit at close (16, 14), minimize
-/// (35, 14) and zoom (55, 14). Minimize and zoom map to `HTMINBUTTON` and
-/// `HTMAXBUTTON`; the close circle and every other point left of x = 76 pt
-/// stay client input forwarded to the guest. The top title band (y < 28 pt,
-/// x >= 76 pt) is the caption; everything else is client input.
-pub(super) fn app_titlebar_hit(x: f64, y: f64) -> TitlebarHit {
-    let radius_sq = TRAFFIC_LIGHT_RADIUS_PT * TRAFFIC_LIGHT_RADIUS_PT;
-    if distance_squared(x, y, 35.0, 14.0) <= radius_sq {
-        return TitlebarHit::Minimize;
-    }
-    if distance_squared(x, y, 55.0, 14.0) <= radius_sq {
-        return TitlebarHit::Zoom;
-    }
-    if distance_squared(x, y, 16.0, 14.0) <= radius_sq || x < TRAFFIC_CLUSTER_RIGHT_PT {
-        return TitlebarHit::Client;
-    }
-    if (0.0..TITLE_BAND_PT).contains(&y) {
-        return TitlebarHit::Caption;
-    }
-    TitlebarHit::Client
 }
 
 /// Maps a client pixel to guest window-local points using the visible guest
@@ -661,7 +618,7 @@ fn nc_caption_hit(win: &Window, hwnd: HWND, lparam: LPARAM) -> bool {
     };
     let (guest_x, guest_y) =
         client_to_guest_local(client_x, client_y, (w, h), placement.visible_rect);
-    app_titlebar_hit(guest_x, guest_y) == TitlebarHit::Caption
+    titlebar::app_titlebar_hit(guest_x, guest_y, placement.traffic_lights) == TitlebarHit::Caption
 }
 
 fn forward_screen_click(
@@ -726,8 +683,15 @@ fn handle_nc_lbutton_down(
     }
     if hit == HTMAXBUTTON {
         // Option-click on the green button performs a zoom/fill inside the
-        // current desktop instead of entering a macOS fullscreen Space.
-        let _ = resize::emit_zoom_option_click(win, win.surface);
+        // current desktop instead of entering a fullscreen Space. The click
+        // is deferred briefly so a focus activation raised by the same click
+        // reaches the guest before the synthetic zoom click.
+        let _ = resize::schedule_zoom_option_click(win, hwnd);
+        return Some(LRESULT(0));
+    }
+    if hit == HTBORDER {
+        // Unclassified traffic-light cluster point: swallow it so it cannot
+        // reach a guest button as a raw click.
         return Some(LRESULT(0));
     }
     if hit == HTCAPTION {
@@ -820,6 +784,14 @@ unsafe fn handle_message(
             // SAFETY: forwards the sizing message to the default procedure.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_TIMER => {
+            if resize::handle_zoom_timer(win, hwnd, wparam.0).is_some() {
+                LRESULT(0)
+            } else {
+                // SAFETY: forwards the timer message to the default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_EXITSIZEMOVE => {
             win.in_move = false;
             resize::finish_resize(win);
@@ -845,8 +817,13 @@ unsafe fn handle_message(
                     }
                     let (guest_x, guest_y) =
                         client_to_guest_local(client_x, client_y, (w, h), placement.visible_rect);
-                    let hit = match app_titlebar_hit(guest_x, guest_y) {
+                    let hit = match titlebar::app_titlebar_hit(
+                        guest_x,
+                        guest_y,
+                        placement.traffic_lights,
+                    ) {
                         TitlebarHit::Client => HTCLIENT,
+                        TitlebarHit::Cluster => HTBORDER,
                         TitlebarHit::Caption => HTCAPTION,
                         TitlebarHit::Minimize => HTMINBUTTON,
                         TitlebarHit::Zoom => HTMAXBUTTON,
@@ -866,8 +843,19 @@ unsafe fn handle_message(
             }
         }
         WM_NCLBUTTONDBLCLK => {
-            if win.is_app() && mapping::low_word(wparam.0) == HTCAPTION {
+            let hit = mapping::low_word(wparam.0);
+            if win.is_app() && hit == HTCAPTION {
                 forward_screen_click(win, hwnd, lparam, PointerButton::Left, 1);
+                LRESULT(0)
+            } else if win.is_app() && hit == HTBORDER {
+                LRESULT(0)
+            } else {
+                // SAFETY: forwards the message to the default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_NCLBUTTONUP => {
+            if win.is_app() && mapping::low_word(wparam.0) == HTBORDER {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the message to the default procedure.
@@ -1006,19 +994,6 @@ mod tests {
         );
         assert_eq!(paint_mode(Some((603, 505)), 0, 505), PaintMode::Clear);
         assert_eq!(paint_mode(None, 603, 505), PaintMode::Clear);
-    }
-
-    #[test]
-    fn app_titlebar_hit_matches_guest_traffic_lights_and_title_band() {
-        assert_eq!(app_titlebar_hit(16.0, 14.0), TitlebarHit::Client);
-        assert_eq!(app_titlebar_hit(35.0, 14.0), TitlebarHit::Minimize);
-        assert_eq!(app_titlebar_hit(55.0, 14.0), TitlebarHit::Zoom);
-        assert_eq!(app_titlebar_hit(75.0, 10.0), TitlebarHit::Client);
-        assert_eq!(app_titlebar_hit(76.0, 10.0), TitlebarHit::Caption);
-        assert_eq!(app_titlebar_hit(200.0, 27.9), TitlebarHit::Caption);
-        assert_eq!(app_titlebar_hit(200.0, 28.0), TitlebarHit::Client);
-        assert_eq!(app_titlebar_hit(200.0, 200.0), TitlebarHit::Client);
-        assert_eq!(app_titlebar_hit(16.0, 40.0), TitlebarHit::Client);
     }
 
     #[test]

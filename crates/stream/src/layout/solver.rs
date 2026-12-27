@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::registry::SurfaceRegistry;
+use super::titlebar::TrafficLights;
 use super::tree::{GeometryPolicy, WindowKey, WindowNode, WindowRole, WindowTree};
 use crate::damage::DamageRegion;
 use crate::types::{MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId};
@@ -59,6 +60,9 @@ pub struct SurfacePlacement {
     pub focusable: bool,
     /// `App` and Mac desktop appear in the host taskbar; others do not.
     pub show_in_taskbar: bool,
+    /// Guest window-local traffic-light button centers used by the host
+    /// titlebar hit-testing and zoom action.
+    pub traffic_lights: TrafficLights,
 }
 
 /// Result of solving the layout for one snapshot.
@@ -189,6 +193,7 @@ impl LayoutSolver {
                     geometry,
                     focusable: true,
                     show_in_taskbar: true,
+                    traffic_lights: TrafficLights::STANDARD,
                 });
             }
             StreamView::AppWindows => {
@@ -318,6 +323,7 @@ fn build_placement(
         geometry,
         focusable,
         show_in_taskbar,
+        traffic_lights: TrafficLights::STANDARD,
     }
 }
 

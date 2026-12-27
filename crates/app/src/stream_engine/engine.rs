@@ -8,11 +8,13 @@
 
 mod input_flow;
 mod input_router;
+mod occlusion_flow;
 mod present;
 mod rfb_io;
 mod runtime;
 mod session;
 mod snapshot;
+mod titlebar;
 mod types;
 mod window_feed;
 

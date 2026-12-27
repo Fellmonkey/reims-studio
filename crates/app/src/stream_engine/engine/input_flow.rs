@@ -23,7 +23,10 @@ impl Engine {
             HostInputEvent::Blur { surface } => self.on_surface_blurred(surface, now),
             HostInputEvent::Leave { .. } => {}
             other => {
-                let is_move = matches!(other, HostInputEvent::PointerMove { .. });
+                let is_move = matches!(
+                    other,
+                    HostInputEvent::PointerMove { .. } | HostInputEvent::PointerMoveGuest { .. }
+                );
                 self.last_input_ms = Some(now);
                 self.feed_session(SessionEvent::UserInput { at_ms: now }, now);
                 let layout = self.layout.as_ref();

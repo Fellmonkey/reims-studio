@@ -1,0 +1,492 @@
+//! Follow-up presentation tests: reveal exposes, settled occlusion captures,
+//! guest-absolute pointer moves and zoom click routing.
+
+use std::time::Duration;
+
+use reims_platform::present::{PresentEvent, PresentPlan, SurfaceBlits};
+use reims_stream::blit::BlitSource;
+use reims_stream::input::{HostInputEvent, HostKey, PointerButton, TabletMapper};
+use reims_stream::types::{Rect, Size, WindowInfo, app_surface_id};
+
+use super::harness::{
+    FakeRfbAuth, Rig, app_window, placement, placements_with_surface, snapshot_with,
+};
+use crate::stream_engine::engine::WindowUpdate;
+
+const T: Duration = Duration::from_secs(5);
+
+fn presentation_snapshot(
+    seq: u64,
+    windows: Vec<WindowInfo>,
+    front_pid: Option<i32>,
+) -> reims_stream::types::WindowSnapshot {
+    let mut snapshot = snapshot_with(seq, windows);
+    snapshot.front_pid = front_pid;
+    snapshot
+}
+
+fn send_heartbeat(rig: &Rig) {
+    let _ = rig.windows.send(WindowUpdate {
+        revision: 0,
+        snapshot: None,
+        snapshot_changed: false,
+        event: None,
+    });
+}
+
+fn blits_of(plan: &PresentPlan, surface: u64) -> Option<&SurfaceBlits> {
+    plan.blits.iter().find(|blits| blits.surface == surface)
+}
+
+fn op_dst_rect(blits: &SurfaceBlits) -> Vec<(BlitSource, Rect)> {
+    blits
+        .ops
+        .iter()
+        .map(|op| {
+            (
+                op.source,
+                Rect::new(
+                    i32::try_from(op.dst_x).expect("dst_x"),
+                    i32::try_from(op.dst_y).expect("dst_y"),
+                    i32::try_from(op.row_bytes / 4).expect("width"),
+                    i32::try_from(op.rows).expect("height"),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn master_ops_cover(blits: &SurfaceBlits, rect: Rect) -> bool {
+    let master: Vec<Rect> = op_dst_rect(blits)
+        .into_iter()
+        .filter_map(|(source, rect)| (source == BlitSource::Master).then_some(rect))
+        .collect();
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            if !master.iter().any(|rect| rect.contains(x, y)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn cache_ops_intersect(blits: &SurfaceBlits, surface: u64, rect: Rect) -> bool {
+    op_dst_rect(blits).into_iter().any(|(source, dst)| {
+        source == BlitSource::Window(surface) && !dst.intersection(rect).is_empty()
+    })
+}
+
+#[test]
+fn zoom_like_grow_and_restore_repaints_the_back_window_from_master() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let front = app_surface_id(42);
+    let back = app_surface_id(43);
+    let small = Rect::new(0, 0, 360, 450);
+    let full = Rect::new(0, 0, 1440, 900);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![
+            app_window(42, small.x, small.y, small.w, small.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, front) && placements_with_surface(plan, back)
+        })
+        .expect("initial plan");
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(120));
+    let back_fb = placement(&initial, back).expect("back placement").fb_rect;
+    assert_eq!(back_fb, Rect::new(0, 0, 64, 48));
+
+    // Grow the front window to cover the whole display.
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![
+            app_window(42, full.x, full.y, full.w, full.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let grown = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && placement(plan, front).is_some_and(|p| p.visible_rect == full)
+        })
+        .expect("grown plan");
+    assert!(
+        blits_of(&grown, back).is_none_or(|blits| blits.ops.is_empty()),
+        "a fully covered back window must not be repainted"
+    );
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Restore the front window without any new RFB damage: the revealed back
+    // window must be repainted from the current master framebuffer.
+    rig.windows.send_snapshot(presentation_snapshot(
+        3,
+        vec![
+            app_window(42, small.x, small.y, small.w, small.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let restored = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > grown.revision
+                && placement(plan, front).is_some_and(|p| p.visible_rect == small)
+        })
+        .expect("restored plan");
+    let back_blits = blits_of(&restored, back).expect("restored back blits");
+    let front_fb = placement(&restored, front)
+        .expect("front placement")
+        .fb_rect;
+    let visible = Rect::new(0, 0, back_fb.w, back_fb.h);
+    // The restored visible part of the back window is its frame minus the
+    // small front rectangle.
+    let covered = Rect::new(0, 0, front_fb.w, front_fb.h);
+    for y in visible.y..visible.bottom() {
+        for x in visible.x..visible.right() {
+            if covered.contains(x, y) {
+                continue;
+            }
+            let covered_by_master = op_dst_rect(back_blits)
+                .into_iter()
+                .any(|(source, rect)| source == BlitSource::Master && rect.contains(x, y));
+            assert!(
+                covered_by_master,
+                "revealed back pixel ({x},{y}) must be repainted from master"
+            );
+        }
+    }
+    rig.shutdown();
+}
+
+#[test]
+fn visible_growth_reveal_exposes_without_new_damage() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let front = app_surface_id(42);
+    let back = app_surface_id(43);
+    let start = Rect::new(0, 0, 360, 450);
+    let moved = Rect::new(1080, 450, 360, 450);
+    let full = Rect::new(0, 0, 1440, 900);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![
+            app_window(42, start.x, start.y, start.w, start.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, front) && placements_with_surface(plan, back)
+        })
+        .expect("initial plan");
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(120));
+    let revealed = Rect::new(0, 0, 16, 24);
+    assert_eq!(
+        placement(&initial, front).expect("front placement").fb_rect,
+        revealed
+    );
+
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![
+            app_window(42, moved.x, moved.y, moved.w, moved.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let reveal_plan = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && placement(plan, front).is_some_and(|p| p.visible_rect == moved)
+        })
+        .expect("front moved plan");
+    let back_blits = blits_of(&reveal_plan, back).expect("revealed back blits");
+    assert!(
+        master_ops_cover(back_blits, revealed),
+        "revealed pixels must be copied from master without new RFB damage"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn held_geometry_blocks_occlusion_captures_and_confirmation() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let front = app_surface_id(42);
+    let back = app_surface_id(43);
+    let blocker = app_surface_id(44);
+    let full = Rect::new(0, 0, 1440, 900);
+    let first_change = Rect::new(0, 0, 360, 700);
+    let second_change = Rect::new(0, 0, 360, 720);
+    let damage_fb = Rect::new(48, 0, 8, 8);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![
+            app_window(42, 0, 0, 360, 450),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, front) && placements_with_surface(plan, back)
+        })
+        .expect("initial plan");
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        placement(&initial, back).expect("back placement").fb_rect,
+        Rect::new(0, 0, 64, 48)
+    );
+
+    // Start a held geometry change for the front window.
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![
+            app_window(
+                42,
+                first_change.x,
+                first_change.y,
+                first_change.w,
+                first_change.h,
+            ),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    // Damage in a visible part of the back window outside the pending front
+    // target, then reset the settle timer with a second geometry target.
+    rig.rfb.queue_update(48, 0, 8, 8, 0xEE);
+    rig.windows.send_snapshot(presentation_snapshot(
+        3,
+        vec![
+            app_window(
+                42,
+                second_change.x,
+                second_change.y,
+                second_change.w,
+                second_change.h,
+            ),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let damage_plan = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && blits_of(plan, back).is_some_and(|blits| {
+                    op_dst_rect(blits).into_iter().any(|(source, rect)| {
+                        source == BlitSource::Master && !rect.intersection(damage_fb).is_empty()
+                    })
+                })
+        })
+        .expect("damage plan while geometry is held");
+    assert_eq!(
+        placement(&damage_plan, front)
+            .expect("front placement")
+            .visible_rect,
+        Rect::new(0, 0, 360, 450),
+        "front geometry must still be held while the damage is presented"
+    );
+
+    // A feed update while the geometry is still held must not promote the
+    // capture of the held layout into clean pixels.
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(20));
+
+    let settled = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > damage_plan.revision
+                && placement(plan, front).is_some_and(|p| p.visible_rect == second_change)
+        })
+        .expect("settled geometry plan");
+    let _ = settled;
+
+    // Add a new window covering the damaged area: the redrawn back window
+    // must not fill it from a polluted cache.
+    let cover = Rect::new(1080, 0, 360, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        4,
+        vec![
+            app_window(44, cover.x, cover.y, cover.w, cover.h),
+            app_window(
+                42,
+                second_change.x,
+                second_change.y,
+                second_change.w,
+                second_change.h,
+            ),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let redraw = rig
+        .backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, blocker) && placements_with_surface(plan, back)
+        })
+        .expect("stack redraw plan");
+    let back_blits = blits_of(&redraw, back).expect("back blits");
+    assert!(
+        !cache_ops_intersect(back_blits, back, damage_fb),
+        "damage presented during a held geometry must never reach the clean cache"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn guest_pointer_move_is_independent_of_stale_placements() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    assert_eq!(
+        placement(&initial, surface)
+            .expect("placement")
+            .visible_rect,
+        Rect::new(100, 80, 400, 300)
+    );
+
+    // Hold a new guest geometry so the applied layout stays stale.
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![app_window(42, 420, 210, 500, 360)],
+        Some(501),
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    let expected = TabletMapper::map_guest(900.0, 450.0, Size { w: 1440, h: 900 });
+    rig.backend
+        .send_event(PresentEvent::Input(HostInputEvent::PointerMoveGuest {
+            surface,
+            x: 900.0,
+            y: 450.0,
+        }));
+    assert!(
+        wait_until_qmp_abs(&rig, expected.0, expected.1),
+        "guest-absolute moves must map without consulting the stale placement"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn zoom_click_route_targets_the_detected_button_center() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    let placed = placement(&initial, surface).expect("placement");
+    let zoom = (
+        f64::from(placed.visible_rect.x) + placed.traffic_lights.zoom.0,
+        f64::from(placed.visible_rect.y) + placed.traffic_lights.zoom.1,
+    );
+    let expected = TabletMapper::map_guest(zoom.0, zoom.1, Size { w: 1440, h: 900 });
+    for event in [
+        HostInputEvent::Key {
+            surface,
+            key: HostKey::AltLeft,
+            down: true,
+            repeat: false,
+            text: None,
+        },
+        HostInputEvent::PointerMoveGuest {
+            surface,
+            x: zoom.0,
+            y: zoom.1,
+        },
+        HostInputEvent::PointerButton {
+            surface,
+            button: PointerButton::Left,
+            down: true,
+        },
+        HostInputEvent::PointerButton {
+            surface,
+            button: PointerButton::Left,
+            down: false,
+        },
+        HostInputEvent::Key {
+            surface,
+            key: HostKey::AltLeft,
+            down: false,
+            repeat: false,
+            text: None,
+        },
+    ] {
+        rig.backend.send_event(PresentEvent::Input(event));
+    }
+    assert!(
+        wait_until_qmp_abs(&rig, expected.0, expected.1),
+        "zoom click must move to the placement's zoom center"
+    );
+    rig.shutdown();
+}
+
+fn wait_until_qmp_abs(rig: &Rig, x: u16, y: u16) -> bool {
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        let events: Vec<serde_json::Value> = rig
+            .qmp
+            .commands_named("input-send-event")
+            .into_iter()
+            .filter_map(|command| {
+                command
+                    .pointer("/arguments/events")
+                    .and_then(|events| events.as_array())
+                    .cloned()
+            })
+            .flatten()
+            .collect();
+        let has_x = events.iter().any(|event| {
+            event.get("type").and_then(|value| value.as_str()) == Some("abs")
+                && event.pointer("/data/axis").and_then(|value| value.as_str()) == Some("x")
+                && event
+                    .pointer("/data/value")
+                    .and_then(|value| value.as_u64())
+                    == Some(u64::from(x))
+        });
+        let has_y = events.iter().any(|event| {
+            event.get("type").and_then(|value| value.as_str()) == Some("abs")
+                && event.pointer("/data/axis").and_then(|value| value.as_str()) == Some("y")
+                && event
+                    .pointer("/data/value")
+                    .and_then(|value| value.as_u64())
+                    == Some(u64::from(y))
+        });
+        if has_x && has_y {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
