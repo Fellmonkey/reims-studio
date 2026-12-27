@@ -89,7 +89,8 @@ it in the same pull request.
   mutable state lives in `Studio`, grouped into named domain sub-states in
   `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`,
   `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`,
-  `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`)
+  `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`,
+  `apps`, `launch_app`)
   under a small set of
   shell-level fields — screens read the group they render, not loose flags.
   Newer surfaces follow the same rule: the Configure step's storage-folder
@@ -101,11 +102,19 @@ it in the same pull request.
   `data_migrate`, and the Settings Host integration card over
   `host_integration` (plan, confirmation, running/report), with cleanup
   running off the UI thread — none of them grows loose `Studio` fields.
-  `update` maps `Message` to state plus a `Task`, which keeps the reducer
-  testable without a window.
+  The Apps screen (`ui/screens/apps/mod.rs` + `tiles.rs`) renders the Stream
+  status card, the shared three-way view control and gate cards from
+  `Studio.apps` and the active Stream session; the Settings App windows and
+  Power cards live in `ui/screens/settings/stream.rs` and the display-profile
+  restart confirmation is `Modal::ViewSwitchRestart`. The `--launch-app` flow
+  keeps its active request, bounded queue, dedup memory and tray attention
+  flag in `Studio.launch_app`. `update` maps `Message` to state plus a
+  `Task`, which keeps the reducer testable without a window.
 - Module layout: `ui/mod.rs` (shell, theme wiring, view dispatch),
-  `ui/screens/**` (one module per screen; the Settings Host integration
-  card is `ui/screens/settings/host_integration.rs`), `ui/widgets.rs`,
+  `ui/screens/**` (one module per screen; the Apps screen is
+  `ui/screens/apps/`, the Settings Stream cards are
+  `ui/screens/settings/stream.rs`, and the Settings Host integration card is
+  `ui/screens/settings/host_integration.rs`), `ui/widgets.rs`,
   `ui/theme.rs`, `ui/tokens.rs`, `ui/telemetry.rs`, `ui/toast.rs`.
 
 ## Verification

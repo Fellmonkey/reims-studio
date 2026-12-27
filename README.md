@@ -82,7 +82,7 @@ executed on your physical GPU. The launcher itself renders entirely on the CPU.
 | **Installation** | Guided setup, automatic host checks and prebuilt engines |
 | **Portability** | Move your VM data between compatible Windows and Linux hosts |
 | **VM management** | Snapshots, suspend, resume, cloning and disk management |
-| **App windows** | Native macOS app windows on Windows through the Stream profile (CLI preview; Linux backends in progress) |
+| **App windows** | Native macOS app windows through the Stream profile, with an Apps page, Settings and `--launch-app` (preview: Windows host verified, Linux Wayland/X11 backends implemented; app library wiring in progress) |
 | **Guest integration** | Clipboard, shared folders, file transfers and input |
 | **Networking** | NAT, wired bridge and network-off modes |
 | **Automation** | Native CLI, JSON output and an MCP server with 27 tools |
@@ -370,7 +370,7 @@ Manage your virtual machines from the **Machines** page.
 - Automatic resolution adjustment
 - Aspect ratio locking
 - Borderless and fullscreen modes
-- App windows (preview, Windows host): each macOS application window as a native Windows window, or the desktop as Mac mode, driven from the CLI (Linux presentation backends, UI controls and guest app management are planned)
+- App windows (preview): each macOS application window as a native host window, or the desktop as Mac mode, driven from the CLI, the Apps page and `--launch-app`. Windows uses Win32 surfaces; Linux uses Wayland or X11 backends selected from the session environment (Linux live verification pending). The Apps page shows Stream status, view controls and gate cards, and Settings holds the App windows and Power cards; the app library shell is present but host app-registry/install/open wiring is still pending
 - Custom keyboard mappings and modifier remapping
 - Optional Windows IME integration
 
@@ -606,6 +606,10 @@ approval.
 - KVM access
 - `libxkbcommon-x11` (Debian/Ubuntu: `libxkbcommon-x11-0`) for the tar.gz
   bundle; the AppImage bundles it and the Nix flake's FHS package provides it
+- A Wayland (`WAYLAND_DISPLAY`) or X11/XWayland (`DISPLAY`) desktop session for
+  the App windows preview: the Wayland and X11 presentation libraries are part
+  of the launcher build, so no extra packages are needed beyond a working
+  desktop session
 - Vulkan 1.3 graphics driver for guest GPU acceleration
 
 Optional wired bridge networking requires:
@@ -717,7 +721,7 @@ the host; with `--yes` it removes only manifest-owned entries and reports
 removed, already-absent, skipped, failed and remaining counts. As everywhere,
 `--portable <dir>` selects the portable folder.
 
-#### App windows (Stream mode, Windows preview)
+#### App windows (Stream mode, preview)
 
 ```bash
 reims-studio --cli stream start app_windows --vm=my-vm
@@ -725,14 +729,22 @@ reims-studio --cli stream status --json --vm=my-vm
 reims-studio --cli stream view mac_mode --vm=my-vm
 reims-studio --cli stream pause --vm=my-vm
 reims-studio --cli stream resume --vm=my-vm
+reims-studio --launch-app com.apple.Safari --vm=my-vm
+reims-studio --tray --portable "D:\ReimsStudio"
 ```
 
-Requires a running Reims Studio instance (the commands are served over the
-single-instance pipe), an engine with the `window-stream` capability and a
-signed-in macOS user (no auto-login yet). App windows and Mac mode switch
-without restarting the VM; `vm stop` ends the session. Linux host presentation
-backends and in-app controls are planned. See
-[App windows and Stream mode](docs/APP-MODE.md).
+Requires a running Reims Studio instance for the control commands and
+`--launch-app` (the commands are served over the single-instance pipe; with no
+instance running, `--launch-app` starts one hidden in the tray), an engine with
+the `window-stream` capability and a signed-in macOS user (no auto-login yet).
+App windows and Mac mode switch without restarting the VM; `vm stop` ends the
+session. The Apps page carries the view control, Stream status and Settings
+cards; the app library and `--launch-app` guest hand-off are placeholders until
+the host app registry is wired (the guest-side app jobs are implemented and
+documented in [Networking](docs/BRIDGE.md)). Windows uses Win32 surfaces;
+Linux selects the Wayland backend when `WAYLAND_DISPLAY` is set or the X11
+backend when only `DISPLAY` is set, with live verification on Linux desktops
+still pending. See [App windows and Stream mode](docs/APP-MODE.md).
 
 <details>
 <summary><strong>More CLI examples</strong></summary>
@@ -997,12 +1009,14 @@ headlessly.
 <summary><strong>What is App windows mode?</strong></summary>
 
 App windows is the Stream display profile: a headless VM whose screen is read
-over VNC and presented as native Windows windows, one per macOS application
-(and Mac mode for the whole desktop). It is a Windows-host preview controlled
-from the CLI (`stream start|status|view|pause|resume`) and needs an engine with
-the `window-stream` capability and a signed-in macOS user. Linux presentation
-backends and in-app controls are planned. See
-[App windows and Stream mode](docs/APP-MODE.md).
+over VNC and presented as native host windows, one per macOS application (and
+Mac mode for the whole desktop). It is a preview controlled from the CLI
+(`stream start|status|view|pause|resume`, `--launch-app`), the Apps page and
+Settings, and needs an engine with the `window-stream` capability and a
+signed-in macOS user. Windows host presentation is verified; Linux Wayland/X11
+backends are implemented and selected from the session environment, with live
+verification pending. The app library and guest launch hand-off are not wired
+yet. See [App windows and Stream mode](docs/APP-MODE.md).
 
 </details>
 
@@ -1037,7 +1051,7 @@ Review and comply with the applicable Apple software license agreement.
 |---|---|
 | [Documentation index](docs/README.md) | Guides and technical references |
 | [Architecture](docs/ARCHITECTURE.md) | Application design and runtime architecture |
-| [App windows](docs/APP-MODE.md) | Stream display profile, CLI, runtime files and preview limitations |
+| [App windows](docs/APP-MODE.md) | Stream display profile, Apps page, CLI, `--launch-app`, runtime files and preview limitations |
 | [Delivered result](docs/RESULT.md) | Release artifacts, guarantees and acceptance criteria |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Doctor findings, AppImage and NixOS notes |
 | [Engine bundles](docs/ENGINE.md) | Engine channels, manifests and compatibility |

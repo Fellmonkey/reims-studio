@@ -6,7 +6,7 @@ Reims Studio is a host launcher plus CI-built engine bundles. The launcher never
 Reims Studio (host)
 ├── Launcher / GUI          — setup, VM wizard, engine channels, debug panel
 ├── Stream engine           — headless VM display over RFB + native host
-│                             application windows (Windows host; Linux backends planned)
+│                             application windows (Win32, Wayland and X11 backends)
 ├── Platform adapter        — host checks, process control, VM command generation
 ├── Host mutations          — owner-only manifest/journal and cleanup of
 │                             persistent host-side changes
@@ -103,7 +103,8 @@ ReimsStudio/
         ├── stream.password         per-launch VNC password (owner-only, removed on stop)
         ├── session.view            current Stream view (app_windows | mac_mode)
         ├── vnc.sock                QEMU VNC AF_UNIX socket (or temp-dir fallback for long paths)
-        └── apps.json, app-icons/   reserved for the planned guest app library; survive stop
+        └── apps.json, app-icons/   reserved for the guest app library and icon cache
+                                    (not written yet); survive stop
 ```
 
 There is no `portable.flag`: portability comes from every path being relative to the launcher, plus UTF-8 names and the `longPathAware` manifest. The portable root resolves as `REIMS_PORTABLE_DIR` when set, else the binary's own directory when a `settings.toml`, `engines/` or `vms/` beside it marks a portable root (so a Linux menu launch starting in `$HOME` still finds the bundle beside the binary), else the current directory; `REIMS_PORTABLE_DIR` (or `Path=` in the .desktop entry) still overrides it explicitly.
@@ -257,10 +258,44 @@ keeps sheets/popups ordered above their owners; `GeometryPolicy::FocusLive`
 coordinates. Win32 is implemented: one thread with a Win32 message pump, GDI
 32bpp top-down DIBSection surfaces, per-monitor DPI awareness, AUMID/title/ICO
 icon identity, OLE drop target and cursor handling, and drag-out through
-`drag_files`. The Wayland and X11 backends are planned/in progress: on
-non-Windows hosts `backend_for_host()` returns an `UnsupportedBackend` naming
-Wayland or X11 and `start` fails with `PresentError::Unsupported`, so a Stream
-session cannot start there yet.
+`drag_files`.
+
+`backend_for_host()` selects the backend by host and session: Windows always
+gets Win32; on Linux a non-empty `WAYLAND_DISPLAY` selects the Wayland backend
+(even when `DISPLAY` is also set for XWayland), otherwise a non-empty `DISPLAY`
+selects the X11 backend, and a session with neither gets an `UnsupportedBackend`
+naming X11 whose `start` fails with `PresentError::Unsupported`. Each backend
+owns one Surface Host Thread and returns `PresentError::Initialize` when its
+connection or setup fails. The Linux backends are implemented but still await
+live verification on real Wayland and X11 desktops:
+
+- **Wayland** (`PresentKind::Wayland`, `FocusLive`): one calloop event loop on
+  its own `wl_display`; `xdg_toplevel` surfaces presented through double-buffered
+  `wl_shm` buffers with `wp_viewporter`; `wp_fractional_scale_v1` is bound but
+  fractional scaling is not applied in the MVP; client-side decoration requested through
+  `xdg_decoration` (on GNOME the guest's own title bar/traffic lights are the
+  only chrome); `xdg_activation` for focus and raise, `wp_cursor_shape_v1` for
+  the default cursor and shm cursors for custom images; `wl_data_device`
+  drag-in (URI-list offers) and `wl_data_source` drag-out (requires data device
+  manager v3). There is no global positioning: the compositor owns placement,
+  z-order and decoration. Host-side drag/resize uses the client-side zones: a
+  6 px border resizes, a 28 px title strip to the right of the top-left 80 px
+  traffic-light zone moves an app window, and a sheet moves by its title strip;
+  Mac mode, popups and the menu bar strip have no host drag/resize zone.
+  `SetIcon` is a no-op (Wayland maps `app_id` such as `reims-<bundle>` to a
+  `.desktop` file), and unknown protocols degrade to no-ops.
+- **X11** (`PresentKind::X11`, `Mirror`): one Surface Host Thread with its own
+  X11 connection polling non-blockingly; app windows are managed top-level
+  windows, sheets are transient dialogs, popups and the menu bar strip are
+  override-redirect utility windows. Pixels go through MIT-SHM 1.2+
+  (`CreateSegment`/`ShmPutImage`) and fall back to core `PutImage` when SHM is
+  unavailable; input covers the keymap-selected keysyms, mouse buttons/wheel and
+  focus, cursors are 1-bit core X11 cursors, and `ConfigureNotify` reports user
+  move/resize (`ResizedByUser`/`MovedByUser`). Drag-in is XDND version 5 as a
+  target (URI-list, INCR and `XdndProxy` unsupported) and drag-out is an XDND
+  version 5 source with a helper window and a dedicated worker thread in a
+  separate connection. `SetIcon` is a no-op and `WM_CLASS` is fixed to
+  `reims-studio`/`ReimsStudio`.
 
 **Guest window feed.** `wingeom` v2 prints NDJSON (`hello`, `snap`, `delta`,
 `hb`, and NSWorkspace `activate`/`launch`/`terminate`/`space` events) from the
@@ -272,9 +307,91 @@ a fresh snapshot on a gap or a new helper instance; staleness is measured from
 the last accepted message of any kind and expires after 3 s (`GET /windows`
 returns `stale`, `age_ms`, `revision` and the merged snapshot). The legacy
 `/active-window` route remains for the dashboard's frontmost app and window
-count. Guest app management (`/apps/*` jobs, app registry, app library) is
-planned and not implemented yet; `runtime/apps.json` and `runtime/app-icons/`
-are reserved paths that survive stops.
+count.
+
+**Guest app jobs.** `crates/guest-bridge/src/apps_jobs.rs` implements two
+independent in-memory job channels selected by the bearer-gated routes
+`GET /apps/poll` + `POST /apps/result` (user channel) and
+`GET /apps/root/poll` + `POST /apps/root/result` (root channel). A channel
+service is attached per bridge session through `BridgeConfig::with_apps_jobs`;
+queues, leases and history are memory-only and disappear with the bridge
+process (a new `AppsJobService` per session). Jobs carry a v1 envelope with a
+lowercase UUID v4, an allowlisted operation, strict arguments, a TTL and a
+lease (`min(ttl, 30 s)`), are redelivered with the same id after the lease
+expires, and accept one idempotent result body per id (canonical-JSON
+comparison); pending jobs per channel cap at 16, history at 64 entries kept for
+10 minutes, and result bodies at 4 MiB. Without an attached service the routes
+answer `503 Service Unavailable` (`apps jobs disabled`). The wire contract is
+[BRIDGE.md](BRIDGE.md#guest-app-jobs-apps-and-appsroot).
+
+The user channel allowlists `list_apps`, `launch`, `install`, `uninstall`,
+`raise_window`, `resize_window`, `shrink_preflight` and `shrink`. The guest
+agent's Aqua-session worker long-polls as `guest-agent`, executes one job at a
+time, caches recent results in `apps-results.json` for idempotent redelivery,
+and implements the operations with a pure Rust Mach-O/FAT parser for
+architecture checks (optional `lipo` fallback from the Command Line Tools,
+never `/usr/bin/lipo`), XML plist parsing (binary plists via `plutil`), strict
+`.apps-inbox/<uuid-v4>/<name>` staging validation with `lstat`/symlink checks
+under the share root, `.dmg`/`.app` installation (`hdiutil` attach/detach,
+`ditto`, ad-hoc `codesign`), AppKit activation and Accessibility-based
+raise/resize, and `diskutil apfs trimspace` for shrink. The root channel allows only `install_pkg`: the root
+tools daemon long-polls `/apps/root/*` only when `pkg_helper=1` is set in its
+root-only `guest-tools-daemon.conf` (opt-in, off by default), verifies the
+staged `.pkg` path and SHA-256, runs `installer -pkg` without a shell, requires
+the success result to carry `"elevation":"root_helper"`, and caches results in
+`pkg-results.json`. The launcher has a typed client over the service
+(`crates/app/src/bridge/apps.rs`, `AppsJobClient`), but its bridge sessions do
+not attach the service and no host-side app registry exists yet: the routes
+answer `503` in the shipped launcher, `runtime/apps.json` and
+`runtime/app-icons/` stay reserved, the host-side inbox staging/registry/job
+wiring is the next step, and the Apps page library and `--launch-app` submit
+remain stubs until then.
+
+**App launch hand-off, tray and pipe v4.** The single-instance pipe protocol is
+version 4: the request envelope gained an additive optional `target` field and
+the `launch_app` command (versions 1–3 still decode; older command requests
+serialize byte-for-byte as before, and a compact v4 alias is also accepted).
+On the GUI command line, `--tray` is the hidden tray start (same as
+`--background`), and `--launch-app <target> [--vm <name>]` validates the target
+(bundle identifier or absolute `.app` path) and optional VM name, sends a
+`launch_app` request to a running instance and exits with 0 on acceptance or 1
+on refusal without starting the UI; with no running instance it starts hidden
+in the tray (or visible on the Apps page when the tray is unavailable) with the
+request pending. The GUI `--portable <dir>` option sets the portable root before
+the root or pipe endpoint resolves. `crates/app/src/launch_app` (with the pure
+state machine in `launch_app/flow.rs`) keeps one active flow plus a queue of
+four, ignores duplicates for the same VM and target within 3 s or while already
+queued, and bounds the whole start/wake/wait-for-live flow to 240 s. It starts
+a stopped VM in the Stream profile in App windows for that request only
+(without rewriting `vm.toml`), switches a live Mac mode session to App windows,
+wakes a paused session once, waits for `live`, and reports terminal states as
+localized notices (`stream-launch-*`), log lines and a tray attention flag:
+unknown VM, missing `window-stream`, hibernated VM, Window-profile VM
+(`NeedsStreamProfile`, without restarting it automatically), waiting for login,
+Stream/start failures, timeout or a full queue. Once the VM is `live`, the
+narrow `request_app_open` hand-off returns `NotWired` in this build (info notice
+`stream-launch-app-not-wired`) until the app registry replaces it. The current
+tray stack has no native notification API, so attention is a red dot on the
+tray icon plus an `Action needed` tooltip suffix; opening the window clears it.
+
+**Apps page and view controls.** The Apps page (`ui/screens/apps/mod.rs` and
+`tiles.rs`) is a pure view over `Studio` backed by `Studio.apps`
+(`AppsUiState`), the Apps message handlers in `actions/update/apps.rs`
+(`Domain::Apps`) and the shared decision table in `state/view_choice.rs`
+(persist on a stopped VM, switch live on an attached Stream session, or ask for
+a restart when the running profile differs). It shows the Stream status card,
+the Window / App windows / Mac mode control, gate cards in priority order (no
+capability, Window-profile start/switch, VM stopped, session inactive, waiting
+for login, Stream failed, agent/window feed not reporting) and the app library
+shell: search, skeleton/empty/search-empty/failure states, app tiles with
+state badges and disabled placeholder actions. The display-profile restart
+confirmation is `Modal::ViewSwitchRestart`; Settings adds the **App windows**
+card (preferred view, `headless_max_res`, capability row) and the **Power**
+card (idle pause, delay, wake-on-input note) in
+`ui/screens/settings/stream.rs`. The library's Refresh/Install handlers report
+"not connected" without calling the guest and the library list stays idle
+(loading skeleton) until the host app registry and bridge job service are
+wired, which is the next integration step.
 
 **Runtime and lifecycle.** `vms/<name>/runtime/` holds the ephemeral
 `stream.endpoint`, `stream.password`, `session.view` and `vnc.sock` described
@@ -287,7 +404,9 @@ mux), the `/windows` feed and the per-VM drag relay. One session slot exists per
 launcher process; a second VM is refused until the first session stops.
 `stream start`, `view`, `status`, `pause` and `resume` are CLI commands answered
 by the running launcher over the single-instance pipe (without a launcher only
-`stream status` runs, from disk state); `vm start`/`restart` select the Stream
+`stream status` runs, from disk state); the `--launch-app` flow is ticked from
+`Message::Tick` while active and reuses the same VM start and session attach
+path. `vm start`/`restart` select the Stream
 profile when `default_view_mode` says so, and `vm stop`/`force-stop`/`restart`/
 `delete`, the liveness watchdog and `Message::Exit` shut the session down
 first. Exiting the launcher stops the engine, mux and bridge but leaves the VM
@@ -336,7 +455,7 @@ The GUI uses iced HEAD (`0.15.0-dev`, git pin `82c1e9e`) with `vello-cpu` as the
 Stateful `Component` is deprecated in iced, so the launcher does not build its own widgets. Instead:
 
 - Every screen is a pure function `fn(&Studio, &Theme) -> Element<'_, Message, Theme>`; there is no per-screen state and no `update` inside the UI.
-- All mutable state lives in `Studio` (defined with `Message` in `state.rs`; startup and boot sequence in `boot/`). `update` (`actions/update/mod.rs`) only routes a `Message` to its domain handler (`actions/update/<domain>` modules, one scenario per function), mapping it to a new state plus a `Task<Message>`, which keeps the reducer testable without a window. `Studio` keeps only shell-level fields at the top level (portable root, stage, catalog selection, pending action, status/toasts/logs, cached `vm_config`); each domain's fields live in a named sub-state struct in `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`, `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`, `engine_update`, `tray`, `autoinstall`, `data_migrate`), so the macOS installer flow (`installer`) and engine-bundle installs (`engine_install`) stay visibly separate, and the unattended-install panel (`autoinstall`, a view over the worker registry/checkpoint) and the data-folder migration card (`data_migrate`) each own their state instead of growing loose flags on `Studio`. The autoupdate candidate likewise has a single source of truth: it rides inside `UpdateState` — including `Failed`, which keeps it for Retry — instead of a mirrored field on `Studio`. The engine update offer (`engine_update`) similarly carries its candidate inside `EngineUpdateState` (`Available`/`ReadyToApply`), plus the channel subscription and the extra fetched catalogs used only for evaluation.
+- All mutable state lives in `Studio` (defined with `Message` in `state.rs`; startup and boot sequence in `boot/`). `update` (`actions/update/mod.rs`) only routes a `Message` to its domain handler (`actions/update/<domain>` modules, one scenario per function), mapping it to a new state plus a `Task<Message>`, which keeps the reducer testable without a window. `Studio` keeps only shell-level fields at the top level (portable root, stage, catalog selection, pending action, status/toasts/logs, cached `vm_config`); each domain's fields live in a named sub-state struct in `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`, `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`, `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`, `apps`, `launch_app`), so the macOS installer flow (`installer`) and engine-bundle installs (`engine_install`) stay visibly separate, and the unattended-install panel (`autoinstall`, a view over the worker registry/checkpoint) and the data-folder migration card (`data_migrate`) each own their state instead of growing loose flags on `Studio`. The Apps page (`ui/screens/apps/`) renders `Studio.apps` and the Stream session status, while the `--launch-app` flow keeps its active request, queue, dedup memory and tray attention flag in `Studio.launch_app`. The autoupdate candidate likewise has a single source of truth: it rides inside `UpdateState` — including `Failed`, which keeps it for Retry — instead of a mirrored field on `Studio`. The engine update offer (`engine_update`) similarly carries its candidate inside `EngineUpdateState` (`Available`/`ReadyToApply`), plus the channel subscription and the extra fetched catalogs used only for evaluation.
 - Reuse comes from plain functions in `ui/widgets.rs` (for example `field`), `ui/theme.rs` (`card`, `badge`, `muted`, `primary`, icon actions) and `ui/telemetry.rs` (resource meters), not from custom widget types. `ui/toast.rs` is the one local widget wrapper, needed because the stock toast fades text forever under damage tracking.
 - Colors and typography come from the shadcn tokens via `ui/theme.rs`, and spacing/size numbers from `ui/tokens.rs`, so light and dark modes share one layout. The shared element alias `Ui` lives in the leaf module `ui/element.rs`, so screens do not depend on the `ui` parent module to name the renderer type.
 
@@ -355,7 +474,7 @@ Engine bundles are selected by host OS *and* CPU architecture (`HostArch`; an ab
 | Windows | Linux |
 |---|---|
 | Virtualization enabled | `/dev/kvm` and `/dev/udmabuf` accessible |
-| `WHvGetCapability` = `Active` | `DISPLAY` or `WAYLAND_DISPLAY` available (Wayland-native sessions: the launcher works; guest-window discovery/borderless/aspect need X11 or XWayland) |
+| `WHvGetCapability` = `Active` | `DISPLAY` or `WAYLAND_DISPLAY` available (Wayland-native sessions: the launcher works; guest-window discovery/borderless/aspect need X11 or XWayland; Stream presentation selects the Wayland backend when `WAYLAND_DISPLAY` is set, else the X11 backend when `DISPLAY` is set) |
 | UsbDk or WinUSB | `kvm.ignore_msrs=Y` (Doctor warns when the module parameter reads off or unreadable on a KVM-capable host) |
 | Defender exclusions for the VM folder | AMD GPUs need `/dev/udmabuf` writable by the `kvm` group |
 | TAP-Windows (bundled; the Doctor fix installs it silently — driver staging plus adapter creation, one elevation prompt, no reboot) or Npcap ≥ 1.83 — bridge mode only (NAT/off never touch it; Doctor warns, the bridge start refuses) | iproute2 (`ip`), `/dev/net/tun` and `pkexec` (sudo fallback) — Linux bridge mode only, for the TAP/`reimsbr0` preparation at start |
