@@ -101,6 +101,9 @@ fn every_message() -> Vec<Message> {
         Message::VmCreated(Err(String::from("x"))),
         Message::VmStarted(Err(String::from("x"))),
         Message::EjectInstaller,
+        Message::AskRemoveInstaller,
+        Message::CancelRemoveInstaller,
+        Message::ConfirmRemoveInstaller,
         Message::ApplyHostFix(0),
         Message::FixApplied {
             label: String::from("Enable WHPX"),
@@ -197,12 +200,23 @@ fn every_message() -> Vec<Message> {
             result: Ok(String::new()),
         },
         Message::CompactDisk,
+        Message::ToggleCompactCompress(true),
         Message::CompactFinished(Ok(crate::disk::CompactResult {
             before_bytes: 10,
             after_bytes: 8,
             reclaimed_bytes: 2,
             extended_l2_enabled: false,
+            compressed: true,
         })),
+        Message::TrimGuestDisk,
+        Message::TrimGuestFinished {
+            vm: String::from("macos-tahoe"),
+            result: Ok(crate::disk::TrimOutcome::Unsupported {
+                free_bytes: 1,
+                volume: String::from("/System/Volumes/Data"),
+                reason: crate::disk::TrimUnsupported::NotApfs,
+            }),
+        },
         Message::AskResizeDisk,
         Message::CancelResizeDisk,
         Message::ResizeDiskConfirmed,
@@ -655,6 +669,9 @@ fn expected_domain(message: &Message) -> Domain {
         Message::VmCreated(_)
         | Message::VmStarted(_)
         | Message::EjectInstaller
+        | Message::AskRemoveInstaller
+        | Message::CancelRemoveInstaller
+        | Message::ConfirmRemoveInstaller
         | Message::BuildCommand
         | Message::StartVm
         | Message::ConfirmInstallerBoot
@@ -682,6 +699,9 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::SnapshotFinished { .. }
         | Message::CompactDisk
         | Message::ToggleExtendedL2(_)
+        | Message::ToggleCompactCompress(_)
+        | Message::TrimGuestDisk
+        | Message::TrimGuestFinished { .. }
         | Message::CompactFinished(_)
         | Message::AskResizeDisk
         | Message::CancelResizeDisk

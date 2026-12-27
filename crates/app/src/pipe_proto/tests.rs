@@ -121,8 +121,9 @@ fn per_command_flags_round_trip_through_the_pipe() {
         (
             CommandOptions::Compact {
                 extended_l2: Some(false),
+                compress: false,
             },
-            r#"{"kind":"compact","extended_l2":false}"#,
+            r#"{"kind":"compact","extended_l2":false,"compress":false}"#,
         ),
         (
             CommandOptions::DataMigrate(DataMigrateOptions {
@@ -245,7 +246,8 @@ fn v3_options_win_over_legacy_keymap_fields() {
     assert_eq!(
         decoded.options,
         crate::cli_cmd::CommandOptions::Compact {
-            extended_l2: Some(false)
+            extended_l2: Some(false),
+            compress: false,
         }
     );
 }

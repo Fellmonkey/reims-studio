@@ -773,7 +773,7 @@ fn import_disk_converts_beside_the_destination_then_renames() {
 /// in `argv.log`. Adapted from [`write_import_img_shim`] for the
 /// qcow2→qcow2 compact happy path plus the failing convert.
 #[cfg(windows)]
-fn write_compact_img_shim(dir: &Path, fail_convert: bool) -> std::path::PathBuf {
+pub(super) fn write_compact_img_shim(dir: &Path, fail_convert: bool) -> std::path::PathBuf {
     let shim = dir.join("qemu-img.cmd");
     let fail_line = if fail_convert {
         "echo convert boom 1>&2\r\nexit /b 1"
@@ -788,7 +788,7 @@ fn write_compact_img_shim(dir: &Path, fail_convert: bool) -> std::path::PathBuf 
 }
 
 #[cfg(unix)]
-fn write_compact_img_shim(dir: &Path, fail_convert: bool) -> std::path::PathBuf {
+pub(super) fn write_compact_img_shim(dir: &Path, fail_convert: bool) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let shim = dir.join("qemu-img");
     let fail_line = if fail_convert {

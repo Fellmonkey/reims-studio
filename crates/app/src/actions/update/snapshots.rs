@@ -429,7 +429,10 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
         .compact_progress
         .store(0, Ordering::Relaxed);
     let progress = studio.snapshots.compact_progress.clone();
-    let enable_extended_l2 = studio.snapshots.extended_l2;
+    let options = crate::disk::CompactOptions {
+        extended_l2: studio.snapshots.extended_l2,
+        compress: studio.snapshots.compress,
+    };
     studio.toasts.busy(
         studio.locale.tr("act-compacting-disk"),
         Some(studio.locale.tr("act-compacting-desc")),
@@ -439,13 +442,8 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
     Task::perform(
         async move {
             match tokio::task::spawn_blocking(move || {
-                crate::disk::compact_disk_with_l2_in(
-                    &root,
-                    &img,
-                    &disk,
-                    &progress,
-                    enable_extended_l2,
-                    locale,
+                crate::disk::compact_disk_with_options_in(
+                    &root, &img, &disk, &progress, options, locale,
                 )
             })
             .await
@@ -461,6 +459,47 @@ pub(super) fn on_compact_disk(studio: &mut Studio) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::{apply_discard_outcome, suspend_space_refusal};
+    use crate::Message;
+
+    #[test]
+    fn compact_finished_mentions_zstd_compression_in_status_and_log() {
+        let (_directory, mut studio) = crate::test_support::test_studio();
+        let _ = crate::update(
+            &mut studio,
+            Message::CompactFinished(Ok(crate::disk::CompactResult {
+                before_bytes: 100,
+                after_bytes: 40,
+                reclaimed_bytes: 60,
+                extended_l2_enabled: false,
+                compressed: true,
+            })),
+        );
+        let text = studio.status.resolve(&studio.locale.translator);
+        assert!(text.contains("zstd compressed"), "{text}");
+        assert!(!studio.snapshots.busy && !studio.snapshots.compacting);
+    }
+
+    #[test]
+    fn compress_toggle_is_per_run_and_not_written_to_vm_toml() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = crate::test_support::boot_with_root(directory.path());
+        let vm = studio.vm.name.clone();
+        let dir = directory.path().join("vms").join(&vm);
+        std::fs::create_dir_all(&dir).expect("vm dir");
+        let config = reims_core::prelude::VmConfig::new(vm.clone());
+        crate::fsutil::write_toml(&dir.join("vm.toml"), &config).expect("vm.toml");
+        let _ = crate::update(&mut studio, Message::ToggleCompactCompress(true));
+        assert!(studio.snapshots.compress);
+        let saved: reims_core::prelude::VmConfig =
+            reims_core::contracts::load_toml(&dir.join("vm.toml")).expect("vm.toml");
+        assert_eq!(
+            serde_json::to_value(&saved).expect("json"),
+            serde_json::to_value(&config).expect("json"),
+            "the per-run compress checkbox must not touch vm.toml"
+        );
+        let _ = crate::update(&mut studio, Message::ToggleCompactCompress(false));
+        assert!(!studio.snapshots.compress);
+    }
 
     /// The space refusal is rendered where the check runs (a worker) and
     /// names both sides the user needs: what the suspend needs and what

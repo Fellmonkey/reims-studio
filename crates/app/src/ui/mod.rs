@@ -74,6 +74,26 @@ pub fn view(studio: &Studio) -> Ui<'_> {
         Some(Modal::ViewSwitchRestart { target }) => {
             screens::apps::restart_profile_dialog(page, studio, theme, target)
         }
+        Some(Modal::RemoveInstaller { size_bytes }) => {
+            shadcn_iced::alert_dialog::alert_dialog(page, true)
+                .title(studio.locale.tr("dash-remove-installer-title"))
+                .description(studio.locale.tr_args(
+                    "dash-remove-installer-desc",
+                    &crate::i18n::make_args([(
+                        "size",
+                        crate::i18n::owned_arg(crate::ui::format::bytes(size_bytes)),
+                    )]),
+                ))
+                .cancel(
+                    studio.locale.tr("update-cancel"),
+                    Message::CancelRemoveInstaller,
+                )
+                .destructive_action(
+                    studio.locale.tr("dash-remove-installer-action"),
+                    Message::ConfirmRemoveInstaller,
+                )
+                .into()
+        }
     };
     let modal = screens::apps::overlay_modal(modal, studio, theme);
     let modal = screens::settings::shortcuts_overlay(modal, studio, theme);

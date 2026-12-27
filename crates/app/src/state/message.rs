@@ -157,6 +157,15 @@ pub(crate) enum Message {
     /// Enable extended L2 entries on the next compaction (dashboard
     /// snapshots card toggle; a per-operation choice, not a save).
     ToggleExtendedL2(bool),
+    /// Compress clusters with zstd on the next compaction (per-run toggle).
+    ToggleCompactCompress(bool),
+    /// Reclaim free space inside the running guest (APFS trimspace).
+    TrimGuestDisk,
+    /// Result of a guest trim: the VM it ran for and the outcome.
+    TrimGuestFinished {
+        vm: String,
+        result: Result<disk::TrimOutcome, String>,
+    },
     /// Pass a raw host disk through as the VM's system disk
     /// instead of importing an image file (the wizard's ExistingDisk
     /// branch toggle, reused by the Settings VM card).
@@ -320,6 +329,12 @@ pub(crate) enum Message {
     VmStarted(Result<VmConfig, String>),
     /// Detach the macOS installer after installation.
     EjectInstaller,
+    /// Ask to confirm removing installer.img from disk.
+    AskRemoveInstaller,
+    /// Dismiss the installer-image removal confirmation.
+    CancelRemoveInstaller,
+    /// Remove installer.img after confirmation.
+    ConfirmRemoveInstaller,
     /// Apply one elevated host-side fix from the Doctor advice.
     ApplyHostFix(usize),
     /// Result of an elevated fix running on a background task.

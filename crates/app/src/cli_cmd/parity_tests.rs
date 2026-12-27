@@ -140,6 +140,13 @@ const ROWS: &[Row] = &[
     ),
     row(&["installer", "eject"], &[], plain, true, Route::Served),
     row(&["installer", "attach"], &[], plain, true, Route::Served),
+    row(
+        &["installer", "remove"],
+        &[],
+        confirmed,
+        true,
+        Route::Served,
+    ),
     row(&["snapshot", "list"], &[], plain, true, Route::Served),
     row(&["snapshot", "create"], &[], plain, true, Route::Served),
     row(
@@ -247,6 +254,41 @@ const NOT_LISTED: &[(&str, &str)] = &[
 /// reach the handler as args, not be swallowed into the command path.
 /// The CLI used to lose them, so `--cli key-down shift` was unusable
 /// while the same call over MCP worked.
+/// `--compress` parses on the compact group (combining with `--extended-l2`),
+/// defaults off, and both `--compress` and `installer remove` are in HELP.
+#[test]
+fn compact_compress_flag_and_installer_remove_are_documented() {
+    let words =
+        |items: &[&str]| -> Vec<String> { items.iter().map(|word| (*word).to_owned()).collect() };
+    let (_, path, args, flags) =
+        parse_cli(&words(&["disk", "compact", "--compress", "--extended-l2"]));
+    assert_eq!(path, ["disk", "compact"]);
+    assert!(args.is_empty());
+    assert!(flags.options.compress());
+    assert_eq!(flags.options.extended_l2(), Some(true));
+
+    let (_, _, _, flags) = parse_cli(&words(&["compact"]));
+    assert!(!flags.options.compress());
+    assert_eq!(flags.options.extended_l2(), None);
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let outcome = super::execute(directory.path(), &words(&["help"]), &[], &Flags::default());
+    assert_eq!(outcome.code, 0, "{}", outcome.human);
+    assert!(
+        outcome.human.contains("installer remove"),
+        "{}",
+        outcome.human
+    );
+    assert!(outcome.human.contains("--compress"), "{}", outcome.human);
+    let commands = outcome.data["commands"].as_array().expect("commands");
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.as_str() == Some("installer remove")),
+        "{commands:?}"
+    );
+}
+
 #[test]
 fn held_input_verbs_keep_their_arguments_out_of_the_command_path() {
     for (words, expected_path, expected_args) in [

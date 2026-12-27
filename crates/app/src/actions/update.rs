@@ -16,17 +16,21 @@ mod autoupdate;
 mod bridge;
 mod catalog;
 mod datamigrate;
+mod disk_ops;
+mod disk_trim;
 mod doctor;
 pub(crate) mod engine_update;
 mod form;
 mod host_integration;
 mod install;
+mod installer_remove;
 mod pipe;
 mod shell;
 mod snapshots;
 mod telemetry;
 mod tick;
 mod vm;
+mod vm_extra;
 mod vms;
 
 pub(crate) use engine_update::{engine_catalogs_task, evaluate_engine_update};
@@ -282,6 +286,9 @@ fn domain(message: &Message) -> Domain {
         Message::VmCreated(_)
         | Message::VmStarted(_)
         | Message::EjectInstaller
+        | Message::AskRemoveInstaller
+        | Message::CancelRemoveInstaller
+        | Message::ConfirmRemoveInstaller
         | Message::BuildCommand
         | Message::StartVm
         | Message::ConfirmInstallerBoot
@@ -314,6 +321,9 @@ fn domain(message: &Message) -> Domain {
         | Message::DiscardSuspend
         | Message::CompactDisk
         | Message::ToggleExtendedL2(_)
+        | Message::ToggleCompactCompress(_)
+        | Message::TrimGuestDisk
+        | Message::TrimGuestFinished { .. }
         | Message::CompactFinished(_)
         | Message::AskResizeDisk
         | Message::CancelResizeDisk

@@ -849,6 +849,12 @@ fn images_section<'a>(
                 Message::PrepareInstaller,
             ));
         }
+        if entry.images.installer.is_some() {
+            action_items.push(t::destructive_enabled(
+                tr.tr("vms-remove-installer"),
+                Some(Message::AskRemoveInstaller),
+            ));
+        }
     } else {
         action_items.push(t::secondary_enabled(
             tr.tr("dash-snap-compact"),
