@@ -505,3 +505,100 @@ local/504	X11 keysym mapping now covers letters, digits, symbols, shifted symbol
 local/505	X11 pointer buttons now map to clicks and wheel notches	pointer_buttons_map_to_clicks_and_wheel_notches
 local/506	X11 URI-list parsing now accepts local file URIs, comments and percent escapes and caps path counts	uri_list_parses_local_files_comments_and_percent_escapes
 local/507	X11 XDND messages now decode versions, types, positions and status values	xdnd_messages_decode_versions_types_positions_and_status
+local/508	The app registry accepts only guest install roots for installs and read-only system roots for app paths	guest_app_paths_require_applications_roots
+local/509	System apps merge into the registry as unmanaged entries and forged managed system entries are rejected	system_apps_merge_as_unmanaged_and_cannot_be_managed
+local/510	The app registry round-trips through apps.json and drops invalid records on load	registry_round_trips_and_drops_invalid_records
+local/511	A corrupt or foreign-schema app registry loads as an empty registry	corrupt_or_foreign_registry_files_load_empty
+local/512	Every guest app error code maps to a localized app error notice	guest_error_notices_cover_every_code
+local/513	The icon base64 decoder accepts valid icons and rejects malformed input	base64_decodes_and_rejects_bad_input
+local/514	Icon PNG validation checks the signature, IHDR size, color type and byte limit	png_validation_checks_signature_ihdr_and_size
+local/515	PNG app icons are wrapped in a PNG-in-ICO container with the Vista header	ico_wraps_png_with_the_vista_header
+local/516	Icon references and bundle names are validated strictly before use	icon_references_and_bundle_names_are_strict
+local/517	Unused PNG and ICO icon files are pruned while referenced icons stay	prune_keeps_referenced_files_and_removes_the_rest
+local/518	Staging UUIDs and portal-safe installer names are validated and sanitized strictly	uuid_and_name_sanitizers_are_strict
+local/519	Staging a .dmg copies, renames, hashes and cleans up the staged file	stage_dmg_copies_hashes_and_cleans_up
+local/520	Staging rejects unsupported installer kinds, oversized files and low free space	stage_rejects_bad_kinds_size_and_free_space
+local/521	Staging a .app copies its tree and rejects symlinks escaping the bundle	stage_app_copies_tree_and_rejects_escape_symlinks
+local/522	Stale inbox cleanup removes only UUID staging directories older than a day	stale_inbox_cleanup_only_touches_uuid_directories_older_than_a_day
+local/523	Running app state derives window counts and window ids from the window feed	running_apps_derive_window_counts_and_window_ids
+local/524	Guest app error codes and the package-helper-off refusal map to the expected banners	problem_mapping_covers_guest_codes_and_helper_off_banner
+local/525	An app job enqueues with the expected schema and resolves its wait with the result	submit_job_enqueues_expected_schema_and_waits
+local/526	The launch hook parses its target, enqueues a launch job and defers the wait	enqueue_launch_target_parses_and_defers_the_wait
+local/527	A list_apps result merges into the registry and updates the app UI	refresh_result_merges_registry_and_updates_ui
+local/528	A failed refresh shows the error banner and failed list when no data was loaded	refresh_error_sets_the_banner_and_failed_list_without_data
+local/529	A failed launch job notifies through the launch-app notice keys and tray attention	launch_job_failure_notifies_through_the_launch_app_keys
+local/530	An uninstall failure keeps the registry entry unless the guest reports not found	uninstall_failure_keeps_the_registry_entry_unless_not_found
+local/531	The install gate enforces single-flight, live session and package-helper requirements	install_gate_checks_busy_live_and_helper
+local/532	A staged .dmg submits a user-channel install and cleans up staging after success	staged_dmg_submits_user_install_and_cleans_up_after_success
+local/533	A staged .pkg submits through the root channel and reports guest errors	staged_pkg_submits_root_channel_and_reports_errors
+local/534	A staging failure clears the active job without submitting a guest job	staging_failure_clears_the_active_job_without_submitting
+local/535	Confirming uninstall submits the job and removes the managed registry entry	uninstall_confirm_submits_and_removes_the_managed_entry
+local/536	Open enqueues a launch job and show raises the running app window	open_and_show_enqueue_the_expected_jobs
+local/537	The launch hook enqueues on the VM service and reports synchronous refusals	launch_hook_enqueues_on_the_vm_service_and_reports_refusals
+local/538	Asynchronous launch failures raise the tray attention notice	asynchronous_launch_failures_raise_the_tray_attention_notice
+local/539	A bridge config attaches a fresh app-job service and carries the package-helper flag	bridge_config_attaches_a_fresh_apps_jobs_service_and_pkg_helper
+local/540	Bridge sessions expose a fresh per-VM app-job service and pkg_helper in the served conf	sessions_expose_the_per_vm_apps_jobs_service
+local/541	The Apps view renders install and uninstall modals and tile states	apps_view_renders_install_and_uninstall_modals_and_tile_states
+local/542	The Settings App windows card renders the package-helper toggle	stream_card_renders_the_package_helper_toggle
+local/543	Uninstall refuses a registry entry that is not managed by the launcher	uninstall_requires_a_managed_registry_entry
+local/544	Apps refresh and dismiss update local UI state	apps_refresh_and_dismiss_handle_local_state
+local/545	Install buttons open and cancel the modal and the helper toggle persists	install_buttons_open_and_cancel_the_modal_and_helper_toggle_persists
+local/546	System app roots list once, dedupe by priority, launch, and resist uninstall	system_app_roots_list_dedupe_launch_and_stay_protected
+local/547	The shared app-id sanitizer matches the Wayland app_id contract	shared_sanitizer_matches_the_wayland_contract
+local/548	Desktop app ids prefer the bundle id, then the app name, then a fixed fallback	desktop_app_id_prefers_bundle_then_app_then_fallback
+local/549	RTL, Unicode, path and special names sanitize to desktop-safe app id parts	rtl_unicode_and_special_names_sanitize_to_desktop_safe_parts
+local/550	Long app-id parts are capped at the limit	long_names_are_capped_at_the_part_limit
+local/551	App shortcut specs validate ids, bundle names and preview steps	app_shortcut_identifiers_validation_and_steps
+local/552	Windows shortcut names and paths are deterministic and avoid collisions	windows_shortcut_names_paths_and_collisions_are_deterministic
+local/553	Windows shortcut scripts quote paths and probe target and arguments	windows_shortcut_scripts_quote_paths_and_probe_target
+local/554	Windows shortcut probing refuses unowned and host-modified shortcuts	windows_shortcut_probe_refuses_unowned_and_modified_shortcuts
+local/555	Linux .desktop content uses the shared app id and escapes values	linux_desktop_content_uses_the_shared_app_id_and_escapes_values
+local/556	Linux shortcut files apply, probe, revert and preserve ownership	linux_shortcut_files_apply_probe_revert_and_ownership
+local/557	Linux shortcuts refuse foreign targets and invalid icons	linux_shortcut_refuses_foreign_targets_and_invalid_icons
+local/558	File-association specs validate ids, launcher args and preview steps	association_spec_ids_validation_preview_and_steps
+local/559	Windows association commands quote paths and guard the .app folder verb	windows_association_commands_quote_paths_and_guard_the_app_folder_verb
+local/560	Windows registry association state parses and classifies conflicts and ownership	windows_registry_state_parse_and_classification
+local/561	Linux association XML and desktop handler content, paths and preview are built correctly	linux_association_content_paths_and_preview
+local/562	Linux association files apply, probe, update and preserve ownership	linux_association_files_apply_probe_update_and_ownership
+local/563	Linux association revert respects ownership and cleans mimeapps entries	linux_association_files_revert_respects_ownership_and_cleans_mimeapps
+local/564	MIME apps handler removal removes only launcher tokens and preserves foreign entries	mimeapps_handler_removal_is_scoped
+local/565	Linux default handler classification covers foreign conflicts and owned handlers	linux_defaults_classification_covers_conflicts_and_ownership
+local/566	Applying an app shortcut records it, is idempotent and re-applies after removal	app_shortcut_apply_is_recorded_idempotent_and_reapplies_after_missing
+local/567	Updating associations records the new spec and refuses unowned targets	app_associations_update_records_the_new_spec_and_refuses_unowned_targets
+local/568	Stale recorded app mutations refuse apply, remove and cleanup	stale_recorded_app_mutations_refuse_apply_remove_and_cleanup
+local/569	Cleanup removes owned app shortcuts and associations in reverse order	cleanup_removes_owned_app_shortcut_and_associations_in_reverse_order
+local/570	A failed app mutation apply rolls back and records no manifest entry	failed_app_apply_rolls_back_without_recording_an_entry
+local/571	The local runner supports app integration specs and rejects foreign paths	local_runner_supports_app_integration_and_rejects_foreign_paths
+local/572	The host manifest decodes app-integration paths from either platform	manifest_decodes_app_integration_paths_from_either_platform
+local/573	The host manifest rejects invalid app-integration specs	manifest_rejects_invalid_app_integration_specs
+local/574	Shortcut launcher resolution prefers the wrapper, then AppImage, and ignores env on Windows	launcher_resolution_prefers_wrapper_then_appimage_and_ignores_env_on_windows
+local/575	Shortcut launcher paths must be absolute, UTF-8 and control-free	launcher_resolution_validates_absolute_utf8_and_control_free_paths
+local/576	Shortcut specs pick platform icons and reject unsafe bundle or app names	shortcut_specs_pick_platform_icons_and_reject_unsafe_inputs
+local/577	Shortcut rows and overall status mapping cover every action and state	row_and_overall_mapping_cover_every_action_and_state
+local/578	Shortcut actions track ownership, repair recorded entries and clean manifest-only records	actions_track_ownership_repair_and_manifest_only_cleanup
+local/579	Foreign and stale shortcut entries are refused and never removed	foreign_and_stale_entries_are_refused_and_never_removed
+local/580	Uninstall cleanup removes only the owned shortcut	uninstall_cleanup_removes_only_the_owned_shortcut
+local/581	Installer paths validate kind, existence and relative resolution	installer_paths_validate_kind_missing_files_and_relative_resolution
+local/582	An install flow starts the VM, waits for live and submits the staged install	install_flow_starts_vm_waits_for_live_and_submits_install
+local/583	The install flow shares request preconditions and maps sink failures	install_flow_shares_preconditions_and_maps_sink_failures
+local/584	Install targets and intents validate absolute paths and VM names	install_targets_validate_absolute_paths_and_vm_names
+local/585	An install request reaches an existing instance over the pipe and round-trips	send_install_to_existing_round_trips_over_the_pipe
+local/586	The pipe reducer rejects invalid install intents and accepts valid shapes	reducer_reports_invalid_install_intents_and_accepts_valid_shapes
+local/587	The install_app pipe request validates and accepts the installer path	install_app_pipe_validates_and_accepts
+local/588	The app open pipe request validates and accepts the target	app_open_validates_and_accepts
+local/589	app remove requires --yes and enqueues the uninstall job	app_remove_requires_yes_and_enqueues_the_uninstall
+local/590	app sync requires a live app session and no arguments	app_sync_requires_a_live_app_session_and_no_arguments
+local/591	The external install gate checks paths, busy state, helper and live session	external_install_gate_checks_paths_busy_helper_and_live_session
+local/592	The shortcuts refresh sets loading and ignores another refresh while busy	refresh_sets_loading_and_is_ignored_while_busy
+local/593	Loaded shortcuts summary and error update the Settings card	loaded_summary_and_error_update_the_card
+local/594	Remove all shortcuts requires confirmation and never skips the dialog	remove_all_requires_confirmation_and_nothing_skips_the_dialog
+local/595	Shortcut action results announce success and failure with notices and logs	action_results_announce_success_and_failure
+local/596	A retired shortcut logs failures and refreshes the Settings card	retired_shortcut_logs_failures_and_refreshes_settings
+local/597	Shortcut state labels and tones cover every state	state_labels_and_tones_cover_every_state
+local/598	The shortcuts card renders loading, empty, conflict and confirmation states	shortcuts_card_renders_loading_empty_conflict_and_confirm_states
+local/599	The CLI routes app commands as two-word commands	parse_cli_routes_app_as_two_word_commands
+local/600	app list reports registry entries and the empty state	app_list_reports_registry_entries_and_empty_state
+local/601	app install/open/remove/sync validate arguments and require the running GUI	install_open_remove_and_sync_validate_arguments_and_require_the_gui
+local/602	The GUI flag parser parses --install-app paths and rejects bad values	parses_install_app_path_and_rejects_bad_values
+local/603	The pipe v4 install_app request round-trips without changing other requests	install_app_v4_request_round_trips_without_changing_other_requests
+local/604	Headless commands keep their own --vm and flag words	headless_commands_keep_their_own_vm_and_flag_words

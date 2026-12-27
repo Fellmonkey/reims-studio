@@ -82,7 +82,7 @@ executed on your physical GPU. The launcher itself renders entirely on the CPU.
 | **Installation** | Guided setup, automatic host checks and prebuilt engines |
 | **Portability** | Move your VM data between compatible Windows and Linux hosts |
 | **VM management** | Snapshots, suspend, resume, cloning and disk management |
-| **App windows** | Native macOS app windows through the Stream profile, with an Apps page, Settings and `--launch-app` (preview: Windows host verified, Linux Wayland/X11 backends implemented; app library wiring in progress) |
+| **App windows** | Native macOS app windows through the Stream profile, with an Apps page, app installs from `.dmg`/`.pkg`/`.app`, host shortcuts/file associations and `--launch-app`/`--install-app` (preview: Windows live checks cover app registry sync, `.app` install, open and uninstall; Linux Wayland/X11, real `.dmg`/`.pkg` installs and host shortcuts still need live verification) |
 | **Guest integration** | Clipboard, shared folders, file transfers and input |
 | **Networking** | NAT, wired bridge and network-off modes |
 | **Automation** | Native CLI, JSON output and an MCP server with 27 tools |
@@ -370,7 +370,7 @@ Manage your virtual machines from the **Machines** page.
 - Automatic resolution adjustment
 - Aspect ratio locking
 - Borderless and fullscreen modes
-- App windows (preview): each macOS application window as a native host window, or the desktop as Mac mode, driven from the CLI, the Apps page and `--launch-app`. Windows uses Win32 surfaces; Linux uses Wayland or X11 backends selected from the session environment (Linux live verification pending). The Apps page shows Stream status, view controls and gate cards, and Settings holds the App windows and Power cards; the app library shell is present but host app-registry/install/open wiring is still pending
+- App windows (preview): each macOS application window as a native host window, or the desktop as Mac mode, driven from the CLI, the Apps page and `--launch-app`/`--install-app`. Windows uses Win32 surfaces; Linux uses Wayland or X11 backends selected from the session environment (Linux live verification pending). The Apps page shows Stream status, view controls, gate cards and the app library with icons, install/uninstall dialogs and progress; Settings holds the App windows (including the package-helper toggle), Power and Shortcuts and file types cards; host shortcuts and file associations are manifest-owned and pending live verification on real desktops
 - Custom keyboard mappings and modifier remapping
 - Optional Windows IME integration
 
@@ -730,21 +730,35 @@ reims-studio --cli stream view mac_mode --vm=my-vm
 reims-studio --cli stream pause --vm=my-vm
 reims-studio --cli stream resume --vm=my-vm
 reims-studio --launch-app com.apple.Safari --vm=my-vm
+reims-studio --install-app "D:\Downloads\Tools.dmg" --vm=my-vm
 reims-studio --tray --portable "D:\ReimsStudio"
+
+reims-studio --cli app list --json --vm=my-vm
+reims-studio --cli app sync --vm=my-vm
+reims-studio --cli app install ./TestApp.app --vm=my-vm
+reims-studio --cli app open com.apple.ActivityMonitor --vm=my-vm
+reims-studio --cli app remove com.reims.testapp --yes --vm=my-vm
 ```
 
-Requires a running Reims Studio instance for the control commands and
-`--launch-app` (the commands are served over the single-instance pipe; with no
-instance running, `--launch-app` starts one hidden in the tray), an engine with
-the `window-stream` capability and a signed-in macOS user (no auto-login yet).
+Requires a running Reims Studio instance for the stream control commands,
+`--launch-app`, `--install-app` and the GUI-backed `app` commands (served over
+the single-instance pipe; with no instance running, `--launch-app` and
+`--install-app` start one hidden in the tray, while `app list` always works
+from the on-disk registry), an engine with the `window-stream` capability and
+a signed-in macOS user (no auto-login yet). `.pkg` installs need the opt-in
+package helper in **Settings → App windows**; `.dmg` and `.app` installs do not.
 App windows and Mac mode switch without restarting the VM; `vm stop` ends the
-session. The Apps page carries the view control, Stream status and Settings
-cards; the app library and `--launch-app` guest hand-off are placeholders until
-the host app registry is wired (the guest-side app jobs are implemented and
-documented in [Networking](docs/BRIDGE.md)). Windows uses Win32 surfaces;
-Linux selects the Wayland backend when `WAYLAND_DISPLAY` is set or the X11
-backend when only `DISPLAY` is set, with live verification on Linux desktops
-still pending. See [App windows and Stream mode](docs/APP-MODE.md).
+session. The Apps page carries the view control, Stream status and the live app
+library (icons, install/uninstall dialogs, progress banners), and Settings
+holds the App windows, Power and Shortcuts and file types cards; the host app
+registry, icon cache, guest job channels and host shortcuts/file associations
+are documented in [App windows and Stream mode](docs/APP-MODE.md) and
+[Networking](docs/BRIDGE.md). Windows uses Win32 surfaces; Linux selects the
+Wayland backend when `WAYLAND_DISPLAY` is set or the X11 backend when only
+`DISPLAY` is set, with live verification on Linux desktops still pending. Live
+checks on Windows covered app sync/list, `.app` install, open and uninstall;
+real `.dmg`/`.pkg` installs and host shortcut/association behavior still need
+live verification. See [App windows and Stream mode](docs/APP-MODE.md).
 
 <details>
 <summary><strong>More CLI examples</strong></summary>
@@ -1011,12 +1025,17 @@ headlessly.
 App windows is the Stream display profile: a headless VM whose screen is read
 over VNC and presented as native host windows, one per macOS application (and
 Mac mode for the whole desktop). It is a preview controlled from the CLI
-(`stream start|status|view|pause|resume`, `--launch-app`), the Apps page and
-Settings, and needs an engine with the `window-stream` capability and a
-signed-in macOS user. Windows host presentation is verified; Linux Wayland/X11
-backends are implemented and selected from the session environment, with live
-verification pending. The app library and guest launch hand-off are not wired
-yet. See [App windows and Stream mode](docs/APP-MODE.md).
+(`stream start|status|view|pause|resume`, `app list|install|open|remove|sync`,
+`--launch-app`, `--install-app`), the Apps page and Settings, and needs an
+engine with the `window-stream` capability and a signed-in macOS user. The
+Apps page manages apps through the guest (`/Applications`, `~/Applications`
+and read-only system apps, with opt-in `.pkg` installation via the package
+helper in Settings) and the file associations call `--install-app`. Windows
+host presentation and the app registry/install/open/uninstall pipeline are
+verified live; Linux Wayland/X11 backends are implemented and selected from
+the session environment, with live verification pending, and host shortcuts /
+file associations still need live checks on real desktops. See
+[App windows and Stream mode](docs/APP-MODE.md).
 
 </details>
 
@@ -1051,7 +1070,7 @@ Review and comply with the applicable Apple software license agreement.
 |---|---|
 | [Documentation index](docs/README.md) | Guides and technical references |
 | [Architecture](docs/ARCHITECTURE.md) | Application design and runtime architecture |
-| [App windows](docs/APP-MODE.md) | Stream display profile, Apps page, CLI, `--launch-app`, runtime files and preview limitations |
+| [App windows](docs/APP-MODE.md) | Stream display profile, Apps page, app library/install flows, shortcuts, CLI, `--launch-app`/`--install-app`, runtime files and preview limitations |
 | [Delivered result](docs/RESULT.md) | Release artifacts, guarantees and acceptance criteria |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Doctor findings, AppImage and NixOS notes |
 | [Engine bundles](docs/ENGINE.md) | Engine channels, manifests and compatibility |

@@ -90,7 +90,7 @@ it in the same pull request.
   `state.rs` (`form`, `vm`, `snapshots`, `suspend`, `preview`, `installer`,
   `engine_install`, `bridge`, `gpu`, `doctor`, `metrics`, `theme`, `update`,
   `engine_update`, `tray`, `autoinstall`, `data_migrate`, `host_integration`,
-  `apps`, `launch_app`)
+  `shortcuts`, `apps`, `launch_app`)
   under a small set of
   shell-level fields — screens read the group they render, not loose flags.
   Newer surfaces follow the same rule: the Configure step's storage-folder
@@ -102,19 +102,26 @@ it in the same pull request.
   `data_migrate`, and the Settings Host integration card over
   `host_integration` (plan, confirmation, running/report), with cleanup
   running off the UI thread — none of them grows loose `Studio` fields.
-  The Apps screen (`ui/screens/apps/mod.rs` + `tiles.rs`) renders the Stream
-  status card, the shared three-way view control and gate cards from
-  `Studio.apps` and the active Stream session; the Settings App windows and
-  Power cards live in `ui/screens/settings/stream.rs` and the display-profile
-  restart confirmation is `Modal::ViewSwitchRestart`. The `--launch-app` flow
-  keeps its active request, bounded queue, dedup memory and tray attention
-  flag in `Studio.launch_app`. `update` maps `Message` to state plus a
-  `Task`, which keeps the reducer testable without a window.
+  The Apps screen (`ui/screens/apps/mod.rs` + `tiles.rs` + `modals.rs`)
+  renders the Stream status card, the shared three-way view control and gate
+  cards from `Studio.apps` and the active Stream session, plus the live app
+  library (icon tiles, install/uninstall dialogs through
+  `screens::apps::overlay_modal`, progress banners and inline errors); the
+  Settings App windows (including the package helper) and Power cards live in
+  `ui/screens/settings/stream.rs`, the Shortcuts and file types card in
+  `ui/screens/settings/shortcuts.rs` (backed by `Studio.shortcuts`, confirm
+  overlay `screens::settings::shortcuts_overlay`), and the display-profile
+  restart confirmation is `Modal::ViewSwitchRestart`. The
+  `--launch-app`/`--install-app` flow keeps its active request, bounded queue,
+  dedup memory and tray attention flag in `Studio.launch_app`. `update` maps
+  `Message` to state plus a `Task`, which keeps the reducer testable without a
+  window.
 - Module layout: `ui/mod.rs` (shell, theme wiring, view dispatch),
   `ui/screens/**` (one module per screen; the Apps screen is
   `ui/screens/apps/`, the Settings Stream cards are
-  `ui/screens/settings/stream.rs`, and the Settings Host integration card is
-  `ui/screens/settings/host_integration.rs`), `ui/widgets.rs`,
+  `ui/screens/settings/stream.rs`, the Settings shortcuts card is
+  `ui/screens/settings/shortcuts.rs`, and the Settings Host integration card
+  is `ui/screens/settings/host_integration.rs`), `ui/widgets.rs`,
   `ui/theme.rs`, `ui/tokens.rs`, `ui/telemetry.rs`, `ui/toast.rs`.
 
 ## Verification
