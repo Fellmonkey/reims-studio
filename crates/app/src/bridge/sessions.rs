@@ -119,16 +119,22 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
             &crate::i18n::make_args([("id", crate::i18n::owned_arg(id.clone()))]),
         ));
     }
-    if active {
+    let drag_in = if active {
         // Active-VM process-wide setup: staging dirs and drag-in relay.
         crate::bridge::clipboard_sync::cleanup_clipboard_guest_at_start(
             &root.join("clipboard-guest"),
         );
         crate::bridge::drag_ingress::start(root.clone(), vm_name.to_owned());
-        if let Err(error) = crate::bridge::drag_in::start(&root, vm_name, &drag_in_relay) {
-            studio.push_log(error);
+        match crate::bridge::drag_in::start(&root, vm_name, &drag_in_relay) {
+            Ok(()) => Some(drag_in_relay.clone()),
+            Err(error) => {
+                studio.push_log(error);
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
     let session = studio.bridge.fresh_session(vm_name);
     let windows_feed = setup.windows_feed.clone();
     let guest_tools_handle = setup.config.guest_tools_handle();
@@ -149,6 +155,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         clipboard_policy_handle: Some(clipboard_policy_handle.clone()),
         dns_policy_handle: Some(dns_policy_handle.clone()),
         windows_feed: Some(windows_feed),
+        drag_in,
     };
     studio.bridge.vms.insert(vm_name.to_owned(), entry);
     if active {
@@ -214,6 +221,35 @@ pub(crate) fn active_windows_feed(
     studio: &Studio,
 ) -> Option<crate::bridge::windows::BridgeWindowsFeed> {
     windows_feed(studio, &studio.vm.name)
+}
+
+/// The drag-in relay wired to `vm_name`'s live bridge session, when its
+/// coordinator is installed. Only the active VM starts a coordinator today;
+/// other VMs' bridges run a handler-less relay and return `None` here.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the stream engine integration for per-VM drag-in"
+    )
+)]
+pub(crate) fn drag_in_relay(
+    studio: &Studio,
+    vm_name: &str,
+) -> Option<reims_guest_bridge::DragInRelay> {
+    studio.bridge.vms.get(vm_name)?.drag_in.clone()
+}
+
+/// The drag-in relay wired to the active VM's bridge session.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the stream engine integration for active VM drag-in"
+    )
+)]
+pub(crate) fn active_drag_in_relay(studio: &Studio) -> Option<reims_guest_bridge::DragInRelay> {
+    drag_in_relay(studio, &studio.vm.name)
 }
 
 /// Mirrors `vm_name`'s registry entry onto the active dashboard fields.

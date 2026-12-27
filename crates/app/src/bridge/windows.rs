@@ -368,6 +368,7 @@ mod tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: Some(wrapper.clone()),
+                drag_in: None,
             },
         );
         let exposed =

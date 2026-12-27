@@ -3,7 +3,8 @@
 mod clipboard_sync;
 mod config;
 mod dns;
-mod drag_in;
+pub(crate) mod drag_in;
+pub(crate) mod drag_in_glue;
 mod drag_ingress;
 mod drag_out;
 mod drag_out_manifest;

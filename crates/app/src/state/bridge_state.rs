@@ -51,6 +51,16 @@ pub(crate) struct VmBridgeSession {
     pub(crate) served_token: Option<String>,
     /// `(VM name, /bootstrap secret)` for this bridge.
     pub(crate) install_secret: Option<(String, String)>,
+    /// Live drag-in relay wired to this VM's drag-in coordinator when one
+    /// runs (the active VM's bridge session today).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the bridge session accessor consumed by the stream engine"
+        )
+    )]
+    pub(crate) drag_in: Option<reims_guest_bridge::DragInRelay>,
     /// Live guest-tools switch handle for this VM's bridge.
     pub(crate) guest_tools_handle: Option<Arc<std::sync::RwLock<bool>>>,
     /// Live clipboard-policy handle for this VM's bridge.
