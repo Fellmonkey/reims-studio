@@ -98,6 +98,8 @@ struct FakeTransport {
     files: HashMap<String, Vec<u8>>,
     downloads: Vec<String>,
     manifest_calls: u32,
+    root_poll_calls: u32,
+    root_results: Vec<Vec<u8>>,
 }
 
 impl FakeTransport {
@@ -110,6 +112,8 @@ impl FakeTransport {
                 .collect(),
             downloads: Vec::new(),
             manifest_calls: 0,
+            root_poll_calls: 0,
+            root_results: Vec::new(),
         }
     }
 
@@ -144,6 +148,16 @@ impl ToolsTransport for FakeTransport {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         std::fs::write(dest, bytes).map_err(|error| error.to_string())
+    }
+
+    fn poll_root_job(&mut self, _wait_secs: u64) -> Result<Option<Vec<u8>>, String> {
+        self.root_poll_calls += 1;
+        Ok(None)
+    }
+
+    fn post_root_result(&mut self, body: &[u8]) -> Result<crate::bridge::AppResultStatus, String> {
+        self.root_results.push(body.to_vec());
+        Ok(crate::bridge::AppResultStatus::Accepted)
     }
 }
 
@@ -772,7 +786,88 @@ fn root_daemon_reconciles_across_a_network_mode_host_change() {
     let _ = bridge_thread.join();
 }
 
-/// A tampered daemon conf is rejected before it can replace the root conf.
+#[test]
+fn pkg_helper_opt_in_and_root_job_wiring() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let conf_path = config(root).paths.conf;
+    std::fs::create_dir_all(conf_path.parent().expect("conf parent")).expect("conf dir");
+    let share = root.join("share");
+    std::fs::create_dir_all(
+        share
+            .join(".apps-inbox")
+            .join("6f1c2a9e-0d4b-4c7a-9f0e-2b3c4d5e6f70"),
+    )
+    .expect("share inbox");
+    let write_conf = |pkg_helper: &str| {
+        std::fs::write(
+            &conf_path,
+            format!(
+                "host=127.0.0.1\nport=8080\ntoken=secret\nenabled=true\nmin_uid=500\npkg_helper={pkg_helper}\nshare_root={}\n",
+                share.display()
+            ),
+        )
+        .expect("conf");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&conf_path, std::fs::Permissions::from_mode(0o600))
+                .expect("root-only conf");
+        }
+    };
+    write_conf("0");
+    let mut daemon = ToolsDaemon::new(
+        FakeHost::responding(&[]),
+        FakeTransport::serving(&[]),
+        config(root),
+    )
+    .with_pkg_platform(std::sync::Arc::new(
+        crate::apps::platform::UnavailablePlatform,
+    ));
+    assert!(!daemon.pkg_helper_enabled());
+    write_conf("1");
+    assert!(daemon.pkg_helper_enabled());
+    let conf = super::DaemonConf::load(&conf_path)
+        .expect("load conf")
+        .expect("conf");
+    let job = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "id": "6f1c2a9e-0d4b-4c7a-9f0e-2b3c4d5e6f70",
+        "op": "install_pkg",
+        "args": {
+            "path": ".apps-inbox/6f1c2a9e-0d4b-4c7a-9f0e-2b3c4d5e6f70/Foo.pkg",
+            "sha256": "a".repeat(64),
+            "replace": false,
+        },
+        "ttl_ms": 600000,
+        "lease_ms": 30000,
+        "created_ms": 1,
+    }))
+    .expect("job json");
+    daemon.handle_root_pkg_job(&job, &conf);
+    assert_eq!(daemon.transport.root_results.len(), 1);
+    let value: serde_json::Value =
+        serde_json::from_slice(&daemon.transport.root_results[0]).expect("result json");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "InvalidPath");
+    // A wrong op is answered with Unsupported and never reaches the installer.
+    let other = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "id": "11111111-1111-4111-8111-111111111111",
+        "op": "uninstall",
+        "args": {"bundle": "com.example.Foo"},
+        "ttl_ms": 60000,
+        "lease_ms": 30000,
+        "created_ms": 1,
+    }))
+    .expect("job json");
+    daemon.handle_root_pkg_job(&other, &conf);
+    let value: serde_json::Value =
+        serde_json::from_slice(daemon.transport.root_results.last().expect("result"))
+            .expect("result json");
+    assert_eq!(value["error"]["code"], "Unsupported");
+}
+
 #[test]
 fn root_daemon_refuses_a_tampered_daemon_conf() {
     let root = tempfile::tempdir().expect("temp dir");

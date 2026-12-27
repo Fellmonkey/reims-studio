@@ -61,10 +61,11 @@ pub use agent::{
     try_acquire_file_lock,
 };
 pub use bridge::{
-    BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, MetaResponse,
+    AppResultStatus, BridgeClient, ClipboardMetaWire, ExchangeError, FileMetaWire, MetaResponse,
     PORTAL_UPLOAD_ID_HEADER, PolicyHeader, TransferOutcome, parse_http_date_epoch,
     percent_encode_path, percent_encode_segment, verify_size,
 };
+pub mod apps;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

@@ -752,6 +752,11 @@ pub struct GuestToolsConf {
     /// Lowest console uid the root daemon treats as a user (root conf
     /// only; the user copy ignores it).
     pub min_uid: Option<u32>,
+    /// Whether the root package helper polls `/apps/root/poll` (root
+    /// conf only).
+    pub pkg_helper: Option<bool>,
+    /// Optional explicit share-root override (root conf only).
+    pub share_root: Option<String>,
 }
 
 impl GuestToolsConf {
@@ -783,6 +788,14 @@ impl GuestToolsConf {
                 }
                 "clipboard_max_bytes" => conf.clipboard_max_bytes = value.parse().ok(),
                 "min_uid" => conf.min_uid = value.parse().ok(),
+                "pkg_helper" => {
+                    conf.pkg_helper = match value {
+                        "true" | "1" | "yes" => Some(true),
+                        "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    };
+                }
+                "share_root" if !value.is_empty() => conf.share_root = Some(value.to_owned()),
                 _ => {}
             }
         }

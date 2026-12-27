@@ -574,6 +574,19 @@ impl RetryClass {
     }
 }
 
+/// Outcome of posting one app-jobs result envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppResultStatus {
+    /// `204`: accepted or identical duplicate.
+    Accepted,
+    /// `409`: the job already finished with a different result.
+    AlreadyFinished,
+    /// `410`: the job id is unknown or expired.
+    UnknownJob,
+    /// Any other HTTP status.
+    Rejected(u16),
+}
+
 /// A minimal bridge client: one authenticated HTTP/1.1 request per
 /// connection against `authority` (a `host:port` such as
 /// `10.0.2.2:8080` in the guest, `127.0.0.1:<port>` in tests).
@@ -749,6 +762,65 @@ impl BridgeClient {
                 Ok(None)
             }
         }
+    }
+
+    /// One app-jobs long-poll (`GET /apps/poll` or `/apps/root/poll`):
+    /// `204` is no job, `200` carries one job envelope body.
+    pub async fn longpoll_app_job(
+        &self,
+        root: bool,
+        agent: &str,
+        wait_secs: u64,
+    ) -> Result<Option<Vec<u8>>, ExchangeError> {
+        let path = if root {
+            "/apps/root/poll"
+        } else {
+            "/apps/poll"
+        };
+        let wait = wait_secs.clamp(1, 30);
+        let target = format!("{path}?agent={agent}&wait={wait}");
+        let total = Duration::from_secs(wait).saturating_add(Duration::from_secs(5));
+        let response = self
+            .request_timed("GET", &target, b"", &[], FAST_CONNECT_TIMEOUT, total)
+            .await?;
+        match response.status {
+            204 => Ok(None),
+            200 => Ok(Some(response.body)),
+            _ => {
+                response.ensure_success()?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Posts one app-jobs result envelope (`POST /apps/result` or
+    /// `/apps/root/result`).
+    pub async fn post_app_result(
+        &self,
+        root: bool,
+        body: &[u8],
+    ) -> Result<AppResultStatus, ExchangeError> {
+        let path = if root {
+            "/apps/root/result"
+        } else {
+            "/apps/result"
+        };
+        let response = self
+            .request_timed(
+                "POST",
+                path,
+                body,
+                &[],
+                FAST_CONNECT_TIMEOUT,
+                Duration::from_secs(30),
+            )
+            .await?;
+        Ok(match response.status {
+            204 => AppResultStatus::Accepted,
+            409 => AppResultStatus::AlreadyFinished,
+            410 => AppResultStatus::UnknownJob,
+            status => AppResultStatus::Rejected(status),
+        })
     }
 
     /// Reports one drag-source state event (`POST /drag-in/event`).

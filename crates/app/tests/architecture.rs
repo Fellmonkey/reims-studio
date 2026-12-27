@@ -343,6 +343,11 @@ fn process_spawning_stays_in_known_modules() {
         // its fake QMP server runs a stub executable written by testkit, so
         // as a separate file it is outside the inline #[cfg(test)] strip.
         "crates/app/src/qmp/tests.rs",
+        // The app-jobs bounded runner owns the argv-only subprocess helper
+        // (`hdiutil`, `ditto`, `installer`, `diskutil`, `codesign`, ...);
+        // the platform-free app-jobs core reaches it only through the
+        // platform seam.
+        "crates/guest-agent/src/apps/exec.rs",
         // The root guest-tools daemon owns its host commands by design
         // (`stat`/`dscl`/`id` for the console user, `launchctl` for the
         // per-user agent). It is the one door for that daemon; everything

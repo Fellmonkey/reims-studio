@@ -34,8 +34,19 @@ pub use host::{DaemonHost, SystemHost};
 pub use transport::{BridgeTransport, Fetched, ToolsTransport};
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde_json::json;
+
+use crate::apps::cache::RecentResultCache;
+use crate::apps::platform::Platform;
+use crate::apps::protocol::{
+    ErrorCode, GuestError, JobOutcome, encode_result_envelope, parse_job_envelope,
+};
+use crate::apps::root::{
+    RootPkgConfig, handle_root_job_body, load_cache, save_cache, share_root_override,
+};
 use crate::update::{
     AGENT_BINARY_NAME, CONF_NAME, DAEMON_CONF_NAME, ManifestFile, OVERLAYD_BINARY_NAME, PLIST_NAME,
     WINGEOM_BINARY_NAME, marker_matches, sha256_hex, write_marker,
@@ -54,6 +65,8 @@ pub const ROOT_TOOLS_DIR: &str = "/Library/Application Support/Reims/guest-tools
 pub const ROOT_CONF_NAME: &str = "guest-tools.conf";
 /// Root LaunchDaemon plist.
 pub const ROOT_PLIST_PATH: &str = "/Library/LaunchDaemons/studio.reims.guest-tools.plist";
+/// File under the root tools directory holding persisted package results.
+pub const ROOT_RESULT_CACHE_NAME: &str = "pkg-results.json";
 
 /// Filesystem locations the daemon works with: overridable so the whole
 /// reconcile pass runs against a fixture on any host.
@@ -195,18 +208,32 @@ pub struct ToolsDaemon<H: DaemonHost, T: ToolsTransport> {
     /// The `(uid, generation)` last bootstrapped, so an unchanged install is
     /// not bootstrapped again on every pass.
     bootstrapped: Option<(u32, String)>,
+    /// Platform seam used by the root package helper.
+    pkg_platform: Arc<dyn Platform>,
+    /// Recent package results kept for idempotent redelivery.
+    root_cache: RecentResultCache,
 }
 
 impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
     /// Creates a daemon over an injected host and transport.
     pub fn new(host: H, transport: T, config: DaemonConfig) -> Self {
+        let cache_path = config.paths.install_root.join(ROOT_RESULT_CACHE_NAME);
         Self {
             host,
             transport,
             config,
             failures: 0,
             bootstrapped: None,
+            pkg_platform: crate::apps::platform::system_platform(),
+            root_cache: load_cache(&cache_path),
         }
+    }
+
+    /// Overrides the platform seam of the root package helper (tests).
+    #[must_use]
+    pub fn with_pkg_platform(mut self, platform: Arc<dyn Platform>) -> Self {
+        self.pkg_platform = platform;
+        self
     }
 
     /// The configured paths and timing, for the binary's startup log.
@@ -243,7 +270,88 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
                 return;
             }
             let delay = outcome.delay(&self.config.timing, self.failures);
-            self.host.sleep(delay);
+            if self.pkg_helper_enabled() {
+                let deadline = Instant::now() + delay;
+                self.poll_root_until(deadline);
+            } else {
+                self.host.sleep(delay);
+            }
+        }
+    }
+
+    fn pkg_helper_enabled(&self) -> bool {
+        DaemonConf::load(&self.config.paths.conf)
+            .ok()
+            .flatten()
+            .is_some_and(|conf| conf.pkg_helper.unwrap_or(false))
+    }
+
+    fn poll_root_until(&mut self, deadline: Instant) {
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_secs(1) {
+                self.host.sleep(remaining);
+                return;
+            }
+            let wait = remaining.as_secs().clamp(1, 25);
+            match self.transport.poll_root_job(wait) {
+                Ok(Some(body)) => {
+                    let conf = DaemonConf::load(&self.config.paths.conf)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    self.handle_root_pkg_job(&body, &conf);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        self.host.sleep(remaining);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_root_pkg_job(&mut self, body: &[u8], conf: &DaemonConf) {
+        let min_uid = conf.min_uid.unwrap_or(self.config.paths.min_uid);
+        let share_root = match conf.share_root.as_deref().and_then(share_root_override) {
+            Some(root) => Some(root),
+            None => match self.console_user(min_uid) {
+                Ok(Some(user)) => Some(user.home.join("ReimsShare")),
+                _ => None,
+            },
+        };
+        let cache_path = self.config.paths.install_root.join(ROOT_RESULT_CACHE_NAME);
+        let now_ms = now_unix_ms();
+        let Some(share_root) = share_root else {
+            if let Ok(inbound) = parse_job_envelope(body) {
+                let encoded = if let Some(cached) = self.root_cache.get(&inbound.id, now_ms) {
+                    cached
+                } else {
+                    let outcome = JobOutcome::Failure(
+                        GuestError::new(ErrorCode::Failed, "the user share root is unavailable")
+                            .with_detail(json!({"stage": "share_root"})),
+                    );
+                    let encoded = encode_result_envelope(&inbound.id, "install_pkg", &outcome);
+                    self.root_cache.insert(inbound.id, encoded.clone(), now_ms);
+                    save_cache(&self.root_cache, &cache_path);
+                    encoded
+                };
+                let _ = self.transport.post_root_result(encoded.as_bytes());
+            }
+            return;
+        };
+        let mut config = RootPkgConfig::macos(share_root, Arc::clone(&self.pkg_platform));
+        config.cache_path = Some(cache_path);
+        if let Some(result_body) = handle_root_job_body(body, &config, &mut self.root_cache, now_ms)
+            && self
+                .transport
+                .post_root_result(result_body.as_bytes())
+                .is_err()
+        {
+            self.host.sleep(Duration::from_secs(2));
         }
     }
 
@@ -355,6 +463,7 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
                 || current.token != served.token
                 || current.min_uid != served.min_uid
                 || current.enabled != served.enabled
+                || current.pkg_helper != served.pkg_helper
         });
         if !changed {
             let _ = std::fs::remove_file(&tmp);
@@ -623,6 +732,14 @@ impl<H: DaemonHost, T: ToolsTransport> ToolsDaemon<H, T> {
         std::fs::rename(&tmp, &myself).map_err(|error| format!("self-update rename: {error}"))?;
         Ok(true)
     }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Where one manifest file lands for a console user, or `None` for a name
