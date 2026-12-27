@@ -397,44 +397,8 @@ fn tools_list_advertises_the_console_lifecycle_snapshot_and_qmp_tools() {
         &fake,
     )
     .expect("answers");
-    let names: Vec<&str> = response["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name"))
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "screenshot",
-            "key",
-            "type",
-            "click",
-            "mouse",
-            "drag",
-            "key_down",
-            "key_up",
-            "button_down",
-            "button_up",
-            "release",
-            "type_secret",
-            "vm_status",
-            "list_vms",
-            "vm_start",
-            "vm_stop",
-            "vm_restart",
-            "vm_suspend",
-            "vm_resume",
-            "job_status",
-            "snapshot_list",
-            "snapshot_create",
-            "snapshot_restore",
-            "snapshot_delete",
-            "qmp",
-            "session_clone",
-            "session_delete"
-        ]
-    );
+    // The full ordered tool list (including the Stream, App windows and
+    // window-list tools) is asserted in `stream_tests`.
     // The screenshot format enum and the qmp execute requirement
     // are advertised in the schemas clients validate against.
     let tools = response["result"]["tools"].as_array().expect("tools array");

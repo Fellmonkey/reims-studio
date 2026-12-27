@@ -45,6 +45,11 @@ pub(crate) fn tools_list() -> Value {
         "enum": ["left", "right", "middle"],
         "description": "Pointer button to press and hold, or to release.",
     });
+    let view_property = json!({
+        "type": "string",
+        "enum": ["app_windows", "mac_mode"],
+        "description": "Stream view: app_windows shows each guest app window as its own native host window; mac_mode shows the guest desktop as one window.",
+    });
     let region_property = json!({
         "type": "object",
         "description": "Crop rectangle in source (full-frame) pixels, applied before downscaling and clamped to the frame; an empty intersection is an error. With ref_width/ref_height the rectangle is in reference pixels and is mapped outward into source coordinates.",
@@ -424,6 +429,132 @@ pub(crate) fn tools_list() -> Value {
                     "vm": { "type": "string", "minLength": 1, "description": "Name of the session-clone VM folder to delete (required; session_delete never defaults to another VM)." },
                 },
                 "required": ["vm"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "stream_status",
+            "description": "Report the Stream session of a VM: phase, status, active view, framebuffer info and last error. Works without a running GUI (reads the on-disk session state).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "vm": vm_property },
+                "required": [],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "stream_start",
+            "description": "Start a stopped VM in the Stream profile, optionally choosing the initial view, or switch the active Stream session's view. Synchronous; needs the running GUI instance (like --cli stream start).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "vm": vm_property,
+                    "view": view_property,
+                },
+                "required": [],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "stream_view",
+            "description": "Switch the active Stream session's view (app_windows or mac_mode) without restarting the VM. Needs the running GUI instance (like --cli stream view).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "view": view_property,
+                    "vm": vm_property,
+                },
+                "required": ["view"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "stream_pause",
+            "description": "Pause the guest of the active Stream session with QMP stop. Needs the running GUI instance (like --cli stream pause).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "vm": vm_property },
+                "required": [],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "stream_resume",
+            "description": "Resume a paused Stream session. Needs the running GUI instance (like --cli stream resume).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "vm": vm_property },
+                "required": [],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "app_list",
+            "description": "List the apps recorded for a VM in its app registry (vms/<vm>/runtime/apps.json). Works without a running GUI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "vm": vm_property },
+                "required": [],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "app_install",
+            "description": "Install a .dmg/.pkg file or .app bundle into the guest through the running GUI instance. path is passed verbatim as the positional argument (non-empty, no control characters); relative paths resolve against the serving process's working directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "description": "Installer file (.dmg/.pkg) or .app bundle path to install." },
+                    "vm": vm_property,
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "app_open",
+            "description": "Open an app (bundle identifier or absolute .app path) in the guest's App windows through the running GUI instance. target is passed verbatim (non-empty, no control characters).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "minLength": 1, "description": "Bundle identifier (e.g. com.apple.Safari) or absolute .app path." },
+                    "vm": vm_property,
+                },
+                "required": ["target"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "app_sync",
+            "description": "Refresh a VM's app registry from the guest through the running GUI instance (like --cli app sync).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "vm": vm_property },
+                "required": [],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "app_remove",
+            "description": "Uninstall a managed app from the guest through the running GUI instance. Destructive: confirm must be true, or the call is refused with -32602 before anything runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bundle": { "type": "string", "minLength": 1, "description": "Bundle identifier of the managed app to uninstall." },
+                    "confirm": { "type": "boolean", "description": "Must be true, or the call is refused with -32602 before anything runs." },
+                    "vm": vm_property,
+                },
+                "required": ["bundle", "confirm"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "windows_list",
+            "description": "Read the guest's current window snapshot from the per-VM guest bridge /windows v2 feed: full window list with geometry, app/title/bundle, stale and age_ms freshness fields. Works without a running GUI when the VM's bridge is running; fails when the bridge is not running or has no snapshot yet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "vm": vm_property },
+                "required": [],
                 "additionalProperties": false,
             },
         },

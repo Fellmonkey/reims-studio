@@ -7,10 +7,13 @@
 //! button_down/button_up, release), the lifecycle tools (vm_status,
 //! list_vms, vm_start, vm_stop, vm_restart, vm_suspend, vm_resume,
 //! job_status), snapshots (snapshot_list/create/restore/delete), the
-//! CoW session-clone tools (session_clone/session_delete) and a raw
-//! QMP passthrough (`qmp`). Stdout carries JSON-RPC only; audit
-//! logs go to stderr and never include typed text, pixels, QMP
-//! arguments or snapshot names.
+//! CoW session-clone tools (session_clone/session_delete), the Stream
+//! profile and App windows tools (stream_status/start/view/pause/resume,
+//! app_list/install/open/sync/remove), the guest window snapshot tool
+//! (windows_list) and a raw QMP passthrough (`qmp`). Stdout carries
+//! JSON-RPC only; audit logs go to stderr and never include typed text,
+//! pixels, QMP arguments, snapshot names, paths, bundle identifiers,
+//! app names or window titles.
 //!
 //! Every tool runs through the same [`crate::cli_cmd::dispatch`] the
 //! `--cli` entry point uses (pipe-first against a running GUI, local
@@ -32,9 +35,13 @@ mod tools_console;
 mod tools_lifecycle;
 mod tools_schema;
 mod tools_session;
+mod tools_stream;
 
 #[cfg(test)]
 mod contract_tests;
+
+#[cfg(test)]
+mod stream_tests;
 
 use serde_json::{Map, Value, json};
 
@@ -54,6 +61,11 @@ use tools_lifecycle::{
     snapshot_create_tool, snapshot_list_tool, vm_start_tool, vm_status_tool, vm_stop_tool,
 };
 use tools_session::{session_clone_tool, session_delete_tool};
+use tools_stream::{
+    app_install_tool, app_list_tool, app_open_tool, app_remove_tool, app_sync_tool,
+    stream_pause_tool, stream_resume_tool, stream_start_tool, stream_status_tool, stream_view_tool,
+    windows_list_tool,
+};
 
 /// The `--mcp` entry point, re-exported so `crate::mcp::run` stays
 /// the public path for `boot.rs`.
@@ -206,6 +218,17 @@ pub(crate) fn call_tool(params: Option<&Value>, exec: &dyn Executor) -> Result<V
         "snapshot_delete" => snapshot_confirm_tool(&arguments, exec, false),
         "session_clone" => session_clone_tool(&arguments, exec),
         "session_delete" => session_delete_tool(&arguments, exec),
+        "stream_status" => stream_status_tool(&arguments, exec),
+        "stream_start" => stream_start_tool(&arguments, exec),
+        "stream_view" => stream_view_tool(&arguments, exec),
+        "stream_pause" => stream_pause_tool(&arguments, exec),
+        "stream_resume" => stream_resume_tool(&arguments, exec),
+        "app_list" => app_list_tool(&arguments, exec),
+        "app_install" => app_install_tool(&arguments, exec),
+        "app_open" => app_open_tool(&arguments, exec),
+        "app_sync" => app_sync_tool(&arguments, exec),
+        "app_remove" => app_remove_tool(&arguments, exec),
+        "windows_list" => windows_list_tool(&arguments, exec),
         "qmp" => qmp_tool(&arguments, exec),
         other => Err(format!("unknown tool: {other}")),
     }
@@ -214,9 +237,11 @@ pub(crate) fn call_tool(params: Option<&Value>, exec: &dyn Executor) -> Result<V
 /// Audit line for one tool call: tool name, validated VM name (or the
 /// default), and a content-free length (typed-text byte length, chord
 /// byte length, or requested screenshot width) — never the text, the
-/// chord, any pixels, a snapshot name, or QMP arguments. The `qmp`
-/// tool logs only the (sanitized) `execute` name.
-fn audit_log(tool: &str, arguments: &Map<String, Value>, exec: &dyn Executor) {
+/// chord, any pixels, a snapshot name, a path, a bundle identifier, an
+/// app name, a window title, or QMP arguments. The `qmp` tool logs only
+/// the (sanitized) `execute` name. Kept as a pure builder so the
+/// content-free guarantee is unit-testable without capturing stderr.
+fn audit_line(tool: &str, arguments: &Map<String, Value>, exec: &dyn Executor) -> String {
     let vm = arguments
         .get("vm")
         .and_then(Value::as_str)
@@ -236,8 +261,7 @@ fn audit_log(tool: &str, arguments: &Map<String, Value>, exec: &dyn Executor) {
         } else {
             0
         };
-        eprintln!("{}", audit_secret_line(setting, vm, len));
-        return;
+        return audit_secret_line(setting, vm, len);
     }
     if tool == "qmp" {
         let execute = arguments
@@ -245,8 +269,7 @@ fn audit_log(tool: &str, arguments: &Map<String, Value>, exec: &dyn Executor) {
             .and_then(|command| command.get("execute"))
             .and_then(Value::as_str)
             .map_or_else(String::new, sanitize_audit_token);
-        eprintln!("reims-mcp tool=qmp vm={vm} command={execute}");
-        return;
+        return format!("reims-mcp tool=qmp vm={vm} command={execute}");
     }
     let len = match tool {
         "type" => arguments
@@ -266,7 +289,12 @@ fn audit_log(tool: &str, arguments: &Map<String, Value>, exec: &dyn Executor) {
             ),
         _ => 0,
     };
-    eprintln!("reims-mcp tool={tool} vm={vm} len={len}");
+    format!("reims-mcp tool={tool} vm={vm} len={len}")
+}
+
+/// Writes the content-free audit line for one tool call to stderr.
+fn audit_log(tool: &str, arguments: &Map<String, Value>, exec: &dyn Executor) {
+    eprintln!("{}", audit_line(tool, arguments, exec));
 }
 
 /// Keeps an audit-log token on one line: anything outside
