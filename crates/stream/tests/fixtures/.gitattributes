@@ -1,0 +1,7 @@
+# Fixture binaries are byte-exact wire data: never apply line-ending conversion.
+*.bin binary
+# Text fixtures and generators keep LF on every checkout.
+*.ndjson text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.md text eol=lf
