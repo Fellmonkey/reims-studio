@@ -5,8 +5,8 @@ These documents describe **the product and the finished result**. They are publi
 | Document | Purpose |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Product architecture: components, channels, portable layout, runtime model, Stream display profile/App windows, Doctor/diagnostics, UI layer, host requirements |
-| [APP-MODE.md](APP-MODE.md) | App windows and Stream mode: status, requirements, CLI, `default_view_mode`, runtime files, pause/resume, power, limitations |
-| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, capture hub (TAP-Windows/Npcap) vs Linux TAP/`reimsbr0`, sockets, wired-only rule, guest window feed (`/windows`) |
+| [APP-MODE.md](APP-MODE.md) | App windows and Stream mode: status, requirements, CLI, `--launch-app`/tray, Apps page and Settings, `default_view_mode`, runtime files, pause/resume, power, limitations |
+| [BRIDGE.md](BRIDGE.md) | Bridge networking: NAT/Bridge/Off modes per OS, capture hub (TAP-Windows/Npcap) vs Linux TAP/`reimsbr0`, sockets, wired-only rule, guest window feed (`/windows`), guest app jobs (`/apps/*`, `/apps/root/*`) |
 | [ENGINE.md](ENGINE.md) | Engine factory: repository variables, channels and tags, targets, triggers, local reproduction, patch queue, `build-state.json` |
 | [RESULT.md](RESULT.md) | Delivered result: release artifacts, first-run flow, guarantees, limitations, acceptance criteria |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | User-facing troubleshooting: Doctor findings, layer isolation, Recovery checklist, reporting |
@@ -24,6 +24,10 @@ Planned behaviour is marked as planned in the text; a claim in these documents i
 | Engine build, variables, tags, local runs | ENGINE.md |
 | Stream display profile, App windows / Mac mode, `stream` CLI, `default_view_mode`, `[power]` | APP-MODE.md; ARCHITECTURE.md, "Stream display profile and host application windows"; TROUBLESHOOTING.md |
 | Stream runtime files (`vms/<name>/runtime/`) | ARCHITECTURE.md, "Portable layout"; APP-MODE.md; TROUBLESHOOTING.md |
+| Linux presentation backends (Wayland `FocusLive` / X11 `Mirror`, session selection) | APP-MODE.md; ARCHITECTURE.md, "Stream display profile and host application windows"; TROUBLESHOOTING.md |
+| Apps page, view controls, Settings App windows/Power cards | APP-MODE.md; ARCHITECTURE.md, "Stream display profile and host application windows"; UI_STYLE.md |
+| `--launch-app`, `--tray`, pipe v4 `launch_app`, tray attention badge | APP-MODE.md; ARCHITECTURE.md, "Stream display profile and host application windows"; TROUBLESHOOTING.md |
+| Guest app jobs (`/apps/poll` + `/apps/result`, `/apps/root/*`, allowlist, `pkg_helper` opt-in) | BRIDGE.md, "Guest app jobs (`/apps/*` and `/apps/root/*`)"; ARCHITECTURE.md, "Stream display profile and host application windows"; APP-MODE.md |
 | Guest window feed (`POST`/`GET /windows`, staleness) and legacy `/active-window` | BRIDGE.md, "Guest window feed (`/windows`)"; ARCHITECTURE.md, "Stream display profile and host application windows"; APP-MODE.md |
 | Engine capability `window-stream` and keymap packaging | ENGINE.md, "Manifest capabilities"; APP-MODE.md; README.md |
 | Portable flags (`ui_booting.flag`, `setup_done.flag`) | ARCHITECTURE.md, "Portable layout"; README.md |

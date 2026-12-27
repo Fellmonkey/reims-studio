@@ -450,3 +450,58 @@ local/449	A Stream start could proceed on an engine without the window-stream ca
 local/450	A suspend snapshot from one display profile could be resumed under the other; records now seal display_profile and a mismatch is refused (legacy records read as Window)	suspend_display_profile_seals_and_validates
 local/451	Force-stopping a Stream VM left the ephemeral Stream runtime files behind; stop now clears endpoint, password, view and VNC socket while keeping the app registry and icon cache	force_stop_clears_stream_runtime_files
 local/452	The Stream power policy armed a hibernation timer from hibernate_after_secs even though hibernation is unsupported; hibernation stays disabled and only idle pause applies	power_mapping_uses_effective_seconds_and_disables_hibernate
+local/453	The Apps page gate table could show a Window-profile start prompt on an engine without window-stream; no capability now wins over every other gate	no_capability_gate_wins_over_every_other_case
+local/454	The Apps page now gates a stopped Window-profile VM in Start in Stream and a running one in Switch to Stream	window_profile_gates_start_in_stream_then_needs_stream
+local/455	The Apps page now gates a stopped Stream VM, an inactive session, waiting for login, a failed stream and a stale agent in priority order	stream_profile_gates_stopped_inactive_login_failed_and_agent
+local/456	The Apps page app grid stayed at one column instead of adapting 1-4 columns at the 640/802/994 px breakpoints	grid_columns_follow_the_breakpoints
+local/457	Apps page Stream status labels, tones and transitional spinners now cover every session status	status_labels_tones_and_spinners_cover_every_status
+local/458	Apps page Stream error lines now localize known stream-error keys and wrap unknown detail instead of echoing raw keys	error_display_maps_known_keys_and_wraps_unknown_detail
+local/459	Picking a view on the Apps page for a stopped VM now saves default_view_mode without starting or restarting the VM	stopped_vm_view_choice_persists_the_preference
+local/460	Picking App windows or Mac mode while a Window-profile VM runs now saves the preference and asks for a restart instead of switching silently	running_window_vm_saves_the_preference_and_asks_for_a_restart
+local/461	The display-profile restart confirmation now refuses a stream target without window-stream and saves the preference before restarting on confirm	restart_confirmation_requires_the_stream_capability_and_persists_on_confirm
+local/462	Settings App windows and Power cards now persist headless_max_res and [power] choices with validation and reject invalid input	headless_resolution_and_power_choices_persist_with_validation
+local/463	View choice decisions now require a restart to leave the running Window profile instead of switching live	window_profile_switches_only_after_a_restart
+local/464	View choice decisions now switch App windows and Mac mode live while a Stream session is attached and require a restart to leave Stream	active_stream_session_switches_stream_views_live
+local/465	Settings App windows and Power cards now render with and without a saved VM and in RTL locales	stream_and_power_cards_render_with_and_without_a_vm
+local/466	The GUI command line now parses --launch-app with an optional --vm and rejects conflicting or malformed values	parses_launch_app_with_optional_vm
+local/467	Invalid --launch-app combinations such as --start-vm, repeated flags or unsafe VM names are now refused at parse time	launch_app_rejects_conflicts_and_bad_values
+local/468	Single-instance pipe protocol v4 launch_app requests round-trip while older v1-v3 requests still decode	launch_app_v4_round_trips_and_v3_requests_still_decode
+local/469	A launch-app request for a stopped VM now starts it in Stream/App windows, waits for live and submits	stopped_vm_starts_in_stream_waits_for_live_and_submits
+local/470	A launch-app request while a Stream session is in Mac mode now switches to App windows and submits without a restart	running_stream_mac_mode_switches_to_app_windows_then_submits
+local/471	A launch-app request on a live App windows session now submits without a view switch	running_stream_app_windows_submits_without_a_view_switch
+local/472	A launch-app request on a paused Stream session now wakes it once and submits when it is live	paused_stream_wakes_once_then_submits_when_live
+local/473	A launch-app request for a running Window-profile VM now asks for Stream and reports attention without restarting the VM	running_window_profile_asks_for_stream_without_a_restart
+local/474	A launch-app request on an engine without window-stream now fails with the no-capability outcome before any other precondition	missing_capability_wins_over_every_other_precondition
+local/475	A launch-app request when the guest sits at the login screen now finishes as LoginRequired	waiting_for_login_finishes_with_login_required
+local/476	The launch-app flow now bounds both the VM start and the wait for live with one 240 s budget	timeout_bounds_both_the_vm_start_and_the_live_wait
+local/477	Queued launch-app requests are now bounded and duplicates for the same VM and target are ignored or deduplicated	queued_requests_are_bounded_and_duplicates_ignored
+local/478	Opening the launcher window now clears the launch-app tray attention badge and tooltip suffix	opening_the_window_clears_the_attention_badge_and_tooltip
+local/479	A pipe launch_app request is now accepted with a response and terminal failures are reported	a_pipe_launch_app_request_is_accepted_and_failures_are_reported
+local/480	Pipe launch_app requests with bad targets or unknown VMs are now rejected with code 2 and code 1 without starting a flow	a_pipe_launch_app_rejects_bad_targets_and_unknown_vms
+local/481	Guest app-job routes now answer 503 when no service is attached and 401 without the bridge bearer token	apps_routes_answer_503_without_service_and_401_without_bearer
+local/482	App-job polls now deliver jobs FIFO, redeliver after a lease and wake waiters on a result	poll_delivers_fifo_redelivers_and_wakes_on_result
+local/483	An expired app job now reports a timeout to a waiting host and is not delivered again	short_ttl_expires_redelivers_and_reports_timeout
+local/484	An app job whose lease expired is redelivered with the same job id	short_lease_redelivers_same_job_id
+local/485	App-job results now accept an identical replay, reject a conflicting duplicate with 409 and an unknown job with 410	result_idempotency_conflict_and_unknown_job
+local/486	App-job enqueueing now enforces the per-channel allowlist and strict argument schemas	enqueue_allowlists_and_argument_validation
+local/487	The app-job channels now cap pending jobs and history entries and reset cleanly	pending_cap_history_cap_and_reset
+local/488	App-job result bodies are capped at 4 MiB and result objects at the per-operation limits	result_body_and_result_size_limits
+local/489	The app-job HTTP routes now deliver jobs and map accepted, duplicate, conflict, unknown, invalid and oversized results to their statuses	http_routes_deliver_jobs_and_map_result_statuses
+local/490	The guest-agent app worker now caches results per job id and maps guest errors into result envelopes	process_job_body_caches_results_and_maps_errors
+local/491	The guest-agent app worker now long-polls bridge jobs, executes one at a time and stops cleanly on shutdown	worker_loop_runs_bridge_jobs_and_stops_on_shutdown
+local/492	The guest-agent Mach-O parser now handles thin and FAT headers and rejects invalid headers	macho_parser_handles_thin_fat_and_invalid_headers
+local/493	The guest agent now rejects staging paths that escape .apps-inbox or use symlinks and uppercase UUIDs	staging_path_validation_rejects_escapes
+local/494	The guest-agent protocol now validates job envelopes, arguments and result limits	protocol_validates_envelopes_arguments_and_limits
+local/495	list_apps now reports sorted app metadata, architectures and bounded icons	list_apps_reports_sorted_metadata_arch_and_icons
+local/496	Root install_pkg now validates the staged package, runs installer, reports root_helper elevation and replays cached results	root_install_pkg_validates_runs_installer_and_replays_cache
+local/497	The root tools daemon polls the root app-job channel only when pkg_helper is opted in and rejects invalid root jobs	pkg_helper_opt_in_and_root_job_wiring
+local/498	The Wayland presentation backend now reports the Wayland kind and FocusLive geometry policy	backend_reports_wayland_and_focus_live
+local/499	Wayland window titles and app ids now follow the Linux desktop convention including synthetic Mac mode and menu bar surfaces	titles_and_app_ids_follow_the_linux_convention
+local/500	Wayland hit-testing now finds the 6 px resize edges/corners and title-strip drag zone only for roles that support it	hit_test_finds_resize_edges_corners_and_drag_strip
+local/501	Wayland key text and evdev mapping now cover physical keyboard positions	key_text_and_evdev_mapping_cover_physical_positions
+local/502	Wayland URI-list parsing now accepts local file URIs, comments and percent escapes and rejects invalid entries	uri_list_parses_local_files_comments_and_escapes
+local/503	X11 geometry helpers now convert between logical and physical coordinates with rounding	geometry_helpers_convert_between_logical_and_physical
+local/504	X11 keysym mapping now covers letters, digits, symbols, shifted symbols, navigation, modifiers and keypad	keysyms_map_letters_digits_symbols_and_shifted_symbols
+local/505	X11 pointer buttons now map to clicks and wheel notches	pointer_buttons_map_to_clicks_and_wheel_notches
+local/506	X11 URI-list parsing now accepts local file URIs, comments and percent escapes and caps path counts	uri_list_parses_local_files_comments_and_percent_escapes
+local/507	X11 XDND messages now decode versions, types, positions and status values	xdnd_messages_decode_versions_types_positions_and_status
