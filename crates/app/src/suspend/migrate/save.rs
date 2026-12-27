@@ -686,6 +686,7 @@ mod tests {
             disk_bus: String::from("Nvme"),
             engine_id: String::from("win64-test-engine"),
             qemu_revision: String::from("0123456789abcdef0123456789abcdef01234567"),
+            display_profile: reims_core::prelude::DisplayProfile::Window,
         };
         // A pending marker routes suspend_to_file through reconcile_pending.
         write_pending(dir, &[String::from("C:/vm/disk.qcow2")]).expect("pending marker");

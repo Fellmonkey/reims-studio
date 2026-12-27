@@ -343,6 +343,7 @@ fn compute_config_hash(info: &SuspendInfo, media: &[String]) -> String {
         disk_bus: info.disk_bus.clone(),
         engine_id: info.engine_id.clone(),
         qemu_revision: info.qemu_revision.clone(),
+        display_profile: info.effective_display_profile(),
     };
     crate::suspend::seal_config_hash(&expected, media)
 }

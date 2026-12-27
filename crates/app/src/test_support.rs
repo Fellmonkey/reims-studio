@@ -76,5 +76,6 @@ pub(crate) fn suspended_info(studio: &Studio) -> crate::suspend::SuspendInfo {
         media: vec![String::from("C:/vm/disk.qcow2")],
         created_at_unix: 1_700_000_000,
         vmstate_size: 42,
+        display_profile: None,
     }
 }

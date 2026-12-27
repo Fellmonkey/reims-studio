@@ -35,8 +35,17 @@ mod format;
 mod media;
 mod migrate;
 
+use reims_core::prelude::DisplayProfile;
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "display-profile resume checks are consumed by the Stream start flow"
+    )
+)]
+pub(crate) use format::{SuspendResumeRefusal, check_display_profile};
 pub(crate) use format::{
     clear_pending, format_unix_label, has_suspend_state, read_suspend_info, remove_suspend_state,
     resolution_label, seal_config_hash, suspend_files, validate_suspend,
@@ -98,6 +107,20 @@ pub(crate) struct SuspendInfo {
     pub created_at_unix: i64,
     /// Size of the migration file in bytes.
     pub vmstate_size: u64,
+    /// Display profile the snapshot was captured under. Absent on records
+    /// written before the field existed, which read as
+    /// [`DisplayProfile::Window`]; new seals always write `Some(profile)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_profile: Option<DisplayProfile>,
+}
+
+impl SuspendInfo {
+    /// The display profile the snapshot was captured under: records sealed
+    /// before the field existed are Window-profile snapshots.
+    #[must_use]
+    pub(crate) fn effective_display_profile(&self) -> DisplayProfile {
+        self.display_profile.unwrap_or(DisplayProfile::Window)
+    }
 }
 
 /// Hardware and configuration fingerprint a suspend/resume must match.
@@ -119,6 +142,9 @@ pub(crate) struct SuspendExpectation {
     pub engine_id: String,
     /// QEMU revision of that bundle.
     pub qemu_revision: String,
+    /// Display profile required to resume this snapshot. A
+    /// snapshot sealed in one profile cannot resume in the other.
+    pub display_profile: DisplayProfile,
 }
 
 impl SuspendExpectation {
@@ -143,7 +169,23 @@ impl SuspendExpectation {
             disk_bus: crate::vm::disk_bus_name(config.disk_bus).to_owned(),
             engine_id,
             qemu_revision,
+            display_profile: config.default_view_mode.display_profile(),
         }
+    }
+
+    /// Returns this expectation with the display profile replaced, for an
+    /// explicit resume in the snapshot's stored profile.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the explicit resume-in-stored-profile flow"
+        )
+    )]
+    pub(crate) fn with_display_profile(mut self, profile: DisplayProfile) -> Self {
+        self.display_profile = profile;
+        self
     }
 }
 
@@ -155,5 +197,7 @@ struct PendingSuspend {
     media: Vec<String>,
 }
 
+#[cfg(test)]
+mod profile_tests;
 #[cfg(test)]
 mod tests;

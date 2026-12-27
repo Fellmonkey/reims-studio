@@ -35,14 +35,18 @@ pub mod prelude {
     pub use crate::contracts::{
         AutoInstallConfig, AutoInstallMode, Channel, ClipKind, ClipboardDirection, ClipboardLimits,
         ClipboardPolicy, ContractError, CpuVendor, DEFAULT_DOH_ENDPOINT, DEFAULT_GUEST_LANG,
-        DiskBus, DiskCache, DiskKind, DnsConfig, DnsMode, EngineIndex, EngineManifest,
-        EngineRelease, ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HostArch, HostOs,
-        HostProfile, KeyBinding, KeymapConfig, KeymapPreset, ModTarget, NetworkConfig, NetworkMode,
-        ProvisionAppearance, ProvisionState, Resolution, ResolutionParseError, SHAPE_STEP_MAX,
-        Settings, SharedFolder, SignatureCatalog, SmbiosConfig, StoredProvision, Validate,
-        VmConfig, effective_clipboard_policy, effective_dns_config, effective_network_config,
-        effective_resolution, is_raw_device_path, is_sha256, load_json, load_toml, nearest_shape,
-        parse_json, parse_toml, reduced_ratio, resolution_setting, shape_step,
+        DEFAULT_POWER_IDLE_PAUSE_DELAY_SECS, DefaultViewMode, DiskBus, DiskCache, DiskKind,
+        DisplayProfile, DnsConfig, DnsMode, EngineIndex, EngineManifest, EngineRelease,
+        ForwardBind, ForwardProtocol, GraphicsMode, GuestForward, HEADLESS_MAX_RES_HEIGHT_RANGE,
+        HEADLESS_MAX_RES_WIDTH_RANGE, HostArch, HostOs, HostProfile, KeyBinding, KeymapConfig,
+        KeymapPreset, ModTarget, NetworkConfig, NetworkMode, POWER_HIBERNATE_AFTER_RANGE,
+        POWER_IDLE_PAUSE_DELAY_RANGE, PowerConfig, ProvisionAppearance, ProvisionState, Resolution,
+        ResolutionParseError, SHAPE_STEP_MAX, Settings, SharedFolder, SignatureCatalog,
+        SmbiosConfig, StoredProvision, StreamView, Validate, VmConfig, effective_clipboard_policy,
+        effective_dns_config, effective_headless_max_res, effective_network_config,
+        effective_power_config, effective_resolution, is_raw_device_path, is_sha256, load_json,
+        load_toml, nearest_shape, parse_json, parse_toml, reduced_ratio, resolution_setting,
+        shape_step,
     };
     pub use crate::log::LogBuffer;
     pub use crate::sync::{lock_read_unpoisoned, lock_unpoisoned, lock_write_unpoisoned};

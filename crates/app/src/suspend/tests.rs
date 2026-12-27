@@ -1,8 +1,4 @@
 use crate::fsutil::sibling_path;
-use crate::suspend::META_FILE;
-use crate::suspend::MigrationOutcome;
-use crate::suspend::STATE_FILE;
-use crate::suspend::SuspendExpectation;
 use crate::suspend::classify_migration_outcome;
 use crate::suspend::clear_pending;
 use crate::suspend::cont_outcome;
@@ -24,6 +20,8 @@ use crate::suspend::suspend_files;
 use crate::suspend::suspend_to_file;
 use crate::suspend::validate_suspend;
 use crate::suspend::write_pending;
+use crate::suspend::{META_FILE, MigrationOutcome, STATE_FILE, SuspendExpectation};
+use reims_core::prelude::DisplayProfile;
 use std::path::{Path, PathBuf};
 
 fn expectation(_dir: &Path) -> SuspendExpectation {
@@ -36,6 +34,7 @@ fn expectation(_dir: &Path) -> SuspendExpectation {
         disk_bus: String::from("Nvme"),
         engine_id: String::from("win64-test-engine"),
         qemu_revision: String::from("0123456789abcdef0123456789abcdef01234567"),
+        display_profile: DisplayProfile::Window,
     }
 }
 

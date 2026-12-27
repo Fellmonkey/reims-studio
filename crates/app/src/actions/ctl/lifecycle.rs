@@ -261,6 +261,9 @@ impl CtlClient {
             )));
         }
         self.heal_clone_backing(name)?;
+        // A Window start leaves no Stream runtime behind: clear anything a
+        // crashed Stream launch left in `runtime/` (apps.json/app-icons stay).
+        self.clear_stream_runtime(name);
         let mut command = self.command();
         command.args(super::argv::start_args(name));
         if set_legacy_aspect_lock_env {
@@ -289,6 +292,77 @@ impl CtlClient {
         // not absolute. Set for every engine: one that does not know the
         // switch ignores it.
         command.env(DRAG_OUT_DIR_ENV, self.root.join("drag-out").join(name));
+        self.run_start_attempt(name, command, timeout)
+    }
+
+    /// Starts a registered VM in the Stream display profile:
+    /// `reims-ctl start <name> --headless --extra-args <vnc args> [--env ...]`.
+    /// The fragment is per-start only and never written to `vm.toml` or the
+    /// registration's persisted `extra_args`; Window-profile starts keep
+    /// [`Self::start`] byte-for-byte.
+    ///
+    /// Callers gate the profile first with [`Self::window_stream_supported`]
+    /// (or the manifest capability plus [`Self::stream_start_supported`])
+    /// and prepare the runtime files with
+    /// [`crate::stream_profile::StreamRuntime::prepare`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool's failure text and writes the same text to
+    /// `vms/<name>/vm-launch.log`.
+    #[cfg_attr(
+        not(all(test, unix)),
+        expect(
+            dead_code,
+            reason = "consumed by the Stream display profile start flow"
+        )
+    )]
+    pub(crate) fn start_stream(
+        &self,
+        name: &str,
+        fragment: &crate::stream_profile::StreamFragment,
+    ) -> AppResult<()> {
+        self.start_stream_bounded(name, fragment, super::CTL_ACTION_TIMEOUT)
+    }
+
+    /// [`Self::start_stream`] under an explicit deadline (a parameter so
+    /// tests can prove the shared timeout reconciliation without waiting the
+    /// action budget).
+    #[cfg_attr(
+        not(all(test, unix)),
+        expect(dead_code, reason = "called by start_stream")
+    )]
+    fn start_stream_bounded(
+        &self,
+        name: &str,
+        fragment: &crate::stream_profile::StreamFragment,
+        timeout: Duration,
+    ) -> AppResult<()> {
+        self.ensure_bin()?;
+        if !ctl_vm_dir(&self.root, name).join("vm.toml").is_file() {
+            return Err(AppError::Ctl(String::from(
+                "VM is not registered in reims-ctl yet",
+            )));
+        }
+        self.heal_clone_backing(name)?;
+        let mut command = self.command();
+        command.args(super::argv::start_stream_args(
+            name,
+            &fragment.extra_args,
+            &fragment.env,
+        ));
+        self.run_start_attempt(name, command, timeout)
+    }
+
+    /// Runs one prepared `reims-ctl start` command with the shared bounded
+    /// runner, timeout reconciliation, and launch-log handling used by both
+    /// display profiles.
+    fn run_start_attempt(
+        &self,
+        name: &str,
+        mut command: Command,
+        timeout: Duration,
+    ) -> AppResult<()> {
         let attempt = AttemptSnapshot::capture(self, name);
         let output = match Self::bounded_output_typed(&mut command, timeout) {
             Ok(output) => output,
@@ -305,6 +379,14 @@ impl CtlClient {
                 text.trim()
             )))
         }
+    }
+
+    /// Removes the ephemeral Stream runtime files after the VM stopped
+    /// (`stream.endpoint`, `stream.password`, `session.view`, VNC socket);
+    /// `apps.json` and `app-icons/` stay. Best effort on teardown: the VM is
+    /// already stopped and cleanup must not replace the stop result.
+    fn clear_stream_runtime(&self, name: &str) {
+        let _ = crate::stream_profile::cleanup_stream_runtime(&self.root, name);
     }
 
     /// Rebases a clone overlay's backing file onto the sibling source
@@ -397,6 +479,7 @@ impl CtlClient {
                 .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
             return if output.status.success() {
                 crate::vm::close_network_session(name);
+                self.clear_stream_runtime(name);
                 Ok(stdout(&output))
             } else {
                 Err(AppError::Ctl(stderr(&output)))
@@ -434,8 +517,10 @@ impl CtlClient {
                 "VM did not stop after graceful shutdown and QMP quit ({quit})"
             )));
         }
-        // QEMU is gone: its packetbridge listeners must not outlive it.
+        // QEMU is gone: its packetbridge listeners and Stream runtime files
+        // must not outlive it.
         crate::vm::close_network_session(name);
+        self.clear_stream_runtime(name);
         match output {
             Some(output) if output.status.success() => Ok(stdout(&output)),
             Some(output) => {
@@ -479,10 +564,12 @@ impl CtlClient {
         const FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
         let Some(pid) = self.qemu_pid(name) else {
             close_network(name, network);
+            self.clear_stream_runtime(name);
             return Ok(String::from("VM stopped"));
         };
         if !reims_platform::qemu_process_is_alive(pid) {
             close_network(name, network);
+            self.clear_stream_runtime(name);
             return Ok(String::from("VM stopped"));
         }
         self.ensure_bin()?;
@@ -510,8 +597,10 @@ impl CtlClient {
                 "VM did not stop after force stop and QMP quit ({quit})"
             )));
         }
-        // QEMU is gone: close its packetbridge session too.
+        // QEMU is gone: close its packetbridge session and Stream runtime
+        // files too.
         close_network(name, network);
+        self.clear_stream_runtime(name);
         match output {
             Some(output) if output.status.success() => Ok(stdout(&output)),
             Some(output) => {
@@ -1072,5 +1161,64 @@ mod bounded_tests {
             super::QmpQuit::SkippedBusy,
             "a nested quit must not report another owner, got {outcome:?}"
         );
+    }
+
+    /// A Stream start runs `reims-ctl start <name> --headless --extra-args
+    /// <fragment> --env <pair>` and leaves the registration's persisted
+    /// `extra_args` untouched (per-start flags are never saved).
+    #[cfg(unix)]
+    #[test]
+    fn start_stream_passes_headless_extra_args_and_env_without_saving_them() {
+        use crate::stream_profile::StreamFragment;
+        use reims_engine_mgr::{Tool, tool};
+
+        let root = reims_testkit::temp_root();
+        let name = "vm1";
+        let ctl_dir = super::ctl_vm_dir(root.path(), name);
+        std::fs::create_dir_all(&ctl_dir).expect("ctl dir");
+        std::fs::create_dir_all(root.path().join("vms").join(name)).expect("vm dir");
+        let registered = "extra_args = [\"-L\", \"C:/engines/e/share/qemu\"]\n";
+        std::fs::write(ctl_dir.join("vm.toml"), registered).expect("vm.toml");
+        let calls = root.path().join("calls.log");
+        let bin = tool(root.path(), "test-engine", Tool::ReimsCtl);
+        let bin_dir = bin.parent().expect("bin dir");
+        std::fs::create_dir_all(bin_dir).expect("bin dir");
+        reims_testkit::write_executable(
+            bin_dir,
+            "reims-ctl",
+            "",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                calls.display()
+            ),
+        );
+        let fragment = StreamFragment {
+            extra_args: String::from(
+                "-vnc unix:/tmp/vnc.sock,password=on,display=gfx \
+                 -set drive.disk.detect-zeroes=on",
+            ),
+            env: vec![String::from("KEY=value")],
+        };
+        let client = super::CtlClient::at(root.path(), "test-engine");
+        client
+            .start_stream(name, &fragment)
+            .expect("stub start succeeds");
+        let logged = std::fs::read_to_string(&calls).expect("calls log");
+        assert_eq!(
+            logged.trim(),
+            format!(
+                "start {name} --headless --extra-args {} --env KEY=value",
+                fragment.extra_args
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctl_dir.join("vm.toml")).expect("vm.toml"),
+            registered,
+            "per-start Stream flags must not be persisted into vm.toml"
+        );
+        let launch_log =
+            std::fs::read_to_string(root.path().join("vms").join(name).join("vm-launch.log"))
+                .expect("launch log");
+        assert!(launch_log.is_empty(), "successful start logs empty output");
     }
 }

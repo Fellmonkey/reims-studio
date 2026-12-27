@@ -169,6 +169,7 @@ fn suspend_info(vm: &str, media: Vec<String>, vmstate_size: u64) -> crate::suspe
         media,
         created_at_unix: 1_700_000_000,
         vmstate_size,
+        display_profile: None,
     }
 }
 

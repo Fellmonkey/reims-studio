@@ -44,10 +44,10 @@ pub(crate) use env::{
     ASPECT_LOCK_ENV, DRAG_OUT_DIR_ENV, HOST_DRAG_TOKEN_ENV, HOST_DRAG_URL_ENV, drag_in_env_enabled,
     graphics_flag_value, legacy_aspect_lock_env, win32_native_aio_refusal,
 };
-pub(crate) use fragments::owned_network_fragments;
 #[cfg(test)]
 use fragments::owned_network_fragments_with_tap;
 use fragments::{RegistrationContext, RegistrationExtras, VmRegistration};
+pub(crate) use fragments::{join_tokens, owned_network_fragments};
 #[cfg(not(target_os = "linux"))]
 pub(crate) use network::bridge_tap_ifname;
 pub(crate) use network::network_socket_paths;
@@ -1406,5 +1406,7 @@ mod nvram_tests {
 
 #[cfg(test)]
 mod storage_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;

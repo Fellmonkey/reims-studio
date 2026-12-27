@@ -53,6 +53,7 @@ mod screen;
 mod settings;
 mod snapshot;
 mod state;
+mod stream_profile;
 mod suspend;
 mod tray;
 mod ui;
@@ -120,6 +121,14 @@ pub(crate) use state::{
     Page, PendingResizeView, SetupStep, SnapshotConfirm, Stage, Studio, TICKS_TO_CLEAR_SENTINEL,
     VmConfirm, VmCreateJob, finish_action, selected,
 };
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "consumed by the Stream display profile start flow"
+    )
+)]
+pub(crate) use vm::engine_supports_window_stream;
 #[cfg(test)]
 pub(crate) use vm::kexts_in_order;
 pub(crate) use vm::{

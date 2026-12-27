@@ -85,6 +85,15 @@ impl fmt::Display for Resolution {
     }
 }
 
+mod stream;
+
+pub use stream::{
+    DEFAULT_POWER_IDLE_PAUSE_DELAY_SECS, DefaultViewMode, DisplayProfile,
+    HEADLESS_MAX_RES_HEIGHT_RANGE, HEADLESS_MAX_RES_WIDTH_RANGE, POWER_HIBERNATE_AFTER_RANGE,
+    POWER_IDLE_PAUSE_DELAY_RANGE, PowerConfig, StreamView, effective_headless_max_res,
+    effective_power_config,
+};
+
 /// Pixel density of the guest display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HiDpi {
@@ -1588,6 +1597,26 @@ pub struct VmConfig {
     pub shared_folders: Vec<SharedFolder>,
     /// `OpenCore` `ScanPolicy`: `983811` during install, `983299` afterwards.
     pub scan_policy: u32,
+    /// Preferred display profile and Stream view for the next start
+    /// ([`DefaultViewMode`]). Absent reads as `Window` and is not serialized
+    /// at that default, so an ordinary VM's file stays byte-for-byte
+    /// unchanged. Whether the engine can actually run Stream is a capability
+    /// check at start, not a validation rule here.
+    #[serde(default, skip_serializing_if = "DefaultViewMode::is_window")]
+    pub default_view_mode: DefaultViewMode,
+    /// Stream power policy ([`PowerConfig`]). Absent means the defaults;
+    /// applies only in the Stream profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerConfig>,
+    /// Upper bound for the Stream headless guest display resolution. Absent
+    /// means 1920x1080; ignored in the Window profile and unrelated to the
+    /// stored guest [`Resolution`] and `auto_resolution`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_max_res: Option<Resolution>,
+    /// Whether the root `.pkg` helper (`studio.reims.guest-tools`) is enabled
+    /// for this VM. Off by default and not serialized at the default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pkg_helper: bool,
 }
 
 impl VmConfig {
@@ -1632,6 +1661,10 @@ impl VmConfig {
             network: None,
             shared_folders: Vec::new(),
             scan_policy: SCAN_POLICY_INSTALL,
+            default_view_mode: DefaultViewMode::Window,
+            power: None,
+            headless_max_res: None,
+            pkg_helper: false,
         }
     }
 
@@ -1879,6 +1912,29 @@ impl Validate for VmConfig {
         }
         if let Some(provision) = &self.provision {
             provision.validate()?;
+        }
+        if let Some(power) = &self.power {
+            power.validate()?;
+        }
+        if let Some(headless) = self.headless_max_res {
+            ContractError::require(
+                headless.width <= *HEADLESS_MAX_RES_WIDTH_RANGE.end()
+                    && headless.height <= *HEADLESS_MAX_RES_HEIGHT_RANGE.end(),
+                "headless_max_res",
+                "headless resolution exceeds 5120x2160",
+            )?;
+            ContractError::require(
+                HEADLESS_MAX_RES_WIDTH_RANGE.contains(&headless.width)
+                    && HEADLESS_MAX_RES_HEIGHT_RANGE.contains(&headless.height),
+                "headless_max_res",
+                format!(
+                    "expected {}x{}..{}x{}",
+                    HEADLESS_MAX_RES_WIDTH_RANGE.start(),
+                    HEADLESS_MAX_RES_HEIGHT_RANGE.start(),
+                    HEADLESS_MAX_RES_WIDTH_RANGE.end(),
+                    HEADLESS_MAX_RES_HEIGHT_RANGE.end()
+                ),
+            )?;
         }
         let mut folder_ids = HashSet::with_capacity(self.shared_folders.len());
         for folder in &self.shared_folders {
@@ -2165,5 +2221,7 @@ impl Validate for HostProfile {
 mod guest_tools_tests;
 #[cfg(test)]
 mod storage_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
