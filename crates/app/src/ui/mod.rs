@@ -75,6 +75,7 @@ pub fn view(studio: &Studio) -> Ui<'_> {
             screens::apps::restart_profile_dialog(page, studio, theme, target)
         }
     };
+    let modal = screens::apps::overlay_modal(modal, studio, theme);
     let modal = update_card_overlay(modal, studio, theme);
     let modal = github_star::overlay(modal, studio, theme);
     let dismiss_toast = studio.locale.tr("toast-dismiss");

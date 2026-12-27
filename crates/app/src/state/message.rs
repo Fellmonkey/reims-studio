@@ -405,8 +405,46 @@ pub(crate) enum Message {
     /// Reload the app list from the guest (placeholder until the app service
     /// is connected).
     AppsRefresh,
-    /// Pick an installer file to install into the guest.
+    /// Open the install modal (pick an installer to install into the guest).
     AppsPickInstaller,
+    /// Pick a `.dmg` or `.pkg` file in the native file dialog.
+    AppsInstallPickFile,
+    /// Pick a `.app` bundle folder in the native folder dialog.
+    AppsInstallPickBundle,
+    /// Start staging and submitting the selected installer.
+    AppsInstallStart,
+    /// Close the install modal.
+    AppsInstallCancel,
+    /// Jump from the install modal to the package-helper setting.
+    AppsGotoPkgHelper,
+    /// Off-thread staging finished for one install job.
+    AppsInstallStaged {
+        /// Internal job token.
+        token: u64,
+        /// VM folder name.
+        vm: String,
+        /// Staged installer, or the local staging failure.
+        result: Result<crate::apps_registry::StagedInstall, crate::apps_registry::StageError>,
+    },
+    /// One asynchronous app job finished (success value or failure).
+    AppsJobDone {
+        /// Internal job token.
+        token: u64,
+        /// VM folder name.
+        vm: String,
+        /// Guest result object or the mapped client failure.
+        outcome: Result<serde_json::Value, crate::bridge::apps::AppsClientError>,
+    },
+    /// Launch an app from the library tile (`bundle`).
+    AppsOpen(String),
+    /// Raise a running app's window (`bundle`).
+    AppsShow(String),
+    /// Ask to confirm uninstalling one managed app (`bundle`).
+    AppsAskUninstall(String),
+    /// Confirm the uninstall dialog with the selected bundle.
+    AppsUninstallConfirm(String),
+    /// Dismiss the uninstall confirmation dialog.
+    AppsUninstallCancel,
     /// Dismiss the inline failure on one app tile.
     AppsDismissError(String),
     /// Choose the maximum headless display resolution for Stream
@@ -416,6 +454,8 @@ pub(crate) enum Message {
     SetVmIdlePause(bool),
     /// Set the idle delay before auto-pause, in seconds.
     SetVmIdlePauseDelay(u32),
+    /// Enable or disable the root package helper for `.pkg` installs.
+    SetVmPkgHelper(bool),
     /// A pipe command finished on its worker: apply its GUI state effects
     /// and send the response back to the waiting connection.
     PipeCommandFinished {

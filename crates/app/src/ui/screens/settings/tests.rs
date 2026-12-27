@@ -196,6 +196,23 @@ fn graphics_options_offer_only_the_modes_the_engine_accepts() {
 }
 
 #[test]
+fn stream_card_renders_the_package_helper_toggle() {
+    use reims_core::prelude::VmConfig;
+    let (_root, mut studio) = crate::test_support::test_studio();
+    let theme = studio.theme.theme.clone();
+    let name = studio.vm.name.clone();
+    let mut config = VmConfig::new(name);
+    studio.vm_config = None;
+    let _ = super::stream::stream_card(&studio, &theme);
+    config.pkg_helper = false;
+    studio.vm_config = Some(config.clone());
+    let _ = super::stream::stream_card(&studio, &theme);
+    config.pkg_helper = true;
+    studio.vm_config = Some(config);
+    let _ = super::stream::stream_card(&studio, &theme);
+}
+
+#[test]
 fn stream_and_power_cards_render_with_and_without_a_vm() {
     use reims_core::prelude::VmConfig;
 

@@ -478,23 +478,49 @@ pub(crate) fn set_vm_guest_tools(studio: &mut Studio, enabled: bool) -> AppResul
         *handle
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
-        if let Some((port, token)) = crate::bridge::live_bridge_credentials(studio)
-            && let Err(error) = crate::vm::prepare_guest_agent(
-                &studio.portable_root,
-                &studio.vm.name,
-                &token,
-                &port.to_string(),
-                crate::current_clipboard_policy(studio)
-                    .limits
-                    .max_text_bytes,
-                studio.form.network_mode,
-                enabled,
-            )
-        {
-            studio.push_log(error.to_string());
-        }
+        refresh_live_guest_tools_payload(studio);
     }
     Ok(())
+}
+
+/// Replaces the VM's package-helper opt-in (`pkg_helper`) and saves it.
+/// The host rewrites the served root conf (`guest-tools-daemon.conf`) when
+/// a bridge is live, so the root daemon reconciles `pkg_helper=1|0` from the
+/// `/tools` manifest; `.dmg`/`.app` installs stay unaffected either way.
+pub(crate) fn set_vm_pkg_helper(studio: &mut Studio, enabled: bool) -> AppResult<()> {
+    update_saved_config(studio, |config| {
+        config.pkg_helper = enabled;
+    })?;
+    if studio.bridge.served_port.is_some() || studio.bridge.served_token.is_some() {
+        refresh_live_guest_tools_payload(studio);
+    }
+    Ok(())
+}
+
+/// Re-stages the active VM's guest-tools payload with the current config
+/// (guest-tools switch and package-helper opt-in), when live credentials
+/// exist. Failures are logged, never fatal to the settings save.
+fn refresh_live_guest_tools_payload(studio: &mut Studio) {
+    let (guest_tools, pkg_helper) = studio.vm_config.as_ref().map_or((true, false), |config| {
+        (config.guest_tools, config.pkg_helper)
+    });
+    let Some((port, token)) = crate::bridge::live_bridge_credentials(studio) else {
+        return;
+    };
+    if let Err(error) = crate::vm::prepare_guest_agent(
+        &studio.portable_root,
+        &studio.vm.name,
+        &token,
+        &port.to_string(),
+        crate::current_clipboard_policy(studio)
+            .limits
+            .max_text_bytes,
+        studio.form.network_mode,
+        guest_tools,
+        pkg_helper,
+    ) {
+        studio.push_log(error.to_string());
+    }
 }
 
 /// Replaces the VM's audio choice and saves it. Applies at the next

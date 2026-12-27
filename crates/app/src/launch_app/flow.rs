@@ -111,17 +111,18 @@ pub(crate) fn validate_intent(target: &str, vm: Option<&str>) -> Result<LaunchIn
 
 /// What the guest app-job hand-off returned for one launch request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the stub hook only returns NotWired until the app registry is wired; Accepted/Failed are part of the app-job hand-off"
-    )
-)]
 pub(crate) enum LaunchSinkResult {
     /// The app-job layer accepted the launch (job queued or already open).
     Accepted,
-    /// No app registry/job service is connected in this build yet.
+    /// No app registry/job service is connected (legacy stub state, kept
+    /// for tests and the flow mapping).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the flow mapping and tests; the wired hook returns Accepted or Failed"
+        )
+    )]
     NotWired,
     /// The app-job layer refused the request before queuing it.
     Failed(String),

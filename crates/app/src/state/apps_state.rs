@@ -1,13 +1,15 @@
 //! App library UI state for the Apps screen.
 //!
-//! The library list is fed by the guest app registry; until that service is
-//! connected the list stays idle/empty and the screen renders the empty
-//! state. The view model and the pure helpers (filtering, ordering and the
-//! per-tile state derivation) live here so the screen renders only state.
+//! The library list is fed by the per-VM app registry and the guest
+//! `list_apps` job; the view model and the pure helpers (filtering, ordering
+//! and the per-tile state derivation) live here so the screen renders only
+//! state.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use super::job::Load;
-use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
 
 /// One installed app entry from the guest app registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +34,9 @@ pub(crate) struct AppTile {
 /// One app job shown on the screen (install, uninstall, refresh, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppJobView {
-    /// Guest job id.
+    /// Internal job token (matches the pending-job table).
     pub(crate) id: u64,
-    /// Operation name (`install`, `uninstall`, `list_apps`, ...).
+    /// Operation name (`install`, `install_pkg`, `uninstall`, `list_apps`, ...).
     pub(crate) op: String,
     /// Human label for the progress banner.
     pub(crate) label: String,
@@ -53,6 +55,8 @@ pub(crate) struct RunningApp {
     pub(crate) windows: u32,
     /// Whether every open window is minimized.
     pub(crate) minimized: bool,
+    /// Frontmost window id, for `raise_window`.
+    pub(crate) window_id: Option<u32>,
 }
 
 /// Last failed app operation, attached to its tile and shown in the status
@@ -69,8 +73,132 @@ pub(crate) struct AppFailure {
     pub(crate) message: String,
 }
 
+/// Installer kind selected in the install modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallKind {
+    /// `.dmg` disk image (user channel).
+    Dmg,
+    /// `.pkg` installer package (root package helper).
+    Pkg,
+    /// `.app` application bundle (user channel).
+    App,
+}
+
+impl InstallKind {
+    /// Classifies a picked path by its extension or `.app` directory name.
+    pub(crate) fn for_path(path: &std::path::Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
+        if name.len() > 4 && name.ends_with(".app") && path.is_dir() {
+            return Some(Self::App);
+        }
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("dmg") => Some(Self::Dmg),
+            Some("pkg") => Some(Self::Pkg),
+            Some("app") => Some(Self::App),
+            _ => None,
+        }
+    }
+
+    /// Whether the installer needs the root package helper.
+    pub(crate) fn needs_pkg_helper(self) -> bool {
+        self == Self::Pkg
+    }
+}
+
+/// One picked installer file/bundle waiting for confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallSelection {
+    /// Host path chosen in the native picker.
+    pub(crate) path: PathBuf,
+    /// Display name of the chosen file or bundle.
+    pub(crate) name: String,
+    /// Installer kind.
+    pub(crate) kind: InstallKind,
+}
+
+/// State of the install modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InstallModal {
+    /// Chosen installer, when one was picked.
+    pub(crate) selection: Option<InstallSelection>,
+    /// Inline picker error key (`apps-error-invalid-bundle`, ...), if any.
+    pub(crate) error_key: Option<&'static str>,
+}
+
+/// What a pending asynchronous app job does when its result arrives.
+#[derive(Debug, Clone)]
+pub(crate) enum PendingJobKind {
+    /// `list_apps` refresh; `announce` shows the refreshed toast.
+    Refresh {
+        /// Whether the success toast is shown (manual refresh only).
+        announce: bool,
+    },
+    /// `install` or `install_pkg`; staging cleanup dir and display name.
+    Install {
+        /// Display name of the staged installer.
+        name: String,
+        /// Staged inbox folder to remove after the job completes.
+        staged: Option<crate::apps_registry::StagedInstall>,
+    },
+    /// `launch` job from the library or the `--launch-app` hook.
+    Launch {
+        /// Bundle id, when the app is known.
+        bundle: Option<String>,
+        /// App display name, when known.
+        name: String,
+        /// Launch target text from the CLI hook.
+        target: String,
+        /// Whether failures use the `--launch-app` notification path.
+        notify_launch: bool,
+    },
+    /// `uninstall` job for a managed app.
+    Uninstall {
+        /// Bundle id being removed.
+        bundle: String,
+        /// App display name.
+        name: String,
+    },
+    /// `raise_window` job for a running app.
+    Raise {
+        /// Bundle id being raised.
+        bundle: String,
+        /// App display name.
+        name: String,
+    },
+}
+
+/// One pending app job tracked across the asynchronous guest round trip.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingJob {
+    /// VM folder name the job belongs to.
+    pub(crate) vm: String,
+    /// What to do when the job finishes.
+    pub(crate) kind: PendingJobKind,
+}
+
+/// A job receipt waiting for its wait task to be spawned (used by the
+/// `--launch-app` hook, which cannot return an iced task).
+#[derive(Clone)]
+pub(crate) struct DeferredWait {
+    /// Internal job token.
+    pub(crate) token: u64,
+    /// VM folder name.
+    pub(crate) vm: String,
+    /// Receipt returned by the service.
+    pub(crate) receipt: crate::bridge::apps::AppsJobReceipt,
+    /// Service handle to wait on.
+    pub(crate) service: reims_guest_bridge::AppsJobService,
+}
+
 /// App library screen state (list, icons, search and per-app activity).
 pub(crate) struct AppsUiState {
+    /// VM folder name the visible list/state belongs to.
+    pub(crate) vm: Option<String>,
     /// Installed apps, loaded from the guest app registry.
     pub(crate) list: Load<Vec<AppTile>>,
     /// Decoded app icons keyed by [`AppTile::icon_key`].
@@ -85,11 +213,33 @@ pub(crate) struct AppsUiState {
     pub(crate) failed: Option<AppFailure>,
     /// Last screen-level failure key for the inline alert.
     pub(crate) last_error_key: Option<&'static str>,
+    /// Localized inline-alert body for [`Self::last_error_key`].
+    pub(crate) last_error_text: Option<String>,
+    /// Install modal, when open.
+    pub(crate) install_modal: Option<InstallModal>,
+    /// Bundle awaiting uninstall confirmation, when open.
+    pub(crate) confirm_uninstall: Option<String>,
+    /// Display name of an in-flight install whose bundle is not known yet.
+    pub(crate) pending_install_name: Option<String>,
+    /// Last completed refresh time, Unix milliseconds.
+    pub(crate) last_refresh_ms: Option<u64>,
+    /// Whether the current VM's list was auto-synced once this session.
+    pub(crate) auto_synced_vm: Option<String>,
+    /// Whether the Apps page was open on the previous tick (re-opening it
+    /// triggers a fresh automatic sync).
+    pub(crate) page_open: bool,
+    /// Monotonic internal job token counter.
+    next_token: u64,
+    /// Pending jobs keyed by internal token.
+    pub(crate) pending: HashMap<u64, PendingJob>,
+    /// Receipts waiting for their wait task to be spawned.
+    pub(crate) deferred_waits: Vec<DeferredWait>,
 }
 
 impl Default for AppsUiState {
     fn default() -> Self {
         Self {
+            vm: None,
             list: Load::Idle,
             icons: HashMap::new(),
             query: String::new(),
@@ -97,7 +247,66 @@ impl Default for AppsUiState {
             active_job: None,
             failed: None,
             last_error_key: None,
+            last_error_text: None,
+            install_modal: None,
+            confirm_uninstall: None,
+            pending_install_name: None,
+            last_refresh_ms: None,
+            auto_synced_vm: None,
+            page_open: false,
+            next_token: 1,
+            pending: HashMap::new(),
+            deferred_waits: Vec::new(),
         }
+    }
+}
+
+impl AppsUiState {
+    /// Allocates the next internal job token.
+    pub(crate) fn next_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
+    }
+
+    /// Drops visible per-VM state when the active VM changes. Pending jobs
+    /// of every VM survive so their results still update each VM's registry
+    /// and clean up staged installers; only the visible slots reset.
+    pub(crate) fn reset_for_vm(&mut self, vm: &str) {
+        if self.vm.as_deref() == Some(vm) {
+            return;
+        }
+        self.vm = Some(vm.to_owned());
+        self.list = Load::Idle;
+        self.icons.clear();
+        self.query.clear();
+        self.running.clear();
+        self.active_job = None;
+        self.failed = None;
+        self.last_error_key = None;
+        self.last_error_text = None;
+        self.install_modal = None;
+        self.confirm_uninstall = None;
+        self.pending_install_name = None;
+        self.last_refresh_ms = None;
+        self.auto_synced_vm = None;
+        self.page_open = false;
+    }
+
+    /// Forgets pending state for a stopped VM / dead bridge session.
+    pub(crate) fn forget_vm_jobs(&mut self, vm: &str) {
+        self.pending.retain(|_, job| job.vm != vm);
+        self.deferred_waits.retain(|wait| wait.vm != vm);
+        if self.vm.as_deref() == Some(vm) {
+            self.active_job = None;
+            self.pending_install_name = None;
+        }
+    }
+
+    /// Clears the inline error banner when a new operation starts.
+    pub(crate) fn clear_banner(&mut self) {
+        self.last_error_key = None;
+        self.last_error_text = None;
     }
 }
 
@@ -122,7 +331,7 @@ pub(crate) enum AppTileState {
 
 /// Whether `job` targets one app bundle with an installing/removing op.
 fn job_targets_tile(job: &AppJobView, bundle: &str) -> bool {
-    if matches!(job.op.as_str(), "list_apps" | "launch") {
+    if matches!(job.op.as_str(), "list_apps" | "launch" | "raise_window") {
         return false;
     }
     job.bundle.as_deref() == Some(bundle)
@@ -182,8 +391,8 @@ pub(crate) fn filtered_tiles<'a>(list: &'a [AppTile], query: &str) -> Vec<&'a Ap
 #[cfg(test)]
 mod tests {
     use super::{
-        AppFailure, AppJobView, AppTile, AppTileState, AppsUiState, RunningApp, filtered_tiles,
-        tile_state,
+        AppFailure, AppJobView, AppTile, AppTileState, AppsUiState, PendingJob, PendingJobKind,
+        RunningApp, filtered_tiles, tile_state,
     };
     use crate::state::Load;
     use std::time::Instant;
@@ -245,6 +454,7 @@ mod tests {
                 pid: 42,
                 windows: 2,
                 minimized: false,
+                window_id: Some(7),
             },
         );
         assert_eq!(
@@ -291,5 +501,35 @@ mod tests {
         assert!(apps.active_job.is_none());
         assert!(apps.failed.is_none());
         assert!(apps.last_error_key.is_none());
+    }
+
+    #[test]
+    fn reset_for_vm_keeps_other_vms_pending_jobs_and_forgets_stopped_ones() {
+        let mut apps = AppsUiState::default();
+        apps.reset_for_vm("vm-a");
+        apps.pending.insert(
+            1,
+            PendingJob {
+                vm: String::from("vm-a"),
+                kind: PendingJobKind::Refresh { announce: false },
+            },
+        );
+        apps.pending.insert(
+            2,
+            PendingJob {
+                vm: String::from("vm-b"),
+                kind: PendingJobKind::Refresh { announce: false },
+            },
+        );
+        apps.reset_for_vm("vm-b");
+        assert!(
+            apps.pending.contains_key(&1) && apps.pending.contains_key(&2),
+            "background jobs keep running across a VM switch"
+        );
+        apps.forget_vm_jobs("vm-b");
+        assert!(apps.pending.contains_key(&1));
+        assert!(!apps.pending.contains_key(&2));
+        apps.forget_vm_jobs("vm-a");
+        assert!(apps.pending.is_empty());
     }
 }

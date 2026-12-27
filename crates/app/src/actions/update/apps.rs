@@ -14,8 +14,49 @@ use crate::state::{
     view_choice_outcome, view_switched_key,
 };
 use crate::stream_session;
-use crate::ui::theme::{Notice, NoticeArg, Tone};
+use crate::ui::theme::{Notice, Tone};
 use crate::{Message, Studio};
+
+mod install;
+mod jobs;
+mod problem;
+
+pub(crate) use jobs::enqueue_launch_target;
+
+/// Per-tick Apps phase: registry load, running-app sync and deferred waits.
+pub(crate) fn tick_apps(studio: &mut Studio) -> Task<Message> {
+    jobs::tick_apps(studio)
+}
+
+/// Test seam: installs a bridge-session entry carrying `service` for `vm`.
+#[cfg(test)]
+pub(super) fn attach_test_session(
+    studio: &mut Studio,
+    vm: &str,
+    service: reims_guest_bridge::AppsJobService,
+) {
+    let (stop, _stopped) = tokio::sync::oneshot::channel();
+    let session = studio.bridge.fresh_session(vm);
+    studio.bridge.vms.insert(
+        vm.to_owned(),
+        crate::state::VmBridgeSession {
+            session,
+            stop: std::sync::Arc::new(std::sync::Mutex::new(Some(stop))),
+            healthy: true,
+            health_failures: 0,
+            health_pending: false,
+            served_port: Some(8080),
+            served_token: Some(String::from("token")),
+            install_secret: None,
+            guest_tools_handle: None,
+            clipboard_policy_handle: None,
+            dns_policy_handle: None,
+            windows_feed: None,
+            apps_jobs: Some(service),
+            drag_in: None,
+        },
+    );
+}
 
 /// Routes one Apps-domain message to its handler.
 pub(super) fn on_apps(studio: &mut Studio, message: Message) -> Task<Message> {
@@ -37,12 +78,27 @@ pub(super) fn on_apps(studio: &mut Studio, message: Message) -> Task<Message> {
             studio.apps.query = query;
             Task::none()
         }
-        Message::AppsRefresh => {
-            studio.status = Notice::key(Tone::Info, "apps-refresh-not-connected");
-            studio.push_log(studio.locale.tr("apps-refresh-not-connected"));
+        Message::AppsRefresh => jobs::on_refresh(studio),
+        Message::AppsPickInstaller => install::on_pick_installer(studio),
+        Message::AppsInstallPickFile => install::on_pick_file(studio),
+        Message::AppsInstallPickBundle => install::on_pick_bundle(studio),
+        Message::AppsInstallStart => install::on_install_start(studio),
+        Message::AppsInstallCancel => install::on_install_cancel(studio),
+        Message::AppsGotoPkgHelper => install::on_goto_pkg_helper(studio),
+        Message::AppsInstallStaged { token, vm, result } => {
+            install::on_install_staged(studio, token, vm, result)
+        }
+        Message::AppsJobDone { token, vm, outcome } => {
+            jobs::on_job_done(studio, token, vm, outcome)
+        }
+        Message::AppsOpen(bundle) => jobs::on_open(studio, bundle),
+        Message::AppsShow(bundle) => jobs::on_show(studio, bundle),
+        Message::AppsAskUninstall(bundle) => jobs::on_ask_uninstall(studio, bundle),
+        Message::AppsUninstallConfirm(bundle) => jobs::on_uninstall_confirm(studio, bundle),
+        Message::AppsUninstallCancel => {
+            studio.apps.confirm_uninstall = None;
             Task::none()
         }
-        Message::AppsPickInstaller => on_apps_pick_installer(studio),
         Message::AppsDismissError(bundle) => {
             if studio
                 .apps
@@ -51,6 +107,7 @@ pub(super) fn on_apps(studio: &mut Studio, message: Message) -> Task<Message> {
                 .is_some_and(|failure| failure.bundle == bundle)
             {
                 studio.apps.failed = None;
+                studio.apps.clear_banner();
             }
             Task::none()
         }
@@ -63,6 +120,11 @@ pub(super) fn on_apps(studio: &mut Studio, message: Message) -> Task<Message> {
         Message::SetVmIdlePauseDelay(seconds) => {
             let result = crate::set_vm_idle_pause_delay(studio, seconds);
             announce_power_save(studio, result);
+            Task::none()
+        }
+        Message::SetVmPkgHelper(enabled) => {
+            let result = crate::set_vm_pkg_helper(studio, enabled);
+            announce_stream_save(studio, result);
             Task::none()
         }
         _ => Task::none(),
@@ -217,32 +279,6 @@ fn on_stream_resume(studio: &mut Studio) -> Task<Message> {
             studio.status = Notice::key_error("act-stream-failed", &error);
             studio.push_log(format!("stream: {vm}: resume failed: {error}"));
         }
-    }
-    Task::none()
-}
-
-/// Opens the native file dialog for an installer file. Until the guest app
-/// service is connected the picked file is not sent anywhere; the status
-/// line says so instead of pretending an install started.
-fn on_apps_pick_installer(studio: &mut Studio) -> Task<Message> {
-    let picked = rfd::FileDialog::new()
-        .set_title(studio.locale.tr("apps-install-title"))
-        .add_filter("macOS app", &["dmg", "pkg"])
-        .pick_file();
-    if let Some(path) = picked {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map_or_else(|| path.display().to_string(), str::to_owned);
-        studio.status = Notice::key_args(
-            Tone::Info,
-            "apps-install-not-connected",
-            [("file", NoticeArg::text(name.clone()))],
-        );
-        studio.push_log(studio.locale.tr_args(
-            "apps-install-not-connected",
-            &make_args([("file", str_arg(&name))]),
-        ));
     }
     Task::none()
 }
@@ -441,11 +477,11 @@ mod tests {
     fn apps_refresh_and_dismiss_handle_local_state() {
         let directory = tempfile::tempdir().expect("temp dir");
         let mut studio = studio_with_vm(directory.path());
+        // Refresh outside a live Stream session explains the gate instead of
+        // enqueueing a job.
         let _ = crate::update(&mut studio, Message::AppsRefresh);
-        assert_eq!(
-            notice_text(&studio),
-            "Reloading apps from the guest is not connected yet."
-        );
+        assert!(notice_text(&studio).contains("Start the VM in Stream"));
+        assert_eq!(studio.status.tone, Tone::Warning);
         let _ = crate::update(
             &mut studio,
             Message::AppsQueryChanged(String::from("safari")),
@@ -468,5 +504,39 @@ mod tests {
             Message::AppsDismissError(String::from("com.example.app")),
         );
         assert!(studio.apps.failed.is_none());
+    }
+
+    #[test]
+    fn install_buttons_open_and_cancel_the_modal_and_helper_toggle_persists() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = studio_with_vm(directory.path());
+        let _ = crate::update(&mut studio, Message::AppsPickInstaller);
+        assert!(studio.apps.install_modal.is_some());
+        let _ = crate::update(&mut studio, Message::AppsInstallCancel);
+        assert!(studio.apps.install_modal.is_none());
+        let name = studio.vm.name.clone();
+        let _ = crate::update(&mut studio, Message::SetVmPkgHelper(true));
+        let saved = crate::read_vm_config(directory.path(), &name).expect("config");
+        assert!(saved.pkg_helper);
+        assert_eq!(notice_text(&studio), "App window settings saved");
+        let _ = crate::update(&mut studio, Message::SetVmPkgHelper(false));
+        let saved = crate::read_vm_config(directory.path(), &name).expect("config");
+        assert!(!saved.pkg_helper);
+    }
+
+    #[test]
+    fn uninstall_requires_a_managed_registry_entry() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut studio = studio_with_vm(directory.path());
+        let name = studio.vm.name.clone();
+        let _ = crate::update(
+            &mut studio,
+            Message::AppsAskUninstall(String::from("com.example.Missing")),
+        );
+        assert!(studio.apps.confirm_uninstall.is_none());
+        assert_eq!(studio.apps.last_error_key, Some("apps-error-not-managed"));
+        let _ = crate::update(&mut studio, Message::SetVmPkgHelper(true));
+        let saved = crate::read_vm_config(directory.path(), &name).expect("config");
+        assert!(saved.pkg_helper);
     }
 }

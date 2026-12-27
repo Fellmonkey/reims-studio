@@ -8,7 +8,8 @@ use iced::Task;
 use crate::ui::theme::Notice;
 use crate::{Message, Studio};
 
-mod apps;
+pub(crate) mod apps;
+pub(crate) use apps::enqueue_launch_target;
 mod autoinstall;
 mod autoupdate;
 mod bridge;
@@ -476,10 +477,23 @@ fn domain(message: &Message) -> Domain {
         | Message::AppsQueryChanged(_)
         | Message::AppsRefresh
         | Message::AppsPickInstaller
+        | Message::AppsInstallPickFile
+        | Message::AppsInstallPickBundle
+        | Message::AppsInstallStart
+        | Message::AppsInstallCancel
+        | Message::AppsGotoPkgHelper
+        | Message::AppsInstallStaged { .. }
+        | Message::AppsJobDone { .. }
+        | Message::AppsOpen(_)
+        | Message::AppsShow(_)
+        | Message::AppsAskUninstall(_)
+        | Message::AppsUninstallConfirm(_)
+        | Message::AppsUninstallCancel
         | Message::AppsDismissError(_)
         | Message::SetVmHeadlessRes(_)
         | Message::SetVmIdlePause(_)
-        | Message::SetVmIdlePauseDelay(_) => Domain::Apps,
+        | Message::SetVmIdlePauseDelay(_)
+        | Message::SetVmPkgHelper(_) => Domain::Apps,
         Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } => Domain::LaunchApp,
     }
 }

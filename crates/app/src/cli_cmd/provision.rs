@@ -217,9 +217,15 @@ fn generate_outcome(
                 .limits
                 .max_text_bytes,
             mode,
+            config.pkg_helper,
         )
     } else {
-        crate::provision::tools_only_for_provision(token.trim(), bridge_port, mode)
+        crate::provision::tools_only_for_provision(
+            token.trim(),
+            bridge_port,
+            mode,
+            config.pkg_helper,
+        )
     };
     if let Err(error) = crate::provision::build_provision_image(
         &vm_dir,

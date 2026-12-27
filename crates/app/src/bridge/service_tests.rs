@@ -132,6 +132,7 @@ fn retune_updates_a_non_active_vms_live_policy_handles() {
             clipboard_policy_handle: Some(std::sync::Arc::clone(&clipboard)),
             dns_policy_handle: Some(std::sync::Arc::clone(&dns)),
             windows_feed: None,
+            apps_jobs: None,
             drag_in: None,
         },
     );
@@ -156,6 +157,88 @@ fn retune_updates_a_non_active_vms_live_policy_handles() {
 }
 
 #[test]
+fn bridge_config_attaches_a_fresh_apps_jobs_service_and_pkg_helper() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let vm_dir = root.join("vms").join("demo");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    let mut config = reims_core::prelude::VmConfig::new("demo");
+    config.pkg_helper = true;
+    crate::fsutil::write_toml(&vm_dir.join("vm.toml"), &config).expect("vm.toml");
+    let params = crate::bridge::config::params_from_config(root, "demo", 0, None);
+    assert!(params.pkg_helper);
+    let setup = crate::bridge::config::build(&params).expect("build config");
+    assert!(
+        setup.config.apps_jobs.is_some(),
+        "the bridge config carries the app-jobs service"
+    );
+    assert!(setup.apps_jobs.is_some());
+    let first = setup.apps_jobs.expect("service");
+    assert_eq!(first.pending_jobs(reims_guest_bridge::AppsChannel::User), 0);
+    // A second session build gets its own fresh service handle.
+    let mut params = crate::bridge::config::params_from_config(root, "demo", 0, None);
+    params.prepare_payload = false;
+    let second = crate::bridge::config::build(&params)
+        .expect("second build")
+        .apps_jobs
+        .expect("second service");
+    first
+        .enqueue(
+            reims_guest_bridge::AppsChannel::User,
+            reims_guest_bridge::AppOp::ShrinkPreflight,
+            serde_json::json!({}),
+            None,
+        )
+        .expect("enqueue");
+    assert_eq!(
+        second.pending_jobs(reims_guest_bridge::AppsChannel::User),
+        0,
+        "a fresh service per session has empty queues"
+    );
+    if !crate::vm::missing_guest_binaries().is_empty() {
+        return;
+    }
+    let daemon_conf = std::fs::read_to_string(
+        root.join("guest-tools")
+            .join("demo")
+            .join(crate::vm::DAEMON_CONF_FILE),
+    )
+    .expect("daemon conf");
+    assert!(daemon_conf.contains("pkg_helper=1\n"), "{daemon_conf}");
+}
+
+#[test]
+fn sessions_expose_the_per_vm_apps_jobs_service() {
+    let (_directory, mut studio) = crate::test_support::test_studio();
+    let service = reims_guest_bridge::AppsJobService::new();
+    let (stop, _stopped) = tokio::sync::oneshot::channel();
+    let vm = studio.vm.name.clone();
+    let session = studio.bridge.fresh_session(&vm);
+    studio.bridge.vms.insert(
+        vm.clone(),
+        crate::state::VmBridgeSession {
+            session,
+            stop: std::sync::Arc::new(std::sync::Mutex::new(Some(stop))),
+            healthy: true,
+            health_failures: 0,
+            health_pending: false,
+            served_port: Some(8080),
+            served_token: None,
+            install_secret: None,
+            guest_tools_handle: None,
+            clipboard_policy_handle: None,
+            dns_policy_handle: None,
+            windows_feed: None,
+            apps_jobs: Some(service),
+            drag_in: None,
+        },
+    );
+    assert!(crate::bridge::sessions::apps_jobs(&studio, &vm).is_some());
+    assert!(crate::bridge::sessions::active_apps_jobs(&studio).is_some());
+    assert!(crate::bridge::sessions::apps_jobs(&studio, "missing").is_none());
+}
+
+#[test]
 fn bridge_config_refuses_shared_folder_overlapping_vm_credentials() {
     let directory = tempfile::tempdir().expect("temp dir");
     let root = directory.path();
@@ -176,6 +259,8 @@ fn bridge_config_refuses_shared_folder_overlapping_vm_credentials() {
             writable: true,
         }],
         prepare_payload: false,
+        pkg_helper: false,
+        apps_jobs: None,
     };
     let setup = crate::bridge::config::build(&params).expect("build config");
     assert_eq!(setup.skipped_folders, vec!["peer"]);

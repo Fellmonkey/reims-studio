@@ -273,6 +273,7 @@ fn prepare_guest_agent_requires_embedded_binaries() {
         1_048_576,
         NetworkMode::Nat,
         true,
+        false,
     );
     if GUEST_AGENT_BIN.is_empty() {
         let error = result.expect_err("empty embed must be refused");
