@@ -199,6 +199,7 @@ pub(super) fn adoption(
                 media: Vec::new(),
                 created_at_unix: 0,
                 vmstate_size: 0,
+                display_profile: None,
             })
         })
     };

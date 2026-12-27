@@ -71,6 +71,23 @@ pub(crate) fn engine_supports_host_drag(root: &Path, engine_id: &str) -> bool {
     engine_has_capability(root, engine_id, "host-drop")
 }
 
+/// Whether an engine bundle advertises the Stream display profile
+/// (`window-stream`): headless `reims-vgpu` with QEMU VNC on
+/// `display=gfx`. Only the manifest is authoritative: an older manifest
+/// without the capability advertises `false`. The `reims-ctl start` flag
+/// probe (`CtlClient::stream_start_supported`) is the second half of the
+/// start gate.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the Stream display profile start flow"
+    )
+)]
+pub(crate) fn engine_supports_window_stream(root: &Path, engine_id: &str) -> bool {
+    engine_has_capability(root, engine_id, "window-stream")
+}
+
 /// Hardware fingerprint of the current VM for suspend sealing and validation.
 ///
 /// Derived from the VM contract (`vm.toml`), the same source the CLI reads,
@@ -105,6 +122,7 @@ pub(crate) fn suspend_expectation(studio: &Studio) -> suspend::SuspendExpectatio
             disk_bus: crate::vm::disk_bus_name(studio.form.disk_bus).to_owned(),
             engine_id,
             qemu_revision,
+            display_profile: reims_core::prelude::DisplayProfile::Window,
         },
     }
 }

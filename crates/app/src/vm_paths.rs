@@ -43,6 +43,14 @@ pub(crate) fn has_custom_storage(config: &VmConfig) -> bool {
     configured_base(config).is_some()
 }
 
+/// Ephemeral Stream runtime folder of a VM: `vms/<name>/runtime/` under the
+/// portable root, never in a custom storage folder. It
+/// holds `stream.endpoint`, `stream.password`, `session.view`, the VNC
+/// socket and the longer-lived `apps.json`/`app-icons/`.
+pub(crate) fn runtime_dir(root: &Path, name: &str) -> PathBuf {
+    vm_dir(root, name).join("runtime")
+}
+
 /// Folder holding the VM's large files (system disk, installer image and
 /// installer download cache when custom; the VM folder itself otherwise).
 pub(crate) fn storage_dir(root: &Path, name: &str, config: &VmConfig) -> PathBuf {

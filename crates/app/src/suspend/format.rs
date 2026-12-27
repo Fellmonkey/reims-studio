@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use reims_core::prelude::DisplayProfile;
 use reims_core::units::{civil_from_days, split_unix};
 
 use super::{META_FILE, PendingSuspend, STATE_FILE, SuspendExpectation, SuspendInfo};
@@ -245,6 +246,7 @@ pub(super) fn seal_suspend(
         media: media.to_vec(),
         created_at_unix,
         vmstate_size: meta.len(),
+        display_profile: Some(expected.display_profile),
     };
     let raw = serde_json::to_vec_pretty(&info).map_err(|error| error.to_string())?;
     // Stage (write + sync) the metadata beside the state, but do not publish
@@ -318,6 +320,59 @@ pub(crate) fn resolution_label(text: &str) -> String {
     )
 }
 
+/// Why a sealed suspend snapshot cannot resume under the requested display
+/// profile. New records carry `display_profile`; older records
+/// without it read as [`DisplayProfile::Window`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SuspendResumeRefusal {
+    /// The snapshot was captured under `stored`, while the VM is configured
+    /// to start under `current`.
+    ProfileMismatch {
+        /// Profile the snapshot was sealed under.
+        stored: DisplayProfile,
+        /// Profile the VM is configured for now.
+        current: DisplayProfile,
+    },
+}
+
+impl SuspendResumeRefusal {
+    /// The English user-facing sentence for this refusal.
+    #[must_use]
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::ProfileMismatch { stored, current } => format!(
+                "suspend snapshot was captured in {} profile; the VM is configured for {}",
+                stored.as_str(),
+                current.as_str()
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for SuspendResumeRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+/// Compares a stored (or legacy absent) display profile with the profile a
+/// resume is being planned for.
+///
+/// # Errors
+///
+/// Returns [`SuspendResumeRefusal::ProfileMismatch`] when the two differ.
+pub(crate) fn check_display_profile(
+    stored: Option<DisplayProfile>,
+    current: DisplayProfile,
+) -> Result<(), SuspendResumeRefusal> {
+    let stored = stored.unwrap_or(DisplayProfile::Window);
+    if stored == current {
+        Ok(())
+    } else {
+        Err(SuspendResumeRefusal::ProfileMismatch { stored, current })
+    }
+}
+
 /// Validates a sealed snapshot against the current hardware fingerprint.
 ///
 /// Returns the state file to load and the media it was sealed with.
@@ -326,13 +381,15 @@ pub(crate) fn resolution_label(text: &str) -> String {
 /// diagnostic fingerprint, not an authenticated MAC (the metadata is plain
 /// JSON). Safety comes from comparing each semantic field - RAM, vCPUs,
 /// resolution, graphics, disk controller, engine and QEMU revisions - and
-/// the media list against the current expectation.
+/// the media list against the current expectation, plus the display profile
+/// the snapshot was captured under (absent on legacy records means Window).
 ///
 /// # Errors
 ///
 /// Returns every mismatch that blocks a safe resume: unsupported schema,
-/// changed size, or changed hardware shape (semantic field comparison;
-/// the recorded `config_hash` is not consulted).
+/// changed size, a display-profile mismatch (with the specific profile
+/// sentence), or changed hardware shape (semantic field comparison; the
+/// recorded `config_hash` is not consulted).
 pub(crate) fn validate_suspend(
     dir: &Path,
     expected: &SuspendExpectation,
@@ -351,6 +408,8 @@ pub(crate) fn validate_suspend(
     if !state_meta.is_file() || state_meta.len() == 0 || state_meta.len() != info.vmstate_size {
         return Err(String::from("snapshot file size changed"));
     }
+    check_display_profile(info.display_profile, expected.display_profile)
+        .map_err(SuspendResumeRefusal::message)?;
     let mut diffs: Vec<String> = Vec::new();
     if info.ram_mib != expected.ram_mib {
         diffs.push(format!(

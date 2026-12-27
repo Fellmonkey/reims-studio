@@ -189,6 +189,33 @@ pub(crate) fn start_args(name: &str) -> Vec<String> {
     vec![String::from("start"), name.to_owned()]
 }
 
+/// `reims-ctl start <name> --headless --extra-args <extra> [--env KEY=VALUE]...`:
+/// the Stream profile's per-start invocation. Nothing here
+/// is persisted into `vm.toml` or the registration's `extra_args`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the Stream display profile start flow"
+    )
+)]
+pub(crate) fn start_stream_args(name: &str, extra_args: &str, env: &[String]) -> Vec<String> {
+    let mut args = vec![
+        String::from("start"),
+        name.to_owned(),
+        String::from("--headless"),
+    ];
+    if !extra_args.is_empty() {
+        args.push(String::from("--extra-args"));
+        args.push(extra_args.to_owned());
+    }
+    for pair in env {
+        args.push(String::from("--env"));
+        args.push(pair.clone());
+    }
+    args
+}
+
 /// `reims-ctl stop <name>`.
 pub(crate) fn stop_args(name: &str) -> Vec<String> {
     vec![String::from("stop"), name.to_owned()]
@@ -221,6 +248,11 @@ pub(crate) fn create_help_args() -> [&'static str; 2] {
 /// `reims-ctl set --help`.
 pub(crate) fn set_help_args() -> [&'static str; 2] {
     ["set", "--help"]
+}
+
+/// `reims-ctl start --help`.
+pub(crate) fn start_help_args() -> [&'static str; 2] {
+    ["start", "--help"]
 }
 
 /// `reims-ctl usb --help`.

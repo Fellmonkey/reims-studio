@@ -193,6 +193,56 @@ pub(super) fn stream_netdev_supported(help_text: &str) -> bool {
     help_text.contains("stream")
 }
 
+/// The per-start flags a Stream-profile `reims-ctl start` needs, read from
+/// `start --help`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the Stream display profile start flow"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct StartFlagSupport {
+    /// `start --headless` is advertised.
+    pub(super) headless: bool,
+    /// `start --extra-args` is advertised.
+    pub(super) extra_args: bool,
+    /// `start --env` is advertised.
+    pub(super) env: bool,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the Stream display profile start flow"
+    )
+)]
+impl StartFlagSupport {
+    /// Whether every flag the Stream fragment relies on is present.
+    pub(super) fn supports_stream(self) -> bool {
+        self.headless && self.extra_args && self.env
+    }
+}
+
+/// Derives [`StartFlagSupport`] from a `start --help` text with the same
+/// substring logic as [`flag_support`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the Stream display profile start flow"
+    )
+)]
+pub(super) fn start_flag_support(help_text: &str) -> StartFlagSupport {
+    StartFlagSupport {
+        headless: help_text.contains("--headless"),
+        extra_args: help_text.contains("--extra-args"),
+        env: help_text.contains("--env"),
+    }
+}
+
 /// The stream-netdev decision with its two inputs supplied: a pure seam so
 /// the manifest/probe interaction is testable without a real QEMU binary.
 /// The manifest can only *assert* stream support (by listing the
@@ -208,11 +258,19 @@ fn stream_supported_from(caps: Option<CtlCapabilities>, qemu_help: &str) -> bool
 }
 
 /// Which `reims-ctl` help probe a cached entry belongs to.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the Start probe is consumed by the Stream display profile start flow"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpProbe {
     Create,
     Set,
     Usb,
+    Start,
 }
 
 impl HelpProbe {
@@ -221,6 +279,7 @@ impl HelpProbe {
             Self::Create => super::argv::create_help_args(),
             Self::Set => super::argv::set_help_args(),
             Self::Usb => super::argv::usb_help_args(),
+            Self::Start => super::argv::start_help_args(),
         }
     }
 }
@@ -239,6 +298,8 @@ struct CachedHelp {
     set: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<String>,
 }
 
 impl CachedHelp {
@@ -250,6 +311,7 @@ impl CachedHelp {
             create: None,
             set: None,
             usb: None,
+            start: None,
         }
     }
 
@@ -258,6 +320,7 @@ impl CachedHelp {
             HelpProbe::Create => self.create.as_deref(),
             HelpProbe::Set => self.set.as_deref(),
             HelpProbe::Usb => self.usb.as_deref(),
+            HelpProbe::Start => self.start.as_deref(),
         }
     }
 
@@ -266,6 +329,7 @@ impl CachedHelp {
             HelpProbe::Create => self.create = Some(text),
             HelpProbe::Set => self.set = Some(text),
             HelpProbe::Usb => self.usb = Some(text),
+            HelpProbe::Start => self.start = Some(text),
         }
     }
 }
@@ -403,6 +467,61 @@ impl CtlClient {
         self.probe_help_text(HelpProbe::Usb)
     }
 
+    /// The effective `start --help` text. Stream's per-start flags follow
+    /// the cached `--help` probe; the manifest's `reims-ctl-*` namespace
+    /// describes create/set/usb flags only.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by the Stream display profile start flow"
+        )
+    )]
+    pub(super) fn start_help_text(&self) -> String {
+        self.probe_help_text(HelpProbe::Start)
+    }
+
+    /// The `reims-ctl start` flags the installed bundle advertises.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by the Stream display profile start flow"
+        )
+    )]
+    pub(super) fn start_flag_support(&self) -> StartFlagSupport {
+        start_flag_support(&self.start_help_text())
+    }
+
+    /// Whether `reims-ctl start` accepts `--headless`, `--extra-args` and
+    /// `--env` — the per-start Stream invocation's flags (engine builds
+    /// from `39e3e38a3e` onward).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by the Stream display profile start flow"
+        )
+    )]
+    pub(crate) fn stream_start_supported(&self) -> bool {
+        self.start_flag_support().supports_stream()
+    }
+
+    /// Whether the installed engine bundle can run the Stream display
+    /// profile: the manifest advertises `window-stream` (authoritative for
+    /// the profile gate) and `reims-ctl start` accepts the per-start flags.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by the Stream display profile start flow"
+        )
+    )]
+    pub(crate) fn window_stream_supported(&self) -> bool {
+        crate::vm::engine_supports_window_stream(&self.root, &self.engine_id)
+            && self.stream_start_supported()
+    }
+
     /// Whether the installed bundle's `reims-ctl` advertises the
     /// resolution shape grammar in `create --help`: manifest capability
     /// first, else the cached probe fallback.
@@ -443,9 +562,10 @@ mod tests {
     use super::{
         CAP_CREATE_DISK_CACHE, CAP_CREATE_DISPLAYS, CAP_CREATE_FORWARD, CAP_CREATE_GRAPHICS,
         CAP_CREATE_SHAPE, CAP_NETDEV_STREAM, CAP_SET_DISK_CACHE, CAP_SET_DISK_CONTROLLER,
-        CAP_USB_ADD, CachedHelp, CtlCapabilities, HelpProbe, cached_probe, flag_support,
-        load_cached_help, manifest_create_help, manifest_ctl_capabilities, probe_cache_path,
-        store_cached_help, stream_netdev_supported, stream_supported_from,
+        CAP_USB_ADD, CachedHelp, CtlCapabilities, HelpProbe, StartFlagSupport, cached_probe,
+        flag_support, load_cached_help, manifest_create_help, manifest_ctl_capabilities,
+        probe_cache_path, start_flag_support, store_cached_help, stream_netdev_supported,
+        stream_supported_from,
     };
     use reims_engine_mgr::{Tool, sha256_file, tool};
     use std::cell::Cell;
@@ -856,6 +976,77 @@ mod tests {
                 .get(HelpProbe::Create),
             Some("recovered")
         );
+    }
+
+    /// The Stream start gate: `window-stream` in the manifest is
+    /// authoritative, and the three per-start flags come from the cached
+    /// `start --help` probe.
+    #[test]
+    fn window_stream_gate_needs_capability_and_start_flags() {
+        const START_HELP: &str = "usage: reims-ctl start <NAME> [--headless] \
+            [--extra-args <EXTRA_ARGS>] [--env <ENV>]...";
+        let all = start_flag_support(START_HELP);
+        assert_eq!(
+            all,
+            StartFlagSupport {
+                headless: true,
+                extra_args: true,
+                env: true,
+            }
+        );
+        assert!(all.supports_stream());
+        assert!(
+            !start_flag_support("usage: reims-ctl start <NAME> [--headless]").supports_stream()
+        );
+        assert!(!start_flag_support("usage: reims-ctl start <NAME>").supports_stream());
+        assert_eq!(
+            start_flag_support("usage: reims-ctl start [--extra-args <X>] [--env <E>]"),
+            StartFlagSupport {
+                headless: false,
+                extra_args: true,
+                env: true,
+            }
+        );
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let hash = write_fake_tool(root.path(), ENGINE, b"stream reims-ctl");
+        seed_help(root.path(), ENGINE, &hash, HelpProbe::Start, START_HELP);
+        // Past the manifest cache: the manifest is read fresh on each call,
+        // so the start help only needs seeding once.
+        let client = crate::actions::CtlClient::at(root.path(), ENGINE);
+        assert!(client.stream_start_supported());
+        assert!(
+            !client.window_stream_supported(),
+            "no manifest capability means no Stream"
+        );
+        write_manifest(
+            root.path(),
+            ENGINE,
+            r#"{"capabilities":["window-stream","vm-suspend"]}"#,
+        );
+        assert!(client.window_stream_supported());
+        assert!(crate::engine_supports_window_stream(root.path(), ENGINE));
+        assert!(crate::vm::engine_supports_window_stream(
+            root.path(),
+            ENGINE
+        ));
+
+        // An old reims-ctl without the start flags fails the gate even with
+        // the capability advertised.
+        let old_hash = write_fake_tool(root.path(), ENGINE, b"older reims-ctl");
+        seed_help(
+            root.path(),
+            ENGINE,
+            &old_hash,
+            HelpProbe::Start,
+            "usage: reims-ctl start <NAME> [--headless]",
+        );
+        assert!(!client.stream_start_supported());
+        assert!(!client.window_stream_supported());
+        assert!(!crate::vm::engine_supports_window_stream(
+            root.path(),
+            "missing-engine"
+        ));
     }
 
     #[test]
