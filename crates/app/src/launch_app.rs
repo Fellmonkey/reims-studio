@@ -42,14 +42,36 @@ pub(crate) fn send_to_existing(root: &Path, intent: &LaunchIntent) -> PipeAttemp
 /// The narrow hand-off for the actual guest launch.
 ///
 /// The orchestrator calls this once the target VM is live in App windows
-/// view. The app registry/job service replaces this body with a `launch`
-/// job enqueue (`{"bundle": ...}` or `{"path": ...}` from `parse_target`)
-/// returning [`LaunchSinkResult::Accepted`], or `Failed` for an immediate
-/// refusal; asynchronous job failures (`NotFound`, `Failed`, `Timeout`)
-/// map through `LaunchFailure::App`'s keys `stream-launch-app-not-found`
-/// and `stream-launch-app-failed`.
-pub(crate) fn request_app_open(_studio: &mut Studio, _vm: &str, _target: &str) -> LaunchSinkResult {
-    LaunchSinkResult::NotWired
+/// view. The target is parsed (`bundle` or `path`) and a `launch` job is
+/// enqueued synchronously on the VM's app-jobs service; the asynchronous
+/// result is waited for by the Apps job phase and failures are reported
+/// through [`report_app_open_failure`].
+pub(crate) fn request_app_open(studio: &mut Studio, vm: &str, target: &str) -> LaunchSinkResult {
+    match crate::actions::enqueue_launch_target(studio, vm, target) {
+        Ok(()) => LaunchSinkResult::Accepted,
+        Err(detail) => LaunchSinkResult::Failed(detail),
+    }
+}
+
+/// Reports an asynchronous `launch` job failure for a `--launch-app`
+/// request: localized status notice, log, tray attention badge, using the
+/// same keys as the synchronous hand-off failures.
+pub(crate) fn report_app_open_failure(studio: &mut Studio, target: &str, code: &str, detail: &str) {
+    let notice = if code == "NotFound" {
+        NoticeText::key_args(
+            "stream-launch-app-not-found",
+            [("target", NoticeArg::text(target))],
+        )
+    } else {
+        NoticeText::key_args(
+            "stream-launch-app-failed",
+            [
+                ("target", NoticeArg::text(target)),
+                ("error", NoticeArg::text(detail)),
+            ],
+        )
+    };
+    apply_failure_notice(studio, notice);
 }
 
 fn engine_for_vm(studio: &Studio, vm: &str) -> Option<String> {

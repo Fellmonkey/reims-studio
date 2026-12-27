@@ -144,6 +144,29 @@ pub(super) fn stream_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
     .align_y(iced::Alignment::Center)
     .wrap()
     ._boxed();
+    let helper_on = config.pkg_helper;
+    let helper_status = row![
+        toggle_row(
+            studio,
+            theme,
+            "set-stream-pkg-helper",
+            helper_on,
+            Message::SetVmPkgHelper,
+            "set-stream-pkg-helper-note",
+        ),
+        t::badge(
+            tr.tr(if helper_on {
+                "set-stream-pkg-helper-status-on"
+            } else {
+                "set-stream-pkg-helper-status-off"
+            }),
+            if helper_on { Tone::Success } else { Tone::Info },
+        ),
+    ]
+    .spacing(tokens::GAP_SM)
+    .align_y(iced::Alignment::Start)
+    .wrap()
+    ._boxed();
     t::card_headed(
         rtl,
         tr.tr("set-stream-eyebrow"),
@@ -167,6 +190,8 @@ pub(super) fn stream_card<'a>(studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
             ._boxed(),
             t::divider(),
             capability_row,
+            t::divider(),
+            helper_status,
         ]
         .spacing(tokens::GAP_MD)
         .width(Length::Fill)

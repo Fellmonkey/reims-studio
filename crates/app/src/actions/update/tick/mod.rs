@@ -72,6 +72,7 @@ pub(super) fn on_tick(studio: &mut Studio) -> Task<Message> {
     jobs::tick_adopt_vm_and_retry_bridge(studio, &mut tasks, periodic);
     jobs::tick_logs(studio, &mut tasks);
     tasks.push(crate::stream_session::tick(studio));
+    tasks.push(super::apps::tick_apps(studio));
     Task::batch(tasks)
 }
 

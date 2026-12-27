@@ -264,6 +264,104 @@ fn jobs_are_live_only_for_connected_or_paused_sessions() {
 }
 
 #[test]
+fn apps_view_renders_install_and_uninstall_modals_and_tile_states() {
+    use crate::state::{
+        AppFailure, AppJobView, AppTile, AppsUiState, InstallKind, InstallModal, InstallSelection,
+        Load, RunningApp,
+    };
+    use reims_core::prelude::{DefaultViewMode, VmConfig};
+    use std::time::Instant;
+
+    let (_root, mut studio) = crate::test_support::test_studio();
+    let theme = studio.theme.theme.clone();
+    let name = studio.vm.name.clone();
+    let mut config = VmConfig::new(name);
+    config.default_view_mode = DefaultViewMode::AppWindows;
+    studio.vm_config = Some(config);
+    studio.apps = AppsUiState::default();
+    studio.apps.list = Load::Ready(vec![AppTile {
+        bundle: String::from("com.example.Managed"),
+        name: String::from("Managed"),
+        version: Some(String::from("1.0")),
+        arch: vec![String::from("x86_64")],
+        managed: true,
+        installed_path: String::from("/Applications/Managed.app"),
+        icon_key: None,
+    }]);
+    studio.apps.running.insert(
+        String::from("com.example.Managed"),
+        RunningApp {
+            pid: 42,
+            windows: 2,
+            minimized: false,
+            window_id: Some(7),
+        },
+    );
+    let _ = super::view(&studio, &theme);
+
+    // Failed tile + failed banner.
+    studio.apps.failed = Some(AppFailure {
+        bundle: String::from("com.example.Managed"),
+        name: String::from("Managed"),
+        code: String::from("UnsupportedArch"),
+        message: String::from("needs x86_64"),
+    });
+    studio.apps.last_error_key = Some("apps-error-unsupported-arch");
+    studio.apps.last_error_text = Some(String::from("needs x86_64"));
+    let _ = super::view(&studio, &theme);
+    studio.apps.failed = None;
+    studio.apps.last_error_key = None;
+    studio.apps.last_error_text = None;
+
+    // Install modal with a .pkg selection while the helper is off.
+    studio.apps.install_modal = Some(InstallModal {
+        selection: Some(InstallSelection {
+            path: std::path::PathBuf::from("/tmp/Foo.pkg"),
+            name: String::from("Foo.pkg"),
+            kind: InstallKind::Pkg,
+        }),
+        error_key: Some("apps-install-pkg-helper-off"),
+    });
+    let _ = super::view(&studio, &theme);
+    let _ = crate::ui::view(&studio);
+    if let Some(config) = studio.vm_config.as_mut() {
+        config.pkg_helper = true;
+    }
+    let _ = super::view(&studio, &theme);
+    // .dmg / .app selections render their notes.
+    for kind in [InstallKind::Dmg, InstallKind::App] {
+        studio.apps.install_modal = Some(InstallModal {
+            selection: Some(InstallSelection {
+                path: std::path::PathBuf::from("/tmp/Foo"),
+                name: String::from("Foo.dmg"),
+                kind,
+            }),
+            error_key: None,
+        });
+        let _ = super::view(&studio, &theme);
+    }
+    studio.apps.install_modal = None;
+
+    // Uninstall confirmation modal.
+    studio.apps.confirm_uninstall = Some(String::from("com.example.Managed"));
+    let _ = super::view(&studio, &theme);
+    let _ = crate::ui::view(&studio);
+    studio.apps.confirm_uninstall = None;
+
+    // Installing placeholder tile (pkg waits for the helper) and banner.
+    studio.apps.list = Load::Ready(Vec::new());
+    studio.apps.pending_install_name = Some(String::from("Foo.pkg"));
+    studio.apps.active_job = Some(AppJobView {
+        id: 1,
+        op: String::from("install_pkg"),
+        label: String::from("Installing Foo.pkg…"),
+        bundle: None,
+        started: Instant::now(),
+    });
+    let _ = super::view(&studio, &theme);
+}
+
+#[test]
 fn apps_view_renders_in_english_and_arabic() {
     let (_root, mut studio) = crate::test_support::test_studio();
     let theme = studio.theme.theme.clone();

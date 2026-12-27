@@ -23,10 +23,16 @@ use crate::ui::tokens;
 use crate::ui::widgets;
 use crate::{Message, Stage, Studio};
 
+mod modals;
 mod tiles;
 
 #[cfg(test)]
 mod tests;
+
+/// Wraps the window content in the Apps modal overlay currently open, if any.
+pub(crate) fn overlay_modal<'a>(page: Ui<'a>, studio: &'a Studio, theme: &'a Theme) -> Ui<'a> {
+    modals::overlay(page, studio, theme)
+}
 
 /// What replaces the library grid when the page cannot talk to the guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

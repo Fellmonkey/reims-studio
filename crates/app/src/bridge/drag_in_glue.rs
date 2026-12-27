@@ -251,6 +251,7 @@ mod tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: None,
+                apps_jobs: None,
                 drag_in: Some(relay),
             },
         );
@@ -271,6 +272,7 @@ mod tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: None,
+                apps_jobs: None,
                 drag_in: None,
             },
         );

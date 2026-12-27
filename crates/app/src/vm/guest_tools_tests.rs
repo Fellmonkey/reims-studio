@@ -45,6 +45,7 @@ fn prepare_serves_a_verified_daemon_conf_without_baking_the_switch_off() {
         1024,
         NetworkMode::Nat,
         false,
+        false,
     )
     .expect("prepare guest agent");
     let tools = super::guest_tools_dir(root, "vm-a");
@@ -53,7 +54,22 @@ fn prepare_serves_a_verified_daemon_conf_without_baking_the_switch_off() {
     assert!(daemon_conf.contains("port=8080\n"), "{daemon_conf}");
     assert!(daemon_conf.contains("token=tok-123\n"), "{daemon_conf}");
     assert!(daemon_conf.contains("min_uid=500\n"), "{daemon_conf}");
+    assert!(daemon_conf.contains("pkg_helper=0\n"), "{daemon_conf}");
     assert!(!daemon_conf.contains("enabled="), "{daemon_conf}");
+    // The package-helper opt-in flips the served conf flag.
+    prepare_guest_agent(
+        root,
+        "vm-a",
+        "tok-123",
+        "8080",
+        1024,
+        NetworkMode::Nat,
+        false,
+        true,
+    )
+    .expect("prepare guest agent with pkg helper");
+    let daemon_conf = std::fs::read_to_string(tools.join(DAEMON_CONF_FILE)).expect("daemon conf");
+    assert!(daemon_conf.contains("pkg_helper=1\n"), "{daemon_conf}");
     let user_conf = std::fs::read_to_string(tools.join(GUEST_TOOLS_CONF_FILE)).expect("user conf");
     assert!(user_conf.contains("enabled=false\n"), "{user_conf}");
     let manifest = std::fs::read_to_string(tools.join(GUEST_AGENT_VERSION_FILE)).expect("manifest");
@@ -81,12 +97,39 @@ fn two_consecutive_port_changes_keep_every_previous_port_in_the_payload() {
     if !super::missing_guest_binaries().is_empty() {
         return;
     }
-    prepare_guest_agent(root, "vm-a", "tok", "8080", 1024, NetworkMode::Nat, true)
-        .expect("first prepare");
-    prepare_guest_agent(root, "vm-a", "tok", "9090", 1024, NetworkMode::Nat, true)
-        .expect("second prepare");
-    prepare_guest_agent(root, "vm-a", "tok", "7070", 1024, NetworkMode::Nat, true)
-        .expect("third prepare");
+    prepare_guest_agent(
+        root,
+        "vm-a",
+        "tok",
+        "8080",
+        1024,
+        NetworkMode::Nat,
+        true,
+        false,
+    )
+    .expect("first prepare");
+    prepare_guest_agent(
+        root,
+        "vm-a",
+        "tok",
+        "9090",
+        1024,
+        NetworkMode::Nat,
+        true,
+        false,
+    )
+    .expect("second prepare");
+    prepare_guest_agent(
+        root,
+        "vm-a",
+        "tok",
+        "7070",
+        1024,
+        NetworkMode::Nat,
+        true,
+        false,
+    )
+    .expect("third prepare");
     let tools = super::guest_tools_dir(root, "vm-a");
     for name in [GUEST_TOOLS_CONF_FILE, DAEMON_CONF_FILE] {
         let conf = std::fs::read_to_string(tools.join(name)).expect("conf");

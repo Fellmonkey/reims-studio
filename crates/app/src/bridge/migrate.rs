@@ -105,6 +105,7 @@ pub(crate) fn migrate_flat_guest_tools(root: &Path) -> Result<(), String> {
             clipboard_cap,
             mode,
             guest_tools,
+            config.as_ref().is_some_and(|config| config.pkg_helper),
         )
         .map_err(|error| error.to_string())?;
     }

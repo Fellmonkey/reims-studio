@@ -437,6 +437,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 .limits
                 .max_text_bytes,
             network_mode,
+            config.pkg_helper,
         );
         crate::provision::build_provision_image(
             &vm_dir,
@@ -459,9 +460,12 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
         // with 403 while off. Turning the switch on later therefore
         // activates the installed root daemon automatically, with no manual
         // bootstrap command or manual launchd load.
-        if let Some(guest_agent) =
-            crate::provision::tools_only_for_provision(&job.token, bridge_port, network_mode)
-        {
+        if let Some(guest_agent) = crate::provision::tools_only_for_provision(
+            &job.token,
+            bridge_port,
+            network_mode,
+            config.pkg_helper,
+        ) {
             crate::provision::build_tools_provision_image(&vm_dir, &guest_agent)
                 .map_err(|error| AppError::Invalid(error.to_string()))?;
         }
@@ -481,6 +485,7 @@ pub(crate) fn create_vm(job: &VmCreateJob) -> AppResult<VmConfig> {
                 .max_text_bytes,
             reims_core::contracts::effective_network_config(&config).mode,
             config.guest_tools,
+            config.pkg_helper,
         )?;
     }
     Ok(config)

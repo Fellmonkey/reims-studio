@@ -69,6 +69,8 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
                 reims_core::contracts::effective_network_config(config).mode
             })
     };
+    let pkg_helper = config.as_ref().is_some_and(|config| config.pkg_helper);
+    let apps_jobs = reims_guest_bridge::AppsJobService::new();
     let drag_in_relay = reims_guest_bridge::DragInRelay::new();
     let shared_folders = config
         .as_ref()
@@ -101,6 +103,8 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         }),
         shared_folders,
         prepare_payload: true,
+        pkg_helper,
+        apps_jobs: Some(apps_jobs),
     };
     let setup = match crate::bridge::config::build(&params) {
         Ok(setup) => setup,
@@ -136,6 +140,10 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         None
     };
     let session = studio.bridge.fresh_session(vm_name);
+    crate::apps_registry::staging::cleanup_stale_inbox(
+        &crate::vm::share_dir(&root, vm_name),
+        crate::bridge::windows::now_unix_ms(),
+    );
     let windows_feed = setup.windows_feed.clone();
     let guest_tools_handle = setup.config.guest_tools_handle();
     let clipboard_policy_handle = setup.config.clipboard_policy_handle();
@@ -155,6 +163,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         clipboard_policy_handle: Some(clipboard_policy_handle.clone()),
         dns_policy_handle: Some(dns_policy_handle.clone()),
         windows_feed: Some(windows_feed),
+        apps_jobs: setup.apps_jobs.clone(),
         drag_in,
     };
     studio.bridge.vms.insert(vm_name.to_owned(), entry);
@@ -207,13 +216,28 @@ pub(crate) fn windows_feed(
     not(test),
     expect(
         dead_code,
-        reason = "consumed by the stream engine integration for the active VM"
+        reason = "consumed by tests and callers that need the active feed handle"
     )
 )]
 pub(crate) fn active_windows_feed(
     studio: &Studio,
 ) -> Option<crate::bridge::windows::BridgeWindowsFeed> {
     windows_feed(studio, &studio.vm.name)
+}
+
+/// The app-jobs service attached to `vm_name`'s running bridge session.
+/// Each bridge session owns a fresh in-memory service, so a bridge restart
+/// starts with empty queues.
+pub(crate) fn apps_jobs(
+    studio: &Studio,
+    vm_name: &str,
+) -> Option<reims_guest_bridge::AppsJobService> {
+    studio.bridge.vms.get(vm_name)?.apps_jobs.clone()
+}
+
+/// The app-jobs service attached to the active VM's bridge session.
+pub(crate) fn active_apps_jobs(studio: &Studio) -> Option<reims_guest_bridge::AppsJobService> {
+    apps_jobs(studio, &studio.vm.name)
 }
 
 /// The drag-in relay wired to `vm_name`'s live bridge session, when its
@@ -276,6 +300,16 @@ pub(crate) fn stop_for_vm(studio: &mut Studio, vm_name: &str) {
         if let Some(stop) = trigger {
             let _ = stop.send(());
         }
+        // Queued app jobs belong to the dead bridge session: wake waiters so
+        // their staging cleanup runs, and clear any inbox leftovers.
+        if let Some(service) = &entry.apps_jobs {
+            service.reset();
+        }
+        crate::apps_registry::staging::cleanup_inbox(&crate::vm::share_dir(
+            &studio.portable_root,
+            vm_name,
+        ));
+        studio.apps.forget_vm_jobs(vm_name);
     }
     if vm_name == studio.vm.name {
         clear_active_mirror(studio);

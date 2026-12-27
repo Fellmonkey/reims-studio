@@ -706,11 +706,70 @@ fn send_to_existing_round_trips_over_the_pipe() {
 }
 
 #[test]
-fn stub_launch_hook_reports_not_wired() {
+fn launch_hook_enqueues_on_the_vm_service_and_reports_refusals() {
     let (_root, mut studio) = crate::test_support::test_studio();
+    // No bridge session for this VM: the hook refuses immediately instead
+    // of pretending the launch was queued.
+    assert!(matches!(
+        request_app_open(&mut studio, "missing-vm", "com.apple.Safari"),
+        LaunchSinkResult::Failed(detail) if detail.contains("not connected")
+    ));
+    let service = reims_guest_bridge::AppsJobService::new();
+    let vm = studio.vm.name.clone();
+    let (stop, _stopped) = tokio::sync::oneshot::channel();
+    let session = studio.bridge.fresh_session(&vm);
+    studio.bridge.vms.insert(
+        vm.clone(),
+        crate::state::VmBridgeSession {
+            session,
+            stop: std::sync::Arc::new(std::sync::Mutex::new(Some(stop))),
+            healthy: true,
+            health_failures: 0,
+            health_pending: false,
+            served_port: Some(8080),
+            served_token: Some(String::from("token")),
+            install_secret: None,
+            guest_tools_handle: None,
+            clipboard_policy_handle: None,
+            dns_policy_handle: None,
+            windows_feed: None,
+            apps_jobs: Some(service.clone()),
+            drag_in: None,
+        },
+    );
     assert_eq!(
-        request_app_open(&mut studio, "vm", "com.apple.Safari"),
-        LaunchSinkResult::NotWired
+        request_app_open(&mut studio, &vm, "com.apple.Safari"),
+        LaunchSinkResult::Accepted
+    );
+    let job = service
+        .poll_ready(reims_guest_bridge::AppsChannel::User)
+        .expect("launch job queued");
+    assert_eq!(job.op, reims_guest_bridge::AppOp::Launch);
+    assert_eq!(job.args, serde_json::json!({"bundle": "com.apple.Safari"}));
+    assert_eq!(studio.apps.deferred_waits.len(), 1);
+    assert!(matches!(
+        request_app_open(&mut studio, &vm, "not a valid target"),
+        LaunchSinkResult::Failed(detail) if detail.starts_with("InvalidTarget")
+    ));
+}
+
+#[test]
+fn asynchronous_launch_failures_raise_the_tray_attention_notice() {
+    let (_root, mut studio) = crate::test_support::test_studio();
+    report_app_open_failure(&mut studio, "com.apple.Safari", "NotFound", "not found");
+    assert!(
+        studio
+            .status
+            .resolve(&studio.locale.translator)
+            .contains("com.apple.Safari")
+    );
+    assert!(studio.launch_app.has_attention());
+    report_app_open_failure(&mut studio, "com.apple.Safari", "Failed", "boom");
+    assert!(
+        studio
+            .status
+            .resolve(&studio.locale.translator)
+            .contains("boom")
     );
 }
 

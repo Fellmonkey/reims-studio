@@ -225,6 +225,25 @@ pub(crate) fn guest_tools_conf(
     )
 }
 
+/// Renders the root LaunchDaemon's only conf (`guest-tools-daemon.conf`).
+///
+/// It deliberately carries no `enabled=` line: the bridge's 403 enforces the
+/// guest-tools switch and the root daemon reconciles later changes from the
+/// `/tools` manifest. `pkg_helper=1` turns on the root `/apps/root/*` poll
+/// loop for `.pkg` installs; `pkg_helper=0` keeps it dark (opt-in default).
+pub(crate) fn root_daemon_conf(
+    host: &str,
+    port: u16,
+    token: &str,
+    legacy_lines: &str,
+    pkg_helper: bool,
+) -> String {
+    format!(
+        "host={host}\nport={port}\ntoken={token}\nmin_uid={DAEMON_MIN_UID}\npkg_helper={}\n{legacy_lines}",
+        if pkg_helper { 1 } else { 0 }
+    )
+}
+
 /// The `curl` options every guest bridge download shares: bounded
 /// connect/total time plus a short retry, so a wedged bridge fails
 /// loudly instead of hanging the guest-side script.
@@ -507,6 +526,10 @@ pub(crate) fn guest_tools_dir(root: &Path, vm_name: &str) -> PathBuf {
 /// serve at all.
 /// A build without the embedded binaries (empty `include_bytes!`
 /// placeholders from `build.rs`) is refused here with a clear error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "guest-tools payload carries the bridge conf fields including both switches; callers pass the saved VM values"
+)]
 pub(crate) fn prepare_guest_agent(
     root: &Path,
     vm_name: &str,
@@ -515,6 +538,7 @@ pub(crate) fn prepare_guest_agent(
     clipboard_text_max_bytes: u64,
     mode: NetworkMode,
     enabled: bool,
+    pkg_helper: bool,
 ) -> AppResult<()> {
     // The port is interpolated into a shell script and the conf: parse it
     // to the numeric value actually used, never trust the raw text.
@@ -565,9 +589,9 @@ pub(crate) fn prepare_guest_agent(
     // The root daemon's conf carries no `enabled=` line: the bridge's 403
     // enforces the switch, so turning it on later activates the installed
     // root daemon automatically. `min_uid` stays pinned by the root conf.
-    let daemon_conf = format!(
-        "host={host}\nport={bridge_port}\ntoken={token}\nmin_uid={DAEMON_MIN_UID}\n{legacy_lines}"
-    );
+    // `pkg_helper` mirrors the VM's opt-in package helper switch; the root
+    // daemon polls `/apps/root/*` only while it reads `pkg_helper=1`.
+    let daemon_conf = root_daemon_conf(host, bridge_port, token, &legacy_lines, pkg_helper);
     let install = guest_install_script(token, bridge_port, mode);
     let dns_apply = guest_dns_apply_script(token, bridge_port, mode);
     let dns_disable = guest_dns_disable_script();
@@ -677,6 +701,7 @@ mod tests {
             1_048_576,
             NetworkMode::Nat,
             true,
+            false,
         )
         .expect("prepare guest agent");
         let manifest = std::fs::read_to_string(
@@ -797,6 +822,7 @@ mod tests {
             1_048_576,
             NetworkMode::Nat,
             true,
+            false,
         )
         .expect("prepare guest agent");
         let tools = directory.path().join("guest-tools").join("vm-a");

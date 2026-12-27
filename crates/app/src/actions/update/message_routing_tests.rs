@@ -238,10 +238,33 @@ fn every_message() -> Vec<Message> {
         Message::AppsQueryChanged(String::from("safari")),
         Message::AppsRefresh,
         Message::AppsPickInstaller,
+        Message::AppsInstallPickFile,
+        Message::AppsInstallPickBundle,
+        Message::AppsInstallStart,
+        Message::AppsInstallCancel,
+        Message::AppsGotoPkgHelper,
+        Message::AppsInstallStaged {
+            token: 1,
+            vm: String::from("macos-tahoe"),
+            result: Err(crate::apps_registry::StageError::TooLarge(String::from(
+                "x",
+            ))),
+        },
+        Message::AppsJobDone {
+            token: 1,
+            vm: String::from("macos-tahoe"),
+            outcome: Ok(serde_json::json!({})),
+        },
+        Message::AppsOpen(String::from("com.apple.Safari")),
+        Message::AppsShow(String::from("com.apple.Safari")),
+        Message::AppsAskUninstall(String::from("com.example.app")),
+        Message::AppsUninstallConfirm(String::from("com.example.app")),
+        Message::AppsUninstallCancel,
         Message::AppsDismissError(String::from("com.example.app")),
         Message::SetVmHeadlessRes(String::from("1920x1080")),
         Message::SetVmIdlePause(true),
         Message::SetVmIdlePauseDelay(300),
+        Message::SetVmPkgHelper(true),
         Message::LaunchApp(crate::launch_app::LaunchIntent {
             vm: None,
             target: String::from("com.apple.Safari"),
@@ -795,10 +818,23 @@ fn expected_domain(message: &Message) -> Domain {
         | Message::AppsQueryChanged(_)
         | Message::AppsRefresh
         | Message::AppsPickInstaller
+        | Message::AppsInstallPickFile
+        | Message::AppsInstallPickBundle
+        | Message::AppsInstallStart
+        | Message::AppsInstallCancel
+        | Message::AppsGotoPkgHelper
+        | Message::AppsInstallStaged { .. }
+        | Message::AppsJobDone { .. }
+        | Message::AppsOpen(_)
+        | Message::AppsShow(_)
+        | Message::AppsAskUninstall(_)
+        | Message::AppsUninstallConfirm(_)
+        | Message::AppsUninstallCancel
         | Message::AppsDismissError(_)
         | Message::SetVmHeadlessRes(_)
         | Message::SetVmIdlePause(_)
-        | Message::SetVmIdlePauseDelay(_) => Domain::Apps,
+        | Message::SetVmIdlePauseDelay(_)
+        | Message::SetVmPkgHelper(_) => Domain::Apps,
         Message::LaunchApp(_) | Message::LaunchAppVmStarted { .. } => Domain::LaunchApp,
     }
 }

@@ -35,6 +35,10 @@ pub(crate) struct BridgeSetupParams {
     pub shared_folders: Vec<reims_guest_bridge::SharedFolderMount>,
     /// Whether to (re)stage the per-VM guest-tools payload before serving.
     pub prepare_payload: bool,
+    /// Whether the root daemon's conf enables the `.pkg` package helper.
+    pub pkg_helper: bool,
+    /// Fresh app-jobs service for this bridge session, when one is attached.
+    pub apps_jobs: Option<reims_guest_bridge::AppsJobService>,
 }
 
 /// Built bridge configuration plus the folder ids skipped for overlapping
@@ -46,6 +50,8 @@ pub(crate) struct BridgeSetup {
     pub skipped_folders: Vec<String>,
     /// `/windows` v2 feed attached to `config`, for in-process consumers.
     pub windows_feed: crate::bridge::windows::BridgeWindowsFeed,
+    /// App-jobs service attached to `config`, for the owning session.
+    pub apps_jobs: Option<reims_guest_bridge::AppsJobService>,
 }
 
 /// Builds one VM's bridge configuration and stages its guest-tools payload.
@@ -83,7 +89,8 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
         .with_drag_token(params.drag_token.clone())
         .with_drag_in(params.drag_in.clone())
         .with_install_secret(params.install_secret.clone())
-        .with_windows_feed(Some(windows_feed.handle()));
+        .with_windows_feed(Some(windows_feed.handle()))
+        .with_apps_jobs(params.apps_jobs.clone());
     let mut skipped_folders = Vec::new();
     for folder in &params.shared_folders {
         let dir = &folder.dir;
@@ -115,6 +122,7 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
             params.clipboard_policy.limits.max_text_bytes,
             params.network_mode,
             params.guest_tools,
+            params.pkg_helper,
         )
         .map_err(|error| error.to_string())?;
     }
@@ -122,6 +130,7 @@ pub(crate) fn build(params: &BridgeSetupParams) -> Result<BridgeSetup, String> {
         config,
         skipped_folders,
         windows_feed,
+        apps_jobs: params.apps_jobs.clone(),
     })
 }
 
@@ -172,5 +181,7 @@ pub(crate) fn params_from_config(
             })
             .unwrap_or_default(),
         prepare_payload: true,
+        pkg_helper: config.as_ref().is_some_and(|config| config.pkg_helper),
+        apps_jobs: Some(reims_guest_bridge::AppsJobService::new()),
     }
 }

@@ -168,6 +168,10 @@ pub(super) fn on_guest(studio: &mut Studio, message: Message) -> Task<Message> {
                 current_clipboard_policy(studio).limits.max_text_bytes,
                 studio.form.network_mode,
                 true,
+                studio
+                    .vm_config
+                    .as_ref()
+                    .is_some_and(|config| config.pkg_helper),
             ) {
                 Err(error) => {
                     let text = studio

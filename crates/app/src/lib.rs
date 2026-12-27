@@ -15,6 +15,7 @@
 #![allow(unsafe_code, reason = "select the iced backend before window init")]
 
 mod actions;
+mod apps_registry;
 mod args;
 mod autoinstall;
 #[cfg(feature = "bench-api")]
@@ -136,9 +137,9 @@ pub(crate) use vm::{
     set_vm_disk_cache, set_vm_disk_extended_l2, set_vm_disk_size, set_vm_display_settings,
     set_vm_dns_config, set_vm_forwards, set_vm_graphics, set_vm_headless_max_res,
     set_vm_idle_pause, set_vm_idle_pause_delay, set_vm_keymap, set_vm_mac, set_vm_network,
-    set_vm_raw_disk, set_vm_resolution, set_vm_settings, set_vm_shared_folders, set_vm_sizing,
-    set_vm_usb_devices, set_vm_verbose, start_disk_import_task, start_vm_sync, start_vm_task,
-    suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
+    set_vm_pkg_helper, set_vm_raw_disk, set_vm_resolution, set_vm_settings, set_vm_shared_folders,
+    set_vm_sizing, set_vm_usb_devices, set_vm_verbose, start_disk_import_task, start_vm_sync,
+    start_vm_task, suspend_expectation, tool_version, vm_create_job, vm_is_running, vm_qmp_socket,
     vm_start_job_for_entry,
 };
 pub(crate) use vm_clone::clone_vm_sync;

@@ -7,7 +7,7 @@ use iced::{Length, Theme};
 use shadcn_iced::prelude::Icon;
 use shadcn_iced::skeleton::skeleton;
 
-use super::{card_surface, icon_tile};
+use super::{card_surface, icon_tile, modals};
 use crate::i18n::{make_args, str_arg};
 use crate::state::{AppTile, AppTileState, Load, filtered_tiles, tile_state};
 use crate::stream_session::StreamStatus;
@@ -37,27 +37,33 @@ pub(crate) fn grid_columns(viewport_w: f32) -> usize {
 
 /// The library body shown below the header when no gate card replaces it.
 pub(super) fn library<'a>(studio: &'a Studio, theme: &'a Theme, status: &StreamStatus) -> Ui<'a> {
-    let tr = &studio.locale;
     let mut items: Vec<Ui<'a>> = Vec::new();
-    if let Some(key) = studio.apps.last_error_key {
-        items.push(t::muted(theme, tr.tr(key)));
+    if let Some(banner) = modals::install_banner(studio, theme) {
+        items.push(banner);
+    }
+    if let Some(error) = error_banner(studio, theme) {
+        items.push(error);
     }
     let live = super::live_for_jobs(status, studio.stream.is_active_for(&studio.vm.name));
     if let Load::Ready(list) = &studio.apps.list {
         let shown = filtered_tiles(list, &studio.apps.query).len();
         items.push(search_row(studio, shown));
     }
+    let placeholder = modals::installing_placeholder_tile(studio, theme);
     let body = match &studio.apps.list {
         Load::Idle | Load::Loading { .. } => loading_grid(studio, theme),
         Load::Failed(error) => load_failed(studio, theme, error, live),
         Load::Ready(list) => {
             let filtered = filtered_tiles(list, &studio.apps.query);
             if list.is_empty() && studio.apps.query.trim().is_empty() {
-                empty_library(studio, live)
+                match placeholder {
+                    Some(card) => rows(1, vec![card]),
+                    None => empty_library(studio, live),
+                }
             } else if filtered.is_empty() {
                 search_empty(studio)
             } else {
-                grid(studio, theme, &filtered)
+                grid(studio, theme, &filtered, placeholder, live)
             }
         }
     };
@@ -68,8 +74,21 @@ pub(super) fn library<'a>(studio: &'a Studio, theme: &'a Theme, status: &StreamS
         ._boxed()
 }
 
-/// Search input, visible count and the note that app actions are not
-/// connected yet.
+/// Inline error banner for the last screen-level failure.
+fn error_banner<'a>(studio: &'a Studio, _theme: &'a Theme) -> Option<Ui<'a>> {
+    let text = studio
+        .apps
+        .last_error_text
+        .clone()
+        .or_else(|| studio.apps.last_error_key.map(|key| studio.locale.tr(key)))?;
+    Some(t::callout_destructive(
+        studio.locale.tr("apps-badge-failed"),
+        text,
+        "octagon-alert",
+    ))
+}
+
+/// Search input and visible app count.
 fn search_row<'a>(studio: &'a Studio, shown: usize) -> Ui<'a> {
     let tr = &studio.locale;
     let input: Ui<'a> =
@@ -82,19 +101,20 @@ fn search_row<'a>(studio: &'a Studio, shown: usize) -> Ui<'a> {
         tr.tr_count("apps-count", u64::try_from(shown).unwrap_or(u64::MAX)),
     );
     let mut head = vec![input, count];
+    if studio.apps.last_refresh_ms.is_some() {
+        head.push(t::muted_inline(
+            &studio.theme.theme,
+            tr.tr("apps-updated-now"),
+        ));
+    }
     if tr.rtl() {
         head.reverse();
     }
-    column![
-        row(head)
-            .spacing(tokens::GAP_SM)
-            .align_y(iced::Alignment::Center)
-            ._boxed(),
-        t::muted(&studio.theme.theme, tr.tr("apps-actions-not-connected")),
-    ]
-    .spacing(tokens::GAP_XS)
-    .width(Length::Fill)
-    ._boxed()
+    row(head)
+        .spacing(tokens::GAP_SM)
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill)
+        ._boxed()
 }
 
 /// Six skeleton cards shown while the library loads.
@@ -143,14 +163,18 @@ fn load_failed<'a>(studio: &'a Studio, theme: &'a Theme, error: &str, live: bool
     let retry = t::secondary_icon(
         tr.tr("apps-refresh"),
         "refresh-cw",
-        live.then_some(Message::AppsRefresh),
+        (live && studio.apps.active_job.is_none()).then_some(Message::AppsRefresh),
     );
-    column![
-        t::muted(theme, tr.tr_error("apps-refresh-failed", error)),
-        retry,
-    ]
-    .spacing(tokens::GAP_SM)
-    ._boxed()
+    let detail = if error.is_empty() {
+        t::muted(theme, tr.tr("apps-refresh-failed"))
+    } else {
+        t::callout_destructive(
+            tr.tr("apps-badge-failed"),
+            error.to_owned(),
+            "octagon-alert",
+        )
+    };
+    column![detail, retry].spacing(tokens::GAP_SM)._boxed()
 }
 
 /// Empty library call to action.
@@ -190,13 +214,23 @@ fn search_empty<'a>(studio: &'a Studio) -> Ui<'a> {
     empty.into()
 }
 
-/// Adaptive grid of app tiles.
-fn grid<'a>(studio: &'a Studio, theme: &'a Theme, tiles: &[&'a AppTile]) -> Ui<'a> {
+/// Adaptive grid of app tiles, optionally with a trailing installing
+/// placeholder tile.
+fn grid<'a>(
+    studio: &'a Studio,
+    theme: &'a Theme,
+    tiles: &[&'a AppTile],
+    placeholder: Option<Ui<'a>>,
+    live: bool,
+) -> Ui<'a> {
     let columns = grid_columns(studio.theme.viewport_w);
-    let cards = tiles
+    let mut cards: Vec<Ui<'a>> = tiles
         .iter()
-        .map(|tile| tile_card(studio, theme, tile))
+        .map(|tile| tile_card(studio, theme, tile, live))
         .collect();
+    if let Some(placeholder) = placeholder {
+        cards.push(placeholder);
+    }
     rows(columns, cards)
 }
 
@@ -236,8 +270,17 @@ fn rows<'a>(columns: usize, cards: Vec<Ui<'a>>) -> Ui<'a> {
         ._boxed()
 }
 
+/// Whether a long mutate job currently blocks starting another one.
+fn mutation_busy(studio: &Studio) -> bool {
+    studio
+        .apps
+        .active_job
+        .as_ref()
+        .is_some_and(|job| matches!(job.op.as_str(), "install" | "install_pkg" | "uninstall"))
+}
+
 /// One app tile card with icon, name, version, state badge and actions.
-fn tile_card<'a>(studio: &'a Studio, theme: &'a Theme, tile: &'a AppTile) -> Ui<'a> {
+fn tile_card<'a>(studio: &'a Studio, theme: &'a Theme, tile: &'a AppTile, live: bool) -> Ui<'a> {
     let tr = &studio.locale;
     let state = tile_state(tile, &studio.apps);
     let icon: Ui<'a> = match tile
@@ -282,6 +325,15 @@ fn tile_card<'a>(studio: &'a Studio, theme: &'a Theme, tile: &'a AppTile) -> Ui<
                 theme,
                 tr.tr_args(key, &make_args([("name", str_arg(&tile.name))])),
             ));
+            if !removing
+                && studio
+                    .apps
+                    .active_job
+                    .as_ref()
+                    .is_some_and(|job| job.op == "install_pkg")
+            {
+                subtitle.push(t::muted_inline(theme, tr.tr("apps-tile-pkg-wait")));
+            }
         }
         AppTileState::Failed => {
             if let Some(failure) = studio
@@ -316,46 +368,98 @@ fn tile_card<'a>(studio: &'a Studio, theme: &'a Theme, tile: &'a AppTile) -> Ui<
         header_items.reverse();
     }
     let mut actions: Vec<Ui<'a>> = Vec::new();
-    let unavailable = tr.tr("apps-actions-not-connected");
-    actions.push(t::hint(
-        t::primary_icon(tr.tr("apps-action-open"), "play", None),
-        unavailable.clone(),
-    ));
-    if matches!(state, AppTileState::Running { windows } if windows > 0) {
+    if !matches!(state, AppTileState::Installing { .. }) {
+        let busy = mutation_busy(studio);
+        let blocked_tip = if !live {
+            tr.tr("apps-gate-vm-stopped-body")
+        } else if busy {
+            tr.tr("apps-install-busy")
+        } else {
+            String::new()
+        };
+        let can_act = live && !busy && !tile.bundle.is_empty();
+        let open_tip = if can_act || busy {
+            tr.tr_args(
+                "apps-action-open-tooltip",
+                &make_args([("app", str_arg(&tile.name))]),
+            )
+        } else {
+            blocked_tip.clone()
+        };
         actions.push(t::hint(
-            t::secondary_icon(tr.tr("apps-action-show"), "app-window", None),
-            unavailable.clone(),
+            t::primary_icon(
+                tr.tr("apps-action-open"),
+                "play",
+                can_act.then(|| Message::AppsOpen(tile.bundle.clone())),
+            ),
+            open_tip,
         ));
-    }
-    if tile.managed {
-        actions.push(t::hint(
-            t::secondary_enabled(tr.tr("apps-action-uninstall"), None),
-            unavailable.clone(),
-        ));
-    }
-    if matches!(state, AppTileState::Failed) {
-        actions.push(t::secondary(
-            tr.tr("apps-dismiss-error"),
-            Message::AppsDismissError(tile.bundle.clone()),
-        ));
+        if matches!(state, AppTileState::Running { windows } if windows > 0)
+            && !tile.bundle.is_empty()
+        {
+            let show_tip = if can_act || busy {
+                tr.tr_args(
+                    "apps-action-show-tooltip",
+                    &make_args([("app", str_arg(&tile.name))]),
+                )
+            } else {
+                blocked_tip.clone()
+            };
+            actions.push(t::hint(
+                t::secondary_icon(
+                    tr.tr("apps-action-show"),
+                    "app-window",
+                    can_act.then(|| Message::AppsShow(tile.bundle.clone())),
+                ),
+                show_tip,
+            ));
+        }
+        if tile.managed && !tile.bundle.is_empty() {
+            let uninstall_tip = if can_act || busy {
+                tr.tr_args(
+                    "apps-action-uninstall-tooltip",
+                    &make_args([("app", str_arg(&tile.name))]),
+                )
+            } else {
+                blocked_tip.clone()
+            };
+            actions.push(t::hint(
+                t::secondary_enabled(
+                    tr.tr("apps-action-uninstall"),
+                    can_act.then(|| Message::AppsAskUninstall(tile.bundle.clone())),
+                ),
+                uninstall_tip,
+            ));
+        }
+        if matches!(state, AppTileState::Failed) {
+            actions.push(t::secondary(
+                tr.tr("apps-dismiss-error"),
+                Message::AppsDismissError(tile.bundle.clone()),
+            ));
+        }
     }
     if tr.rtl() {
         actions.reverse();
     }
-    let body = column![
+    let mut body_items: Vec<Ui<'a>> = vec![
         row(header_items)
             .spacing(tokens::GAP_SM)
             .align_y(iced::Alignment::Start)
             ._boxed(),
-        row(actions)
-            .spacing(tokens::GAP_XS)
-            .align_y(iced::Alignment::Center)
-            .wrap()
-            ._boxed(),
-    ]
-    .spacing(tokens::GAP_SM)
-    .width(Length::Fill)
-    ._boxed();
+    ];
+    if !actions.is_empty() {
+        body_items.push(
+            row(actions)
+                .spacing(tokens::GAP_XS)
+                .align_y(iced::Alignment::Center)
+                .wrap()
+                ._boxed(),
+        );
+    }
+    let body = column(body_items)
+        .spacing(tokens::GAP_SM)
+        .width(Length::Fill)
+        ._boxed();
     card_surface(body)
 }
 

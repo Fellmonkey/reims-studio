@@ -705,6 +705,7 @@ fn clone_vm_sync_impl(
                     .max_text_bytes,
                 reims_core::contracts::effective_network_config(&clone_config).mode,
                 clone_config.guest_tools,
+                clone_config.pkg_helper,
             )
             .map_err(|error| VmCloneError::Failed(error.to_string()))?;
         }

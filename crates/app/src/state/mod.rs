@@ -10,9 +10,11 @@ mod ui_state;
 mod view_choice;
 mod vm_state;
 
-#[cfg(test)]
-pub(crate) use apps_state::AppFailure;
-pub(crate) use apps_state::{AppTile, AppTileState, AppsUiState, filtered_tiles, tile_state};
+pub(crate) use apps_state::{
+    AppFailure, AppJobView, AppTile, AppTileState, AppsUiState, DeferredWait, InstallKind,
+    InstallModal, InstallSelection, PendingJob, PendingJobKind, RunningApp, filtered_tiles,
+    tile_state,
+};
 pub(crate) use bridge_state::{BridgeExit, BridgeSession, VmBridgeSession};
 pub(crate) use host_integration::HostIntegrationUiState;
 pub(crate) use job::{ActionFeedback, ActionKind, ActionResult, Job, Load, Page, SetupStep, Stage};
