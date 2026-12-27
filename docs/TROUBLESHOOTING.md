@@ -29,6 +29,7 @@ The first setup step is **Doctor**. It reports every host finding with a level (
 | Fullscreen hotkey / IME bridge does nothing (Linux) | Both are Windows-only today — the settings toggles stay disabled on Linux and a saved `fullscreen_hotkey_enabled` from a Windows folder has no effect there. On a native Wayland session the guest window also cannot be fullscreened or made borderless (its tray/dashboard controls stay disabled); use X11/XWayland for those |
 | Registration paths still point at the old folder (warning) | Restart the app (boot auto-repair rewrites them) or run `reims-studio --cli data migrate --repair-only` — see [Data folder moved](#data-folder-moved-or-migration-marker-left-behind) |
 | Incomplete-migration marker in this folder (warning) | A `data migrate` copy into this folder never finished: resume the migration here, or remove the folder if it is not your live data |
+| Host integration entry failed or was changed on the host | Inspect with `reims-studio --cli host integration status`; retry a failed apply from Doctor or run cleanup. A `stale` entry was modified on the host and cleanup never deletes it — see [Host integration and cleanup](#host-integration-and-cleanup) |
 
 On Windows the firmware flag, the CPU's virtualization extensions and a running hypervisor are three separate readings. Some firmware reports the flag as off even when VT-x/SVM works, and a disabled Windows Hypervisor Platform does not mean virtualization is off in BIOS. Doctor only blocks when the host proves virtualization is unavailable; otherwise it warns and lets you acknowledge the finding.
 
@@ -91,14 +92,14 @@ Doctor's `capture-driver` finding is a warning in both cases (it also warns "unk
 Bridge mode on Linux attaches the guest NIC to a kernel TAP device on the host bridge `reimsbr0`. Without the prerequisites the VM refuses to start (NAT/off are unaffected), naming what is missing:
 
 - **No `iproute2` or no `/dev/net/tun`:** install iproute2 (the `ip` command) and load the tun module (`sudo modprobe tun`), then re-run Doctor.
-- **No `reimsbr0`:** apply the Doctor **bridge-prepare** fix — it creates the empty bridge and brings it up in one elevation prompt. Manually, the same two commands the refusal quotes:
+- **No `reimsbr0`:** apply the Doctor **bridge-prepare** fix — it creates the empty bridge and brings it up in one elevation prompt, and records the bridge as a host mutation so cleanup removes it if the launcher created it. Manually, the same two commands the refusal quotes:
 
 ```bash
 sudo ip link add name reimsbr0 type bridge
 sudo ip link set reimsbr0 up
 ```
 
-At the first bridge start the launcher enslaves your chosen uplink to `reimsbr0` once and creates the per-VM TAP; that step runs through `pkexec` (falling back to `sudo`), so expect an administrator password prompt on a cold bridge start. If the prompt is dismissed or elevation is unavailable, the refusal carries the manual equivalent, e.g.:
+At the first bridge start the launcher enslaves your chosen uplink to `reimsbr0` once and creates the per-VM TAP; that step runs through `pkexec` (falling back to `sudo`), so expect an administrator password prompt on a cold bridge start. The TAP and shared bridge state are recorded in `host-mutations.json`; cleanup also detaches an uplink attached by a VM start. If the prompt is dismissed or elevation is unavailable, the refusal carries the manual equivalent, e.g.:
 
 ```bash
 pkexec sh -c 'ip tuntap add dev <tap> mode tap user <you> && ip link set <uplink> master reimsbr0 && ip link set reimsbr0 up && ip link set <tap> master reimsbr0 && ip link set <tap> up'
@@ -125,9 +126,51 @@ The guest bridge answers these itself; they are request-shape errors, not VM fai
 
 `GET /health` and `GET /reims-install` stay public: the first is a liveness probe, the second is the Recovery-phase script and carries no secrets.
 
+## Host integration and cleanup
+
+Persistent changes the launcher makes outside the portable folder are recorded in `<portable>/host-mutations.json` (owner-only manifest plus capped journal). The recorded operations are the launch-at-login entry, Doctor host fixes and Linux bridge-mode TAP/bridge preparation; the full list by platform is in [ARCHITECTURE.md](ARCHITECTURE.md#host-mutations-host-integration).
+
+Inspect from the CLI:
+
+```bash
+reims-studio --cli host integration list
+reims-studio --cli host integration list --json
+reims-studio --cli host integration status --json
+```
+
+Clean up from the GUI (**Settings → Host integration → Clean up all host integration**, which shows what will be removed and asks for confirmation) or from the CLI:
+
+```bash
+reims-studio --cli host integration cleanup
+reims-studio --cli host integration cleanup --yes
+```
+
+Without `--yes`, cleanup prints the removal plan and exits without changing the host. With `--yes` it removes owned entries in reverse order and reports `removed`, `already_absent`, `skipped`, `failed` and `remaining` counts (the JSON report carries the same fields). `--portable <dir>` selects the portable folder as with every other command.
+
+| Status | Meaning | Cleanup behavior |
+|---|---|---|
+| `applied` | Recorded and owned by the launcher, present as created | Removed |
+| `present` | Present on the host but not owned or recorded | Never adopted or deleted |
+| `missing` | Recorded but no longer present on the host | Recorded as already absent |
+| `stale` | Recorded but changed on the host since creation | Refused and left in place |
+| `failed` | Last operation failed | Kept for retry; apply the fix again or re-run cleanup |
+
+The launch-at-login toggle is the exception to ownership-only display: it manages the fixed app-named entry (`ReimsStudio.lnk` or `reims-studio.desktop`, including legacy entries).
+
+What cleanup cannot remove:
+
+- **Stale modified files.** A recorded file whose content changed on the host is left in place. Compare it with what the launcher wrote, restore or delete it yourself, then re-run cleanup; do not edit `host-mutations.json` by hand.
+- **Entries recorded on the other platform.** The manifest travels with the portable folder; entries from the other OS are reported but left untouched. Run cleanup on that OS to remove them.
+- **The Windows TAP driver package.** Cleanup removes the TAP adapter and bridge membership but leaves the driver package in the Windows DriverStore because other software may share it.
+- **NixOS-managed host configuration.** The Nix module configures `hostTuning` and group membership declaratively and is not recorded; change `programs.reims-studio.hostTuning` or `extraGroups` instead.
+- **The launcher executable.** A self-update replaced it in place (and extracted shipped extras beside it on Linux); it is not a host mutation. Replace the binary or bundle normally.
+- **Unowned host state.** Pre-existing features, drivers, rules and files are shown as `present` and never touched.
+
 ## Uplink stays enslaved after the VM stops (Linux)
 
-Stopping a bridge VM deletes only the TAP device created for it. The shared `reimsbr0` bridge and your uplink's port membership **remain** — host state the launcher deliberately does not tear down. If your host network misbehaves afterwards (or you want the uplink back), detach it manually:
+Stopping a bridge VM tears down the per-VM kernel TAP device created for it. The shared `reimsbr0` bridge and the uplink's port membership remain as recorded host mutations. **Settings → Host integration** or `reims-studio --cli host integration cleanup --yes` removes the bridge if the launcher created it and also detaches an uplink attached by a VM start (see [Host integration and cleanup](#host-integration-and-cleanup)); this replaces the manual `sudo ip link del reimsbr0` workaround.
+
+If your host network still misbehaves afterwards, or you attached the uplink yourself, detach it manually:
 
 ```bash
 sudo ip link set <uplink> nomaster

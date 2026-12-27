@@ -460,7 +460,9 @@ checks the host and reports actionable findings.
 Doctor runs in the background at launch. Its latest report is available
 in Settings.
 
-Supported host changes require explicit approval.
+Supported host changes require explicit approval. Each fix is applied through
+the host-mutation layer, recorded in `host-mutations.json`, and can be removed
+later from Settings or `reims-studio --cli host integration cleanup`.
 
 ### Portable by design
 
@@ -473,6 +475,7 @@ Reims Studio/
 ├── reims-ctl/               VM management runtime
 ├── vms/                     Virtual machines
 ├── cache/                   Downloaded resources
+├── host-mutations.json      Owner-only host-change manifest and journal
 └── reports/                 Exported diagnostics
 ```
 
@@ -488,6 +491,31 @@ Suspended VM state may not be portable across different hardware.
 - Portable data migration
 - Automatic path repair
 - System tray controls where supported
+
+Persistent changes outside the portable folder are recorded in the owner-only
+`host-mutations.json` manifest and capped journal. **Settings → Host
+integration** or `reims-studio --cli host integration cleanup` inspects and
+removes only entries the launcher created; pre-existing or host-modified state
+is shown but left in place.
+
+The exceptions to the portable-folder promise are:
+
+- the optional launch-at-login entry (`ReimsStudio.lnk` on Windows,
+  `reims-studio.desktop` on Linux), managed by its Settings toggle and
+  removable by cleanup;
+- explicit Doctor host fixes and Linux bridge-mode TAP/bridge preparation,
+  elevated at apply time and recorded in the manifest once they create host
+  state;
+- launcher self-update, which replaces the executable in place (and extracts
+  shipped extras beside it on Linux); it is the app binary itself and is not
+  recorded as a host mutation;
+- user-chosen outputs and destinations (diagnostics export, screenshots,
+  custom storage folder, data migration destination) and transient runtime
+  sockets or temporary files;
+- on NixOS, host prerequisites configured declaratively by the Nix module
+  instead of the launcher;
+- the reboot/restart command, a one-shot elevated action rather than a
+  persistent change.
 
 ### Engine management & updates
 
@@ -672,6 +700,20 @@ reims-studio --cli snapshot list
 reims-studio --cli diagnostics export
 ```
 
+#### Inspect and clean up host changes
+
+```bash
+reims-studio --cli host integration list --json
+reims-studio --cli host integration status --json
+reims-studio --cli host integration cleanup --yes
+```
+
+`list` and `status` report recorded host mutations and their statuses.
+`cleanup` without `--yes` prints the removal plan and exits without changing
+the host; with `--yes` it removes only manifest-owned entries and reports
+removed, already-absent, skipped, failed and remaining counts. As everywhere,
+`--portable <dir>` selects the portable folder.
+
 <details>
 <summary><strong>More CLI examples</strong></summary>
 
@@ -813,11 +855,14 @@ Reims Studio is designed to keep host integration explicit and configurable.
 | Guest bridge | Token-authenticated communication |
 | Clipboard | Per-VM policies with opt-in files and images |
 | Networking | Configurable independently for each VM |
-| Privileged changes | Explicit approval for supported host fixes |
+| Privileged changes | Explicit approval for supported host fixes, recorded in an owner-only manifest and reversible from cleanup |
 | Diagnostics | Redacted diagnostic export |
 
 Optional components such as virtualization features, network drivers,
-TAP devices and raw disk permissions may require system changes.
+TAP devices and raw disk permissions may require system changes. Persistent
+host changes are recorded in `host-mutations.json`; **Settings → Host
+integration** and `reims-studio --cli host integration cleanup` remove only
+entries the launcher created.
 
 A virtual machine is not a complete security boundary. Shared folders,
 clipboard synchronization, device passthrough and management interfaces
@@ -873,10 +918,15 @@ The launcher itself is portable and does not require installation,
 registry changes or a mandatory background service.
 
 Optional host fixes can modify system settings, install drivers or update
-permissions after approval.
+permissions after approval. Persistent changes the launcher makes are recorded
+in the portable folder's owner-only `host-mutations.json` and can be removed
+with **Settings → Host integration** or
+`reims-studio --cli host integration cleanup --yes`.
 
 Linux bridge-mode startup can also request authorization to prepare
-network devices.
+network devices. Self-updates replace the launcher executable in place, and on
+NixOS the Nix module configures host prerequisites. See
+[Portable by design](#portable-by-design) for every exception.
 
 </details>
 
