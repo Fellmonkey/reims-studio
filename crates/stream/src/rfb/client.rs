@@ -234,6 +234,8 @@ impl RfbClient {
         self.config.limits.max_server_name.min(HARD_MAX_SERVER_NAME)
     }
 
+    /// Effective rectangle limit per `FramebufferUpdate`; values above the
+    /// hard cap of 16384 are clamped to [`HARD_MAX_RECTS_PER_UPDATE`].
     fn rects_limit(&self) -> u16 {
         self.config
             .limits

@@ -10,7 +10,7 @@ pub(super) const HARD_MAX_SECURITY_REASON: u32 = 4096;
 /// Hard cap for the server desktop name.
 pub(super) const HARD_MAX_SERVER_NAME: usize = 4096;
 /// Hard cap for rectangles per `FramebufferUpdate`.
-pub(super) const HARD_MAX_RECTS_PER_UPDATE: u16 = 1024;
+pub(super) const HARD_MAX_RECTS_PER_UPDATE: u16 = 16384;
 /// Hard cap for cursor width and height.
 pub(super) const HARD_MAX_CURSOR_DIM: u16 = 512;
 /// Hard cap for buffered `ServerCutText` payload.

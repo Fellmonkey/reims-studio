@@ -14,7 +14,7 @@ fn limits_and_constants_match_contract() {
     assert_eq!(limits.max_width, 5120);
     assert_eq!(limits.max_height, 2160);
     assert_eq!(limits.max_server_name, 4096);
-    assert_eq!(limits.max_rects_per_update, 1024);
+    assert_eq!(limits.max_rects_per_update, 16384);
     assert_eq!(limits.max_cursor_dim, 512);
     assert_eq!(limits.max_cut_text_bytes, 65536);
     assert_eq!(
