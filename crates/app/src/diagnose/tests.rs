@@ -295,6 +295,7 @@ fn bridge_linux_finding_resolves_to_the_bridge_prepare_fix() {
         variant: "",
         params: Vec::new(),
         command: String::from("ip link add name reimsbr0 type bridge"),
+        mutation: None,
         done: false,
         restart: false,
     }];
@@ -351,6 +352,7 @@ fn hyperv_hypervisor_finding_resolves_to_its_autofix() {
         command: String::from(
             "dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-Hypervisor /all /norestart",
         ),
+        mutation: None,
         done: false,
         restart: true,
     }];

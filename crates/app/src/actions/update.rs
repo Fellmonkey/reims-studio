@@ -16,6 +16,7 @@ mod datamigrate;
 mod doctor;
 pub(crate) mod engine_update;
 mod form;
+mod host_integration;
 mod install;
 mod pipe;
 mod shell;
@@ -54,6 +55,8 @@ enum Domain {
     Vms,
     /// Settings data-folder move.
     DataMigrate,
+    /// Settings host-integration cleanup.
+    HostIntegration,
     /// Single-instance pipe requests and their worker completions.
     Pipe,
 }
@@ -71,6 +74,7 @@ pub(crate) fn update(studio: &mut Studio, message: Message) -> Task<Message> {
         Domain::Form => form::on_form(studio, message),
         Domain::Vms => vms::on_vms(studio, message),
         Domain::DataMigrate => datamigrate::on_datamigrate(studio, message),
+        Domain::HostIntegration => host_integration::on_host_integration(studio, message),
         Domain::Pipe => pipe::on_pipe(studio, message),
     }
 }
@@ -446,6 +450,12 @@ fn domain(message: &Message) -> Domain {
         | Message::StartDataMigration
         | Message::CancelDataMigration
         | Message::DataMigrationFinished { .. } => Domain::DataMigrate,
+        Message::RefreshHostIntegration
+        | Message::HostIntegrationLoaded(_)
+        | Message::AskHostIntegrationCleanup
+        | Message::CancelHostIntegrationCleanup
+        | Message::ConfirmHostIntegrationCleanup
+        | Message::HostIntegrationCleaned { .. } => Domain::HostIntegration,
         Message::PipeCommand(_) | Message::PipeCommandFinished { .. } => Domain::Pipe,
     }
 }

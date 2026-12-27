@@ -1884,3 +1884,36 @@ dash-guest-tools-off = Outils invité désactivés
 dash-guest-tools-off-hint = Aucun outil ni mise à jour n'est servi pour cette VM. L'agent déjà présent dans l'invité continue de fonctionner ; réactivez les outils invité pour le gérer.
 act-guest-agent-reinstall-disabled = Les outils invité sont désactivés pour cette VM ; activez-les avant de réinstaller l'agent.
 act-bridge-folder-tools-overlap-log = Le dossier partagé { $id } chevauche le répertoire guest-tools et n'a pas été monté : l'invité ne doit jamais pouvoir remplacer les outils qu'il exécute.
+
+# --- Host integration ---
+
+set-host-integration-eyebrow = Intégration au système
+set-host-integration-title = Modifications côté système
+set-host-integration-meta = Modifications enregistrées hors du dossier portable
+set-host-integration-note = Les modifications côté système effectuées par Reims Studio (démarrage automatique, privilèges et similaires) sont enregistrées dans host-mutations.json afin que le nettoyage ne supprime que ce que ce lanceur a créé.
+set-host-integration-refresh = Actualiser
+set-host-integration-loading = Vérification de l'intégration système enregistrée…
+set-host-integration-empty = Aucune intégration au système enregistrée.
+set-host-integration-summary = Supprimables : { $removable } ; ignorés : { $skipped }.
+set-host-integration-cleanup-action = Nettoyer l'intégration au système
+set-host-integration-running = Nettoyage de l'intégration au système…
+set-host-integration-confirm-note = Supprimer les modifications système enregistrées ci-dessous ? Seules les entrées possédées par le manifeste sont supprimées ; cette action est irréversible. Arrêtez les VM en cours d'exécution avant le nettoyage.
+set-host-integration-confirm-cancel = Annuler
+set-host-integration-confirm-apply = Supprimer les modifications enregistrées
+set-host-integration-report = Nettoyage terminé : supprimés { $removed }, déjà absents { $already_absent }, ignorés { $skipped }, échoués { $failed }.
+set-host-integration-report-failed = Certaines entrées n'ont pas pu être supprimées. Voir le journal pour les détails.
+set-host-integration-status-applied = Appliqué
+set-host-integration-status-present = Présent
+set-host-integration-status-missing = Absent
+set-host-integration-status-stale = Obsolète
+set-host-integration-status-failed = Échec
+set-host-integration-error = La vérification de l'intégration au système a échoué : { $error }
+act-host-integration-load-failed = Impossible de charger l'intégration au système : { $error }
+act-host-integration-load-failed-log = échec du chargement de l'intégration au système : { $error }
+act-host-integration-clean-failed = Le nettoyage de l'intégration au système a échoué : { $error }
+act-host-integration-clean-failed-log = échec du nettoyage de l'intégration au système : { $error }
+act-host-integration-nothing = Il n'y a rien à nettoyer.
+act-host-integration-cleaned = Intégration au système nettoyée : supprimés { $removed }, ignorés { $skipped }, déjà absents { $already_absent }.
+act-host-integration-cleaned-with-failures = Le nettoyage de l'intégration au système s'est terminé avec des échecs : supprimés { $removed }, ignorés { $skipped }, échoués { $failed }.
+act-host-integration-cleaned-log = intégration au système nettoyée : supprimés { $removed }, ignorés { $skipped }, déjà absents { $already_absent }
+act-host-integration-cleaned-with-failures-log = le nettoyage de l'intégration au système s'est terminé avec des échecs : supprimés { $removed }, ignorés { $skipped }, échoués { $failed }

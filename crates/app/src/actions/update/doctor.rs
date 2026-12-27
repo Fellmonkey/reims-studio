@@ -144,10 +144,15 @@ pub(super) fn on_doctor(studio: &mut Studio, message: Message) -> Task<Message> 
                 }
             }
             // A successful fix changes host facts; re-run Doctor so the
-            // blocker actually clears instead of requiring a manual click.
+            // blocker actually clears instead of requiring a manual click, and
+            // refresh the Settings host-integration plan from the manifest.
             if applied && !restart {
                 studio.status = Notice::info(studio.locale.tr("act-fix-rerunning"));
-                return run_doctor(studio);
+                let doctor = run_doctor(studio);
+                return Task::batch([doctor, Task::done(Message::RefreshHostIntegration)]);
+            }
+            if applied {
+                return Task::done(Message::RefreshHostIntegration);
             }
             Task::none()
         }

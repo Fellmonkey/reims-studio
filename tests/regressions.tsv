@@ -420,3 +420,17 @@ local/419	Editing another VM's clipboard policy over the pipe left its running b
 local/420	Linux clipboard sync on GNOME Wayland spawned wl-paste every poll, whose helper window stole keyboard focus and cancelled drags; the helper now prefers X11/XWayland when DISPLAY is reachable	prefers_native_x11_whenever_the_x_server_is_reachable
 local/421	A guest drag-in whose source panel missed the synthetic press (no-press) failed instead of asking for a fresh panel	a_missed_panel_is_retried_only_for_no_press_and_below_the_cap
 local/422	A QMP busy socket made drag-in drop release/cancel or button release fail instead of waiting; a busy drag start aborted instead of deferring	a_busy_qmp_operation_is_retried_until_it_succeeds
+local/423	Reversible host mutations cleanup removed only manifest-owned entries and left user-modified or unowned host state alone	host_integration_cleanup_removes_only_manifest_owned_entries
+local/424	A failed host-mutation apply left a partial host change or a manifest entry instead of rolling back and recording only the failure	host_integration_failed_apply_rolls_back_and_records_no_entry
+local/425	Windows optional-feature cleanup disabled a feature that was already enabled before the launcher applied its fix	hyperv_cleanup_disables_only_features_the_apply_enabled
+local/426	Preexisting host files were treated as absent and overwritten instead of showing as present or stale	unowned_persistence_files_are_present_or_stale_never_absent
+local/427	A failed host-integration refresh left the existing manifest entry without its last_error and a retry did not clear it	failed_refresh_marks_the_entry_failed_and_a_later_apply_clears_it
+local/428	Turning off launch at login for a host-modified recorded entry errored instead of removing the fixed app entry	stale_autostart_toggle_removal_forces_the_fixed_entry
+local/429	A host-integration refresh during confirmation let the stale plan be confirmed while loading	refresh_cancels_a_pending_confirmation_and_confirm_waits_for_it
+local/430	The unrecorded warm Linux TAP path bypassed corrupt-manifest validation	unrecorded_warm_tap_apply_still_rejects_a_corrupt_manifest
+local/431	A carried-over portable manifest with the other platform's autostart path failed to decode and got pruned on the wrong host	manifest_decodes_autostart_paths_from_either_platform
+local/432	Windows elevated PowerShell wrappers ignored the inner command's exit code, recording failed fixes as applied	elevated_powershell_propagates_the_child_exit_code
+local/433	Cleanup pruned a manifest record whose primary probe was absent without reverting residual owned files or group membership	cleanup_reverts_residual_owned_state_when_probe_reports_absent
+local/434	Linux bridge-mode TAP uplink ownership was lost at VM stop and cleanup could not detach the uplink	linux_tap_uplink_ownership_survives_stop_and_cleanup_detaches
+local/435	Linux revert scripts masked failed file, bridge, TAP or group removals behind || true	linux_revert_scripts_propagate_failures_and_are_idempotent
+local/436	Turning off legacy launch at login with a relative executable path failed validation	legacy_autostart_disable_accepts_a_relative_executable

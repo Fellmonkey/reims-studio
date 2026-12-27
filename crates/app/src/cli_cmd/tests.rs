@@ -217,16 +217,13 @@ fn parses_data_migrate_and_extended_l2_flags_anywhere() {
 }
 
 #[test]
-fn only_list_clone_and_data_migrate_are_local_only() {
-    let path = |words: &[&str]| {
-        words
-            .iter()
-            .map(|word| (*word).to_owned())
-            .collect::<Vec<_>>()
-    };
+fn list_clone_data_migrate_and_host_integration_are_local_only() {
+    let path =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|word| (*word).to_owned()).collect() };
     assert!(super::is_local_only(&path(&["data", "migrate"])));
     assert!(super::is_local_only(&path(&["vm", "list"])));
     assert!(super::is_local_only(&path(&["vm", "clone"])));
+    assert!(super::is_local_only(&path(&["host", "integration"])));
     assert!(!super::is_local_only(&path(&["vm", "status"])));
     assert!(!super::is_local_only(&path(&["doctor"])));
     assert!(!super::is_local_only(&path(&["host", "raw-disks"])));

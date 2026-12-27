@@ -576,6 +576,7 @@ mod tests {
             variant: "pending",
             params: Vec::new(),
             command: String::from("dism"),
+            mutation: None,
             done: false,
             restart: true,
         };

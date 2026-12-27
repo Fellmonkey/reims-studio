@@ -333,10 +333,11 @@ fn a_close_by_token_closes_its_session_after_a_newer_claim() {
                 closed_through: 0,
                 session: Some(PacketBridgeSession {
                     generation: 5,
+                    root: root.to_path_buf(),
                     bridge: None,
                     windows_tap: None,
                     linux_tap: None,
-                    linux_tap_created: false,
+                    linux_tap_spec: None,
                 }),
             },
         );
@@ -431,10 +432,11 @@ fn a_newer_claim_makes_the_installed_session_not_current() {
                 closed_through: 0,
                 session: Some(PacketBridgeSession {
                     generation: 5,
+                    root: std::path::PathBuf::from("unused"),
                     bridge: None,
                     windows_tap: None,
                     linux_tap: None,
-                    linux_tap_created: false,
+                    linux_tap_spec: None,
                 }),
             },
         );

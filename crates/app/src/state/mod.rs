@@ -1,6 +1,7 @@
 //! Core application state: the studio model, setup steps, messages and related types.
 
 mod bridge_state;
+mod host_integration;
 mod job;
 mod message;
 mod setup;
@@ -8,6 +9,7 @@ mod ui_state;
 mod vm_state;
 
 pub(crate) use bridge_state::{BridgeExit, BridgeSession, VmBridgeSession};
+pub(crate) use host_integration::HostIntegrationUiState;
 pub(crate) use job::{ActionFeedback, ActionKind, ActionResult, Job, Load, Page, SetupStep, Stage};
 pub(crate) use message::Message;
 pub(crate) use setup::{
@@ -96,6 +98,8 @@ pub(crate) struct Studio {
     pub(crate) fullscreen_hotkey: FullscreenHotkeyState,
     /// Settings data-folder move state.
     pub(crate) data_migrate: DataMigrateUiState,
+    /// Settings host-integration cleanup state.
+    pub(crate) host_integration: HostIntegrationUiState,
     /// GitHub-star header button and floating popup state.
     pub(crate) github_star: GithubStarUiState,
 }

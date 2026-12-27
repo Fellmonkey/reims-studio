@@ -194,3 +194,25 @@ fn graphics_options_offer_only_the_modes_the_engine_accepts() {
         );
     }
 }
+
+#[test]
+fn host_integration_status_labels_and_tones_cover_every_status() {
+    use super::host_integration::{status_key, status_tone};
+    use crate::ui::theme::Tone;
+    use reims_platform::host_mutations::MutationStatus;
+
+    let tr = crate::i18n::Translator::new(crate::i18n::Locale::ENGLISH);
+    for status in [
+        MutationStatus::Applied,
+        MutationStatus::Present,
+        MutationStatus::Missing,
+        MutationStatus::Stale,
+        MutationStatus::Failed,
+    ] {
+        let key = status_key(&status);
+        assert_ne!(tr.format(key), key, "{key} missing from en.ftl");
+        assert_eq!(status_tone(&status, true), Tone::Warning);
+    }
+    assert_eq!(status_tone(&MutationStatus::Failed, false), Tone::Error);
+    assert_eq!(status_tone(&MutationStatus::Applied, false), Tone::Success);
+}

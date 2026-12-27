@@ -1868,3 +1868,36 @@ dash-guest-tools-off = Guest tools off
 dash-guest-tools-off-hint = No tools or updates are served for this VM. The agent already in the guest keeps running; turn guest tools back on to manage it.
 act-guest-agent-reinstall-disabled = Guest tools are off for this VM; turn them on before reinstalling the agent.
 act-bridge-folder-tools-overlap-log = Shared folder { $id } overlaps the guest-tools directory and was not mounted: the guest must never be able to replace the tools it runs.
+
+# --- Host integration ---
+
+set-host-integration-eyebrow = Host integration
+set-host-integration-title = Host-side changes
+set-host-integration-meta = Changes recorded outside the portable folder
+set-host-integration-note = Host-side changes made by Reims Studio (autostart entries, privileges and similar) are recorded in host-mutations.json so cleanup can remove only what this launcher created.
+set-host-integration-refresh = Refresh
+set-host-integration-loading = Checking recorded host integration…
+set-host-integration-empty = No host integration recorded.
+set-host-integration-summary = Removable: { $removable }; skipped: { $skipped }.
+set-host-integration-cleanup-action = Clean up all host integration
+set-host-integration-running = Cleaning up host integration…
+set-host-integration-confirm-note = Remove the recorded host-side changes listed below? Only entries owned by the manifest are removed; this cannot be undone. Stop running VMs before cleaning up.
+set-host-integration-confirm-cancel = Cancel
+set-host-integration-confirm-apply = Remove recorded changes
+set-host-integration-report = Cleanup finished: removed { $removed }, already absent { $already_absent }, skipped { $skipped }, failed { $failed }.
+set-host-integration-report-failed = Some entries could not be removed. See the log for details.
+set-host-integration-status-applied = Applied
+set-host-integration-status-present = Present
+set-host-integration-status-missing = Missing
+set-host-integration-status-stale = Stale
+set-host-integration-status-failed = Failed
+set-host-integration-error = Host integration check failed: { $error }
+act-host-integration-load-failed = Host integration could not be loaded: { $error }
+act-host-integration-load-failed-log = loading host integration failed: { $error }
+act-host-integration-clean-failed = Host integration cleanup failed: { $error }
+act-host-integration-clean-failed-log = host integration cleanup failed: { $error }
+act-host-integration-nothing = Nothing to clean up.
+act-host-integration-cleaned = Cleaned up host integration: removed { $removed }, skipped { $skipped }, already absent { $already_absent }.
+act-host-integration-cleaned-with-failures = Host integration cleanup finished with failures: removed { $removed }, skipped { $skipped }, failed { $failed }.
+act-host-integration-cleaned-log = host integration cleaned up: removed { $removed }, skipped { $skipped }, already absent { $already_absent }
+act-host-integration-cleaned-with-failures-log = host integration cleanup finished with failures: removed { $removed }, skipped { $skipped }, failed { $failed }
