@@ -145,6 +145,7 @@ pub(super) struct Engine {
     pub(super) traffic_lights: BTreeMap<SurfaceId, TrafficLights>,
     pub(super) traffic_probe: BTreeSet<SurfaceId>,
     pub(super) visible_regions: BTreeMap<SurfaceId, DamageRegion>,
+    pub(super) active_resizes: BTreeSet<SurfaceId>,
     pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
     pub(super) force_present: bool,
     pub(super) damage: DamageRegion,
@@ -256,6 +257,7 @@ impl Engine {
             traffic_lights: BTreeMap::new(),
             traffic_probe: BTreeSet::new(),
             visible_regions: BTreeMap::new(),
+            active_resizes: BTreeSet::new(),
             resize_reconcile: BTreeMap::new(),
             force_present: false,
             damage: DamageRegion::empty(),
@@ -460,6 +462,7 @@ impl Engine {
         self.traffic_lights.clear();
         self.traffic_probe.clear();
         self.visible_regions.clear();
+        self.active_resizes.clear();
         self.resize_reconcile.clear();
         self.force_present = false;
         self.damage = DamageRegion::empty();

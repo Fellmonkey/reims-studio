@@ -1,5 +1,5 @@
 //! Follow-up presentation tests: reveal exposes, settled occlusion captures,
-//! guest-absolute pointer moves and zoom click routing.
+//! guest-absolute pointer moves, live resize geometry and zoom click routing.
 
 use std::time::Duration;
 
@@ -447,6 +447,99 @@ fn zoom_click_route_targets_the_detected_button_center() {
         wait_until_qmp_abs(&rig, expected.0, expected.1),
         "zoom click must move to the placement's zoom center"
     );
+    rig.shutdown();
+}
+
+#[test]
+fn active_resize_applies_guest_geometry_immediately_and_restores_settle_guard() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    let initial_rect = Rect::new(100, 80, 400, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    assert_eq!(
+        placement(&initial, surface)
+            .expect("initial placement")
+            .visible_rect,
+        initial_rect
+    );
+
+    rig.backend.send_event(PresentEvent::ResizeActive {
+        surface,
+        active: true,
+    });
+    let live_rect = Rect::new(100, 80, 520, 340);
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![app_window(42, 100, 80, 520, 340)],
+        Some(501),
+    ));
+    // Well inside GEOMETRY_SETTLE_MS and without fresh damage: active resize
+    // geometry must reach the host immediately with an expose of the new rect.
+    let live = rig
+        .backend
+        .wait_present(Duration::from_millis(80), |plan| {
+            plan.revision > initial.revision
+                && placement(plan, surface).is_some_and(|p| p.visible_rect == live_rect)
+        })
+        .expect("live resize geometry must not wait for the settle guard");
+    let live_placement = placement(&live, surface).expect("live placement");
+    let live_dib = Rect::new(0, 0, live_placement.fb_rect.w, live_placement.fb_rect.h);
+    assert!(
+        master_ops_cover(blits_of(&live, surface).expect("live blits"), live_dib),
+        "live geometry change must expose the new framebuffer rectangle"
+    );
+
+    rig.backend.send_event(PresentEvent::ResizeActive {
+        surface,
+        active: false,
+    });
+    rig.backend
+        .send_event(PresentEvent::GeometrySettled { surface });
+    // Let the post-resize reconciliation present finish before testing the
+    // restored settle guard.
+    std::thread::sleep(Duration::from_millis(250));
+    let after_release = rig.backend.last_present().expect("present after release");
+    let final_rect = Rect::new(100, 80, 600, 380);
+    rig.windows.send_snapshot(presentation_snapshot(
+        3,
+        vec![app_window(42, 100, 80, 600, 380)],
+        Some(501),
+    ));
+    std::thread::sleep(Duration::from_millis(40));
+    let held = rig.backend.last_present().expect("present during settle");
+    assert_eq!(
+        placement(&held, surface)
+            .expect("held placement")
+            .visible_rect,
+        live_rect,
+        "after resize ends the normal settle guard applies again"
+    );
+    let settled = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > after_release.revision
+                && placement(plan, surface).is_some_and(|p| p.visible_rect == final_rect)
+        })
+        .expect("settled geometry after release");
+    let settled_placement = placement(&settled, surface).expect("settled placement");
+    let settled_dib = Rect::new(
+        0,
+        0,
+        settled_placement.fb_rect.w,
+        settled_placement.fb_rect.h,
+    );
+    assert!(master_ops_cover(
+        blits_of(&settled, surface).expect("settled blits"),
+        settled_dib
+    ));
     rig.shutdown();
 }
 
