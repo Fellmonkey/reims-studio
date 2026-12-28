@@ -423,13 +423,18 @@ leaves `apps.json` and both icon caches alone.
   their owner's offset, guest layout updates keep the offset and closing the
   window resets it.
 - On Windows, App windows also resize from their host edges and corners: edge
-  bands and corner zones show the system resize cursors, run the Windows
-  `SC_SIZE` loop while the surface applies each proposed rectangle live with an
-  anchored 1:1 repaint of the old frame (no stretching), and drive the guest
-  window through a synthetic pointer drag sent in absolute guest display points
-  from the grabbed edge or corner. When the drag ends, the host rectangle
-  reconciles to the final guest bounds (preserving the per-surface offset), so
-  an application minimum or maximum size snaps the host window back.
+  bands and corner zones show the system resize cursors, a non-modal mouse
+  capture drag moves the host window with the cursor on all four edges and
+  corners (a temporary stretch preview while the guest catches up, then crisp
+  live guest frames), and drives the guest window through a synthetic pointer
+  drag sent in absolute guest display points that starts at the clicked edge
+  position and follows the moved edges. Guest geometry is applied immediately
+  while the resize is active. When the drag ends, the host rectangle reconciles
+  to the final guest bounds (preserving the per-surface offset), so an
+  application minimum or maximum size snaps the host window back.
+- On Windows, own surface windows are restacked only inside their z-order band
+  below any foreign window above them (never above an active foreign app), and
+  a just-focused window stays on top while guest stacking catches up.
 - Closing a streamed app window through the host (taskbar Close, Alt+F4) sends
   a best-effort Cmd+W to the guest for application windows; the guest's red
   traffic-light close button is forwarded to the guest itself. The surface
@@ -448,13 +453,15 @@ leaves `apps.json` and both icon caches alone.
   chosen from the focused host surface's application bundle (falling back to
   the guest frontmost app when the surface has no bundle): host Ctrl acts as
   guest Cmd outside terminal applications, while known terminal bundles keep
-  raw Ctrl. Focusing an App window activates the guest window through a
+  raw Ctrl. Focusing an App window raises the guest window through a
   non-pointer `raise_window` job and a `RaiseWindow` engine effect (without
   moving the guest pointer) so keys typed right after switching reach that
-  window; the smart modifier context updates immediately from the focused
-  surface. Custom smart settings and terminal lists are not exposed in Settings
-  yet, and per-VM `[[keymap.bindings]]` plus the CLI `--keymap` override are not
-  applied to streamed windows yet.
+  window; when the focused window is not the frontmost window of a multi-window
+  app, the engine cycles the app's windows with `Cmd+`` (bounded) until that
+  window is frontmost. The smart modifier context updates immediately from the
+  focused surface. Custom smart settings and terminal lists are not exposed in
+  Settings yet, and per-VM `[[keymap.bindings]]` plus the CLI `--keymap`
+  override are not applied to streamed windows yet.
 - Unicode text that the QMP key path cannot express is posted to the guest
   bridge's `POST /input/type` route (64 KiB limit) for the existing staged
   paste path.
@@ -721,11 +728,12 @@ guest agent:
   frame: a part of a guest window that is covered by another guest window while
   the host moves the covering window away can remain black or stale until the
   guest repaints it, and a window area never exposed in the guest frame cannot
-  be recovered (confirmed cache fills cover areas that were visible earlier).
-  Host edge resizing follows the guest window through synthetic pointer drags;
-  if the grabbed edge is clipped or covered by another guest window, or the
-  guest application enforces its own minimum/maximum size, the host rectangle
-  snaps back to the final guest bounds after the drag. Traffic-light centers are
+  be recovered (confirmed pixels of previously visible areas are retained and
+  filled into covered parts). Host edge resizing follows the guest window
+  through synthetic pointer drags; if the grabbed edge is clipped or covered by
+  another guest window, the guest window is at the screen's menu bar or dock
+  boundary, or the guest application enforces its own minimum/maximum size, the
+  host rectangle snaps back to the final guest bounds after the drag. Traffic-light centers are
   detected from saturated title-strip pixels: gray buttons on an inactive window
   of an inset style (such as Finder) fall back to the standard centers, so a
   first click in such a window's button cluster activates the window and is

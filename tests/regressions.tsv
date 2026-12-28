@@ -654,16 +654,16 @@ local/653	A failed fresh guest upload let host text overwrite the new guest copy
 local/654	Copied file paths leaked to the host as clipboard text when files and images uploads were disabled	multi_file_paths_never_upload_as_text_with_files_and_images_off
 local/655	Oversize or file-path text stayed stuck in the seen-text marker after it became eligible	ineligible_text_uploads_once_it_becomes_eligible
 local/656	The guest change gate skipped detection or probed every tick when typed uploads were off or policy changed	gate_replays_or_opens_on_change_policy_and_retry
-local/657	Resize target projection lost the per-window offset for dragged edges	resize_rect_follows_new_host_edges_with_constant_offset
+local/657	Proposed host resize rectangles did not follow each dragged edge or clamp the minimum size while keeping anchored edges fixed	proposed_host_rect_follows_each_edge_and_clamps_minimum_size
 local/658	Parts of a window covered by another guest window stayed black instead of using confirmed pixels	covered_part_of_a_window_is_filled_from_confirmed_clean_cache
 local/659	Fresh damage did not invalidate cached pixels and a stack change kept unconfirmed captures	damage_invalidates_clean_and_stack_change_drops_pending_capture
 local/660	Moving or resizing windows without changing the window id list kept stale pending captures	cover_change_with_the_same_window_list_drops_pending_capture
 local/661	Geometry changes kept serving the old cached window frame	geometry_change_invalidates_cached_window_frame
-local/662	Resizing the host client stretched or misplaced the old frame instead of anchoring it one to one	anchored_paint_geometry_keeps_content_at_the_grab_edge
+local/662	Dragging one resize edge moved the synthetic guest pointer along the anchored axis too	guest_pointer_target_moves_only_along_dragged_edges
 local/663	Guest tablet pointer mapping did not stay in range at the display corners and center	tablet_mapper_corners_center_and_scale
 local/664	The green traffic-light button entered macOS fullscreen with a forwarded double-click	zoom_option_click_sequence_presses_and_releases_alt_around_the_click
 local/665	Resize hit testing swallowed traffic lights or missed edges and corners	resize_band_and_corner_zone_cover_edges_without_swallowing_traffic_lights
-local/666	Resize hits did not map to the right cursors and SC_SIZE commands	resize_hits_map_to_codes_cursors_and_sc_size_commands
+local/666	Resize hits did not map to the right cursors and edge kinds	resize_hits_map_to_codes_cursors_and_edge_kinds
 local/667	Finishing a host edge resize did not force a reconciliation present	geometry_settled_forces_a_reconciliation_present
 local/668	Resize drags targeted stale client coordinates and overshot the guest window	guest_pointer_move_is_independent_of_stale_placements
 local/669	Absolute guest pointer moves were not mapped to tablet coordinates	tablet_mapper_maps_absolute_guest_points_and_clamps
@@ -682,4 +682,18 @@ local/681	The title bar hit test used fixed traffic-light constants and the wron
 local/682	Inset Finder-style green buttons were forwarded as raw client clicks	inset_titlebar_hit_uses_detected_centers_and_never_forwards_the_zoom_area
 local/683	Resize zones overlapped detected standard and inset traffic lights	resize_hit_test_excludes_standard_and_inset_button_centers
 local/684	Zoom clicks targeted a fixed offset instead of the detected zoom center	zoom_option_click_targets_the_detected_zoom_center
-local/685	Corner resize grabs landed where macOS treated the drag as a single edge	resize_grab_points_inset_edges_and_rounded_corners
+local/685	Corner resize grabs landed where macOS treated the drag as a single edge	corner_grab_points_inset_rounded_corners
+local/686	Top and bottom resize hit bands were not symmetrical with left and right bands	edge_resize_hit_is_symmetrical_across_all_four_edges
+local/687	Resize drags began from a fixed edge midpoint instead of the clicked edge position	edge_grab_uses_the_clicked_point_and_avoids_midpoints_and_corners
+local/688	Guest geometry changes waited for the settle guard during an active host resize instead of applying immediately	active_resize_applies_guest_geometry_immediately_and_restores_settle_guard
+local/689	Restacking lifted our windows above foreign windows instead of reordering inside the band	restack_moves_reorder_inside_the_band_below_a_foreign_anchor
+local/690	Restacking raised our group above active foreign windows when an own window was foreground	band_anchor_keeps_our_group_on_top_when_own_window_is_foreground
+local/691	Restacking did not place the group below an active foreign foreground window	band_anchor_places_group_below_active_foreign_foreground
+local/692	Already ordered or empty placements still issued restack moves	already_ordered_and_empty_placements_skip_moves
+local/693	Hidden and minimized own windows were included in restack moves	desired_order_excludes_hidden_and_iconic_windows
+local/694	Cache fills painted stale pixels over currently visible window regions	expose_cache_fills_only_repaint_occluded_pixels
+local/695	Visible clipping of cache fills changed master blits	master_ops_are_unaffected_by_visible_clipping_of_cache_fills
+local/696	Fully occluded cache fills disappeared after damage and expose	fully_occluded_cache_fill_survives_damage_and_expose
+local/697	Invalidating one window's damage cleared clean pixels of other cached windows	invalidate_window_region_only_touches_the_target_window
+local/698	Invalidating a window region left damaged pending capture batches intact	invalidate_window_region_drops_and_trims_pending_batches
+local/699	Focusing a non-front sibling window of a multi-window app did not raise that guest window	focus_cycles_sibling_guest_windows_until_the_target_is_frontmost

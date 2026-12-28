@@ -234,24 +234,32 @@ connection and shared framebuffer; the `reims-qmp-mux` actor owns the VM's
 single QMP socket; the platform `PresentBackend` owns the Surface Host Thread;
 the bridge's `/windows` feed is read in-process as a latest-wins watch view.
 Present plans emit fresh master blits plus a safe per-window occlusion cache:
-confirmed `clean` pixels only cover exposed areas that fresh RFB damage did not
-touch, captures go to `pending` and are promoted only after a later window-feed
-update (including heartbeats), and capture/confirmation is skipped while guest
-geometry is settling or a host resize is reconciling. Fresh RFB damage is
-subtracted from `clean` and `pending` before planning, so cached pixels never
-override newer frame updates; cache fills only run for exposed surfaces and
-never replace visible master pixels. Window-list deltas update metadata in
-place and a title-only update sends no Present; a full redraw is reserved for
-stack changes, view switches, showing surfaces, `Reconfigure` and session
-resync. Guest-driven geometry changes pass a 100 ms settle guard (applied
-earlier when fresh RFB damage hits the new rectangle) and expose the changed
-surface; surfaces whose visible region grows (for example below a window that
-shrinks back) are exposed too so the revealed pixels are repainted from the
-master frame. A user move/resize event only reports the geometry effect.
-Traffic-light button centers are detected from the window's title strip
-(standard and inset styles, cached per surface, with the last known or standard
-centers as fallback) and travel in the placement. The RFB reader reuses one
-read buffer and pointer moves coalesce per engine tick.
+confirmed `clean` pixels stay available behind other guest windows, fresh RFB
+damage invalidates only the cached pixels of windows whose visible region
+changed, captures go to `pending` and are promoted only after a later
+window-feed update (including heartbeats), and capture/confirmation is skipped
+while guest geometry is settling, a host resize is active or reconciling.
+Cache fills only paint occluded (non-visible) regions and never replace
+visible master pixels; confirmed pixels of covered regions are proactively
+filled into the surface buffer after promotion so a host-moved covering window
+reveals stored window pixels instead of black. Window-list deltas update
+metadata in place and a title-only update sends no Present; a full redraw is
+reserved for stack changes, view switches, showing surfaces, `Reconfigure` and
+session resync. Guest-driven geometry changes pass a 100 ms settle guard
+(applied earlier when fresh RFB damage hits the new rectangle) and are applied
+immediately while the user is resizing that surface; surfaces whose visible
+region grows (for example below a window that shrinks back) are exposed too so
+the revealed pixels are repainted from the master frame. A user move/resize
+event only reports the geometry effect. Own surface windows are restacked only
+inside their own z-order band (anchored below a foreign window or the active
+foreign foreground window, never `HWND_TOPMOST`) and only when the desired guest
+order or active surface set changes, so a host activation is not undone by a
+stale guest order; a just-focused own window stays first for a short grace
+while guest stacking catches up. Traffic-light button centers are detected from
+the window's title strip (standard and inset styles, cached per surface, with
+the last known or standard centers as fallback) and travel in the placement.
+The RFB reader reuses one read buffer and pointer moves coalesce per engine
+tick.
 
 **QMP multiplexer.** One `QmpMuxHandle` per VM serialises every command on the
 single QMP connection. The queues are `Input` (queue 64, overflow
@@ -312,16 +320,20 @@ fullscreen). The title band (guest y < 28 pt, right of the button cluster) is
 `HTCAPTION` with `DragDetect`: a real drag runs the Windows move loop, while a
 click without drag, a double-click and right/middle caption clicks are
 forwarded to the guest. Each App window resizes from its host edges and corners
-(edge band and corner diagonal hit zones, resize cursors, `SC_SIZE` loop with
-the proposed rectangle applied live, anchored 1:1 stale-frame painting without
-stretching, and a synthetic guest pointer drag sent in absolute guest display
-points that grabs the guest edge/corner and follows the host rectangle; a
-completed resize reconciles the host rectangle to the guest bounds after a
-short guard). Focusing a host surface selects the smart modifier context from
+with a non-modal mouse-capture drag (edge band and corner diagonal hit zones,
+resize cursors, the host window follows the cursor live on all four edges and
+corners, a temporary `StretchBlt` preview while the guest catches up, and a
+synthetic guest pointer drag in absolute guest display points that starts at
+the clicked edge position and follows the moved edges; the guest geometry is
+applied immediately during the active resize so fresh frames keep flowing, and
+a completed drag reconciles the host rectangle to the final guest bounds after
+a short guard). Focusing a host surface selects the smart modifier context from
 that surface's application bundle (terminal bundles keep raw Ctrl) with the
 guest frontmost app as fallback; in App windows focus emits a raise effect and
-submits the guest's `raise_window` job without moving the guest pointer, so
-keys typed after switching reach the focused window.
+submits the guest's `raise_window` job without moving the guest pointer, and
+when the focused window is not the frontmost window of its application the
+engine cycles the app's windows with `Cmd+`` (bounded) until that window is
+frontmost, so keys typed after switching reach the focused window.
 
 `backend_for_host()` selects the backend by host and session: Windows always
 gets Win32; on Linux a non-empty `WAYLAND_DISPLAY` selects the Wayland backend
