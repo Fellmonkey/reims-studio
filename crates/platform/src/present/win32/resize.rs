@@ -324,11 +324,11 @@ fn guest_pointer_move(surface: SurfaceId, guest_x: f64, guest_y: f64) -> Present
     })
 }
 
-fn emit_guest_pointer_move(win: &Window, guest_x: f64, guest_y: f64) {
+pub(super) fn emit_guest_pointer_move(win: &Window, guest_x: f64, guest_y: f64) {
     win.emit(guest_pointer_move(win.surface, guest_x, guest_y));
 }
 
-fn emit_pointer_button(win: &Window, down: bool) {
+pub(super) fn emit_pointer_button(win: &Window, down: bool) {
     win.emit(PresentEvent::Input(HostInputEvent::PointerButton {
         surface: win.surface,
         button: PointerButton::Left,

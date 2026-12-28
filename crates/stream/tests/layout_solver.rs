@@ -248,11 +248,10 @@ fn mirror_orders_owned_nodes_directly_above_owner() {
     assert_eq!(
         order,
         vec![
-            (MENUBAR_SURFACE_ID, 0),
-            (app_surface_id(40), 1),
-            (app_surface_id(20), 2),
-            (app_surface_id(30), 3),
-            (app_surface_id(10), 4),
+            (app_surface_id(40), 0),
+            (app_surface_id(20), 1),
+            (app_surface_id(30), 2),
+            (app_surface_id(10), 3),
         ]
     );
     for placement in &layout.placements {
@@ -271,16 +270,12 @@ fn mirror_orders_owned_nodes_directly_above_owner() {
             }
         );
     }
-    let menu = &layout.placements[0];
-    assert_eq!(
-        menu.role,
-        WindowRole::MenuBar {
-            front_pid: 200,
-            bundle: "com.example.App".to_owned(),
-            app: "App".to_owned(),
-        }
+    assert!(
+        layout
+            .placements
+            .iter()
+            .all(|placement| !matches!(placement.role, WindowRole::MenuBar { .. }))
     );
-    assert_eq!(menu.visible_rect, Rect::new(0, 0, 1000, 25));
 }
 
 #[test]
@@ -312,7 +307,6 @@ fn focus_live_uses_managed_geometry_and_tree_order() {
     assert_eq!(
         surfaces,
         vec![
-            MENUBAR_SURFACE_ID,
             app_surface_id(30),
             app_surface_id(20),
             app_surface_id(10),
@@ -323,7 +317,6 @@ fn focus_live_uses_managed_geometry_and_tree_order() {
         assert_eq!(placement.z as usize, index);
     }
     let expected_parents = [
-        (MENUBAR_SURFACE_ID, None, Size { w: 1000, h: 25 }),
         (
             app_surface_id(30),
             Some(app_surface_id(10)),
@@ -457,11 +450,6 @@ fn visible_fb_region_subtracts_higher_surfaces() {
         &host(Rect::new(0, 0, 100, 100), 1.0),
         (200, 200),
     );
-    let menu_bar = layout
-        .placements
-        .iter()
-        .find(|p| p.surface == MENUBAR_SURFACE_ID)
-        .unwrap();
     let front = layout
         .placements
         .iter()
@@ -472,34 +460,26 @@ fn visible_fb_region_subtracts_higher_surfaces() {
         .iter()
         .find(|p| p.surface == app_surface_id(10))
         .unwrap();
-    assert_eq!(menu_bar.fb_rect, Rect::new(0, 0, 200, 60));
     assert_eq!(front.fb_rect, Rect::new(40, 40, 80, 80));
     assert_eq!(back.fb_rect, Rect::new(20, 20, 120, 120));
 
     let front_region = visible_fb_region(&layout, app_surface_id(20));
-    assert_eq!(
-        front_region,
-        DamageRegion::from_rect(Rect::new(40, 60, 80, 60))
-    );
-    assert_eq!(
-        visible_fb_region(&layout, MENUBAR_SURFACE_ID),
-        DamageRegion::from_rect(menu_bar.fb_rect)
-    );
+    assert_eq!(front_region, DamageRegion::from_rect(front.fb_rect));
+    assert!(visible_fb_region(&layout, MENUBAR_SURFACE_ID).is_empty());
 
     let back_region = visible_fb_region(&layout, app_surface_id(10));
     assert!(back_region.len() <= 16);
     for rect in back_region.rects() {
-        assert!(rect.intersection(menu_bar.fb_rect).is_empty());
         assert!(rect.intersection(front.fb_rect).is_empty());
         assert!(back.fb_rect.intersection(*rect) == *rect);
     }
-    // area = 120^2 - |back ∩ menubar| - |back ∩ front| + |back ∩ menubar ∩ front|
-    assert_eq!(back_region.area(), 120 * 120 - 120 * 40 - 80 * 80 + 80 * 20);
+    // area = 120^2 - |back ∩ front|
+    assert_eq!(back_region.area(), 120 * 120 - 80 * 80);
     assert!(back_region.contains_point(25, 80));
     assert!(back_region.contains_point(130, 80));
     assert!(back_region.contains_point(25, 130));
     assert!(!back_region.contains_point(50, 70));
-    assert!(!back_region.contains_point(50, 30));
+    assert!(back_region.contains_point(50, 30));
     assert!(!back_region.contains_point(50, 100));
     assert!(!back_region.contains_point(150, 50));
     assert!(visible_fb_region(&layout, 999).is_empty());

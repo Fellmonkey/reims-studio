@@ -241,6 +241,15 @@ pub enum PresentEvent {
         /// Whether a resize interaction is active.
         active: bool,
     },
+    /// A host-driven move interaction started or ended; while active, the
+    /// engine applies guest geometry changes immediately so live frames follow
+    /// the host window without snapping back.
+    MoveActive {
+        /// Surface being moved.
+        surface: SurfaceId,
+        /// Whether a move interaction is active.
+        active: bool,
+    },
     /// A host-driven resize interaction ended; the engine should reconcile
     /// the host window with the guest bounds after they settle.
     GeometrySettled {

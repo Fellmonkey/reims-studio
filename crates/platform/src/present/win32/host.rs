@@ -270,6 +270,7 @@ impl HostState {
                 surface::show_surface(raw);
             }
         }
+        super::drag::update_safe_points(self, &placements);
         surface::restack_if_needed(self, &placements);
         for hwnd in repaint {
             // SAFETY: `hwnd` belonged to a live surface window when queued;
@@ -391,13 +392,20 @@ impl HostState {
     }
 
     fn update_cursor(&self) {
+        let interactive = self.windows.values().any(|&raw| {
+            // SAFETY: `raw` is a live Window owned by `self.windows`.
+            unsafe {
+                let win = &*raw;
+                win.sizing_edge.is_some() || win.move_active
+            }
+        });
         for &raw in self.windows.values() {
             // SAFETY: `raw` is a live Window owned by `self.windows`.
             unsafe {
                 (*raw).cursor = self.cursor;
             }
         }
-        if !self.cursor.0.is_null() {
+        if should_set_system_cursor(interactive, self.cursor.0.is_null()) {
             // SAFETY: sets the current cursor to a handle owned by this
             // backend until Reset or shutdown.
             let _ =
@@ -528,5 +536,23 @@ impl HostState {
             system::destroy_cursor(self.cursor);
             self.owns_cursor = false;
         }
+    }
+}
+
+/// Guest cursor updates must not override the resize/move cursor while a host
+/// interaction owns the pointer.
+fn should_set_system_cursor(interaction_active: bool, cursor_is_null: bool) -> bool {
+    !interaction_active && !cursor_is_null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_set_system_cursor;
+
+    #[test]
+    fn guest_cursor_updates_do_not_override_active_host_interaction() {
+        assert!(should_set_system_cursor(false, false));
+        assert!(!should_set_system_cursor(true, false));
+        assert!(!should_set_system_cursor(false, true));
     }
 }

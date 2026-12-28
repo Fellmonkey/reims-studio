@@ -11,8 +11,8 @@ use reims_stream::layout::{
     FrontApp, FrontSource, SYSTEM_BUNDLES, WindowKey, WindowRole, WindowTree,
 };
 use reims_stream::types::{
-    MENUBAR_SURFACE_ID, MenuBarSlot, Rect, Size, StreamView, WindowEvent, WindowInfo,
-    WindowSnapshot, app_surface_id,
+    MENUBAR_SURFACE_ID, MenuBarSlot, Size, StreamView, WindowEvent, WindowInfo, WindowSnapshot,
+    app_surface_id,
 };
 
 fn window(id: u32, pid: i32, layer: i32, bundle: &str, app: &str) -> WindowInfo {
@@ -148,7 +148,7 @@ fn sheet_attaches_to_frontmost_app_of_pid() {
 }
 
 #[test]
-fn menubar_is_first_in_app_windows_and_absent_in_mac_mode() {
+fn menubar_strip_is_absent_in_both_views() {
     let mut hidden = window(20, 200, 0, "com.example.Notes", "Notes");
     hidden.minimized = true;
     let windows = vec![window(10, 100, 0, "com.example.Safari", "Safari"), hidden];
@@ -160,35 +160,15 @@ fn menubar_is_first_in_app_windows_and_absent_in_mac_mode() {
     let snap = snapshot(windows.clone(), menubar, Some(200));
 
     let tree = WindowTree::build(&snap, StreamView::AppWindows);
-    assert_eq!(tree.nodes.len(), 3);
-    let bar = &tree.nodes[0];
-    assert_eq!(bar.surface, MENUBAR_SURFACE_ID);
-    assert_eq!(bar.z, 0);
-    assert_eq!(bar.key.window_id, 0);
-    assert_eq!(bar.key.pid, 100);
-    assert_eq!(bar.key.bundle, "com.example.Safari");
-    assert_eq!(bar.key.app, "Safari");
-    assert_eq!(bar.bounds, Rect::new(10, 0, 1430, 37));
-    assert_eq!(bar.title, None);
-    assert!(bar.visible && bar.on_screen && !bar.minimized);
-    assert_eq!(
-        bar.role,
-        WindowRole::MenuBar {
-            front_pid: 100,
-            bundle: "com.example.Safari".to_owned(),
-            app: "Safari".to_owned()
-        }
-    );
-    assert_eq!(tree.nodes[1].key.window_id, 10);
+    assert_eq!(tree.nodes.len(), 2);
+    assert!(tree.nodes.iter().all(|n| n.surface != MENUBAR_SURFACE_ID));
+    assert_eq!(tree.nodes[0].key.window_id, 10);
+    assert_eq!(tree.nodes[0].z, 0);
+    assert_eq!(tree.nodes[1].key.window_id, 20);
     assert_eq!(tree.nodes[1].z, 1);
-    assert_eq!(tree.nodes[2].key.window_id, 20);
-    assert_eq!(tree.nodes[2].z, 2);
 
     let mac = WindowTree::build(&snap, StreamView::MacMode);
-    assert!(mac.nodes.iter().all(|n| n.surface != MENUBAR_SURFACE_ID));
-    assert_eq!(mac.nodes[0].key.window_id, 10);
-    assert_eq!(mac.nodes[0].z, 0);
-    assert_eq!(mac.nodes[1].z, 1);
+    assert_eq!(mac.nodes, tree.nodes);
 }
 
 #[test]
@@ -219,51 +199,6 @@ fn invalid_menubar_slots_are_ignored() {
         assert_eq!(tree.nodes.len(), 1);
         assert_eq!(tree.nodes[0].key.window_id, 10);
     }
-}
-
-#[test]
-fn menubar_front_app_falls_back_to_header_and_unknown() {
-    let mut hidden = window(20, 200, 0, "com.example.Notes", "Notes");
-    hidden.on_screen = false;
-    let slot = Some(MenuBarSlot {
-        h: 24,
-        x0: 0,
-        x1: 1440,
-    });
-
-    let header = WindowTree::build(
-        &snapshot(vec![hidden.clone()], slot, Some(200)),
-        StreamView::AppWindows,
-    );
-    let bar = &header.nodes[0];
-    assert_eq!(bar.surface, MENUBAR_SURFACE_ID);
-    assert_eq!(bar.key.pid, 200);
-    assert_eq!(bar.key.bundle, "com.example.Notes");
-    assert_eq!(bar.key.app, "Notes");
-
-    let unknown = WindowTree::build(
-        &snapshot(vec![hidden], slot, Some(777)),
-        StreamView::AppWindows,
-    );
-    let bar = &unknown.nodes[0];
-    assert_eq!(bar.key.pid, 777);
-    assert_eq!(bar.key.bundle, "");
-    assert_eq!(bar.key.app, "");
-    assert_eq!(
-        bar.role,
-        WindowRole::MenuBar {
-            front_pid: 777,
-            bundle: String::new(),
-            app: String::new()
-        }
-    );
-
-    let none = WindowTree::build(&snapshot(Vec::new(), slot, None), StreamView::AppWindows);
-    let bar = &none.nodes[0];
-    assert_eq!(bar.key.pid, -1);
-    assert_eq!(bar.key.window_id, 0);
-    assert_eq!(bar.key.bundle, "");
-    assert_eq!(bar.key.app, "");
 }
 
 #[test]
@@ -457,22 +392,17 @@ proptest! {
         prop_assert_eq!(&tree, &again);
         let expected_display = Size { w: snap.disp[0], h: snap.disp[1] };
         prop_assert_eq!(tree.display_points, expected_display);
-        prop_assert!(tree.nodes.len() <= snap.windows.len() + 1);
+        prop_assert!(tree.nodes.len() <= snap.windows.len());
         let mut surfaces = std::collections::HashSet::new();
         for (index, node) in tree.nodes.iter().enumerate() {
             prop_assert_eq!(node.z as usize, index);
             prop_assert!(surfaces.insert(node.surface));
             prop_assert!(!matches!(node.role, WindowRole::Dock | WindowRole::Desktop | WindowRole::System));
-            if node.surface == MENUBAR_SURFACE_ID {
-                prop_assert_eq!(node.key.window_id, 0);
-                prop_assert!(node.visible && node.on_screen && !node.minimized);
-                prop_assert!(view == StreamView::AppWindows);
-            } else {
-                prop_assert_eq!(node.surface, app_surface_id(node.key.window_id));
-                prop_assert_eq!(node.visible, node.on_screen && !node.minimized);
-                if let Some(title) = &node.title {
-                    prop_assert!(!title.trim().is_empty());
-                }
+            prop_assert_ne!(node.surface, MENUBAR_SURFACE_ID);
+            prop_assert_eq!(node.surface, app_surface_id(node.key.window_id));
+            prop_assert_eq!(node.visible, node.on_screen && !node.minimized);
+            if let Some(title) = &node.title {
+                prop_assert!(!title.trim().is_empty());
             }
             match &node.role {
                 WindowRole::Sheet { owner, owner_pid } | WindowRole::Popup { owner, owner_pid } => {
@@ -490,10 +420,8 @@ proptest! {
         let visible_apps = u32::try_from(tree.app_nodes().filter(|n| n.visible).count()).unwrap();
         prop_assert_eq!(visible_apps, tree.visible_app_count());
         prop_assert!(tree.visible_app_count() as usize <= app_count);
-        if let Some(mb) = snap.menubar {
-            let valid = mb.h > 0 && mb.x0 < mb.x1 && mb.x1 <= snap.disp[0];
-            let has_bar = tree.nodes.iter().any(|n| n.surface == MENUBAR_SURFACE_ID);
-            prop_assert_eq!(has_bar, view == StreamView::AppWindows && valid);
+        if snap.menubar.is_some() {
+            prop_assert!(tree.nodes.iter().all(|n| n.surface != MENUBAR_SURFACE_ID));
         }
         // Front app resolution never depends on header when a visible app window exists.
         let front = tree.front_app(snap.front_pid, None);

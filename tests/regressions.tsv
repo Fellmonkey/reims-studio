@@ -697,3 +697,15 @@ local/696	Fully occluded cache fills disappeared after damage and expose	fully_o
 local/697	Invalidating one window's damage cleared clean pixels of other cached windows	invalidate_window_region_only_touches_the_target_window
 local/698	Invalidating a window region left damaged pending capture batches intact	invalidate_window_region_drops_and_trims_pending_batches
 local/699	Focusing a non-front sibling window of a multi-window app did not raise that guest window	focus_cycles_sibling_guest_windows_until_the_target_is_frontmost
+local/700	App windows still created a separate host surface for the macOS menu bar strip	menubar_strip_is_absent_in_both_views
+local/701	Menu bar slots still produced a menu bar lifecycle surface in the registry	menu_bar_slot_never_creates_a_surface
+local/702	Active host moves waited for the geometry settle guard or re-exposed the moved window on every step	active_move_applies_guest_geometry_immediately_without_exposing_the_moved_window
+local/703	Synthetic guest window moves could press a caption point covered by a front guest window	safe_grab_skips_caption_points_covered_by_front_windows
+local/704	Synthetic guest window moves could target a fully covered caption	safe_grab_returns_none_when_caption_is_fully_covered
+local/705	Synthetic guest window moves targeted tiny or non-app windows	safe_grab_ignores_tiny_windows_and_non_app_roles
+local/706	Multi-monitor move offsets were vulnerable to clamping or overflow at negative coordinates	anchored_offset_keeps_negative_monitor_positions
+local/707	Moving a window clipped by the display recreated its buffer without repainting and left the window blank	active_move_clip_size_change_exposes_rebuilt_surface_buffer
+local/708	Dragging a window across monitors drove the synthetic guest pointer into the screen edge and triggered macOS window tiling	safe_move_target_keeps_pointer_away_from_guest_edges
+local/709	Moving a window across monitors shifted the guest window partly offscreen so the host window shrank to the clipped slice	guest_move_stays_inside_the_guest_display_so_host_keeps_full_size
+local/710	Guest cursor updates replaced the resize cursor during a host edge drag	guest_cursor_updates_do_not_override_active_host_interaction
+local/711	Stale master slices polluted a moved window's surface buffer during host drags	active_move_suppresses_master_blits_and_resyncs_after_release

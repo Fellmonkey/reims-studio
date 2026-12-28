@@ -16,7 +16,7 @@ Stream profiles needs a stop and start.
 
 | Area | Status |
 |---|---|
-| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with native caption-band dragging, per-window offsets and traffic-light handling; focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; the borderless/1:1 presentation, native drag and clipboard changes still need live verification. |
+| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with capture-driven caption moving that also moves the guest window, per-window offsets, edge/corner resizing and traffic-light handling; the macOS menu bar strip is not presented, and focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; clipboard changes still need live verification. |
 | Linux x86-64 host | Preview implementation. Native presentation backends are implemented and selected from the session environment: Wayland when `WAYLAND_DISPLAY` names a session (`xdg_toplevel` surfaces, `FocusLive` geometry policy) or X11 when only `DISPLAY` is set (MIT-SHM surfaces with a `PutImage` fallback, `Mirror` geometry policy). Live verification on real Linux desktops is still pending. |
 | UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards, and the live app library with icons, install/uninstall dialogs and progress banners; Settings has **App windows** (including the package helper toggle), **Power** and **Shortcuts and file types** cards; profile changes that need a restart are confirmed in a dialog. |
 | Guest app management | **Wired end to end.** The launcher attaches a fresh app-job service to every bridge session, owns the per-VM app registry (`runtime/apps.json`) and icon cache, and drives the Apps page, `--launch-app`, `--install-app` and the `app` CLI commands through guest `list_apps`, `launch`, `install`, `uninstall`, `raise_window` and root `install_pkg` jobs. Apps under `/System/Applications` and related system roots are listed read-only; `.pkg` installs need the opt-in package helper. Live checks on Windows covered `app sync`/`app list`, `.app` install, open (including a system app) and uninstall; real `.dmg`/`.pkg` installs, the package helper flow, host shortcuts/file associations and Linux shortcuts still need live verification. |
@@ -379,9 +379,10 @@ leaves `apps.json` and both icon caches alone.
 ### Views and presentation
 
 - **App windows** creates one native host window per visible guest application
-  window, with a separate surface for the menu bar strip and owned surfaces
-  for sheets and popups. Window titles appear when macOS grants Screen
-  Recording permission; otherwise windows are identified by application name.
+  window, with owned surfaces for sheets and popups; the macOS menu bar strip is
+  never presented as a separate surface. Window titles appear when macOS grants
+  Screen Recording permission; otherwise windows are identified by application
+  name.
 - **Mac mode** presents the full guest display in one native window, including
   the login screen before a user signs in.
 - A view switch reconfigures the presented surfaces in place without
@@ -401,9 +402,9 @@ leaves `apps.json` and both icon caches alone.
   `xdg_toplevel` surfaces with no host-drawn frame. Dragging an app window is
   done on the client-side title strip after its top-left 80 px (traffic-light
   zone); the outer 6 px edges and corners resize; sheets move by their title
-  strip. Mac mode, popups and the menu bar strip have no host drag/resize zone
-  (compositor shortcuts such as Super+drag may move them). Focus and raise use
-  the compositor's activation protocol when it is available.
+  strip. Mac mode and popups have no host drag/resize zone (compositor
+  shortcuts such as Super+drag may move them). Focus and raise use the
+  compositor's activation protocol when it is available.
 - On Windows App windows, hit testing is done in guest window points using the
   per-window traffic-light centers detected from the guest title strip
   (standard close (15.5, 15.5), minimize (38.5, 15.5), zoom (61.5, 15.5), with
@@ -415,13 +416,21 @@ leaves `apps.json` and both icon caches alone.
   guest window instead of entering macOS fullscreen. The rest of the button
   cluster is swallowed by the host so a stray click cannot reach the guest as a
   raw click. The top title band (guest y < 28 pt, right of the cluster) is a
-  caption: a drag there runs the Windows move loop, while a click without drag,
-  a double-click and right/middle clicks are forwarded to the guest. The
-  initial position is clamped into the primary work area; afterwards a window
-  can be dragged anywhere, including other monitors. A host move is kept as a
-  per-surface offset: the guest window does not move, sheets and popups follow
-  their owner's offset, guest layout updates keep the offset and closing the
-  window resets it.
+  caption: a drag there runs a non-modal mouse-capture move that keeps fresh
+  frames flowing, while a click without drag, a double-click and right/middle
+  clicks are forwarded to the guest. The move drives a matching synthetic guest
+  title-bar drag from the clicked uncovered caption point, so the guest window
+  follows the host window while it stays inside the guest display and the guest
+  compositor repaints the windows it uncovers live; sheets and popups follow
+  their owner. Toward another monitor the guest window stops at its display
+  edge (no synthetic pointer edge-tiling and no clipped host window) while the
+  per-surface host offset absorbs the extra travel, and dragging back realigns
+  guest and host; closing the window resets the offset. The moved window's
+  surface buffer stays frozen during the drag and is resynced by a full expose
+  shortly after the drop, so stale master frames never leak into it; title-bar
+  and border interactions activate the host window first so it stays above
+  foreign windows on the second monitor. The initial position is clamped into
+  the primary work area.
 - On Windows, App windows also resize from their host edges and corners: edge
   bands and corner zones show the system resize cursors, a non-modal mouse
   capture drag moves the host window with the cursor on all four edges and

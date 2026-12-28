@@ -165,10 +165,9 @@ assertions):
 - `Dock` (1050) and `Control Center` (1051) are classified/filtered out.
 - 1045 (layer 3, pid 512) attaches as `Sheet { owner: app_surface_id(1043),
   owner_pid: 512 }`.
-- Synthetic `MenuBar` node is first (`surface = MENUBAR_SURFACE_ID`) with
-  bounds `(0, 0, 1512, 37)` from `menubar`, `front_pid`/bundle/app taken from
-  Safari after seq 4 (during seq 1–3 the frontmost app is Notes for seq 2 and
-  Safari for seq 1).
+- The snapshot `menubar` slot never creates a `MenuBar`/`MENUBAR_SURFACE_ID`
+  node in either view; the tree contains only application windows (and their
+  owned sheets/popups).
 - 1052 (Calculator) stays in the tree as an `App` node with `minimized=true`,
   `on_screen=false`, `visible=false`.
 - `title` falls back to `app` whenever omitted.

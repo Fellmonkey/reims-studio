@@ -69,7 +69,7 @@ fn create_events_and_stable_sync() {
         }),
     );
     let events = registry.sync(&tree, 100);
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
     let surfaces: Vec<u64> = events
         .iter()
         .map(|event| match event {
@@ -77,21 +77,18 @@ fn create_events_and_stable_sync() {
             other => panic!("unexpected event {other:?}"),
         })
         .collect();
-    assert_eq!(
-        surfaces,
-        vec![MENUBAR_SURFACE_ID, app_surface_id(10), app_surface_id(20)]
-    );
-    if let SurfaceLifecycle::Create(state) = &events[1] {
+    assert_eq!(surfaces, vec![app_surface_id(10), app_surface_id(20)]);
+    if let SurfaceLifecycle::Create(state) = &events[0] {
         assert!(!state.host_created);
         assert!(state.last_visible);
-        assert_eq!(state.last_z, 1);
+        assert_eq!(state.last_z, 0);
         assert_eq!(state.last_emitted_ms, 100);
         assert_eq!(state.key.pid, 100);
     }
     let stored = registry.state(app_surface_id(10)).unwrap();
     assert!(stored.host_created);
     assert!(registry.is_live(app_surface_id(10)));
-    assert!(registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
     assert!(!registry.is_empty());
 
     // Unchanged tree: no events on the next sync.
@@ -367,7 +364,7 @@ fn explicit_close_removes_live_and_dormant_surfaces() {
 }
 
 #[test]
-fn menu_bar_lifecycle_follows_view() {
+fn menu_bar_slot_never_creates_a_surface() {
     let mut registry = registry();
     let slot = Some(MenuBarSlot {
         h: 24,
@@ -376,8 +373,9 @@ fn menu_bar_lifecycle_follows_view() {
     });
     let app_windows = tree(vec![window(10, 100, 0, false)], slot);
     let events = registry.sync(&app_windows, 0);
-    assert_eq!(events.len(), 2);
-    assert!(registry.is_live(MENUBAR_SURFACE_ID));
+    assert_eq!(events.len(), 1);
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(registry.is_live(app_surface_id(10)));
 
     let mac_tree = WindowTree::build(
         &WindowSnapshot {
@@ -397,28 +395,13 @@ fn menu_bar_lifecycle_follows_view() {
         StreamView::MacMode,
     );
     let events = registry.sync(&mac_tree, 50);
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0], SurfaceLifecycle::Hide(MENUBAR_SURFACE_ID));
-    match &events[1] {
-        SurfaceLifecycle::Update(state) => {
-            assert_eq!(state.surface, app_surface_id(10));
-            assert_eq!(state.last_z, 0);
-        }
-        other => panic!("unexpected event {other:?}"),
-    }
-    assert!(registry.state(MENUBAR_SURFACE_ID).is_some());
+    assert!(events.is_empty());
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
     assert!(registry.is_live(app_surface_id(10)));
 
     let events = registry.sync(&app_windows, 100);
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0], SurfaceLifecycle::Show(MENUBAR_SURFACE_ID));
-    match &events[1] {
-        SurfaceLifecycle::Update(state) => {
-            assert_eq!(state.surface, app_surface_id(10));
-            assert_eq!(state.last_z, 1);
-        }
-        other => panic!("unexpected event {other:?}"),
-    }
+    assert!(events.is_empty());
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
 }
 
 #[test]

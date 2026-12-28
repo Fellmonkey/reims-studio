@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use crate::types::{
-    MENUBAR_SURFACE_ID, MenuBarSlot, Rect, Size, StreamView, SurfaceId, WindowEvent, WindowInfo,
-    WindowSnapshot, app_surface_id,
+    Rect, Size, StreamView, SurfaceId, WindowEvent, WindowInfo, WindowSnapshot, app_surface_id,
 };
 
 /// Bundle identifiers (or prefixes ending in `*`) of macOS system processes whose
@@ -26,9 +25,6 @@ pub const SYSTEM_BUNDLES: &[&str] = &[
     "com.apple.talagent",
     "com.apple.dockhelper",
 ];
-
-/// Layer assigned to the synthetic menu bar node (macOS main menu bar level).
-const MENUBAR_LAYER: i32 = 25;
 
 /// Geometry policy chosen by the present backend, not the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -255,13 +251,13 @@ impl WindowTree {
     ///   rule;
     /// - `layer > 200` is dropped as system.
     ///
-    /// In [`StreamView::AppWindows`] a valid `menubar` slot adds the synthetic
-    /// [`WindowRole::MenuBar`] node at `z = 0`; its identity comes from
-    /// [`FrontApp::resolve`] without an activation event (the snapshot has none).
+    /// The guest menu bar is never presented as a surface in any view; both
+    /// [`StreamView::AppWindows`] and [`StreamView::MacMode`] build the same
+    /// application window tree.
     /// Hidden windows (not on screen or minimized) remain in the tree with
     /// `visible = false`. Nodes are re-indexed so `z` equals the index.
     #[must_use]
-    pub fn build(snapshot: &WindowSnapshot, view: StreamView) -> Self {
+    pub fn build(snapshot: &WindowSnapshot, _view: StreamView) -> Self {
         let display_points = Size {
             w: snapshot.disp[0],
             h: snapshot.disp[1],
@@ -317,47 +313,6 @@ impl WindowTree {
                 minimized: window.minimized,
                 visible: window.on_screen && !window.minimized,
             });
-        }
-
-        if view == StreamView::AppWindows
-            && let Some(slot) = snapshot
-                .menubar
-                .as_ref()
-                .filter(|slot| valid_menubar(slot, snapshot.disp[0]))
-            && let Some(bounds) = menubar_bounds(slot)
-        {
-            let mut partial = Self {
-                nodes,
-                display_points,
-            };
-            let front = FrontApp::resolve(&partial, snapshot.front_pid, None);
-            let (pid, bundle, app) = match front {
-                Some(front) => (front.pid, front.bundle, front.app),
-                None => (-1, String::new(), String::new()),
-            };
-            let menu_node = WindowNode {
-                key: WindowKey {
-                    window_id: 0,
-                    pid,
-                    bundle: bundle.clone(),
-                    app: app.clone(),
-                },
-                surface: MENUBAR_SURFACE_ID,
-                layer: MENUBAR_LAYER,
-                z: 0,
-                role: WindowRole::MenuBar {
-                    front_pid: pid,
-                    bundle,
-                    app,
-                },
-                title: None,
-                bounds,
-                on_screen: true,
-                minimized: false,
-                visible: true,
-            };
-            partial.nodes.insert(0, menu_node);
-            nodes = partial.nodes;
         }
 
         for (index, node) in nodes.iter_mut().enumerate() {
@@ -440,15 +395,4 @@ fn is_system_bundle(bundle: &str) -> bool {
             Some(prefix) => bundle.starts_with(prefix),
             None => bundle == *pattern,
         })
-}
-
-fn valid_menubar(slot: &MenuBarSlot, display_width: u32) -> bool {
-    slot.h > 0 && slot.x0 < slot.x1 && slot.x1 <= display_width
-}
-
-fn menubar_bounds(slot: &MenuBarSlot) -> Option<Rect> {
-    let x0 = i32::try_from(slot.x0).ok()?;
-    let x1 = i32::try_from(slot.x1).ok()?;
-    let h = i32::try_from(slot.h).ok()?;
-    Some(Rect::new(x0, 0, x1 - x0, h))
 }

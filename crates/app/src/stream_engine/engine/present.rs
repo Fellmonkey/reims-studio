@@ -11,24 +11,21 @@ use reims_platform::present::{
 use reims_stream::blit::{FrameSet, plan_blits};
 use reims_stream::damage::DamageRegion;
 use reims_stream::keymap::ModifierContext;
-use reims_stream::layout::{Layout, LayoutSolver, SurfaceLifecycle, WindowTree, visible_fb_region};
+use reims_stream::layout::{LayoutSolver, SurfaceLifecycle, WindowTree, visible_fb_region};
 use reims_stream::session_sm::{FailureReason, SessionEvent, SessionPhase};
 use reims_stream::types::{MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent};
 
 use super::occlusion_flow::visible_region_grew;
 use super::rfb_io::{RfbFailure, RfbNotice};
-use super::runtime::{Engine, PendingGeometry, lock_frame};
+use super::runtime::{Engine, lock_frame};
 use super::types::EngineEffect;
 use super::window_feed::WindowUpdate;
 
-/// Guest-driven geometry changes wait this long for bounds to settle before
-/// the host surface placement is updated.
-const GEOMETRY_SETTLE_MS: u64 = 100;
-/// After a host-driven resize ends the host window keeps its rectangle until
-/// this delay allows the guest (and the settle guard) to catch up.
-const RESIZE_RECONCILE_DELAY_MS: u64 = 200;
 /// Lowest application surface id (`app_surface_id(0) + 1`).
 const FIRST_APP_SURFACE_ID: u64 = 1_u64 << 32;
+/// Delay after a host move ends before asking the guest to redraw the moved
+/// window and resync its surface buffer from the settled master frame.
+const MOVE_RESYNC_DELAY_MS: u64 = 160;
 
 /// Cache id (guest window id) of an application surface, when cacheable.
 fn cache_id(surface: SurfaceId) -> Option<u32> {
@@ -38,25 +35,6 @@ fn cache_id(surface: SurfaceId) -> Option<u32> {
     u32::try_from(surface & 0xFFFF_FFFF)
         .ok()
         .filter(|id| *id != 0)
-}
-
-/// Whether the host geometry fields of a placement changed.
-fn placement_geometry_changed(previous: &SurfacePlacement, placement: &SurfacePlacement) -> bool {
-    previous.fb_rect != placement.fb_rect
-        || previous.visible_rect != placement.visible_rect
-        || previous.geometry != placement.geometry
-}
-
-/// Placement equality for settle decisions; traffic-light centers are
-/// metadata that must not hold back or re-settle host geometry.
-fn placement_same_layout(previous: &SurfacePlacement, placement: &SurfacePlacement) -> bool {
-    previous.surface == placement.surface
-        && previous.key == placement.key
-        && previous.role == placement.role
-        && previous.z == placement.z
-        && !placement_geometry_changed(previous, placement)
-        && previous.focusable == placement.focusable
-        && previous.show_in_taskbar == placement.show_in_taskbar
 }
 
 impl Engine {
@@ -213,6 +191,9 @@ impl Engine {
         self.settled_placements.remove(&surface);
         self.pending_geometry.remove(&surface);
         self.active_resizes.remove(&surface);
+        self.active_moves.remove(&surface);
+        self.move_resync.remove(&surface);
+        self.move_resync_expose.remove(&surface);
         self.resize_reconcile.remove(&surface);
         self.clear_traffic_state(surface);
         self.visible_regions.remove(&surface);
@@ -220,7 +201,7 @@ impl Engine {
     }
 
     /// Drops cached pixels and pending captures of `surface`.
-    fn invalidate_cached_surface(&mut self, surface: SurfaceId) {
+    pub(super) fn invalidate_cached_surface(&mut self, surface: SurfaceId) {
         if let Some(id) = cache_id(surface) {
             self.occlusion.invalidate(id);
         }
@@ -291,6 +272,9 @@ impl Engine {
         self.visible_regions.clear();
         self.clean_fill_dirty.clear();
         self.active_resizes.clear();
+        self.active_moves.clear();
+        self.move_resync.clear();
+        self.move_resync_expose.clear();
         self.rebuild_tree(now);
         self.mark_redraw_all();
         self.snapshot_dirty = true;
@@ -316,6 +300,9 @@ impl Engine {
             self.visible_regions.clear();
             self.clean_fill_dirty.clear();
             self.active_resizes.clear();
+            self.active_moves.clear();
+            self.move_resync.clear();
+            self.move_resync_expose.clear();
         }
         self.snapshot_dirty = true;
     }
@@ -479,6 +466,18 @@ impl Engine {
                     }
                     self.frame_dirty = true;
                 }
+                PresentEvent::MoveActive { surface, active } => {
+                    if active {
+                        self.active_moves.insert(surface);
+                        self.move_resync.remove(&surface);
+                        self.move_resync_expose.remove(&surface);
+                    } else {
+                        self.active_moves.remove(&surface);
+                        self.move_resync
+                            .insert(surface, now.saturating_add(MOVE_RESYNC_DELAY_MS));
+                    }
+                    self.frame_dirty = true;
+                }
                 PresentEvent::GeometrySettled { surface } => {
                     self.on_geometry_settled(surface, now);
                 }
@@ -514,185 +513,6 @@ impl Engine {
             self.feed_session(SessionEvent::WindowsStale, now);
             self.snapshot_dirty = true;
         }
-    }
-
-    /// Schedules a host reconciliation Present after a user resize ends so
-    /// the host rectangle snaps to whatever final bounds the guest reports
-    /// (or returns to the old bounds when the guest rejected the resize).
-    pub(super) fn on_geometry_settled(&mut self, surface: SurfaceId, now: u64) {
-        self.resize_reconcile
-            .insert(surface, now.saturating_add(RESIZE_RECONCILE_DELAY_MS));
-        self.occlusion.invalidate_pending();
-    }
-
-    /// Marks the frame dirty once a held geometry change is ready to apply
-    /// and expires user-resize reconciliation deadlines.
-    pub(super) fn advance_geometry_settle(&mut self, now: u64) {
-        let ready = self.pending_geometry.values().any(|pending| {
-            now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS || pending.fresh_damage
-        });
-        if ready {
-            self.frame_dirty = true;
-        }
-        if self.resize_reconcile.is_empty() {
-            return;
-        }
-        let mut due = Vec::new();
-        let mut deferred = Vec::new();
-        let mut expired = Vec::new();
-        for (&surface, &deadline) in &self.resize_reconcile {
-            if now < deadline {
-                continue;
-            }
-            if let Some(pending) = self.pending_geometry.get(&surface) {
-                let pending_ready = now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS
-                    || pending.fresh_damage;
-                if !pending_ready {
-                    let next = pending
-                        .changed_at_ms
-                        .saturating_add(GEOMETRY_SETTLE_MS)
-                        .max(deadline);
-                    deferred.push((surface, next));
-                    continue;
-                }
-            }
-            expired.push(surface);
-        }
-        for (surface, next) in deferred {
-            self.resize_reconcile.insert(surface, next);
-        }
-        for surface in expired {
-            self.resize_reconcile.remove(&surface);
-            due.push(surface);
-        }
-        if !due.is_empty() {
-            self.force_present = true;
-            self.frame_dirty = true;
-        }
-    }
-
-    /// Applies guest-driven placement changes to `layout`, holding existing
-    /// surfaces on their previous placement until the bounds have been stable
-    /// for [`GEOMETRY_SETTLE_MS`] or fresh frame damage arrived for the new
-    /// rectangle. New surfaces, stack changes, view switches and reconfigures
-    /// apply immediately. Returns the newly applied surfaces whose geometry
-    /// changed and therefore need an expose.
-    fn reconcile_geometry(&mut self, layout: &mut Layout, now: u64) -> Vec<(SurfaceId, Rect)> {
-        let mut exposed = Vec::new();
-        if self.view != StreamView::AppWindows {
-            self.settled_placements.clear();
-            self.pending_geometry.clear();
-            self.clean_fill_dirty.clear();
-            self.active_resizes.clear();
-            self.geometry_immediate = false;
-            return exposed;
-        }
-        let new_placements = layout.placements.clone();
-        let live: BTreeSet<SurfaceId> = new_placements.iter().map(|p| p.surface).collect();
-        self.settled_placements
-            .retain(|surface, _| live.contains(surface));
-        self.pending_geometry
-            .retain(|surface, _| live.contains(surface));
-        if self.geometry_immediate {
-            self.geometry_immediate = false;
-            self.pending_geometry.clear();
-            let previous_placements = self.settled_placements.clone();
-            for placement in &new_placements {
-                let previous = previous_placements.get(&placement.surface);
-                let changed =
-                    previous.is_none_or(|previous| placement_geometry_changed(previous, placement));
-                if changed {
-                    self.invalidate_cached_surface(placement.surface);
-                    if self.active_resizes.contains(&placement.surface)
-                        && !placement.fb_rect.is_empty()
-                    {
-                        exposed.push((placement.surface, placement.fb_rect));
-                    }
-                }
-                if previous.is_none_or(|previous| {
-                    previous.role != placement.role
-                        || placement_geometry_changed(previous, placement)
-                }) {
-                    self.traffic_probe.insert(placement.surface);
-                }
-            }
-            self.settled_placements = new_placements
-                .iter()
-                .map(|placement| {
-                    let mut settled = placement.clone();
-                    if let Some(previous) = previous_placements.get(&placement.surface) {
-                        settled.traffic_lights = previous.traffic_lights;
-                    }
-                    (placement.surface, settled)
-                })
-                .collect();
-            return exposed;
-        }
-        let mut applied = Vec::with_capacity(new_placements.len());
-        for placement in new_placements {
-            let surface = placement.surface;
-            let Some(previous) = self.settled_placements.get(&surface).cloned() else {
-                self.invalidate_cached_surface(surface);
-                self.settled_placements.insert(surface, placement.clone());
-                self.pending_geometry.remove(&surface);
-                self.traffic_probe.insert(surface);
-                if !placement.fb_rect.is_empty() {
-                    exposed.push((surface, placement.fb_rect));
-                }
-                applied.push(placement);
-                continue;
-            };
-            if placement_same_layout(&previous, &placement) {
-                self.pending_geometry.remove(&surface);
-                let mut merged = placement;
-                merged.traffic_lights = previous.traffic_lights;
-                self.settled_placements.insert(surface, merged.clone());
-                applied.push(merged);
-                continue;
-            }
-            if self.active_resizes.contains(&surface) {
-                let changed = placement_geometry_changed(&previous, &placement);
-                self.settled_placements.insert(surface, placement.clone());
-                self.pending_geometry.remove(&surface);
-                if changed {
-                    self.invalidate_cached_surface(surface);
-                    self.traffic_probe.insert(surface);
-                    exposed.push((surface, placement.fb_rect));
-                }
-                applied.push(placement);
-                continue;
-            }
-            let entry = self
-                .pending_geometry
-                .entry(surface)
-                .or_insert_with(|| PendingGeometry {
-                    target: placement.clone(),
-                    changed_at_ms: now,
-                    fresh_damage: false,
-                });
-            if entry.target != placement {
-                entry.target = placement.clone();
-                entry.changed_at_ms = now;
-                entry.fresh_damage = false;
-            }
-            let ready =
-                now.saturating_sub(entry.changed_at_ms) >= GEOMETRY_SETTLE_MS || entry.fresh_damage;
-            if ready {
-                let changed = placement_geometry_changed(&previous, &placement);
-                self.settled_placements.insert(surface, placement.clone());
-                self.pending_geometry.remove(&surface);
-                if changed {
-                    self.invalidate_cached_surface(surface);
-                    self.traffic_probe.insert(surface);
-                    exposed.push((surface, placement.fb_rect));
-                }
-                applied.push(placement);
-            } else {
-                applied.push(previous);
-            }
-        }
-        layout.placements = applied;
-        exposed
     }
 
     /// Builds and sends one presentation plan when the frame is dirty.
@@ -749,6 +569,14 @@ impl Engine {
                 expose.push((surface, rect));
             }
         }
+        for surface in std::mem::take(&mut self.move_resync_expose) {
+            if let Some(placement) = layout.placements.iter().find(|p| p.surface == surface)
+                && !placement.fb_rect.is_empty()
+                && !expose.iter().any(|(planned, _)| *planned == surface)
+            {
+                expose.push((surface, placement.fb_rect));
+            }
+        }
         let mut current_visible: Vec<(SurfaceId, Rect, DamageRegion)> = layout
             .placements
             .iter()
@@ -762,6 +590,11 @@ impl Engine {
             current_visible.push((mac.surface, mac.fb_rect, region));
         }
         for (surface, fb_rect, region) in &current_visible {
+            // An actively moved window shifts its guest rectangle without
+            // changing its content; only windows it uncovers need a reveal.
+            if self.active_moves.contains(surface) {
+                continue;
+            }
             let reveal = match self.visible_regions.get(surface) {
                 Some(previous) => visible_region_grew(region, previous),
                 None => true,
@@ -813,7 +646,7 @@ impl Engine {
             expose.iter().map(|(surface, _)| *surface).collect();
         fill_surfaces.extend(self.clean_fill_dirty.iter().copied());
         let mut cache_frames = Vec::new();
-        let blits = {
+        let mut blits = {
             let mut cache_fills = Vec::new();
             for surface in fill_surfaces {
                 let Some(id) = cache_id(surface) else {
@@ -839,6 +672,28 @@ impl Engine {
                 &cache_fills,
             )
         };
+        if !self.active_moves.is_empty() {
+            // Keep the moved window's already painted buffer while the host
+            // window follows the cursor: master pixels may still show the old
+            // placement or overlapping guest windows until RFB settles.
+            let allow: BTreeSet<SurfaceId> = plan_placements
+                .iter()
+                .filter(|placement| self.active_moves.contains(&placement.surface))
+                .filter_map(|placement| {
+                    let previous = self
+                        .presented_placements
+                        .iter()
+                        .find(|presented| presented.surface == placement.surface)?;
+                    (previous.fb_rect.w != placement.fb_rect.w
+                        || previous.fb_rect.h != placement.fb_rect.h)
+                        .then_some(placement.surface)
+                })
+                .collect();
+            blits.retain(|surface_blits| {
+                !self.active_moves.contains(&surface_blits.surface)
+                    || allow.contains(&surface_blits.surface)
+            });
+        }
         self.clean_fill_dirty.clear();
         self.plan_revision = self.plan_revision.saturating_add(1);
         let plan = PresentPlan {

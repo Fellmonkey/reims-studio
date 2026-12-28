@@ -24,6 +24,7 @@ use windows::core::{BOOL, PCWSTR};
 
 use super::super::PresentFault;
 use super::super::mapping;
+use super::drag;
 use super::drop::SurfaceDrop;
 use super::host::HostState;
 use super::resize;
@@ -195,6 +196,19 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         resize_last_guest: None,
         resize_guard_until: None,
         focused_at: None,
+        move_active: false,
+        move_start_cursor: None,
+        move_start_host: None,
+        move_last_host: None,
+        move_grab_guest: None,
+        move_start_guest: None,
+        move_last_guest: None,
+        move_pointer_down: false,
+        move_hold_until: None,
+        move_anchor_deadline: None,
+        move_safe_point: None,
+        move_front_rects: Vec::new(),
+        move_display_points: (0, 0),
         zoom_timer_pending: false,
         rounded,
         owned: Vec::new(),
@@ -348,8 +362,22 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
         placement_logical_rect(placement).unwrap_or_else(|| Rect::new(0, 0, 1, 1));
     let offset = match &placement.role {
         WindowRole::App => {
-            // SAFETY: `raw` is live; only this thread mutates the offset.
-            unsafe { (*raw).offset_logical }
+            // SAFETY: `raw` is live; only this thread mutates the offset,
+            // desired rectangle and anchor hold.
+            unsafe {
+                let win = &mut *raw;
+                if let Some(anchor) = drag::move_anchor(win) {
+                    let previous = win.desired_logical;
+                    let offset = drag::anchored_offset(anchor, desired_logical);
+                    win.offset_logical = offset;
+                    if previous.is_some_and(|previous| previous != desired_logical) {
+                        drag::extend_move_hold(win);
+                    }
+                    offset
+                } else {
+                    win.offset_logical
+                }
+            }
         }
         WindowRole::Sheet { .. } | WindowRole::Popup { .. } => owner_offset(state, &placement.role),
         _ => (0, 0),
@@ -374,7 +402,10 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
         // SAFETY: `raw` is live; field reads are copied out immediately.
         let (last_target, in_move) = unsafe { ((*raw).last_target_phys, (*raw).in_move) };
         // SAFETY: `raw` is live and only this thread touches it.
-        let guarded = unsafe { resize::reconcile_guard_active(&*raw) };
+        let guarded = unsafe {
+            let win = &*raw;
+            resize::reconcile_guard_active(win) || drag::move_hold_active(win)
+        };
         // SAFETY: `hwnd` is live; IsIconic has no pointer preconditions.
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
         if last_target != Some(target_phys) && !iconic && !in_move && !guarded {

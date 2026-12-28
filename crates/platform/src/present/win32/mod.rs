@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{DragSink, PresentChannels, PresentCommand, PresentError};
 
+mod drag;
 mod drop;
 mod host;
 mod input;

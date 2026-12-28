@@ -26,20 +26,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, HTBORDER, HTCAPTION, HTCLIENT, HTMAXBUTTON,
-    HTMINBUTTON, IsIconic, IsZoomed, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP,
-    WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    GetWindowLongPtrW, HCURSOR, HICON, HTBORDER, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTMINBUTTON,
+    IsIconic, IsZoomed, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
+    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 use super::super::mapping;
 use super::super::{HostInputEvent, PointerButton, PresentEvent, PresentedRect};
+use super::drag;
 use super::drop::SurfaceDrop;
 use super::input;
 use super::input::WM_MOUSELEAVE;
@@ -186,6 +187,37 @@ pub(super) struct Window {
     /// When this window last received host focus (used to keep a just
     /// focused window on top while guest stacking catches up).
     pub(super) focused_at: Option<std::time::Instant>,
+    /// Whether a custom host move drag (mouse capture) is active.
+    pub(super) move_active: bool,
+    /// Cursor position when the custom move drag started.
+    pub(super) move_start_cursor: Option<(i32, i32)>,
+    /// Host logical window rectangle when the custom move drag started.
+    pub(super) move_start_host: Option<Rect>,
+    /// Last applied host logical rectangle during a custom move.
+    pub(super) move_last_host: Option<Rect>,
+    /// Guest title-bar point pressed for the synthetic guest move drag.
+    pub(super) move_grab_guest: Option<(f64, f64)>,
+    /// Guest window rectangle when the custom move started.
+    pub(super) move_start_guest: Option<Rect>,
+    /// Last guest point sent for the synthetic guest move drag.
+    pub(super) move_last_guest: Option<(f64, f64)>,
+    /// Whether the synthetic guest pointer is held for this move.
+    pub(super) move_pointer_down: bool,
+    /// Keep the host window at its dropped position until this deadline while
+    /// the guest window finishes catching up after a move drag.
+    pub(super) move_hold_until: Option<std::time::Instant>,
+    /// Hard upper bound on the post-drop move anchor, even if the guest keeps
+    /// reporting new bounds.
+    pub(super) move_anchor_deadline: Option<std::time::Instant>,
+    /// Guest caption point known to be uncovered in the last presented plan,
+    /// used to start a synthetic guest window move.
+    pub(super) move_safe_point: Option<(f64, f64)>,
+    /// Guest rectangles of presented surfaces in front of this one, used to
+    /// validate a clicked caption point before the synthetic guest move.
+    pub(super) move_front_rects: Vec<Rect>,
+    /// Guest display size in points for clamping synthetic move pointers
+    /// away from screen edges that trigger macOS window tiling.
+    pub(super) move_display_points: (u32, u32),
     /// A deferred synthetic zoom click timer is armed for this window.
     pub(super) zoom_timer_pending: bool,
     /// Borderless rounded surface (DWM attributes and window region).
@@ -454,45 +486,6 @@ fn primary_button_down() -> bool {
     (u16::from_ne_bytes(state.to_ne_bytes()) & 0x8000) != 0
 }
 
-/// Moves owned sheet/popup windows by `(dx, dy)` physical pixels so they
-/// follow the owner during a native move.
-fn move_owned_windows(win: &mut Window, dx: i32, dy: i32) {
-    if dx == 0 && dy == 0 {
-        return;
-    }
-    let owned = win.owned.clone();
-    for child in owned {
-        // SAFETY: every pointer in `owned` is a live owned Window until it is
-        // destroyed, and destruction removes it from this list first.
-        unsafe {
-            let child_win = &mut *child;
-            if child_win.hwnd.0.is_null() {
-                continue;
-            }
-            let mut rect = RECT::default();
-            // SAFETY: `child_win.hwnd` is live and `rect` is a valid output.
-            if GetWindowRect(child_win.hwnd, &mut rect).is_err() {
-                continue;
-            }
-            let previous_suppress = child_win.suppress_user_events;
-            child_win.suppress_user_events = true;
-            // SAFETY: the owned window is live; moving it by the owner delta
-            // keeps its size and z-order without activation.
-            let _ = SetWindowPos(
-                child_win.hwnd,
-                None,
-                rect.left.saturating_add(dx),
-                rect.top.saturating_add(dy),
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            child_win.suppress_user_events = previous_suppress;
-            child_win.last_target_phys = None;
-        }
-    }
-}
-
 fn handle_move(win: &mut Window, hwnd: HWND) {
     if win.suppress_user_events {
         return;
@@ -532,7 +525,7 @@ fn handle_move(win: &mut Window, hwnd: HWND) {
             if let Some(old) = old_target {
                 let dx = target_phys.x.saturating_sub(old.x);
                 let dy = target_phys.y.saturating_sub(old.y);
-                move_owned_windows(win, dx, dy);
+                drag::move_owned_windows(win, dx, dy);
             }
         }
     }
@@ -640,6 +633,7 @@ fn handle_nc_lbutton_down(
     }
     let hit = mapping::low_word(wparam.0);
     if let Some(edge) = resize::edge_from_hit(hit) {
+        drag::activate_window(hwnd);
         let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
         if !maximized {
             let _ = resize::begin_resize(win, hwnd, edge, lparam);
@@ -673,8 +667,13 @@ fn handle_nc_lbutton_down(
         };
         // SAFETY: `hwnd` is live; DragDetect blocks until the mouse moves
         // past the drag threshold or the button is released.
+        let click_client = client_point_from_screen(hwnd, lparam);
+        drag::activate_window(hwnd);
         let dragged = unsafe { DragDetect(hwnd, point) }.as_bool();
         if dragged && primary_button_down() {
+            if drag::begin_move(win, hwnd, (screen_x, screen_y), click_client) {
+                return Some(LRESULT(0));
+            }
             // SAFETY: forwards to the default procedure, which runs the
             // native modal move loop; nothing is sent to the guest first.
             return Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
@@ -721,7 +720,10 @@ unsafe fn handle_message(
 ) -> LRESULT {
     if msg == WM_NCDESTROY {
         // SAFETY: `raw` points to the live Window until DestroyWindow returns.
-        unsafe { resize::cancel_resize(&mut *raw) };
+        unsafe {
+            resize::cancel_resize(&mut *raw);
+            drag::cancel_move(&mut *raw);
+        }
         // SAFETY: clears the user-data slot before the window is freed.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -754,6 +756,7 @@ unsafe fn handle_message(
         }
         WM_CAPTURECHANGED => {
             resize::handle_capture_changed(win);
+            drag::handle_capture_changed(win);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -899,6 +902,9 @@ unsafe fn handle_message(
             if win.sizing_edge.is_some() {
                 resize::handle_mouse_move(win);
                 LRESULT(0)
+            } else if win.move_active {
+                drag::handle_move_mouse(win);
+                LRESULT(0)
             } else if input::handle_mouse(win, hwnd, msg, wparam, lparam) {
                 LRESULT(0)
             } else {
@@ -909,6 +915,9 @@ unsafe fn handle_message(
         WM_LBUTTONUP => {
             if win.sizing_edge.is_some() {
                 resize::finish_resize(win);
+                LRESULT(0)
+            } else if win.move_active {
+                drag::finish_move(win);
                 LRESULT(0)
             } else if input::handle_mouse(win, hwnd, msg, wparam, lparam) {
                 LRESULT(0)

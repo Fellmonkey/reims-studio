@@ -6,7 +6,9 @@
 //! returning a
 //! [`StreamEngineHandle`] with commands, UI snapshots and lifecycle effects.
 
+mod geometry_flow;
 mod input_flow;
+
 mod input_router;
 mod occlusion_flow;
 mod present;

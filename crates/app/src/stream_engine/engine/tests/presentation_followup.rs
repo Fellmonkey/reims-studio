@@ -543,6 +543,180 @@ fn active_resize_applies_guest_geometry_immediately_and_restores_settle_guard() 
     rig.shutdown();
 }
 
+#[test]
+fn active_move_applies_guest_geometry_immediately_without_exposing_the_moved_window() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    let initial_rect = Rect::new(100, 80, 400, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    assert_eq!(
+        placement(&initial, surface)
+            .expect("initial placement")
+            .visible_rect,
+        initial_rect
+    );
+
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface,
+        active: true,
+    });
+    let live_rect = Rect::new(160, 120, 400, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![app_window(42, 160, 120, 400, 300)],
+        Some(501),
+    ));
+    // Well inside GEOMETRY_SETTLE_MS and without fresh damage: active move
+    // geometry must reach the host immediately, but the moved window itself
+    // must not receive a full-window expose on every step.
+    let live = rig
+        .backend
+        .wait_present(Duration::from_millis(80), |plan| {
+            plan.revision > initial.revision
+                && placement(plan, surface).is_some_and(|p| p.visible_rect == live_rect)
+        })
+        .expect("live move geometry must not wait for the settle guard");
+    let live_placement = placement(&live, surface).expect("live placement");
+    let live_dib = Rect::new(0, 0, live_placement.fb_rect.w, live_placement.fb_rect.h);
+    assert!(
+        blits_of(&live, surface).is_none_or(|blits| !master_ops_cover(blits, live_dib)),
+        "active move must not expose the moved window"
+    );
+
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface,
+        active: false,
+    });
+    rig.backend
+        .send_event(PresentEvent::GeometrySettled { surface });
+    std::thread::sleep(Duration::from_millis(250));
+    let after_release = rig.backend.last_present().expect("present after release");
+    let final_rect = Rect::new(220, 160, 400, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        3,
+        vec![app_window(42, 220, 160, 400, 300)],
+        Some(501),
+    ));
+    std::thread::sleep(Duration::from_millis(40));
+    let held = rig.backend.last_present().expect("present during settle");
+    assert_eq!(
+        placement(&held, surface)
+            .expect("held placement")
+            .visible_rect,
+        live_rect,
+        "after move ends the normal settle guard applies again"
+    );
+    let settled = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > after_release.revision
+                && placement(plan, surface).is_some_and(|p| p.visible_rect == final_rect)
+        })
+        .expect("settled geometry after release");
+    assert!(placement(&settled, surface).is_some());
+    rig.shutdown();
+}
+
+#[test]
+fn active_move_clip_size_change_exposes_rebuilt_surface_buffer() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface,
+        active: true,
+    });
+    // Moving a window that is clipped by the display changes the visible crop
+    // size; its recreated surface buffer must be exposed or it stays blank.
+    let clipped_rect = Rect::new(240, 0, 1200, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![app_window(42, 240, 0, 1440, 300)],
+        Some(501),
+    ));
+    let clipped = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && placement(plan, surface).is_some_and(|p| p.visible_rect == clipped_rect)
+        })
+        .expect("clipped move placement");
+    let clipped_placement = placement(&clipped, surface).expect("clipped placement");
+    let clipped_dib = Rect::new(
+        0,
+        0,
+        clipped_placement.fb_rect.w,
+        clipped_placement.fb_rect.h,
+    );
+    assert!(
+        blits_of(&clipped, surface).is_some_and(|blits| master_ops_cover(blits, clipped_dib)),
+        "a move that changes the clipped crop must expose the new surface buffer"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn active_move_suppresses_master_blits_and_resyncs_after_release() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface,
+        active: true,
+    });
+    rig.rfb.queue_update(4, 4, 8, 8, 0xEE);
+    let during_move = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision && blits_of(plan, surface).is_none()
+        })
+        .expect("master blits for the moved surface must be suppressed while moving");
+    assert!(blits_of(&during_move, surface).is_none());
+
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface,
+        active: false,
+    });
+    let resynced = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > during_move.revision
+                && placement(plan, surface).is_some_and(|p| {
+                    blits_of(plan, surface).is_some_and(|blits| {
+                        !p.fb_rect.is_empty()
+                            && master_ops_cover(blits, Rect::new(0, 0, p.fb_rect.w, p.fb_rect.h))
+                    })
+                })
+        })
+        .expect("a full resync expose after the move settles");
+    assert!(placement(&resynced, surface).is_some());
+    rig.shutdown();
+}
+
 fn wait_until_qmp_abs(rig: &Rig, x: u16, y: u16) -> bool {
     let deadline = std::time::Instant::now() + T;
     loop {

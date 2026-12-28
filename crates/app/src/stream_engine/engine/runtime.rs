@@ -157,6 +157,9 @@ pub(super) struct Engine {
     pub(super) visible_regions: BTreeMap<SurfaceId, DamageRegion>,
     pub(super) clean_fill_dirty: BTreeSet<SurfaceId>,
     pub(super) active_resizes: BTreeSet<SurfaceId>,
+    pub(super) active_moves: BTreeSet<SurfaceId>,
+    pub(super) move_resync: BTreeMap<SurfaceId, u64>,
+    pub(super) move_resync_expose: BTreeSet<SurfaceId>,
     pub(super) focus_cycle: Option<FocusCycle>,
     pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
     pub(super) force_present: bool,
@@ -271,6 +274,9 @@ impl Engine {
             visible_regions: BTreeMap::new(),
             clean_fill_dirty: BTreeSet::new(),
             active_resizes: BTreeSet::new(),
+            active_moves: BTreeSet::new(),
+            move_resync: BTreeMap::new(),
+            move_resync_expose: BTreeSet::new(),
             focus_cycle: None,
             resize_reconcile: BTreeMap::new(),
             force_present: false,
@@ -479,6 +485,9 @@ impl Engine {
         self.visible_regions.clear();
         self.clean_fill_dirty.clear();
         self.active_resizes.clear();
+        self.active_moves.clear();
+        self.move_resync.clear();
+        self.move_resync_expose.clear();
         self.focus_cycle = None;
         self.resize_reconcile.clear();
         self.force_present = false;

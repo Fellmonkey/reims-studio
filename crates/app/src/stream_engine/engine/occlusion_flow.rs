@@ -68,12 +68,13 @@ impl Engine {
     /// Promotes pending clean captures confirmed by the latest feed update.
     /// Later exposes use the confirmed clean regions for cache fills.
     ///
-    /// Captures are never promoted while an active host resize is in progress,
-    /// a geometry change is held back, or a host resize is still being
-    /// reconciled: the layout does not match the master framebuffer during
-    /// those windows.
+    /// Captures are never promoted while an active host move or resize is in
+    /// progress, a geometry change is held back, or a host move/resize is still
+    /// being reconciled: the layout does not match the master framebuffer
+    /// during those windows.
     pub(super) fn confirm_occlusion(&mut self, now: u64) {
         if !self.active_resizes.is_empty()
+            || !self.active_moves.is_empty()
             || !self.pending_geometry.is_empty()
             || !self.resize_reconcile.is_empty()
         {
@@ -128,6 +129,7 @@ impl Engine {
         // host-resize reconciliation leave placements stale relative to
         // master pixels.
         if !self.active_resizes.is_empty()
+            || !self.active_moves.is_empty()
             || !self.pending_geometry.is_empty()
             || !self.resize_reconcile.is_empty()
         {
