@@ -1,11 +1,10 @@
-//! DIB storage and 1:1 painted presentation for Win32 surface windows.
+//! DIB storage and painted presentation for Win32 surface windows.
 //!
 //! Each surface window owns a top-down 32bpp DIBSection. `Present` writes
 //! `BlitOp` rows into its memory and invalidates only the touched client
-//! rectangles; `paint` copies the DIB to the window 1:1. While a live resize
-//! runs ahead of the guest, the frame is anchored to the fixed edges and
-//! uncovered strips are filled with the window's dominant background colour
-//! instead of stretching the last frame.
+//! rectangles; `paint` copies the DIB 1:1, scales fit-scaled desktop surfaces
+//! (Mac mode / Sign in), and anchors live-resized App frames to the fixed
+//! edges with a dominant-background fill instead of stretching the last frame.
 #![expect(
     unsafe_code,
     reason = "Win32 GDI DIB allocation, painting and brush calls are unsafe by their APIs; every block carries a SAFETY comment"
@@ -14,11 +13,12 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+use reims_stream::layout::WindowRole;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BLACKNESS, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
-    PatBlt, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+    PAINTSTRUCT, PatBlt, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -135,19 +135,31 @@ pub(super) enum PaintMode {
     /// The DIB matches the client: copy 1:1.
     BitBlt,
     /// The host window runs ahead of or behind the guest buffer during a live
-    /// resize: draw the frame 1:1 anchored to the fixed edge and fill the rest
-    /// with a matching solid background instead of stretching it.
+    /// App-window resize: draw the frame 1:1 anchored to the fixed edge and
+    /// fill the rest with a matching solid background instead of stretching.
     Anchored,
+    /// Fit-scaled desktop surfaces (Mac mode and the login Sign in window):
+    /// stretch the guest frame into the host client so pixels and pointer
+    /// mapping stay aligned.
+    Stretch,
     Clear,
 }
 
 /// Chooses the paint path for a client area and optional DIB dimensions.
-pub(super) fn paint_mode(dib: Option<(u32, u32)>, client_w: u32, client_h: u32) -> PaintMode {
+/// `fit_scaled` marks role `Desktop` surfaces, which are fit into the client
+/// instead of mapping 1:1.
+pub(super) fn paint_mode(
+    dib: Option<(u32, u32)>,
+    client_w: u32,
+    client_h: u32,
+    fit_scaled: bool,
+) -> PaintMode {
     if client_w == 0 || client_h == 0 {
         return PaintMode::Clear;
     }
     match dib {
         Some((dib_w, dib_h)) if dib_w == client_w && dib_h == client_h => PaintMode::BitBlt,
+        Some(_) if fit_scaled => PaintMode::Stretch,
         Some(_) => PaintMode::Anchored,
         None => PaintMode::Clear,
     }
@@ -249,7 +261,11 @@ pub(super) unsafe fn paint(win: &mut Window, hwnd: HWND) {
             let client_w = u32::try_from(width).unwrap_or(0);
             let client_h = u32::try_from(height).unwrap_or(0);
             let dib_dims = win.dib.as_ref().map(|dib| (dib.width(), dib.height()));
-            match paint_mode(dib_dims, client_w, client_h) {
+            let fit_scaled = matches!(
+                win.placement.as_ref().map(|placement| &placement.role),
+                Some(WindowRole::Desktop)
+            );
+            match paint_mode(dib_dims, client_w, client_h, fit_scaled) {
                 PaintMode::BitBlt => {
                     if let Some(dib) = win.dib.as_ref() {
                         // Copy only the invalidated sub-rectangle 1:1.
@@ -307,6 +323,34 @@ pub(super) unsafe fn paint(win: &mut Window, hwnd: HWND) {
                         };
                     }
                 }
+                PaintMode::Stretch => {
+                    if let Some(dib) = win.dib.as_ref() {
+                        let dib_w = i32::try_from(dib.width()).unwrap_or(i32::MAX);
+                        let dib_h = i32::try_from(dib.height()).unwrap_or(i32::MAX);
+                        // SAFETY: `hdc` is the paint DC; the DIB memory DC holds
+                        // a selected bitmap of `dib_w x dib_h` pixels. HALFTONE
+                        // with a zero brush origin matches the historical Mac
+                        // mode fit scaling, and the paint DC clip restricts the
+                        // copy to the invalidated region.
+                        unsafe {
+                            let _ = SetStretchBltMode(hdc, HALFTONE);
+                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                            let _ = StretchBlt(
+                                hdc,
+                                0,
+                                0,
+                                width,
+                                height,
+                                Some(dib.hdc),
+                                0,
+                                0,
+                                dib_w,
+                                dib_h,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                }
                 PaintMode::Clear => {
                     // SAFETY: `hdc` is valid and BLACKNESS needs no GDI object.
                     let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
@@ -324,11 +368,32 @@ mod tests {
 
     #[test]
     fn paint_uses_bitblt_only_when_dib_matches_client() {
-        assert_eq!(paint_mode(Some((603, 505)), 603, 505), PaintMode::BitBlt);
-        let mode = paint_mode(Some((603, 505)), 754, 631);
+        assert_eq!(
+            paint_mode(Some((603, 505)), 603, 505, false),
+            PaintMode::BitBlt
+        );
+        let mode = paint_mode(Some((603, 505)), 754, 631, false);
         assert_eq!(mode, PaintMode::Anchored);
-        assert_eq!(paint_mode(Some((603, 505)), 0, 505), PaintMode::Clear);
-        assert_eq!(paint_mode(None, 603, 505), PaintMode::Clear);
+        assert_eq!(
+            paint_mode(Some((603, 505)), 0, 505, false),
+            PaintMode::Clear
+        );
+        assert_eq!(paint_mode(None, 603, 505, false), PaintMode::Clear);
+    }
+
+    #[test]
+    fn fit_scaled_desktop_stretches_instead_of_cropping() {
+        // Mac mode / Sign in desktop: 1920x1080 guest fit into a 1834x1032
+        // host client must scale, not be cropped 1:1.
+        assert_eq!(
+            paint_mode(Some((1920, 1080)), 1834, 1032, true),
+            PaintMode::Stretch
+        );
+        // Live-resized App windows keep the 1:1 anchored path.
+        assert_eq!(
+            paint_mode(Some((1920, 1080)), 1834, 1032, false),
+            PaintMode::Anchored
+        );
     }
 
     #[test]

@@ -720,3 +720,4 @@ local/719	Zooming a window on the second monitor anchored it to the invisible gu
 local/720	Continuous animation frames kept streaming after geometry settled and were captured as stale layout pixels instead of waiting for frames to quiet	geometry_resync_waits_for_continuous_frames_to_quiet
 local/721	During a live resize, the uncovered strip was filled with the title-bar colour instead of the window's dominant background	resize_fill_matches_the_dominant_content_colour_not_the_titlebar
 local/722	Background windows consumed live master frames while another window was resized, allowing stale slices to bleed into them	active_resize_streams_resized_surface_while_background_stays_frozen
+local/723	Mac mode and the login Sign in desktop were painted 1:1 cropped instead of fit-scaled, so the password field and pointer coordinates no longer aligned	fit_scaled_desktop_stretches_instead_of_cropping

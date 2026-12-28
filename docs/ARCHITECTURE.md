@@ -319,9 +319,12 @@ WS_MINIMIZEBOX` with `WS_EX_APPWINDOW`) with owned borderless sheets/popups,
 best-effort DWM corner/border attributes disabled and a rounded window region
 (~10 logical px) refreshed on size/DPI; Mac mode keeps a framed overlapped
 window. Painting copies 1:1 with `BitBlt` when the client matches the DIB;
-while a live resize runs ahead of the guest, the frame is drawn 1:1 anchored
-to the fixed edges and uncovered strips are filled with the window's dominant
-background colour instead of `StretchBlt`. The Win32 command queue keeps every
+while a live App-window resize runs ahead of the guest, the frame is drawn 1:1
+anchored to the fixed edges and uncovered strips are filled with the window's
+dominant background colour instead of `StretchBlt`. Fit-scaled desktop surfaces
+(Mac mode and the login **Sign in** window, role `Desktop`) keep halftone
+`StretchBlt` scaling so the rendered desktop and pointer mapping stay aligned.
+The Win32 command queue keeps every
 incremental `Present` (no capacity drop). Each App window carries a per-surface
 host offset: the initial show is clamped into the primary work area, the target
 is `desired + offset` and is applied only when it changes and no native
