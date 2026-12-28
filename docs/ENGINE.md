@@ -27,7 +27,7 @@ The master and development channels build the Fellmonkey engine forks
 instead of the steelbrain pins above: `reims-vgpu` `feat/window-stream`
 (upstream master plus the Windows pool suspend gate, the
 `REIMS_VGPU_HEADLESS_MODE` per-start headless size override, and the
-Fellmonkey `metal2vulkan` fork synced with upstream `2308ab663c` for the
+Fellmonkey `metal2vulkan` fork synced with upstream `bd15c439e` for the
 NVIDIA capture-replay driver-bug row) and `qemu-reims-vgpu`
 `feat/window-stream` (upstream `steelbrain/reims-vgpu-v11.2.0` plus the VNC
 refresh latency patch and 1 ms USB keyboard polling). The master/development
