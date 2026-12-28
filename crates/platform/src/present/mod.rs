@@ -232,6 +232,15 @@ pub enum PresentEvent {
         /// New content origin y in host logical pixels.
         y: i32,
     },
+    /// A host-driven resize interaction started or ended; while active, the
+    /// engine applies guest geometry changes immediately so live frames follow
+    /// the host window.
+    ResizeActive {
+        /// Surface being resized.
+        surface: SurfaceId,
+        /// Whether a resize interaction is active.
+        active: bool,
+    },
     /// A host-driven resize interaction ended; the engine should reconcile
     /// the host window with the guest bounds after they settle.
     GeometrySettled {

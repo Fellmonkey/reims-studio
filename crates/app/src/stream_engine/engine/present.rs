@@ -212,6 +212,7 @@ impl Engine {
     pub(super) fn forget_surface_geometry(&mut self, surface: SurfaceId) {
         self.settled_placements.remove(&surface);
         self.pending_geometry.remove(&surface);
+        self.active_resizes.remove(&surface);
         self.resize_reconcile.remove(&surface);
         self.clear_traffic_state(surface);
         self.visible_regions.remove(&surface);
@@ -287,6 +288,7 @@ impl Engine {
         self.traffic_lights.clear();
         self.traffic_probe.clear();
         self.visible_regions.clear();
+        self.active_resizes.clear();
         self.rebuild_tree(now);
         self.mark_redraw_all();
         self.snapshot_dirty = true;
@@ -310,6 +312,7 @@ impl Engine {
             self.traffic_lights.clear();
             self.traffic_probe.clear();
             self.visible_regions.clear();
+            self.active_resizes.clear();
         }
         self.snapshot_dirty = true;
     }
@@ -464,6 +467,14 @@ impl Engine {
                 | PresentEvent::MovedByUser { surface, .. } => {
                     self.on_geometry_changed_by_user(surface);
                 }
+                PresentEvent::ResizeActive { surface, active } => {
+                    if active {
+                        self.active_resizes.insert(surface);
+                    } else {
+                        self.active_resizes.remove(&surface);
+                    }
+                    self.frame_dirty = true;
+                }
                 PresentEvent::GeometrySettled { surface } => {
                     self.on_geometry_settled(surface, now);
                 }
@@ -567,6 +578,7 @@ impl Engine {
         if self.view != StreamView::AppWindows {
             self.settled_placements.clear();
             self.pending_geometry.clear();
+            self.active_resizes.clear();
             self.geometry_immediate = false;
             return exposed;
         }
@@ -586,6 +598,11 @@ impl Engine {
                     previous.is_none_or(|previous| placement_geometry_changed(previous, placement));
                 if changed {
                     self.invalidate_cached_surface(placement.surface);
+                    if self.active_resizes.contains(&placement.surface)
+                        && !placement.fb_rect.is_empty()
+                    {
+                        exposed.push((placement.surface, placement.fb_rect));
+                    }
                 }
                 if previous.is_none_or(|previous| {
                     previous.role != placement.role
@@ -626,6 +643,18 @@ impl Engine {
                 merged.traffic_lights = previous.traffic_lights;
                 self.settled_placements.insert(surface, merged.clone());
                 applied.push(merged);
+                continue;
+            }
+            if self.active_resizes.contains(&surface) {
+                let changed = placement_geometry_changed(&previous, &placement);
+                self.settled_placements.insert(surface, placement.clone());
+                self.pending_geometry.remove(&surface);
+                if changed {
+                    self.invalidate_cached_surface(surface);
+                    self.traffic_probe.insert(surface);
+                    exposed.push((surface, placement.fb_rect));
+                }
+                applied.push(placement);
                 continue;
             }
             let entry = self

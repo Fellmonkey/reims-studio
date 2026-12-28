@@ -1,5 +1,9 @@
-//! App-window edge resize geometry, synthetic guest pointer drag and paint
-//! helpers.
+//! App-window edge resize geometry and synthetic guest pointer drag.
+//!
+//! A resize is a capture-driven interaction on the surface host thread: the
+//! message pump and Present command loop keep running while the user drags an
+//! edge or corner, so fresh guest frames can update the resized host window
+//! live.
 //!
 //! Limitations: the synthetic edge drag relies on the guest pointer landing
 //! inside the guest window's resize band (clipped/offscreen windows can
@@ -8,25 +12,25 @@
 //! and Windows snap/maximize shortcuts are not forwarded to the guest.
 #![expect(
     unsafe_code,
-    reason = "GDI blits and system-cursor loading used during app window resizing are Win32 APIs; every block carries a SAFETY comment"
+    reason = "Win32 capture, cursor and window positioning used during app window resizing are Win32 APIs; every block carries a SAFETY comment"
 )]
 
 use std::time::{Duration, Instant};
 
-use reims_stream::input::PointerButton;
+use reims_stream::input::{HostInputEvent, PointerButton};
 use reims_stream::layout::TrafficLights;
 use reims_stream::types::{Rect, SurfaceId};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{BLACKNESS, BitBlt, HDC, PatBlt, SRCCOPY};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, HCURSOR, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer,
-    LoadCursorW, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
+    GetCursorPos, GetWindowRect, HCURSOR, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer,
+    LoadCursorW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
 };
 
+use super::super::PresentEvent;
 use super::super::mapping;
-use super::super::{HostInputEvent, PresentEvent};
-use super::window::{Dib, Window};
+use super::window::{Window, client_point_from_screen, client_to_guest_local};
 
 /// How long an app window keeps its user rectangle after a host resize ends
 /// before engine reconciliation may position it again.
@@ -43,6 +47,8 @@ const CORNER_SCALE: f64 = 12.0;
 const CORNER_GRAB_INSET_PT: f64 = 4.0;
 /// Inset from the dragged edge for edge grab points (guest points).
 const EDGE_GRAB_INSET_PT: f64 = 1.0;
+/// Minimum logical width and height of a host window during a resize.
+pub(super) const MIN_HOST_SIZE_PT: i32 = 64;
 
 /// Edge or corner of an app window that the user grabbed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +61,24 @@ pub(super) enum ResizeEdge {
     TopRight,
     BottomLeft,
     BottomRight,
+}
+
+impl ResizeEdge {
+    fn moves_left(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    fn moves_right(self) -> bool {
+        matches!(self, Self::Right | Self::TopRight | Self::BottomRight)
+    }
+
+    fn moves_top(self) -> bool {
+        matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+
+    fn moves_bottom(self) -> bool {
+        matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight)
+    }
 }
 
 /// System cursor shape for a resize edge.
@@ -151,30 +175,19 @@ pub(super) fn edge_from_hit(hit: u32) -> Option<ResizeEdge> {
     }
 }
 
-/// `WM_SYSCOMMAND` `SC_SIZE` argument for `edge` (`SC_SIZE + 1..=8`).
-pub(super) fn sc_size_command(edge: ResizeEdge) -> usize {
-    let offset = match edge {
-        ResizeEdge::Left => 1,
-        ResizeEdge::Right => 2,
-        ResizeEdge::Top => 3,
-        ResizeEdge::TopLeft => 4,
-        ResizeEdge::TopRight => 5,
-        ResizeEdge::Bottom => 6,
-        ResizeEdge::BottomLeft => 7,
-        ResizeEdge::BottomRight => 8,
-    };
-    (SC_SIZE as usize).saturating_add(offset)
+/// Cursor shape for a resize edge.
+pub(super) fn resize_cursor_for_edge(edge: ResizeEdge) -> ResizeCursorKind {
+    match edge {
+        ResizeEdge::Left | ResizeEdge::Right => ResizeCursorKind::We,
+        ResizeEdge::Top | ResizeEdge::Bottom => ResizeCursorKind::Ns,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => ResizeCursorKind::Nwse,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => ResizeCursorKind::Nesw,
+    }
 }
 
 /// Cursor shape for a resize hit-test code.
 pub(super) fn resize_cursor_for_hit(hit: u32) -> Option<ResizeCursorKind> {
-    match hit {
-        HTLEFT | HTRIGHT => Some(ResizeCursorKind::We),
-        HTTOP | HTBOTTOM => Some(ResizeCursorKind::Ns),
-        HTTOPLEFT | HTBOTTOMRIGHT => Some(ResizeCursorKind::Nwse),
-        HTTOPRIGHT | HTBOTTOMLEFT => Some(ResizeCursorKind::Nesw),
-        _ => None,
-    }
+    edge_from_hit(hit).map(resize_cursor_for_edge)
 }
 
 /// Loads the shared system cursor for `kind`.
@@ -190,92 +203,117 @@ pub(super) fn load_cursor(kind: ResizeCursorKind) -> Option<HCURSOR> {
     unsafe { LoadCursorW(None, id) }.ok()
 }
 
-/// Guest window-local point used to grab `edge` of a guest window described
-/// by `rect` (guest display points): one point inside an edge or four points
-/// inside each edge at a rounded corner (close enough to the corner to
-/// register as a diagonal resize without landing outside the rounded shape).
-pub(super) fn guest_resize_grab(edge: ResizeEdge, rect: Rect) -> (f64, f64) {
+/// Guest window-local point used to grab a corner of a guest window described
+/// by `rect` (guest display points): four points inside each edge at a rounded
+/// corner, close enough to register as a diagonal resize without landing
+/// outside the rounded shape.
+pub(super) fn guest_corner_grab(edge: ResizeEdge, rect: Rect) -> (f64, f64) {
     let x = f64::from(rect.x);
     let y = f64::from(rect.y);
     let w = f64::from(rect.w.max(1));
     let h = f64::from(rect.h.max(1));
     match edge {
-        ResizeEdge::Left => (x + EDGE_GRAB_INSET_PT, y + h * 0.5),
-        ResizeEdge::Right => (x + w - EDGE_GRAB_INSET_PT, y + h * 0.5),
-        ResizeEdge::Top => (x + w * 0.5, y + EDGE_GRAB_INSET_PT),
-        ResizeEdge::Bottom => (x + w * 0.5, y + h - EDGE_GRAB_INSET_PT),
         ResizeEdge::TopLeft => (x + CORNER_GRAB_INSET_PT, y + CORNER_GRAB_INSET_PT),
         ResizeEdge::TopRight => (x + w - CORNER_GRAB_INSET_PT, y + CORNER_GRAB_INSET_PT),
         ResizeEdge::BottomLeft => (x + CORNER_GRAB_INSET_PT, y + h - CORNER_GRAB_INSET_PT),
         ResizeEdge::BottomRight => (x + w - CORNER_GRAB_INSET_PT, y + h - CORNER_GRAB_INSET_PT),
+        _ => (x + w * 0.5, y + h * 0.5),
     }
 }
 
-/// Projects a new host logical rectangle (offset preserved) onto the guest
-/// window rectangle in guest points, starting from the guest/host rectangles
-/// captured when the resize began.
-pub(super) fn guest_resize_rect(start_guest: Rect, start_host: Rect, new_host: Rect) -> Rect {
-    let left = start_guest
-        .x
-        .saturating_add(new_host.x.saturating_sub(start_host.x));
-    let top = start_guest
-        .y
-        .saturating_add(new_host.y.saturating_sub(start_host.y));
-    let right = start_guest
-        .right()
-        .saturating_add(new_host.right().saturating_sub(start_host.right()));
-    let bottom = start_guest
-        .bottom()
-        .saturating_add(new_host.bottom().saturating_sub(start_host.bottom()));
-    Rect::new(
-        left,
-        top,
-        (right.saturating_sub(left)).max(1),
-        (bottom.saturating_sub(top)).max(1),
-    )
+/// Maps a real host click to a guest display point for `edge`, so the
+/// synthetic drag starts where the user actually pressed instead of jumping
+/// to the edge midpoint. Edges stay 1 pt inside the dragged edge and at least
+/// 4 pt away from the perpendicular edges; corners use the fixed 4 pt inset.
+pub(super) fn guest_resize_grab_from_click(
+    edge: ResizeEdge,
+    rect: Rect,
+    client_x: f64,
+    client_y: f64,
+    client_size: (u32, u32),
+) -> (f64, f64) {
+    if !edge.moves_left() && !edge.moves_right() && !edge.moves_top() && !edge.moves_bottom() {
+        return guest_corner_grab(edge, rect);
+    }
+    let (local_x, local_y) = client_to_guest_local(client_x, client_y, client_size, rect);
+    let abs_x = f64::from(rect.x) + local_x;
+    let abs_y = f64::from(rect.y) + local_y;
+    let left = f64::from(rect.x);
+    let top = f64::from(rect.y);
+    let right = f64::from(rect.right());
+    let bottom = f64::from(rect.bottom());
+    let min_x = left + CORNER_GRAB_INSET_PT;
+    let max_x = (right - CORNER_GRAB_INSET_PT).max(min_x);
+    let min_y = top + CORNER_GRAB_INSET_PT;
+    let max_y = (bottom - CORNER_GRAB_INSET_PT).max(min_y);
+    match edge {
+        ResizeEdge::Left => (left + EDGE_GRAB_INSET_PT, abs_y.clamp(min_y, max_y)),
+        ResizeEdge::Right => (right - EDGE_GRAB_INSET_PT, abs_y.clamp(min_y, max_y)),
+        ResizeEdge::Top => (abs_x.clamp(min_x, max_x), top + EDGE_GRAB_INSET_PT),
+        ResizeEdge::Bottom => (abs_x.clamp(min_x, max_x), bottom - EDGE_GRAB_INSET_PT),
+        _ => guest_corner_grab(edge, rect),
+    }
 }
 
-/// Destination/source crop for painting a stale DIB 1:1 into a resized client,
-/// anchored to the right and/or bottom edges. Returns
-/// `(dst_x, dst_y, src_x, src_y, width, height)`.
-pub(super) fn anchored_blit_geometry(
-    dib_w: u32,
-    dib_h: u32,
-    client_w: u32,
-    client_h: u32,
-    anchor_right: bool,
-    anchor_bottom: bool,
-) -> Option<(i32, i32, i32, i32, i32, i32)> {
-    if dib_w == 0 || dib_h == 0 || client_w == 0 || client_h == 0 {
-        return None;
+/// Computes the host logical rectangle for a drag of `edge` by `(dx, dy)`
+/// logical pixels from `start`, keeping the anchored edges stable and
+/// enforcing [`MIN_HOST_SIZE_PT`] on both axes.
+pub(super) fn proposed_host_rect(edge: ResizeEdge, start: Rect, dx: i32, dy: i32) -> Rect {
+    let left = start.x;
+    let top = start.y;
+    let right = start.right().max(left.saturating_add(MIN_HOST_SIZE_PT));
+    let bottom = start.bottom().max(top.saturating_add(MIN_HOST_SIZE_PT));
+    let mut new_left = left;
+    let mut new_top = top;
+    let mut new_right = right;
+    let mut new_bottom = bottom;
+    if edge.moves_left() {
+        new_left = left
+            .saturating_add(dx)
+            .min(right.saturating_sub(MIN_HOST_SIZE_PT));
     }
-    let raw_dx = if anchor_right {
-        i64::from(client_w) - i64::from(dib_w)
+    if edge.moves_right() {
+        new_right = right
+            .saturating_add(dx)
+            .max(new_left.saturating_add(MIN_HOST_SIZE_PT));
+    }
+    if edge.moves_top() {
+        new_top = top
+            .saturating_add(dy)
+            .min(bottom.saturating_sub(MIN_HOST_SIZE_PT));
+    }
+    if edge.moves_bottom() {
+        new_bottom = bottom
+            .saturating_add(dy)
+            .max(new_top.saturating_add(MIN_HOST_SIZE_PT));
+    }
+    Rect::from_corners(new_left, new_top, new_right, new_bottom)
+}
+
+/// Moves the grabbed guest point by the host logical displacement of the
+/// edges driven by `edge`, so the guest resize follows the host 1:1 without
+/// jumping when the window is clamped at its minimum size.
+pub(super) fn guest_pointer_target(
+    edge: ResizeEdge,
+    grab: (f64, f64),
+    start_host: Rect,
+    new_host: Rect,
+) -> (f64, f64) {
+    let dx = if edge.moves_left() {
+        new_host.x - start_host.x
+    } else if edge.moves_right() {
+        new_host.right() - start_host.right()
     } else {
         0
     };
-    let raw_dy = if anchor_bottom {
-        i64::from(client_h) - i64::from(dib_h)
+    let dy = if edge.moves_top() {
+        new_host.y - start_host.y
+    } else if edge.moves_bottom() {
+        new_host.bottom() - start_host.bottom()
     } else {
         0
     };
-    let dst_x = raw_dx.max(0);
-    let dst_y = raw_dy.max(0);
-    let src_x = (-raw_dx).max(0);
-    let src_y = (-raw_dy).max(0);
-    let width = (i64::from(client_w) - dst_x).min(i64::from(dib_w) - src_x);
-    let height = (i64::from(client_h) - dst_y).min(i64::from(dib_h) - src_y);
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    Some((
-        i32::try_from(dst_x).ok()?,
-        i32::try_from(dst_y).ok()?,
-        i32::try_from(src_x).ok()?,
-        i32::try_from(src_y).ok()?,
-        i32::try_from(width).ok()?,
-        i32::try_from(height).ok()?,
-    ))
+    (grab.0 + f64::from(dx), grab.1 + f64::from(dy))
 }
 
 fn guest_pointer_move(surface: SurfaceId, guest_x: f64, guest_y: f64) -> PresentEvent {
@@ -286,7 +324,7 @@ fn guest_pointer_move(surface: SurfaceId, guest_x: f64, guest_y: f64) -> Present
     })
 }
 
-fn emit_pointer_move(win: &Window, guest_x: f64, guest_y: f64) {
+fn emit_guest_pointer_move(win: &Window, guest_x: f64, guest_y: f64) {
     win.emit(guest_pointer_move(win.surface, guest_x, guest_y));
 }
 
@@ -298,18 +336,26 @@ fn emit_pointer_button(win: &Window, down: bool) {
     }));
 }
 
-/// Captures the starting geometry for an app-window edge resize.
-pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge) -> bool {
+/// Starts a capture-driven resize from the actual mouse-down point.
+pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge, lparam: LPARAM) -> bool {
     if !win.is_app() {
         return false;
     }
     let Some(visible) = win.placement.as_ref().map(|p| p.visible_rect) else {
         return false;
     };
+    let Some((client_x, client_y)) = client_point_from_screen(hwnd, lparam) else {
+        return false;
+    };
     let mut rect = RECT::default();
-    // SAFETY: `hwnd` is the live app window of this surface and `rect` is a
-    // valid RECT output.
+    // SAFETY: `hwnd` is the live app window and `rect` is a valid RECT output.
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a valid POINT output and GetCursorPos has no
+    // preconditions.
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return false;
     }
     let scale = mapping::sanitize_scale(win.host_scale);
@@ -319,169 +365,160 @@ pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge) -> bo
         mapping::physical_to_logical(rect.right, scale),
         mapping::physical_to_logical(rect.bottom, scale),
     );
+    let grab = guest_resize_grab_from_click(edge, visible, client_x, client_y, win.client_phys);
+    // SAFETY: `hwnd` is live; capture delivers mouse move/up messages here
+    // even while the cursor leaves the window.
+    unsafe { SetCapture(hwnd) };
     win.sizing_edge = Some(edge);
-    win.app_resize_transition = true;
-    win.resize_pointer_down = false;
-    win.resize_last_guest = None;
+    win.resize_start_cursor = Some((cursor.x, cursor.y));
     win.resize_start_guest = Some(visible);
     win.resize_start_host = Some(start_host);
-    win.paint_anchor_right = matches!(
-        edge,
-        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
-    );
-    win.paint_anchor_bottom = matches!(
-        edge,
-        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
-    );
+    win.resize_last_host = Some(start_host);
+    win.resize_pointer_down = true;
+    win.resize_last_guest = Some(grab);
+    win.in_move = true;
+    emit_guest_pointer_move(win, grab.0, grab.1);
+    emit_pointer_button(win, true);
+    win.emit(PresentEvent::ResizeActive {
+        surface: win.surface,
+        active: true,
+    });
     true
 }
 
-/// Handles one `WM_SIZING` step: on the first step presses the guest pointer
-/// at the grabbed edge, then moves it to the edge point of the proposed
-/// window rectangle.
-pub(super) fn handle_sizing(win: &mut Window, lparam: LPARAM) {
+/// Handles one `WM_MOUSEMOVE` while the host resize owns mouse capture.
+pub(super) fn handle_mouse_move(win: &mut Window) {
     let Some(edge) = win.sizing_edge else {
         return;
     };
-    if lparam.0 == 0 {
-        return;
-    }
-    // SAFETY: WM_SIZING passes a valid RECT pointer in lParam; the window
-    // procedure copies it immediately.
-    let proposed = unsafe { *(lparam.0 as *const RECT) };
-    let scale = mapping::sanitize_scale(win.host_scale);
-    let new_host = Rect::from_corners(
-        mapping::physical_to_logical(proposed.left, scale),
-        mapping::physical_to_logical(proposed.top, scale),
-        mapping::physical_to_logical(proposed.right, scale),
-        mapping::physical_to_logical(proposed.bottom, scale),
-    );
-    let (Some(start_guest), Some(start_host)) = (win.resize_start_guest, win.resize_start_host)
+    let (Some(start_cursor), Some(start_host)) = (win.resize_start_cursor, win.resize_start_host)
     else {
         return;
     };
-    if !win.resize_pointer_down {
-        let (grab_x, grab_y) = guest_resize_grab(edge, start_guest);
-        emit_pointer_move(win, grab_x, grab_y);
-        emit_pointer_button(win, true);
-        win.resize_pointer_down = true;
-        win.resize_last_guest = Some((grab_x, grab_y));
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a valid POINT output and GetCursorPos has no
+    // preconditions.
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
     }
-    let target = guest_resize_rect(start_guest, start_host, new_host);
-    let (guest_x, guest_y) = guest_resize_grab(edge, target);
-    if win.resize_last_guest != Some((guest_x, guest_y)) {
-        emit_pointer_move(win, guest_x, guest_y);
-        win.resize_last_guest = Some((guest_x, guest_y));
+    let scale = mapping::sanitize_scale(win.host_scale);
+    let dx = mapping::physical_to_logical(cursor.x.saturating_sub(start_cursor.0), scale);
+    let dy = mapping::physical_to_logical(cursor.y.saturating_sub(start_cursor.1), scale);
+    let new_host = proposed_host_rect(edge, start_host, dx, dy);
+    if win.resize_last_host == Some(new_host) {
+        return;
     }
-    // Borderless popups have no sizing frame, so the default sizing loop
-    // proposes rectangles without moving the window. Apply the proposed
-    // rectangle ourselves while suppressing user-geometry events; the guest
-    // follows through the synthetic pointer drag above.
+    win.resize_last_host = Some(new_host);
+    let Some(grab) = win.resize_last_guest else {
+        return;
+    };
+    let target = guest_pointer_target(edge, grab, start_host, new_host);
+    if win.resize_last_guest != Some(target) {
+        emit_guest_pointer_move(win, target.0, target.1);
+        win.resize_last_guest = Some(target);
+    }
+    let phys = mapping::logical_rect_to_physical(new_host, scale);
     let previous_suppress = win.suppress_user_events;
     win.suppress_user_events = true;
-    // SAFETY: `win.hwnd` is the live window currently in its size loop; the
-    // rectangle comes from the WM_SIZING proposal and no z-order/activation
-    // change is requested.
+    // SAFETY: `win.hwnd` is live; the window keeps its z-order and activation
+    // while `WM_SIZE` refreshes client bounds and rounded region without
+    // emitting user geometry events.
     let _ = unsafe {
         SetWindowPos(
             win.hwnd,
             None,
-            proposed.left,
-            proposed.top,
-            proposed.right.saturating_sub(proposed.left),
-            proposed.bottom.saturating_sub(proposed.top),
+            phys.x,
+            phys.y,
+            phys.w,
+            phys.h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
     win.suppress_user_events = previous_suppress;
 }
 
-/// Releases the synthetic guest pointer when a host resize loop ends and
-/// starts the reconciliation grace window.
-pub(super) fn finish_resize(win: &mut Window) {
+fn clear_resize_state(win: &mut Window) -> bool {
     if win.sizing_edge.is_none() {
+        return false;
+    }
+    win.sizing_edge = None;
+    win.resize_start_cursor = None;
+    win.resize_start_guest = None;
+    win.resize_start_host = None;
+    win.resize_last_host = None;
+    win.resize_last_guest = None;
+    true
+}
+
+/// Ends a host resize after the mouse button was released, releases the
+/// synthetic guest button and starts the reconciliation guard.
+pub(super) fn finish_resize(win: &mut Window) {
+    handle_mouse_move(win);
+    if !clear_resize_state(win) {
         return;
     }
     if win.resize_pointer_down {
         emit_pointer_button(win, false);
         win.resize_pointer_down = false;
     }
-    win.sizing_edge = None;
-    win.resize_last_guest = None;
-    win.resize_start_guest = None;
-    win.resize_start_host = None;
+    win.in_move = false;
     win.last_target_phys = None;
     win.resize_guard_until = Some(Instant::now() + Duration::from_millis(RESIZE_GUARD_MS));
+    win.emit(PresentEvent::ResizeActive {
+        surface: win.surface,
+        active: false,
+    });
+    win.emit(PresentEvent::GeometrySettled {
+        surface: win.surface,
+    });
+    // SAFETY: `hwnd` is live; state was cleared before releasing capture so
+    // the resulting `WM_CAPTURECHANGED` cannot end the resize twice.
+    let _ = unsafe { ReleaseCapture() };
+}
+
+/// Ends a host resize when mouse capture is lost (alt-tab, focus change).
+pub(super) fn handle_capture_changed(win: &mut Window) {
+    if !clear_resize_state(win) {
+        return;
+    }
+    if win.resize_pointer_down {
+        emit_pointer_button(win, false);
+        win.resize_pointer_down = false;
+    }
+    win.in_move = false;
+    win.last_target_phys = None;
+    win.resize_guard_until = Some(Instant::now() + Duration::from_millis(RESIZE_GUARD_MS));
+    win.emit(PresentEvent::ResizeActive {
+        surface: win.surface,
+        active: false,
+    });
     win.emit(PresentEvent::GeometrySettled {
         surface: win.surface,
     });
 }
 
-/// Drops an edge-resize state that never entered a Windows size loop.
+/// Releases the synthetic guest pointer when a resizing window is hidden or
+/// destroyed without a normal button release.
 pub(super) fn cancel_resize(win: &mut Window) {
-    if win.sizing_edge.is_none() {
+    if !clear_resize_state(win) {
         return;
     }
     if win.resize_pointer_down {
         emit_pointer_button(win, false);
         win.resize_pointer_down = false;
     }
-    win.sizing_edge = None;
-    win.resize_last_guest = None;
-    win.resize_start_guest = None;
-    win.resize_start_host = None;
-    win.app_resize_transition = false;
-    win.paint_anchor_right = false;
-    win.paint_anchor_bottom = false;
+    win.in_move = false;
+    win.last_target_phys = None;
+    win.emit(PresentEvent::ResizeActive {
+        surface: win.surface,
+        active: false,
+    });
 }
 
 /// Whether the post-resize reconciliation guard is still active.
 pub(super) fn reconcile_guard_active(win: &Window) -> bool {
     win.resize_guard_until
         .is_some_and(|until| Instant::now() < until)
-}
-
-/// Paints the old DIB 1:1 anchored inside a resized client area, leaving any
-/// newly exposed area black without stretching the stale frame.
-pub(super) fn paint_anchored(
-    hdc: HDC,
-    dib: &Dib,
-    client_w: u32,
-    client_h: u32,
-    anchor_right: bool,
-    anchor_bottom: bool,
-) {
-    let (Ok(width), Ok(height)) = (i32::try_from(client_w), i32::try_from(client_h)) else {
-        return;
-    };
-    // SAFETY: `hdc` is the paint DC for the live window; BLACKNESS needs no
-    // GDI object and the rectangle is the client area.
-    let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
-    let Some((dst_x, dst_y, src_x, src_y, copy_w, copy_h)) = anchored_blit_geometry(
-        dib.width(),
-        dib.height(),
-        client_w,
-        client_h,
-        anchor_right,
-        anchor_bottom,
-    ) else {
-        return;
-    };
-    // SAFETY: `hdc` is the paint DC and `dib.hdc()` is the memory DC holding
-    // a DIB of `dib.width() x dib.height()`; the crop lies inside it.
-    let _ = unsafe {
-        BitBlt(
-            hdc,
-            dst_x,
-            dst_y,
-            copy_w,
-            copy_h,
-            Some(dib.hdc()),
-            src_x,
-            src_y,
-            SRCCOPY,
-        )
-    };
 }
 
 /// Delay before the synthetic Option-click zoom sequence is emitted so a
@@ -587,7 +624,6 @@ mod tests {
     use reims_stream::types::app_surface_id;
     use windows::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-        SC_SIZE,
     };
 
     #[test]
@@ -639,32 +675,75 @@ mod tests {
     }
 
     #[test]
-    fn resize_hits_map_to_codes_cursors_and_sc_size_commands() {
+    fn edge_resize_hit_is_symmetrical_across_all_four_edges() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let (width, height) = (400_u32, 300_u32);
+            let band = (EDGE_BAND_SCALE * f64::from(scale)).max(EDGE_BAND_MIN_PX);
+            for distance in [0.0, 0.5, band * 0.5, band, band + 0.5, band + 2.0] {
+                let mid_x = f64::from(width) * 0.5;
+                let mid_y = f64::from(height) * 0.5;
+                let left = edge_resize_hit(distance, mid_y, width, height, scale);
+                let right =
+                    edge_resize_hit(f64::from(width) - distance, mid_y, width, height, scale);
+                let top = edge_resize_hit(mid_x, distance, width, height, scale);
+                let bottom =
+                    edge_resize_hit(mid_x, f64::from(height) - distance, width, height, scale);
+                assert_eq!(
+                    left.is_some(),
+                    right.is_some(),
+                    "left/right symmetry at distance {distance}"
+                );
+                assert_eq!(
+                    top.is_some(),
+                    bottom.is_some(),
+                    "top/bottom symmetry at distance {distance}"
+                );
+                assert_eq!(
+                    left.map(|edge| edge.moves_left()),
+                    right.map(|edge| edge.moves_right()),
+                    "opposite horizontal edges at distance {distance}"
+                );
+                assert_eq!(
+                    top.map(|edge| edge.moves_top()),
+                    bottom.map(|edge| edge.moves_bottom()),
+                    "opposite vertical edges at distance {distance}"
+                );
+                assert_eq!(
+                    left.is_some(),
+                    top.is_some(),
+                    "horizontal/vertical band widths at distance {distance}"
+                );
+                if distance <= band {
+                    assert_eq!(left, Some(ResizeEdge::Left));
+                    assert_eq!(right, Some(ResizeEdge::Right));
+                    assert_eq!(top, Some(ResizeEdge::Top));
+                    assert_eq!(bottom, Some(ResizeEdge::Bottom));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_hits_map_to_codes_cursors_and_edge_kinds() {
         let cases = [
-            (ResizeEdge::Left, HTLEFT, ResizeCursorKind::We, 1),
-            (ResizeEdge::Right, HTRIGHT, ResizeCursorKind::We, 2),
-            (ResizeEdge::Top, HTTOP, ResizeCursorKind::Ns, 3),
-            (ResizeEdge::Bottom, HTBOTTOM, ResizeCursorKind::Ns, 6),
-            (ResizeEdge::TopLeft, HTTOPLEFT, ResizeCursorKind::Nwse, 4),
+            (ResizeEdge::Left, HTLEFT, ResizeCursorKind::We),
+            (ResizeEdge::Right, HTRIGHT, ResizeCursorKind::We),
+            (ResizeEdge::Top, HTTOP, ResizeCursorKind::Ns),
+            (ResizeEdge::Bottom, HTBOTTOM, ResizeCursorKind::Ns),
+            (ResizeEdge::TopLeft, HTTOPLEFT, ResizeCursorKind::Nwse),
             (
                 ResizeEdge::BottomRight,
                 HTBOTTOMRIGHT,
                 ResizeCursorKind::Nwse,
-                8,
             ),
-            (ResizeEdge::TopRight, HTTOPRIGHT, ResizeCursorKind::Nesw, 5),
-            (
-                ResizeEdge::BottomLeft,
-                HTBOTTOMLEFT,
-                ResizeCursorKind::Nesw,
-                7,
-            ),
+            (ResizeEdge::TopRight, HTTOPRIGHT, ResizeCursorKind::Nesw),
+            (ResizeEdge::BottomLeft, HTBOTTOMLEFT, ResizeCursorKind::Nesw),
         ];
-        for (edge, code, cursor, offset) in cases {
+        for (edge, code, cursor) in cases {
             assert_eq!(hit_code(edge), code);
             assert_eq!(edge_from_hit(code), Some(edge));
             assert_eq!(resize_cursor_for_hit(code), Some(cursor));
-            assert_eq!(sc_size_command(edge), SC_SIZE as usize + offset);
+            assert_eq!(resize_cursor_for_edge(edge), cursor);
         }
         assert_eq!(resize_cursor_for_hit(HTLEFT), Some(ResizeCursorKind::We));
         assert_eq!(edge_from_hit(0), None);
@@ -672,40 +751,147 @@ mod tests {
     }
 
     #[test]
-    fn resize_grab_points_inset_edges_and_rounded_corners() {
+    fn corner_grab_points_inset_rounded_corners() {
         let rect = Rect::new(100, 80, 400, 300);
-        assert_eq!(guest_resize_grab(ResizeEdge::Left, rect), (101.0, 230.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::Right, rect), (499.0, 230.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::Top, rect), (300.0, 81.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::Bottom, rect), (300.0, 379.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::TopLeft, rect), (104.0, 84.0));
-        assert_eq!(guest_resize_grab(ResizeEdge::TopRight, rect), (496.0, 84.0));
+        assert_eq!(guest_corner_grab(ResizeEdge::TopLeft, rect), (104.0, 84.0));
+        assert_eq!(guest_corner_grab(ResizeEdge::TopRight, rect), (496.0, 84.0));
         assert_eq!(
-            guest_resize_grab(ResizeEdge::BottomLeft, rect),
+            guest_corner_grab(ResizeEdge::BottomLeft, rect),
             (104.0, 376.0)
         );
         assert_eq!(
-            guest_resize_grab(ResizeEdge::BottomRight, rect),
+            guest_corner_grab(ResizeEdge::BottomRight, rect),
             (496.0, 376.0)
         );
     }
 
     #[test]
-    fn resize_rect_follows_new_host_edges_with_constant_offset() {
-        let start_guest = Rect::new(100, 80, 400, 300);
-        let start_host = Rect::new(150, 130, 400, 300);
-        // Drag right edge 40 px right.
-        let right = guest_resize_rect(start_guest, start_host, Rect::new(150, 130, 440, 300));
-        assert_eq!(right, Rect::new(100, 80, 440, 300));
-        // Drag left edge 30 px left: left moves, right stays fixed.
-        let left = guest_resize_rect(start_guest, start_host, Rect::new(120, 130, 430, 300));
-        assert_eq!(left, Rect::new(70, 80, 430, 300));
-        // Drag top-left corner up and left.
-        let corner = guest_resize_rect(start_guest, start_host, Rect::new(130, 110, 420, 320));
-        assert_eq!(corner, Rect::new(80, 60, 420, 320));
-        // Guest can shrink to a different minimum than the host.
-        let shrunk = guest_resize_rect(start_guest, start_host, Rect::new(200, 200, 200, 150));
-        assert_eq!(shrunk, Rect::new(150, 150, 200, 150));
+    fn edge_grab_uses_the_clicked_point_and_avoids_midpoints_and_corners() {
+        let rect = Rect::new(100, 80, 400, 300);
+        let client = (800, 600);
+        // Bottom edge pressed far from center (client x = 720 -> guest x = 460).
+        let bottom = guest_resize_grab_from_click(ResizeEdge::Bottom, rect, 720.0, 598.0, client);
+        assert_eq!(bottom.1, 379.0);
+        assert!((bottom.0 - 460.0).abs() < 1e-9);
+        assert_ne!(bottom.0, 300.0, "must not jump to the edge midpoint");
+        // Top edge pressed near the left corner; symmetric clamping.
+        let top = guest_resize_grab_from_click(ResizeEdge::Top, rect, 0.0, 2.0, client);
+        assert_eq!(top.1, 81.0);
+        assert_eq!(top.0, 104.0, "clamped 4 pt away from the left corner");
+        // Left/right edges keep the clicked y, clamped away from corners.
+        let left = guest_resize_grab_from_click(ResizeEdge::Left, rect, 1.0, 590.0, client);
+        assert_eq!(left.0, 101.0);
+        assert_eq!(left.1, 375.0);
+        let right = guest_resize_grab_from_click(ResizeEdge::Right, rect, 799.0, 4.0, client);
+        assert_eq!(right.0, 499.0);
+        assert_eq!(right.1, 84.0);
+        // Corners use the fixed 4 pt inset regardless of click position.
+        assert_eq!(
+            guest_resize_grab_from_click(ResizeEdge::TopLeft, rect, 0.0, 0.0, client),
+            (104.0, 84.0)
+        );
+        assert_eq!(
+            guest_resize_grab_from_click(ResizeEdge::BottomRight, rect, 800.0, 600.0, client),
+            (496.0, 376.0)
+        );
+    }
+
+    #[test]
+    fn proposed_host_rect_follows_each_edge_and_clamps_minimum_size() {
+        let start = Rect::new(150, 130, 400, 300);
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Right, start, 40, 0),
+            Rect::new(150, 130, 440, 300)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Left, start, -30, 0),
+            Rect::new(120, 130, 430, 300)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Top, start, 0, -25),
+            Rect::new(150, 105, 400, 325)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Bottom, start, 0, 50),
+            Rect::new(150, 130, 400, 350)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::TopLeft, start, -20, -10),
+            Rect::new(130, 120, 420, 310)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::BottomRight, start, 20, 10),
+            Rect::new(150, 130, 420, 310)
+        );
+        // Anchored edges stay stable when the dragged edge hits the minimum.
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Right, start, -1000, 0),
+            Rect::new(150, 130, MIN_HOST_SIZE_PT, 300)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Left, start, 1000, 0),
+            Rect::new(start.right() - MIN_HOST_SIZE_PT, 130, MIN_HOST_SIZE_PT, 300)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Top, start, 0, 1000),
+            Rect::new(
+                150,
+                start.bottom() - MIN_HOST_SIZE_PT,
+                400,
+                MIN_HOST_SIZE_PT
+            )
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::Bottom, start, 0, -1000),
+            Rect::new(150, 130, 400, MIN_HOST_SIZE_PT)
+        );
+        assert_eq!(
+            proposed_host_rect(ResizeEdge::BottomRight, start, -1000, -1000),
+            Rect::new(150, 130, MIN_HOST_SIZE_PT, MIN_HOST_SIZE_PT)
+        );
+    }
+
+    #[test]
+    fn guest_pointer_target_moves_only_along_dragged_edges() {
+        let start = Rect::new(150, 130, 400, 300);
+        let grab = (420.0, 350.0);
+        assert_eq!(
+            guest_pointer_target(
+                ResizeEdge::Bottom,
+                grab,
+                start,
+                Rect::new(150, 130, 400, 350)
+            ),
+            (420.0, 400.0)
+        );
+        assert_eq!(
+            guest_pointer_target(ResizeEdge::Top, grab, start, Rect::new(150, 110, 400, 320)),
+            (420.0, 330.0)
+        );
+        assert_eq!(
+            guest_pointer_target(
+                ResizeEdge::Right,
+                grab,
+                start,
+                Rect::new(150, 130, 420, 300)
+            ),
+            (440.0, 350.0)
+        );
+        assert_eq!(
+            guest_pointer_target(
+                ResizeEdge::TopLeft,
+                grab,
+                start,
+                Rect::new(130, 100, 420, 330)
+            ),
+            (400.0, 320.0)
+        );
+        // Minimum-size clamp keeps the pointer target at the clamped edge.
+        let clamped = proposed_host_rect(ResizeEdge::Bottom, start, 0, -1000);
+        assert_eq!(
+            guest_pointer_target(ResizeEdge::Bottom, grab, start, clamped),
+            (420.0, 114.0)
+        );
     }
 
     #[test]
@@ -720,35 +906,6 @@ mod tests {
             }
             other => panic!("expected guest-absolute pointer move, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn anchored_paint_geometry_keeps_content_at_the_grab_edge() {
-        // Top-left anchor: old frame at (0, 0), new area stays black.
-        assert_eq!(
-            anchored_blit_geometry(400, 300, 500, 350, false, false),
-            Some((0, 0, 0, 0, 400, 300))
-        );
-        // Left edge dragged: anchor right/bottom, old frame stays at the far edge.
-        assert_eq!(
-            anchored_blit_geometry(400, 300, 500, 350, true, true),
-            Some((100, 50, 0, 0, 400, 300))
-        );
-        // Shrinking with right anchor crops the old frame from the right.
-        assert_eq!(
-            anchored_blit_geometry(400, 300, 300, 200, true, false),
-            Some((0, 0, 100, 0, 300, 200))
-        );
-        // Top-only anchor keeps the bottom edge anchored horizontally? No: y anchored bottom.
-        assert_eq!(
-            anchored_blit_geometry(400, 300, 500, 300, false, true),
-            Some((0, 0, 0, 0, 400, 300))
-        );
-        assert_eq!(
-            anchored_blit_geometry(400, 300, 400, 350, false, true),
-            Some((0, 50, 0, 0, 400, 300))
-        );
-        assert_eq!(anchored_blit_geometry(0, 300, 100, 100, false, false), None);
     }
 
     #[test]

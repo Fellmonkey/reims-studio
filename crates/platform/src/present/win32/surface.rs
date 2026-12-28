@@ -186,14 +186,13 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         last_target_phys: Some(physical),
         in_move: false,
         sizing_edge: None,
+        resize_start_cursor: None,
         resize_start_guest: None,
         resize_start_host: None,
+        resize_last_host: None,
         resize_pointer_down: false,
         resize_last_guest: None,
         resize_guard_until: None,
-        app_resize_transition: false,
-        paint_anchor_right: false,
-        paint_anchor_bottom: false,
         zoom_timer_pending: false,
         rounded,
         owned: Vec::new(),
@@ -406,9 +405,6 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
                 (*raw).suppress_user_events = previous_suppress;
                 (*raw).last_target_phys = Some(target_phys);
                 (*raw).applied_logical_origin = (target_logical.x, target_logical.y);
-                (*raw).app_resize_transition = false;
-                (*raw).paint_anchor_right = false;
-                (*raw).paint_anchor_bottom = false;
                 (*raw).resize_guard_until = None;
             }
             refresh_client_phys(raw);
@@ -572,6 +568,7 @@ pub(super) fn hide_surface(raw: *mut Window) {
     }
     // SAFETY: `raw` is live and the window belongs to this thread.
     unsafe {
+        resize::cancel_resize(&mut *raw);
         (*raw).suppress_user_events = true;
         let _ = ShowWindow(hwnd, SW_HIDE);
         (*raw).suppress_user_events = false;
