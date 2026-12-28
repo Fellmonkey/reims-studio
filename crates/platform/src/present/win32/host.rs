@@ -257,7 +257,6 @@ impl HostState {
                 created.push(placement.surface);
             }
         }
-        surface::restack_if_needed(self, &placements);
         let mut repaint = Vec::new();
         for surface_blits in &blits {
             self.present_surface(surface_blits, &frames, &mut repaint);
@@ -267,6 +266,7 @@ impl HostState {
                 surface::show_surface(raw);
             }
         }
+        surface::restack_if_needed(self, &placements);
         for hwnd in repaint {
             // SAFETY: `hwnd` belonged to a live surface window when queued;
             // a paint request on a destroyed window is harmless.
