@@ -252,12 +252,16 @@ session resync. Guest-driven geometry changes pass a 100 ms settle guard
 immediately while the user is moving or resizing that surface; surfaces whose
 visible region grows (for example below a window that shrinks back or moves
 away) are exposed too so the revealed pixels are repainted from the master
-frame, while an actively moved window itself is not re-exposed on every step:
-its already painted surface buffer is kept frozen during the drag (master
-pixels may still show the old placement or overlapping guest windows), and a
-full expose resyncs it 160 ms after the move ends once pending geometry and the
-host reconciliation guard have settled. A clipped move that changes the visible
-crop exposes the rebuilt buffer right away. A user move/resize event only
+frame, while an active host move freezes every surface buffer: the window
+layout can lead or lag the master framebuffer while the guest window moves, so
+no master slices are copied into any surface until the move ends. After the
+drop the engine requests a full (non-incremental) RFB refresh and, once the
+fresh full frame arrives and geometry/reconciliation settle, clears and repaints
+every surface from that synchronized frame (a clipped move that rebuilt its
+buffer keeps its immediate expose). Ownerless app sheets and small ownerless
+popups are promoted to App nodes so panels such as a sign-in dialog or the
+guest clipboard HUD have their own host surface instead of being baked into
+other windows' master crops. A user move/resize event only
 reports the geometry effect. Own surface windows are restacked only
 inside their own z-order band (anchored below a foreign window or the active
 foreign foreground window, never `HWND_TOPMOST`) and only when the desired guest
@@ -351,7 +355,10 @@ applied immediately during the active resize so fresh frames keep flowing, and
 a completed drag reconciles the host rectangle to the final guest bounds after
 a short guard). Focusing a host surface selects the smart modifier context from
 that surface's application bundle (terminal bundles keep raw Ctrl) with the
-guest frontmost app as fallback; in App windows focus emits a raise effect and
+guest frontmost app as fallback; in App windows the host Windows/Super key is
+mapped to None and keys pressed while it is held are suppressed so Windows
+hotkeys stay on the host while Ctrl still acts as Cmd outside terminals. In App
+windows focus emits a raise effect and
 submits the guest's `raise_window` job without moving the guest pointer, and
 when the focused window is not the frontmost window of its application the
 engine cycles the app's windows with `Cmd+`` (bounded) until that window is

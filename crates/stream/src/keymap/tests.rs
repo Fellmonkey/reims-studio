@@ -246,14 +246,17 @@ fn smart_config_selects_profiles() {
     let safari = ModifierContext {
         bundle: Some("com.apple.Safari".to_owned()),
         is_terminal: false,
+        keep_host_super: false,
     };
     let terminal = ModifierContext {
         bundle: Some("com.apple.Terminal".to_owned()),
         is_terminal: false,
+        keep_host_super: false,
     };
     let flagged = ModifierContext {
         bundle: Some("com.example.Shell".to_owned()),
         is_terminal: true,
+        keep_host_super: false,
     };
     let unknown = ModifierContext::default();
 
@@ -280,6 +283,18 @@ fn smart_config_selects_profiles() {
     };
     assert_eq!(mac.config_for(&base, &terminal), ModifierMap::macos());
 
+    let host_super = ModifierContext {
+        bundle: Some("com.apple.Safari".to_owned()),
+        is_terminal: false,
+        keep_host_super: true,
+    };
+    let raw_kept = raw.config_for(&base, &host_super);
+    assert_eq!(raw_kept.super_key, ModifierTarget::None);
+    assert_eq!(raw_kept.ctrl, base.ctrl);
+    let mac_kept = mac.config_for(&base, &host_super);
+    assert_eq!(mac_kept.super_key, ModifierTarget::None);
+    assert_eq!(mac_kept.ctrl, ModifierTarget::Meta);
+
     let custom = SmartModifierConfig {
         mode: SmartModifierMode::Smart,
         terminal_bundles: vec!["com.example.Term".to_owned()],
@@ -287,10 +302,12 @@ fn smart_config_selects_profiles() {
     assert!(custom.is_terminal(&ModifierContext {
         bundle: Some("com.example.Term".to_owned()),
         is_terminal: false,
+        keep_host_super: false,
     }));
     assert!(!custom.is_terminal(&ModifierContext {
         bundle: Some("com.apple.Terminal".to_owned()),
         is_terminal: false,
+        keep_host_super: false,
     }));
     assert_eq!(SmartModifierMode::default(), SmartModifierMode::Smart);
 }
@@ -398,6 +415,7 @@ fn smart_control_and_super_share_guest_qcode() {
     let ctx = ModifierContext {
         bundle: Some("com.apple.Safari".to_owned()),
         is_terminal: false,
+        keep_host_super: false,
     };
     let map = config.config_for(&ModifierMap::raw(), &ctx);
     assert_eq!(map, ModifierMap::macos());
@@ -435,11 +453,49 @@ fn smart_control_and_super_share_guest_qcode() {
 }
 
 #[test]
+fn app_windows_mode_keeps_windows_super_for_the_host() {
+    let config = SmartModifierConfig::default();
+    let ctx = ModifierContext {
+        bundle: Some("com.apple.Safari".to_owned()),
+        is_terminal: false,
+        keep_host_super: true,
+    };
+    let map = config.config_for(&ModifierMap::raw(), &ctx);
+    assert_eq!(map.super_key, ModifierTarget::None);
+    assert_eq!(map.ctrl, ModifierTarget::Meta);
+    let mut state = KeymapState::new();
+    assert!(press(&mut state, HostKey::MetaLeft, &map).is_empty());
+    assert!(press(&mut state, HostKey::A, &map).is_empty());
+    assert!(release(&mut state, HostKey::A, &map).is_empty());
+    assert!(release(&mut state, HostKey::MetaLeft, &map).is_empty());
+    // Modifiers and keys held together with the host Super key are suppressed.
+    assert!(press(&mut state, HostKey::MetaLeft, &map).is_empty());
+    assert!(press(&mut state, HostKey::ControlLeft, &map).is_empty());
+    assert!(press(&mut state, HostKey::V, &map).is_empty());
+    assert!(state.held_guest_qcodes().is_empty());
+    assert!(release(&mut state, HostKey::V, &map).is_empty());
+    assert!(release(&mut state, HostKey::ControlLeft, &map).is_empty());
+    assert!(release(&mut state, HostKey::MetaLeft, &map).is_empty());
+    // Ctrl still works as the Windows-style shortcut modifier (Cmd in macOS).
+    assert_eq!(
+        press(&mut state, HostKey::ControlLeft, &map),
+        vec![key("meta_l", true)]
+    );
+    assert_eq!(press(&mut state, HostKey::C, &map), vec![key("c", true)]);
+    assert_eq!(release(&mut state, HostKey::C, &map), vec![key("c", false)]);
+    assert_eq!(
+        release(&mut state, HostKey::ControlLeft, &map),
+        vec![key("meta_l", false)]
+    );
+}
+
+#[test]
 fn terminal_profile_keeps_ctrl() {
     let config = SmartModifierConfig::default();
     let ctx = ModifierContext {
         bundle: Some("com.googlecode.iterm2".to_owned()),
         is_terminal: false,
+        keep_host_super: false,
     };
     let map = config.config_for(&ModifierMap::macos(), &ctx);
     let mut state = KeymapState::new();

@@ -51,7 +51,7 @@ impl Engine {
         if ready {
             self.frame_dirty = true;
         }
-        if self.resize_reconcile.is_empty() && self.move_resync.is_empty() {
+        if self.resize_reconcile.is_empty() && self.hard_resync.is_none() {
             return;
         }
         let mut due = Vec::new();
@@ -86,23 +86,16 @@ impl Engine {
             self.force_present = true;
             self.frame_dirty = true;
         }
-        if !self.move_resync.is_empty() {
-            let due: Vec<SurfaceId> = self
-                .move_resync
-                .iter()
-                .filter(|(surface, deadline)| {
-                    now >= **deadline
-                        && !self.active_moves.contains(surface)
-                        && self.pending_geometry.is_empty()
-                        && self.resize_reconcile.is_empty()
-                })
-                .map(|(surface, _)| *surface)
-                .collect();
-            for surface in due {
-                self.move_resync.remove(&surface);
-                if self.visible_surfaces.contains(&surface) {
-                    self.move_resync_expose.insert(surface);
-                }
+        if let Some(pending) = self.hard_resync.as_ref() {
+            let idle = self.active_moves.is_empty()
+                && self.active_resizes.is_empty()
+                && self.pending_geometry.is_empty()
+                && self.resize_reconcile.is_empty();
+            let ready = pending.full_ready || now >= pending.fallback_at;
+            if idle && ready {
+                self.hard_resync = None;
+                self.clean_fill_dirty.clear();
+                self.redraw_all = true;
                 self.force_present = true;
                 self.frame_dirty = true;
             }
@@ -127,6 +120,7 @@ impl Engine {
             self.clean_fill_dirty.clear();
             self.active_resizes.clear();
             self.active_moves.clear();
+            self.hard_resync = None;
             self.geometry_immediate = false;
             return exposed;
         }

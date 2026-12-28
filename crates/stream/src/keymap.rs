@@ -127,6 +127,9 @@ pub struct ModifierContext {
     pub bundle: Option<String>,
     /// Set by the caller when the front application is a terminal.
     pub is_terminal: bool,
+    /// Keep the host Super/Windows key for the host OS instead of forwarding
+    /// it (and combinations held with it) to the guest.
+    pub keep_host_super: bool,
 }
 
 impl SmartModifierConfig {
@@ -136,9 +139,12 @@ impl SmartModifierConfig {
     /// - `Mac` always returns [`ModifierMap::macos`].
     /// - `Smart` returns [`ModifierMap::raw`] for terminals and
     ///   [`ModifierMap::macos`] otherwise.
+    ///
+    /// In every mode [`ModifierContext::keep_host_super`] clears the host
+    /// Super target so the Windows/Command key is not forwarded to the guest.
     #[must_use]
     pub fn config_for(&self, base: &ModifierMap, ctx: &ModifierContext) -> ModifierMap {
-        match self.mode {
+        let mut map = match self.mode {
             SmartModifierMode::Raw => *base,
             SmartModifierMode::Mac => ModifierMap::macos(),
             SmartModifierMode::Smart => {
@@ -148,7 +154,11 @@ impl SmartModifierConfig {
                     ModifierMap::macos()
                 }
             }
+        };
+        if ctx.keep_host_super {
+            map.super_key = ModifierTarget::None;
         }
+        map
     }
 
     /// Returns `true` when `ctx` is a terminal context: either flagged
@@ -382,6 +392,15 @@ impl KeymapState {
             return Vec::new();
         }
         let modifier = is_modifier_key(key);
+        let host_super_held = self
+            .held_host
+            .keys()
+            .any(|held| matches!(held, HostKey::MetaLeft | HostKey::MetaRight));
+        if map.super_key == ModifierTarget::None && host_super_held {
+            self.held_host
+                .insert(key, PressedHost { guest_qcode: None });
+            return Vec::new();
+        }
         let qcode = if modifier {
             modifier_qcode(map, key)
         } else {

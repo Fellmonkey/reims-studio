@@ -717,6 +717,62 @@ fn active_move_suppresses_master_blits_and_resyncs_after_release() {
     rig.shutdown();
 }
 
+#[test]
+fn active_move_freezes_overlapping_surfaces_until_full_resync() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let front = app_surface_id(42);
+    let back = app_surface_id(43);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![
+            app_window(42, 100, 80, 400, 300),
+            app_window(43, 150, 120, 600, 450),
+        ],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, front) && placements_with_surface(plan, back)
+        })
+        .expect("initial plan");
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface: front,
+        active: true,
+    });
+    rig.rfb.queue_update(120, 100, 80, 80, 0xCC);
+    let frozen = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision && plan.blits.is_empty()
+        })
+        .expect("moving one window must freeze every surface buffer");
+    assert!(blits_of(&frozen, front).is_none());
+    assert!(blits_of(&frozen, back).is_none());
+
+    rig.backend.send_event(PresentEvent::MoveActive {
+        surface: front,
+        active: false,
+    });
+    rig.backend
+        .send_event(PresentEvent::GeometrySettled { surface: front });
+    let resynced = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > frozen.revision
+                && placement(plan, front).is_some_and(|p| {
+                    !p.fb_rect.is_empty()
+                        && blits_of(plan, front).is_some_and(|blits| {
+                            master_ops_cover(blits, Rect::new(0, 0, p.fb_rect.w, p.fb_rect.h))
+                        })
+                })
+                && blits_of(plan, back).is_some_and(|blits| !blits.ops.is_empty())
+        })
+        .expect("full resync must expose every visible surface");
+    assert!(placement(&resynced, back).is_some());
+    rig.shutdown();
+}
+
 fn wait_until_qmp_abs(rig: &Rig, x: u16, y: u16) -> bool {
     let deadline = std::time::Instant::now() + T;
     loop {

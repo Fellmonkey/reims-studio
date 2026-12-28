@@ -16,16 +16,16 @@ use reims_stream::session_sm::{FailureReason, SessionEvent, SessionPhase};
 use reims_stream::types::{MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent};
 
 use super::occlusion_flow::visible_region_grew;
-use super::rfb_io::{RfbFailure, RfbNotice};
-use super::runtime::{Engine, lock_frame};
+use super::rfb_io::{RfbCommand, RfbFailure, RfbNotice};
+use super::runtime::{Engine, PendingResync, lock_frame};
 use super::types::EngineEffect;
 use super::window_feed::WindowUpdate;
 
 /// Lowest application surface id (`app_surface_id(0) + 1`).
 const FIRST_APP_SURFACE_ID: u64 = 1_u64 << 32;
-/// Delay after a host move ends before asking the guest to redraw the moved
-/// window and resync its surface buffer from the settled master frame.
-const MOVE_RESYNC_DELAY_MS: u64 = 160;
+/// Fallback delay for the post-move full framebuffer resync when no full RFB
+/// frame has arrived yet.
+const RESYNC_FALLBACK_MS: u64 = 300;
 
 /// Cache id (guest window id) of an application surface, when cacheable.
 fn cache_id(surface: SurfaceId) -> Option<u32> {
@@ -192,8 +192,6 @@ impl Engine {
         self.pending_geometry.remove(&surface);
         self.active_resizes.remove(&surface);
         self.active_moves.remove(&surface);
-        self.move_resync.remove(&surface);
-        self.move_resync_expose.remove(&surface);
         self.resize_reconcile.remove(&surface);
         self.clear_traffic_state(surface);
         self.visible_regions.remove(&surface);
@@ -240,6 +238,7 @@ impl Engine {
         self.input.set_context(ModifierContext {
             bundle,
             is_terminal: false,
+            keep_host_super: self.view == StreamView::AppWindows,
         });
     }
 
@@ -273,8 +272,7 @@ impl Engine {
         self.clean_fill_dirty.clear();
         self.active_resizes.clear();
         self.active_moves.clear();
-        self.move_resync.clear();
-        self.move_resync_expose.clear();
+        self.hard_resync = None;
         self.rebuild_tree(now);
         self.mark_redraw_all();
         self.snapshot_dirty = true;
@@ -301,8 +299,7 @@ impl Engine {
             self.clean_fill_dirty.clear();
             self.active_resizes.clear();
             self.active_moves.clear();
-            self.move_resync.clear();
-            self.move_resync_expose.clear();
+            self.hard_resync = None;
         }
         self.snapshot_dirty = true;
     }
@@ -382,6 +379,11 @@ impl Engine {
         };
         let frame_rect = Rect::new(0, 0, i32::from(fb_w), i32::from(fb_h));
         let covers_frame = !frame_rect.is_empty() && region_covers_frame(&region, frame_rect);
+        if let Some(pending) = self.hard_resync.as_mut()
+            && (full || covers_frame)
+        {
+            pending.full_ready = true;
+        }
         for pending in self.pending_geometry.values_mut() {
             if full
                 || region
@@ -469,12 +471,16 @@ impl Engine {
                 PresentEvent::MoveActive { surface, active } => {
                     if active {
                         self.active_moves.insert(surface);
-                        self.move_resync.remove(&surface);
-                        self.move_resync_expose.remove(&surface);
+                        self.hard_resync = None;
                     } else {
                         self.active_moves.remove(&surface);
-                        self.move_resync
-                            .insert(surface, now.saturating_add(MOVE_RESYNC_DELAY_MS));
+                        if self.view == StreamView::AppWindows && self.active_moves.is_empty() {
+                            self.hard_resync = Some(PendingResync {
+                                fallback_at: now.saturating_add(RESYNC_FALLBACK_MS),
+                                full_ready: false,
+                            });
+                            self.rfb_send(RfbCommand::RequestFullRefresh);
+                        }
                     }
                     self.frame_dirty = true;
                 }
@@ -567,14 +573,6 @@ impl Engine {
         for (surface, rect) in geometry_exposed {
             if !rect.is_empty() && !expose.iter().any(|(planned, _)| *planned == surface) {
                 expose.push((surface, rect));
-            }
-        }
-        for surface in std::mem::take(&mut self.move_resync_expose) {
-            if let Some(placement) = layout.placements.iter().find(|p| p.surface == surface)
-                && !placement.fb_rect.is_empty()
-                && !expose.iter().any(|(planned, _)| *planned == surface)
-            {
-                expose.push((surface, placement.fb_rect));
             }
         }
         let mut current_visible: Vec<(SurfaceId, Rect, DamageRegion)> = layout
@@ -672,10 +670,16 @@ impl Engine {
                 &cache_fills,
             )
         };
-        if !self.active_moves.is_empty() {
-            // Keep the moved window's already painted buffer while the host
-            // window follows the cursor: master pixels may still show the old
-            // placement or overlapping guest windows until RFB settles.
+        if self.hard_resync.is_some() {
+            // While the full post-move frame is pending, master pixels and
+            // the window layout may be one or more frames apart. Keep every
+            // surface buffer frozen until the full resync replaces them.
+            blits.clear();
+        } else if !self.active_moves.is_empty() {
+            // Freeze every surface while a window moves so layouts that lead
+            // or lag the master frame cannot leak overlapping windows into
+            // other buffers. A clipped move that rebuilt its buffer is the
+            // one case that still needs its new size exposed.
             let allow: BTreeSet<SurfaceId> = plan_placements
                 .iter()
                 .filter(|placement| self.active_moves.contains(&placement.surface))
@@ -689,10 +693,9 @@ impl Engine {
                         .then_some(placement.surface)
                 })
                 .collect();
-            blits.retain(|surface_blits| {
-                !self.active_moves.contains(&surface_blits.surface)
-                    || allow.contains(&surface_blits.surface)
-            });
+            blits.retain(|surface_blits| allow.contains(&surface_blits.surface));
+        } else if !self.active_resizes.is_empty() {
+            blits.retain(|surface_blits| self.active_resizes.contains(&surface_blits.surface));
         }
         self.clean_fill_dirty.clear();
         self.plan_revision = self.plan_revision.saturating_add(1);

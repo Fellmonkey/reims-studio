@@ -245,10 +245,14 @@ impl WindowTree {
     ///   `com.apple.dock`) or [`WindowRole::System`] and are dropped;
     /// - `layer == 0` becomes [`WindowRole::App`];
     /// - `1 <= layer <= 20` becomes a [`WindowRole::Sheet`] owned by the frontmost
-    ///   [`WindowRole::App`] node of the same pid, or is dropped as system when the
-    ///   pid has no app node;
-    /// - `21 <= layer <= 200` becomes a [`WindowRole::Popup`] under the same owner
-    ///   rule;
+    ///   [`WindowRole::App`] node of the same pid, or is promoted to
+    ///   [`WindowRole::App`] when the pid has no app node (a sole sign-in or
+    ///   panel window still needs a host surface so it cannot be baked into
+    ///   other surfaces);
+    /// - `21 <= layer <= 200` becomes a [`WindowRole::Popup`] under the same
+    ///   owner rule; an ownerless popup smaller than the display is promoted to
+    ///   [`WindowRole::App`], while a full-display ownerless popup is dropped
+    ///   as a system overlay;
     /// - `layer > 200` is dropped as system.
     ///
     /// The guest menu bar is never presented as a surface in any view; both
@@ -281,13 +285,14 @@ impl WindowTree {
                         owner,
                         owner_pid: window.pid,
                     },
-                    None => continue,
+                    None => WindowRole::App,
                 },
                 Classified::Popup => match owners.get(&window.pid) {
                     Some(&owner) => WindowRole::Popup {
                         owner,
                         owner_pid: window.pid,
                     },
+                    None if !spans_display(window, display_points) => WindowRole::App,
                     None => continue,
                 },
                 Classified::Filtered => continue,
@@ -386,6 +391,12 @@ fn classify(window: &WindowInfo) -> Classified {
         return Classified::Popup;
     }
     Classified::Filtered
+}
+
+fn spans_display(window: &WindowInfo, display: Size) -> bool {
+    let width = i32::try_from(display.w).unwrap_or(i32::MAX);
+    let height = i32::try_from(display.h).unwrap_or(i32::MAX);
+    window.w >= width && window.h >= height
 }
 
 fn is_system_bundle(bundle: &str) -> bool {

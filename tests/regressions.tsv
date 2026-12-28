@@ -709,3 +709,6 @@ local/708	Dragging a window across monitors drove the synthetic guest pointer in
 local/709	Moving a window across monitors shifted the guest window partly offscreen so the host window shrank to the clipped slice	guest_move_stays_inside_the_guest_display_so_host_keeps_full_size
 local/710	Guest cursor updates replaced the resize cursor during a host edge drag	guest_cursor_updates_do_not_override_active_host_interaction
 local/711	Stale master slices polluted a moved window's surface buffer during host drags	active_move_suppresses_master_blits_and_resyncs_after_release
+local/712	Windows key combinations were forwarded to the guest as Cmd shortcuts and conflicted with Windows hotkeys	app_windows_mode_keeps_windows_super_for_the_host
+local/713	Other surface buffers still consumed stale master frames while a window moved over them	active_move_freezes_overlapping_surfaces_until_full_resync
+local/714	Ownerless app panels such as the FaceTime sign-in sheet or overlayd panel were dropped from the layout and baked into other windows	ownerless_sheets_and_small_popups_are_presented_as_app_windows

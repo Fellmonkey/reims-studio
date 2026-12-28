@@ -379,10 +379,12 @@ leaves `apps.json` and both icon caches alone.
 ### Views and presentation
 
 - **App windows** creates one native host window per visible guest application
-  window, with owned surfaces for sheets and popups; the macOS menu bar strip is
-  never presented as a separate surface. Window titles appear when macOS grants
-  Screen Recording permission; otherwise windows are identified by application
-  name.
+  window, with owned surfaces for sheets and popups; ownerless app panels (an
+  app's sole sign-in or HUD panel such as FaceTime or the guest clipboard panel)
+  are promoted to application windows instead of being left unbounded, and the
+  macOS menu bar strip is never presented as a separate surface. Window titles
+  appear when macOS grants Screen Recording permission; otherwise windows are
+  identified by application name.
 - **Mac mode** presents the full guest display in one native window, including
   the login screen before a user signs in.
 - A view switch reconfigures the presented surfaces in place without
@@ -416,21 +418,22 @@ leaves `apps.json` and both icon caches alone.
   guest window instead of entering macOS fullscreen. The rest of the button
   cluster is swallowed by the host so a stray click cannot reach the guest as a
   raw click. The top title band (guest y < 28 pt, right of the cluster) is a
-  caption: a drag there runs a non-modal mouse-capture move that keeps fresh
-  frames flowing, while a click without drag, a double-click and right/middle
-  clicks are forwarded to the guest. The move drives a matching synthetic guest
-  title-bar drag from the clicked uncovered caption point, so the guest window
-  follows the host window while it stays inside the guest display and the guest
-  compositor repaints the windows it uncovers live; sheets and popups follow
-  their owner. Toward another monitor the guest window stops at its display
-  edge (no synthetic pointer edge-tiling and no clipped host window) while the
-  per-surface host offset absorbs the extra travel, and dragging back realigns
-  guest and host; closing the window resets the offset. The moved window's
-  surface buffer stays frozen during the drag and is resynced by a full expose
-  shortly after the drop, so stale master frames never leak into it; title-bar
-  and border interactions activate the host window first so it stays above
-  foreign windows on the second monitor. The initial position is clamped into
-  the primary work area.
+  caption: a drag there runs a non-modal mouse-capture move, while a click
+  without drag, a double-click and right/middle clicks are forwarded to the
+  guest. The move drives a matching synthetic guest title-bar drag from the
+  clicked uncovered caption point, so the guest window follows the host window
+  while it stays inside the guest display; sheets and popups follow their owner.
+  Toward another monitor the guest window stops at its display edge (no
+  synthetic pointer edge-tiling and no clipped host window) while the
+  per-surface host offset absorbs the extra travel, and dragging back follows
+  the host window until guest and host realign; closing the window resets the
+  offset. During the drag every surface buffer stays frozen so a layout that
+  leads or lags the master frame cannot copy overlapping windows into another
+  window; after the drop the engine requests a full RFB refresh and repaints all
+  surfaces from that fresh full frame once geometry settles. Title-bar and
+  border interactions activate the host window first so it stays above foreign
+  windows on the second monitor. The initial position is clamped into the
+  primary work area.
 - On Windows, App windows also resize from their host edges and corners: edge
   bands and corner zones show the system resize cursors, a non-modal mouse
   capture drag moves the host window with the cursor on all four edges and
@@ -462,7 +465,10 @@ leaves `apps.json` and both icon caches alone.
   chosen from the focused host surface's application bundle (falling back to
   the guest frontmost app when the surface has no bundle): host Ctrl acts as
   guest Cmd outside terminal applications, while known terminal bundles keep
-  raw Ctrl. Focusing an App window raises the guest window through a
+  raw Ctrl. In App windows the host Windows/Super key and any keys held with it
+  are not forwarded to the guest, so Windows key combinations stay with the
+  host hotkeys instead of reaching the guest as Cmd shortcuts. Focusing an App
+  window raises the guest window through a
   non-pointer `raise_window` job and a `RaiseWindow` engine effect (without
   moving the guest pointer) so keys typed right after switching reach that
   window; when the focused window is not the frontmost window of a multi-window

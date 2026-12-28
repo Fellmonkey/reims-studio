@@ -75,6 +75,7 @@ impl Engine {
     pub(super) fn confirm_occlusion(&mut self, now: u64) {
         if !self.active_resizes.is_empty()
             || !self.active_moves.is_empty()
+            || self.hard_resync.is_some()
             || !self.pending_geometry.is_empty()
             || !self.resize_reconcile.is_empty()
         {
@@ -130,6 +131,7 @@ impl Engine {
         // master pixels.
         if !self.active_resizes.is_empty()
             || !self.active_moves.is_empty()
+            || self.hard_resync.is_some()
             || !self.pending_geometry.is_empty()
             || !self.resize_reconcile.is_empty()
         {

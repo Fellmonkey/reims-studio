@@ -78,7 +78,7 @@ fn classification_and_filtering() {
     let tree = WindowTree::build(&snapshot(windows, None, None), StreamView::AppWindows);
     assert_eq!(tree.display_points, Size { w: 1440, h: 900 });
     let ids: Vec<u32> = tree.nodes.iter().map(|node| node.key.window_id).collect();
-    assert_eq!(ids, vec![10, 20, 30, 31, 40, 41]);
+    assert_eq!(ids, vec![10, 20, 30, 31, 40, 41, 60, 61]);
     for (index, node) in tree.nodes.iter().enumerate() {
         assert_eq!(node.z as usize, index);
         assert_eq!(node.surface, app_surface_id(node.key.window_id));
@@ -117,13 +117,17 @@ fn classification_and_filtering() {
             owner_pid: 200
         }
     );
+    // Ownerless panels from apps without an on-screen app window still get a
+    // host surface so they cannot be baked into other surfaces.
+    assert_eq!(tree.nodes[6].role, WindowRole::App);
+    assert_eq!(tree.nodes[7].role, WindowRole::App);
     assert!(!tree.nodes[1].visible);
     assert!(!tree.nodes[1].on_screen);
     assert!(tree.nodes[0].visible);
 
     let apps: Vec<u32> = tree.app_nodes().map(|node| node.key.window_id).collect();
-    assert_eq!(apps, vec![10, 20]);
-    assert_eq!(tree.visible_app_count(), 1);
+    assert_eq!(apps, vec![10, 20, 60, 61]);
+    assert_eq!(tree.visible_app_count(), 3);
     assert!(tree.node(app_surface_id(40)).is_some());
     assert!(tree.node(app_surface_id(1)).is_none());
 }
@@ -206,7 +210,7 @@ fn front_app_priority_rules() {
     let mut hidden = window(20, 200, 0, "com.example.Notes", "Notes");
     hidden.minimized = true;
     let windows = vec![
-        window(30, 300, 3, "com.example.Sheet", "SheetApp"),
+        window(30, 100, 3, "com.example.Safari", "Safari"),
         window(10, 100, 0, "com.example.Safari", "Safari"),
         hidden,
     ];
@@ -293,6 +297,26 @@ fn window_key_equality_and_hash_use_window_id_only() {
         hasher.finish()
     };
     assert_eq!(hash(&a), hash(&b));
+}
+
+#[test]
+fn ownerless_sheets_and_small_popups_are_presented_as_app_windows() {
+    let sheet = window(10, 200, 8, "com.apple.FaceTime", "FaceTime");
+    let mut popup = window(20, 300, 25, "", "overlayd");
+    popup.w = 400;
+    popup.h = 300;
+    let mut full_overlay = window(30, 400, 21, "", "SystemOverlay");
+    full_overlay.w = 1440;
+    full_overlay.h = 900;
+    let tree = WindowTree::build(
+        &snapshot(vec![sheet, popup, full_overlay], None, None),
+        StreamView::AppWindows,
+    );
+    assert_eq!(tree.nodes.len(), 2);
+    assert_eq!(tree.nodes[0].surface, app_surface_id(10));
+    assert_eq!(tree.nodes[0].role, WindowRole::App);
+    assert_eq!(tree.nodes[1].surface, app_surface_id(20));
+    assert_eq!(tree.nodes[1].role, WindowRole::App);
 }
 
 #[test]
