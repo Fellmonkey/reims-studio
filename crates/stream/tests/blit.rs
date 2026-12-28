@@ -269,9 +269,15 @@ fn expose_adds_visible_ops_and_sets_clears() {
 fn cache_fills_are_disjoint_from_master_and_each_other() {
     let surface = app_surface_id(7);
     let fb = rect(10, 10, 40, 30);
-    let layout = layout_with(vec![placement(surface, 7, 0, fb)]);
+    let occluder_a = rect(20, 15, 20, 15);
+    let occluder_b = rect(12, 12, 4, 4);
+    let layout = layout_with(vec![
+        placement(app_surface_id(5), 5, 0, occluder_a),
+        placement(app_surface_id(6), 6, 0, occluder_b),
+        placement(surface, 7, 1, fb),
+    ]);
     let sizes = dst_size(&layout);
-    let damage = DamageRegion::from_rect(rect(20, 15, 10, 10));
+    let damage = DamageRegion::from_rect(rect(12, 12, 6, 6));
     let mut fill = DamageRegion::empty();
     fill.add(fb);
     fill.add(rect(25, 20, 10, 10));
@@ -283,24 +289,31 @@ fn cache_fills_are_disjoint_from_master_and_each_other() {
         &[],
         &[(surface, &fill)],
     );
-    assert_eq!(plan.len(), 1);
-    let entry = &plan[0];
-    assert!(!entry.clears);
-    assert_eq!(entry.ops.len(), 5);
-    let master_op = entry
-        .ops
+    let entry = plan
         .iter()
-        .find(|op| op.source == BlitSource::Master)
-        .unwrap();
-    assert_eq!(master_op.src, rect(20, 15, 10, 10));
-    assert_eq!((master_op.dst_x, master_op.dst_y), (10, 5));
+        .find(|entry| entry.surface == surface)
+        .expect("target surface");
+    assert!(!entry.clears);
+    // Master ops cover the damaged visible part; cache ops cover only the two
+    // occluded areas (never currently visible pixels).
+    assert_eq!(entry.ops.len(), 4);
+    assert_eq!(
+        entry
+            .ops
+            .iter()
+            .filter(|op| op.source == BlitSource::Master)
+            .count(),
+        2
+    );
+    let visible = visible_fb_region(&layout, surface);
     let cache_ops: Vec<&BlitOp> = entry
         .ops
         .iter()
         .filter(|op| op.source == BlitSource::Window(surface))
         .collect();
-    assert_eq!(cache_ops.len(), 4);
+    assert_eq!(cache_ops.len(), 2);
     let mut rects: Vec<Rect> = Vec::new();
+    let mut covered_occluded_area = 0_i64;
     for op in &entry.ops {
         let dst_rect = rect(
             i32::try_from(op.dst_x).unwrap(),
@@ -323,9 +336,14 @@ fn cache_fills_are_disjoint_from_master_and_each_other() {
                 usize::try_from(op.src.y).unwrap() * 160 + usize::try_from(op.src.x).unwrap() * 4
             );
             assert!(blit_in_bounds(op, 40 * 30 * 4, 40 * 30 * 4));
-            // local source coordinates plus fb origin stay inside the clean fill region
             let master_rect = rect(fb.x + op.src.x, fb.y + op.src.y, op.src.w, op.src.h);
             assert!(fb.intersection(master_rect) == master_rect);
+            for y in master_rect.y..master_rect.bottom() {
+                for x in master_rect.x..master_rect.right() {
+                    assert!(!visible.contains_point(x, y));
+                }
+            }
+            covered_occluded_area += master_rect.area();
         }
         assert!(blit_in_bounds(op, 100 * 100 * 4, 40 * 30 * 4));
     }
@@ -334,14 +352,20 @@ fn cache_fills_are_disjoint_from_master_and_each_other() {
             assert!(rects[i].intersection(rects[j]).is_empty());
         }
     }
-    assert_eq!(rects.iter().map(|r| r.area()).sum::<i64>(), 40 * 30);
+    assert_eq!(covered_occluded_area, occluder_a.area() + occluder_b.area());
 }
 
 #[test]
 fn cache_fills_drop_when_master_budget_is_full() {
     let surface = app_surface_id(3);
     let fb = rect(0, 0, 100, 100);
-    let layout = layout_with(vec![placement(surface, 3, 0, fb)]);
+    // A front surface covers the bottom strip, so a cache fill can only ever
+    // paint those occluded pixels.
+    let occluder = rect(0, 80, 100, 20);
+    let layout = layout_with(vec![
+        placement(app_surface_id(2), 2, 0, occluder),
+        placement(surface, 3, 1, fb),
+    ]);
     let sizes = dst_size(&layout);
     let mut damage = DamageRegion::empty();
     for row in 0..4 {
@@ -359,9 +383,12 @@ fn cache_fills_drop_when_master_budget_is_full() {
         &[],
         &[(surface, &fill)],
     );
-    assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].ops.len(), 16);
-    assert!(plan[0].ops.iter().all(|op| op.source == BlitSource::Master));
+    let entry = plan
+        .iter()
+        .find(|entry| entry.surface == surface)
+        .expect("target surface");
+    assert_eq!(entry.ops.len(), 16);
+    assert!(entry.ops.iter().all(|op| op.source == BlitSource::Master));
 
     // With slack in the budget, cache ops are capped to the remaining slots.
     let mut lighter = DamageRegion::empty();
@@ -377,17 +404,28 @@ fn cache_fills_drop_when_master_budget_is_full() {
         &[],
         &[(surface, &fill)],
     );
-    assert_eq!(plan.len(), 1);
-    assert!(plan[0].ops.len() <= 16);
-    let master_count = plan[0]
+    let entry = plan
+        .iter()
+        .find(|entry| entry.surface == surface)
+        .expect("target surface");
+    assert!(entry.ops.len() <= 16);
+    let master_count = entry
         .ops
         .iter()
         .filter(|op| op.source == BlitSource::Master)
         .count();
     assert_eq!(master_count, 10);
-    assert!(plan[0].ops.len() > 10);
+    assert_eq!(entry.ops.len(), 11);
+    assert_eq!(
+        entry
+            .ops
+            .iter()
+            .filter(|op| op.source == BlitSource::Window(surface))
+            .count(),
+        1
+    );
     let mut dst_rects = Vec::new();
-    for op in &plan[0].ops {
+    for op in &entry.ops {
         dst_rects.push(rect(
             i32::try_from(op.dst_x).unwrap(),
             i32::try_from(op.dst_y).unwrap(),
@@ -397,8 +435,8 @@ fn cache_fills_drop_when_master_budget_is_full() {
     }
     for i in 0..dst_rects.len() {
         for j in (i + 1)..dst_rects.len() {
-            let a = &plan[0].ops[i];
-            let b = &plan[0].ops[j];
+            let a = &entry.ops[i];
+            let b = &entry.ops[j];
             if a.source != b.source {
                 assert!(dst_rects[i].intersection(dst_rects[j]).is_empty());
             }
@@ -497,6 +535,151 @@ fn cache_fills_apply_to_fully_occluded_surface() {
             .sum::<i64>(),
         40 * 30
     );
+}
+
+#[test]
+fn expose_cache_fills_only_repaint_occluded_pixels() {
+    let top = app_surface_id(1);
+    let bottom = app_surface_id(2);
+    let top_fb = rect(40, 30, 80, 50);
+    let bottom_fb = rect(20, 20, 100, 70);
+    let layout = layout_with(vec![
+        placement(top, 1, 0, top_fb),
+        placement(bottom, 2, 1, bottom_fb),
+    ]);
+    let sizes = dst_size(&layout);
+    let expose = [(bottom, rect(0, 0, 200, 100))];
+    // Clean cache covers the entire exposed surface, including currently
+    // visible pixels; stale cache data must not be used there.
+    let fill = DamageRegion::from_rect(bottom_fb);
+    let plan = plan_blits(
+        &layout,
+        &DamageRegion::empty(),
+        (200, 100),
+        &sizes,
+        &expose,
+        &[(bottom, &fill)],
+    );
+    assert_eq!(plan.len(), 1);
+    let entry = &plan[0];
+    assert_eq!(entry.surface, bottom);
+    assert!(entry.clears);
+    let visible = visible_fb_region(&layout, bottom);
+    assert_eq!(visible.area(), bottom_fb.area() - top_fb.area());
+
+    let mut master_area = 0_i64;
+    let mut cache_area = 0_i64;
+    let mut master_rects = Vec::new();
+    let mut cache_rects = Vec::new();
+    for op in &entry.ops {
+        let master_rect = rect(op.src.x, op.src.y, op.src.w, op.src.h);
+        let dst_rect = rect(
+            i32::try_from(op.dst_x).unwrap(),
+            i32::try_from(op.dst_y).unwrap(),
+            op.src.w,
+            op.src.h,
+        );
+        match op.source {
+            BlitSource::Master => {
+                for y in master_rect.y..master_rect.bottom() {
+                    for x in master_rect.x..master_rect.right() {
+                        assert!(visible.contains_point(x, y));
+                    }
+                }
+                master_area += master_rect.area();
+                master_rects.push(master_rect);
+            }
+            BlitSource::Window(surface) => {
+                assert_eq!(surface, bottom);
+                let cache_master = rect(
+                    bottom_fb.x + op.src.x,
+                    bottom_fb.y + op.src.y,
+                    op.src.w,
+                    op.src.h,
+                );
+                for y in cache_master.y..cache_master.bottom() {
+                    for x in cache_master.x..cache_master.right() {
+                        assert!(!visible.contains_point(x, y));
+                    }
+                }
+                cache_area += cache_master.area();
+                cache_rects.push(cache_master);
+            }
+        }
+        assert!(blit_in_bounds(op, 200 * 100 * 4, 100 * 70 * 4));
+        let local_rect = match op.source {
+            BlitSource::Master => rect(
+                master_rect.x - bottom_fb.x,
+                master_rect.y - bottom_fb.y,
+                master_rect.w,
+                master_rect.h,
+            ),
+            BlitSource::Window(_) => rect(op.src.x, op.src.y, op.src.w, op.src.h),
+        };
+        assert_eq!(dst_rect, local_rect);
+    }
+    assert_eq!(master_area, visible.area());
+    assert_eq!(cache_area, top_fb.area());
+    for a in &cache_rects {
+        for b in &master_rects {
+            assert!(a.intersection(*b).is_empty());
+        }
+        for b in &cache_rects {
+            if a != b {
+                assert!(a.intersection(*b).is_empty());
+            }
+        }
+    }
+    assert_eq!(master_area + cache_area, bottom_fb.area());
+}
+
+#[test]
+fn master_ops_are_unaffected_by_visible_clipping_of_cache_fills() {
+    let surface = app_surface_id(7);
+    let fb = rect(10, 10, 40, 30);
+    let layout = layout_with(vec![placement(surface, 7, 0, fb)]);
+    let sizes = dst_size(&layout);
+    let damage = DamageRegion::from_rect(rect(20, 15, 10, 10));
+    let fill = DamageRegion::from_rect(fb);
+    let without_cache = plan_blits(&layout, &damage, (100, 100), &sizes, &[], &[]);
+    let with_cache = plan_blits(
+        &layout,
+        &damage,
+        (100, 100),
+        &sizes,
+        &[],
+        &[(surface, &fill)],
+    );
+    assert_eq!(without_cache, with_cache);
+    assert_eq!(with_cache[0].ops.len(), 1);
+    assert_eq!(with_cache[0].ops[0].source, BlitSource::Master);
+}
+
+#[test]
+fn fully_occluded_cache_fill_survives_damage_and_expose() {
+    let front = app_surface_id(1);
+    let back = app_surface_id(2);
+    let fb = rect(0, 0, 40, 30);
+    let layout = layout_with(vec![placement(front, 1, 0, fb), placement(back, 2, 1, fb)]);
+    let sizes = dst_size(&layout);
+    let damage = DamageRegion::from_rect(fb);
+    let fill = DamageRegion::from_rect(fb);
+    let plan = plan_blits(
+        &layout,
+        &damage,
+        (40, 30),
+        &sizes,
+        &[(back, fb)],
+        &[(back, &fill)],
+    );
+    let entry = plan
+        .iter()
+        .find(|entry| entry.surface == back)
+        .expect("back surface");
+    assert!(entry.clears);
+    assert_eq!(entry.ops.len(), 1);
+    assert_eq!(entry.ops[0].source, BlitSource::Window(back));
+    assert_eq!(entry.ops[0].src, rect(0, 0, 40, 30));
 }
 
 #[test]
@@ -839,6 +1022,17 @@ proptest! {
                         prop_assert!(i32::try_from(op.src_stride).unwrap() == placement.fb_rect.w * 4);
                         prop_assert!(local.right() <= placement.fb_rect.w);
                         prop_assert!(local.bottom() <= placement.fb_rect.h);
+                        let master_rect = rect(
+                            placement.fb_rect.x + local.x,
+                            placement.fb_rect.y + local.y,
+                            local.w,
+                            local.h,
+                        );
+                        for y in master_rect.y..master_rect.bottom() {
+                            for x in master_rect.x..master_rect.right() {
+                                prop_assert!(!visible.contains_point(x, y));
+                            }
+                        }
                         cache_dst.push(dst_rect);
                     }
                 }

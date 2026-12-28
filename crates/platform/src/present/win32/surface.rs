@@ -5,6 +5,7 @@
     reason = "Win32 window creation, positioning, icon messages and OLE drop-target registration are unsafe by their APIs; every block carries a SAFETY comment"
 )]
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,11 +15,12 @@ use reims_stream::types::{Rect, SurfaceId};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, ICON_BIG, ICON_SMALL, IsIconic, SW_HIDE, SW_SHOWNOACTIVATE,
+    CreateWindowExW, DestroyWindow, EnumWindows, GW_HWNDPREV, GetForegroundWindow, GetWindow,
+    HWND_TOP, ICON_BIG, ICON_SMALL, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
     WM_SETICON,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 
 use super::super::PresentFault;
 use super::super::mapping;
@@ -507,7 +509,6 @@ pub(super) fn destroy_surface(state: &mut HostState, surface: SurfaceId) {
         // sends the destroy messages synchronously while `raw` is still alive.
         let _ = unsafe { DestroyWindow(hwnd) };
     }
-    state.last_z_order.retain(|entry| *entry != surface);
     state.drop_enabled.remove(&surface);
     // SAFETY: `raw` is still a live Window allocation; detach it from its
     // owner's list before reclaiming it.
@@ -581,39 +582,192 @@ pub(super) fn hide_surface(raw: *mut Window) {
     }
 }
 
-/// Applies the desired front-to-back order when it changed.
+/// Snapshot of one own surface window's z-order eligibility.
+#[derive(Debug, Clone, Copy)]
+struct OwnWindowState {
+    hwnd: HWND,
+    visible: bool,
+    iconic: bool,
+}
+
+impl OwnWindowState {
+    /// Hidden and iconic windows are excluded from restacking: positioning an
+    /// iconic window could restore it.
+    fn active(&self) -> bool {
+        !self.hwnd.0.is_null() && self.visible && !self.iconic
+    }
+}
+
+struct EnumOwnContext<'a> {
+    active: &'a HashSet<*mut c_void>,
+    top_down: Vec<HWND>,
+}
+
+/// `EnumWindows` visits top-level windows in top-to-bottom z-order.
+unsafe extern "system" fn collect_active_own_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to a live `EnumOwnContext` on the caller's stack
+    // for the whole `EnumWindows` call.
+    let context = unsafe { &mut *(lparam.0 as *mut EnumOwnContext<'_>) };
+    if context.active.contains(&hwnd.0) {
+        context.top_down.push(hwnd);
+    }
+    BOOL(1)
+}
+
+fn own_window_states(state: &HostState) -> HashMap<SurfaceId, OwnWindowState> {
+    let mut states = HashMap::with_capacity(state.windows.len());
+    for (&surface, &raw) in &state.windows {
+        // SAFETY: every pointer in `state.windows` is a live Window.
+        let hwnd = unsafe { (*raw).hwnd };
+        if hwnd.0.is_null() {
+            continue;
+        }
+        // SAFETY: `hwnd` is a live window handle; both queries are read-only.
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        states.insert(
+            surface,
+            OwnWindowState {
+                hwnd,
+                visible,
+                iconic,
+            },
+        );
+    }
+    states
+}
+
+fn active_own_hwnds(states: &HashMap<SurfaceId, OwnWindowState>) -> HashSet<*mut c_void> {
+    states
+        .values()
+        .filter(|state| state.active())
+        .map(|state| state.hwnd.0)
+        .collect()
+}
+
+/// Front-to-back order of active own windows named by `ids`.
+fn desired_own_order<I: IntoIterator<Item = SurfaceId>>(
+    ids: I,
+    states: &HashMap<SurfaceId, OwnWindowState>,
+) -> Vec<HWND> {
+    ids.into_iter()
+        .filter_map(|id| states.get(&id))
+        .filter(|state| state.active())
+        .map(|state| state.hwnd)
+        .collect()
+}
+
+/// Whether the actual top-to-bottom own order differs from the desired
+/// front-to-back order.
+fn needs_restack(desired: &[HWND], actual: &[HWND]) -> bool {
+    !desired.is_empty() && desired != actual
+}
+
+/// First foreign window directly above `top_own`, skipping any hidden or
+/// iconic own windows that still hold a slot in the z-order.
+fn foreign_preceding(own: &HashSet<*mut c_void>, top_own: HWND) -> Option<HWND> {
+    let mut current = top_own;
+    for _ in 0..own.len() {
+        // SAFETY: `current` is a live window handle returned by EnumWindows or
+        // a previous GetWindow call for a live own surface.
+        let Ok(previous) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+            return None;
+        };
+        if previous.0.is_null() {
+            return None;
+        }
+        if !own.contains(&previous.0) {
+            return Some(previous);
+        }
+        current = previous;
+    }
+    None
+}
+
+/// Chooses the foreign window directly above our own band as the insertion
+/// anchor. `preceding` is the window above the topmost own window in z-order;
+/// `foreground` is the active window when our group is globally topmost.
+fn band_anchor(
+    own: &HashSet<*mut c_void>,
+    preceding: Option<HWND>,
+    foreground: Option<HWND>,
+) -> Option<HWND> {
+    match preceding {
+        Some(hwnd) if !own.contains(&hwnd.0) => Some(hwnd),
+        Some(_) => None,
+        None => foreground.filter(|hwnd| !own.contains(&hwnd.0)),
+    }
+}
+
+/// Builds the `(window, insert_after)` moves that place `desired` in
+/// front-to-back order directly below `anchor`. `None` means `HWND_TOP`.
+fn restack_moves(anchor: Option<HWND>, desired: &[HWND]) -> Vec<(HWND, Option<HWND>)> {
+    let mut insert_after = anchor;
+    let mut moves = Vec::with_capacity(desired.len());
+    for &hwnd in desired {
+        moves.push((hwnd, insert_after));
+        insert_after = Some(hwnd);
+    }
+    moves
+}
+
+/// Reorders our own visible, non-iconic surface windows to match the
+/// front-to-back `placements` order without lifting the whole group above
+/// foreign windows.
 pub(super) fn restack_if_needed(state: &mut HostState, placements: &[SurfacePlacement]) {
-    let order: Vec<SurfaceId> = placements
-        .iter()
-        .filter(|placement| state.windows.contains_key(&placement.surface))
-        .map(|placement| placement.surface)
-        .collect();
-    if order == state.last_z_order {
+    let states = own_window_states(state);
+    let desired = desired_own_order(
+        placements.iter().map(|placement| placement.surface),
+        &states,
+    );
+    if desired.is_empty() {
         return;
     }
-    for surface in order.iter().rev() {
-        if let Some(&raw) = state.windows.get(surface) {
-            // SAFETY: `raw` is a live Window allocation.
-            let hwnd = unsafe { (*raw).hwnd };
-            if hwnd.0.is_null() {
-                continue;
-            }
-            // SAFETY: raises the live window to the top of the z-order
-            // without moving, resizing or activating it.
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            };
-        }
+    let active = active_own_hwnds(&states);
+    let mut context = EnumOwnContext {
+        active: &active,
+        top_down: Vec::new(),
+    };
+    // SAFETY: `EnumWindows` calls `collect_active_own_windows` synchronously
+    // with `lparam` pointing at `context`, which outlives the call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_active_own_windows),
+            LPARAM(std::ptr::from_mut(&mut context) as isize),
+        )
+    };
+    let actual = context.top_down;
+    if !needs_restack(&desired, &actual) {
+        return;
     }
-    state.last_z_order = order;
+    let own: HashSet<*mut c_void> = states.values().map(|state| state.hwnd.0).collect();
+    let preceding = actual
+        .first()
+        .copied()
+        .and_then(|top_own| foreign_preceding(&own, top_own));
+    // SAFETY: `GetForegroundWindow` has no pointer preconditions.
+    let foreground = {
+        let hwnd = unsafe { GetForegroundWindow() };
+        (!hwnd.0.is_null()).then_some(hwnd)
+    };
+    let anchor = band_anchor(&own, preceding, foreground);
+    for (hwnd, insert_after) in restack_moves(anchor, &desired) {
+        // SAFETY: `hwnd` is a live, visible, non-iconic own window;
+        // `insert_after` is a live foreign window, an own window or
+        // `HWND_TOP`. The call never moves, resizes, activates or makes the
+        // window topmost.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(insert_after.unwrap_or(HWND_TOP)),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
 }
 
 /// Sets the window text and updates the stored title.
@@ -667,6 +821,98 @@ pub(super) fn set_icon(raw: *mut Window, icon: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_hwnd(tag: usize) -> HWND {
+        HWND(std::ptr::without_provenance_mut(tag))
+    }
+
+    fn state_for(entries: &[(SurfaceId, HWND, bool, bool)]) -> HashMap<SurfaceId, OwnWindowState> {
+        entries
+            .iter()
+            .map(|&(id, hwnd, visible, iconic)| {
+                (
+                    id,
+                    OwnWindowState {
+                        hwnd,
+                        visible,
+                        iconic,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restack_moves_reorder_inside_the_band_below_a_foreign_anchor() {
+        let foreign = test_hwnd(90);
+        let first = test_hwnd(1);
+        let second = test_hwnd(2);
+        let own: HashSet<*mut c_void> = [first.0, second.0].into_iter().collect();
+        // Actual z-order: [foreign, second, first]; desired: [first, second].
+        assert_eq!(band_anchor(&own, Some(foreign), Some(first)), Some(foreign));
+        let moves = restack_moves(Some(foreign), &[first, second]);
+        assert_eq!(moves, vec![(first, Some(foreign)), (second, Some(first))]);
+    }
+
+    #[test]
+    fn band_anchor_keeps_our_group_on_top_when_own_window_is_foreground() {
+        let first = test_hwnd(1);
+        let second = test_hwnd(2);
+        let own: HashSet<*mut c_void> = [first.0, second.0].into_iter().collect();
+        assert_eq!(band_anchor(&own, None, Some(first)), None);
+        assert_eq!(band_anchor(&own, Some(first), Some(first)), None);
+        assert_eq!(band_anchor(&own, None, None), None);
+    }
+
+    #[test]
+    fn band_anchor_places_group_below_active_foreign_foreground() {
+        let first = test_hwnd(1);
+        let foreign = test_hwnd(90);
+        let own: HashSet<*mut c_void> = [first.0].into_iter().collect();
+        assert_eq!(band_anchor(&own, None, Some(foreign)), Some(foreign));
+        let moves = restack_moves(Some(foreign), &[first]);
+        assert_eq!(moves, vec![(first, Some(foreign))]);
+    }
+
+    #[test]
+    fn already_ordered_and_empty_placements_skip_moves() {
+        let first = test_hwnd(1);
+        let second = test_hwnd(2);
+        assert!(!needs_restack(&[first, second], &[first, second]));
+        assert!(needs_restack(&[first, second], &[second, first]));
+        assert!(!needs_restack(&[], &[second, first]));
+        assert!(needs_restack(&[first], &[]));
+    }
+
+    #[test]
+    fn desired_order_excludes_hidden_and_iconic_windows() {
+        let visible_a = test_hwnd(1);
+        let hidden = test_hwnd(2);
+        let iconic = test_hwnd(3);
+        let visible_b = test_hwnd(4);
+        let states = state_for(&[
+            (10, visible_a, true, false),
+            (20, hidden, false, false),
+            (30, iconic, true, true),
+            (40, visible_b, true, false),
+            (50, test_hwnd(5), false, true),
+        ]);
+        assert_eq!(
+            desired_own_order([10, 20, 30, 40, 50], &states),
+            vec![visible_a, visible_b]
+        );
+        assert_eq!(
+            active_own_hwnds(&states),
+            HashSet::from([visible_a.0, visible_b.0])
+        );
+        assert_eq!(
+            states
+                .values()
+                .map(|state| state.hwnd.0)
+                .collect::<HashSet<_>>(),
+            HashSet::from([visible_a.0, hidden.0, iconic.0, visible_b.0, test_hwnd(5).0])
+        );
+    }
 
     #[test]
     fn clamp_offset_keeps_windows_inside_the_work_area() {

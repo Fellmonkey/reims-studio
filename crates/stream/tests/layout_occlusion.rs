@@ -528,6 +528,92 @@ fn damage_region_is_subtracted_from_clean_and_pending() {
 }
 
 #[test]
+fn invalidate_window_region_only_touches_the_target_window() {
+    let mut cache = cache();
+    cache.observe_stack(&[1, 2], 0);
+    let master = fill_master(6, 30, 20);
+    let frame_a = Rect::new(2, 2, 10, 8);
+    let frame_b = Rect::new(12, 2, 8, 8);
+    let region_a = DamageRegion::from_rect(frame_a);
+    let region_b = DamageRegion::from_rect(frame_b);
+
+    cache.capture(1, frame_a, &region_a, &master, 1, 10);
+    cache.capture(2, frame_b, &region_b, &master, 1, 10);
+    assert_eq!(cache.confirm(2, 20), vec![1, 2]);
+    // Pending captures for both windows, awaiting confirmation.
+    cache.capture(1, frame_a, &region_a, &master, 3, 30);
+    cache.capture(2, frame_b, &region_b, &master, 3, 30);
+    assert_eq!(cache.pending_len(1), 1);
+    assert_eq!(cache.pending_len(2), 1);
+
+    let damage = DamageRegion::from_rect(Rect::new(4, 4, 3, 3));
+    cache.invalidate_window_region(1, &damage);
+    let clean_a = cache.clean_region(1).expect("window 1 cached");
+    assert_eq!(clean_a.area(), frame_a.area() - damage.area());
+    for y in 4..7 {
+        for x in 4..7 {
+            assert!(!clean_a.contains_point(x, y));
+        }
+    }
+    assert!(clean_a.contains_point(3, 4));
+    assert!(clean_a.contains_point(8, 8));
+    assert_eq!(cache.clean_region(2), Some(&region_b));
+    assert_eq!(cache.pending_len(2), 1);
+    // Window 1's pending batch lost the damaged area; confirming it cannot
+    // reintroduce damaged pixels.
+    assert_eq!(cache.confirm(4, 40), vec![1, 2]);
+    let clean_a = cache.clean_region(1).expect("window 1 cached");
+    for rect in damage.rects() {
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                assert!(!clean_a.contains_point(x, y));
+            }
+        }
+    }
+    assert_eq!(cache.clean_region(2), Some(&region_b));
+
+    // Full invalidation of window 1 leaves window 2 intact.
+    cache.invalidate_window_region(1, &region_a);
+    assert!(cache.clean_region(1).unwrap().is_empty());
+    assert_eq!(cache.pending_len(1), 0);
+    assert_eq!(cache.clean_region(2), Some(&region_b));
+    assert_eq!(cache.pending_len(2), 0);
+
+    // Unknown ids and empty damage are no-ops.
+    cache.capture(2, frame_b, &region_b, &master, 5, 50);
+    cache.invalidate_window_region(999, &region_b);
+    cache.invalidate_window_region(2, &DamageRegion::empty());
+    assert_eq!(cache.pending_len(2), 1);
+    assert_eq!(cache.clean_region(2), Some(&region_b));
+}
+
+#[test]
+fn invalidate_window_region_drops_and_trims_pending_batches() {
+    let mut cache = cache();
+    cache.observe_stack(&[1], 0);
+    let master = fill_master(9, 24, 20);
+    let frame = Rect::new(2, 2, 12, 10);
+    let first = DamageRegion::from_rect(Rect::new(2, 2, 4, 4));
+    let second = DamageRegion::from_rect(Rect::new(8, 6, 4, 4));
+    cache.capture(1, frame, &first, &master, 1, 10);
+    cache.capture(1, frame, &second, &master, 2, 11);
+    assert_eq!(cache.pending_len(1), 2);
+
+    cache.invalidate_window_region(1, &first);
+    assert_eq!(cache.pending_len(1), 1); // the whole first batch was dropped
+    cache.invalidate_window_region(1, &DamageRegion::from_rect(Rect::new(8, 6, 2, 2)));
+    assert_eq!(cache.pending_len(1), 2); // trimmed to bottom + right strips
+
+    assert_eq!(cache.confirm(3, 20), vec![1]);
+    let clean = cache.clean_region(1).expect("cached");
+    assert_eq!(clean.area(), 4 * 2 + 2 * 2);
+    assert!(!clean.contains_point(8, 6));
+    assert!(!clean.contains_point(9, 7));
+    assert!(clean.contains_point(10, 8));
+    assert!(clean.contains_point(8, 9));
+}
+
+#[test]
 fn pending_invalidation_drops_unconfirmed_captures_but_keeps_clean() {
     let mut cache = OcclusionCache::new(CacheLimits::default());
     cache.observe_stack(&[1], 0);

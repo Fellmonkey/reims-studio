@@ -122,7 +122,8 @@ pub struct SurfaceBlits {
     /// Target surface.
     pub surface: SurfaceId,
     /// Ops sorted by destination `(y, x)`; coverage is bounded by damage,
-    /// expose, cache fills and the surface's visible region.
+    /// expose, cache fills and the surface's visible region. Master ops cover
+    /// only visible pixels; cache-fill ops cover only occluded pixels.
     pub ops: Vec<BlitOp>,
     /// `true` when the surface was exposed and `ops` cover its whole buffer
     /// with a complete valid frame: the backend may clear the background
@@ -141,8 +142,10 @@ pub struct SurfaceBlits {
 ///   coordinates; destination coordinates are local to the surface buffer
 ///   (`master - fb_rect.origin`).
 /// - Cache-fill ops copy from [`BlitSource::Window`] for each cache-fill
-///   region clipped to the same bounds, minus master-covered pixels (master
-///   wins). Cache ops are disjoint from master ops and from each other.
+///   region clipped to the same bounds, minus master-covered pixels and minus
+///   the surface's currently visible region: cache fills cover only occluded
+///   (non-visible) pixels, while the master frame always wins on visible
+///   pixels. Cache ops are disjoint from master ops and from each other.
 /// - `clears` is `true` only when the surface appears in `expose` and the
 ///   resulting ops cover the whole destination buffer (a complete valid
 ///   frame); incomplete exposes leave it `false`.
@@ -277,6 +280,15 @@ impl PlanContext<'_, '_> {
                     covered.add(rect);
                 }
                 for &cut in covered.rects() {
+                    if pieces.is_empty() {
+                        break;
+                    }
+                    subtract_rects_exact(&mut pieces, cut, MAX_DAMAGE_RECTS);
+                }
+                // Cache fills may only paint pixels that are currently hidden
+                // behind another surface. Visible pixels always come from the
+                // master frame (damage or expose), never from stale cache data.
+                for &cut in visible_allowed.rects() {
                     if pieces.is_empty() {
                         break;
                     }
