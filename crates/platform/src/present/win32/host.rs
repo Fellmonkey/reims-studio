@@ -84,6 +84,9 @@ pub(super) struct HostState {
     pub(super) cursor: HCURSOR,
     owns_cursor: bool,
     arrow: HCURSOR,
+    /// Last desired front-to-back own order enforced by restacking; changes
+    /// only when the guest stack or the set of active surfaces changes.
+    pub(super) last_desired_order: Vec<SurfaceId>,
     pub(super) drop_enabled: HashMap<SurfaceId, bool>,
     last_focus_hint: Option<SurfaceId>,
 }
@@ -104,6 +107,7 @@ impl HostState {
             cursor: arrow,
             owns_cursor: false,
             arrow,
+            last_desired_order: Vec::new(),
             drop_enabled: HashMap::new(),
             last_focus_hint: None,
         }

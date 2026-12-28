@@ -375,6 +375,7 @@ pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge, lpara
     win.resize_start_host = Some(start_host);
     win.resize_last_host = Some(start_host);
     win.resize_pointer_down = true;
+    win.resize_grab_guest = Some(grab);
     win.resize_last_guest = Some(grab);
     win.in_move = true;
     emit_guest_pointer_move(win, grab.0, grab.1);
@@ -409,7 +410,7 @@ pub(super) fn handle_mouse_move(win: &mut Window) {
         return;
     }
     win.resize_last_host = Some(new_host);
-    let Some(grab) = win.resize_last_guest else {
+    let Some(grab) = win.resize_grab_guest else {
         return;
     };
     let target = guest_pointer_target(edge, grab, start_host, new_host);
@@ -446,6 +447,7 @@ fn clear_resize_state(win: &mut Window) -> bool {
     win.resize_start_guest = None;
     win.resize_start_host = None;
     win.resize_last_host = None;
+    win.resize_grab_guest = None;
     win.resize_last_guest = None;
     true
 }

@@ -177,6 +177,8 @@ pub(super) struct Window {
     pub(super) resize_last_host: Option<Rect>,
     /// Whether the synthetic guest pointer is held for this resize.
     pub(super) resize_pointer_down: bool,
+    /// Initial guest pointer grab point captured when the resize began.
+    pub(super) resize_grab_guest: Option<(f64, f64)>,
     /// Last guest point sent to the synthetic resize drag.
     pub(super) resize_last_guest: Option<(f64, f64)>,
     /// Reconciliation guard deadline after a host resize ends.

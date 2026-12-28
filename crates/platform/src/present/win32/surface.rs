@@ -191,6 +191,7 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         resize_start_host: None,
         resize_last_host: None,
         resize_pointer_down: false,
+        resize_grab_guest: None,
         resize_last_guest: None,
         resize_guard_until: None,
         zoom_timer_pending: false,
@@ -713,13 +714,26 @@ fn restack_moves(anchor: Option<HWND>, desired: &[HWND]) -> Vec<(HWND, Option<HW
 /// foreign windows.
 pub(super) fn restack_if_needed(state: &mut HostState, placements: &[SurfacePlacement]) {
     let states = own_window_states(state);
+    let desired_ids: Vec<SurfaceId> = placements
+        .iter()
+        .map(|placement| placement.surface)
+        .filter(|surface| states.get(surface).is_some_and(OwnWindowState::active))
+        .collect();
+    if desired_ids.is_empty() {
+        return;
+    }
+    // Reorder only when the desired guest order (or the set of active
+    // surfaces) changes. A pure host activation change must keep the window
+    // the user switched to on top instead of being undone against a stale
+    // guest order.
+    if state.last_desired_order == desired_ids {
+        return;
+    }
+    state.last_desired_order = desired_ids;
     let desired = desired_own_order(
         placements.iter().map(|placement| placement.surface),
         &states,
     );
-    if desired.is_empty() {
-        return;
-    }
     let active = active_own_hwnds(&states);
     let mut context = EnumOwnContext {
         active: &active,
