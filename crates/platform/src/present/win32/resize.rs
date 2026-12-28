@@ -1,15 +1,17 @@
 //! App-window edge resize geometry and synthetic guest pointer drag.
 //!
-//! A resize is a capture-driven interaction on the surface host thread: the
-//! message pump and Present command loop keep running while the user drags an
-//! edge or corner, so fresh guest frames can update the resized host window
-//! live.
+//! A resize runs inside Windows' native modal size loop (`SC_SIZE` via
+//! `WM_SYSCOMMAND`) on the surface host thread. Each `WM_SIZING` proposal is
+//! streamed to a synthetic guest edge/corner drag, so the guest window
+//! resizes live with the host rectangle. A window timer and `WM_SIZING` drain
+//! queued Present commands during the modal loop so fresh guest frames keep
+//! arriving.
 //!
 //! Limitations: the synthetic edge drag relies on the guest pointer landing
 //! inside the guest window's resize band (clipped/offscreen windows can
-//! miss), guest minimum/maximum sizes can reject the host rectangle (the
-//! engine reconciliation then snaps the host window back to guest bounds),
-//! and Windows snap/maximize shortcuts are not forwarded to the guest.
+//! miss), and guest minimum/maximum sizes or display edges can reject the
+//! host rectangle (the engine reconciliation then snaps the host window back
+//! to guest bounds).
 #![expect(
     unsafe_code,
     reason = "Win32 capture, cursor and window positioning used during app window resizing are Win32 APIs; every block carries a SAFETY comment"
@@ -30,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::super::PresentEvent;
 use super::super::mapping;
+use super::system;
 use super::window::{Window, client_point_from_screen, client_to_guest_local};
 
 /// How long an app window keeps its user rectangle after a host resize ends
@@ -336,8 +339,21 @@ pub(super) fn emit_pointer_button(win: &Window, down: bool) {
     }));
 }
 
-/// Starts a capture-driven resize from the actual mouse-down point.
-pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge, lparam: LPARAM) -> bool {
+/// Whether the 1:1 frame stays glued to the right and/or bottom client edge
+/// for the edge currently being resized.
+pub(super) fn resize_anchor_flags(edge: ResizeEdge) -> (bool, bool) {
+    (edge.moves_left(), edge.moves_top())
+}
+
+/// Prepares a native Windows modal resize loop (`WM_SYSCOMMAND`/`SC_SIZE`)
+/// from the actual click point. The guest pointer press happens on the first
+/// `WM_SIZING` proposal so the synthetic guest drag starts with the loop.
+pub(super) fn prepare_resize(
+    win: &mut Window,
+    hwnd: HWND,
+    edge: ResizeEdge,
+    lparam: LPARAM,
+) -> bool {
     if !win.is_app() {
         return false;
     }
@@ -352,12 +368,6 @@ pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge, lpara
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return false;
     }
-    let mut cursor = POINT::default();
-    // SAFETY: `cursor` is a valid POINT output and GetCursorPos has no
-    // preconditions.
-    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
-        return false;
-    }
     let scale = mapping::sanitize_scale(win.host_scale);
     let start_host = Rect::from_corners(
         mapping::physical_to_logical(rect.left, scale),
@@ -366,77 +376,185 @@ pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge, lpara
         mapping::physical_to_logical(rect.bottom, scale),
     );
     let grab = guest_resize_grab_from_click(edge, visible, client_x, client_y, win.client_phys);
-    // SAFETY: `hwnd` is live; capture delivers mouse move/up messages here
-    // even while the cursor leaves the window.
-    unsafe { SetCapture(hwnd) };
     win.sizing_edge = Some(edge);
-    win.resize_start_cursor = Some((cursor.x, cursor.y));
-    win.resize_start_guest = Some(visible);
     win.resize_start_host = Some(start_host);
-    win.resize_last_host = Some(start_host);
-    win.resize_pointer_down = true;
+    win.resize_start_cursor = None;
+    win.resize_pointer_down = false;
     win.resize_grab_guest = Some(grab);
-    win.resize_last_guest = Some(grab);
+    win.resize_last_guest = None;
+    win.anchor_right = false;
+    win.anchor_bottom = false;
     win.pre_zoom_offset = None;
     win.in_move = true;
-    emit_guest_pointer_move(win, grab.0, grab.1);
-    emit_pointer_button(win, true);
-    win.emit(PresentEvent::ResizeActive {
-        surface: win.surface,
-        active: true,
-    });
     true
 }
 
-/// Handles one `WM_MOUSEMOVE` while the host resize owns mouse capture.
-pub(super) fn handle_mouse_move(win: &mut Window) {
-    let Some(edge) = win.sizing_edge else {
-        return;
-    };
-    let (Some(start_cursor), Some(start_host)) = (win.resize_start_cursor, win.resize_start_host)
-    else {
-        return;
-    };
-    let mut cursor = POINT::default();
-    // SAFETY: `cursor` is a valid POINT output and GetCursorPos has no
-    // preconditions.
-    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
-        return;
-    }
+/// Starts the capture-driven resize fallback used when Windows'
+/// "Show window contents while dragging" setting is off.
+pub(super) fn start_capture_resize(win: &mut Window, hwnd: HWND, press_screen: (i32, i32)) {
     let scale = mapping::sanitize_scale(win.host_scale);
-    let dx = mapping::physical_to_logical(cursor.x.saturating_sub(start_cursor.0), scale);
-    let dy = mapping::physical_to_logical(cursor.y.saturating_sub(start_cursor.1), scale);
-    let new_host = proposed_host_rect(edge, start_host, dx, dy);
-    if win.resize_last_host == Some(new_host) {
-        return;
+    win.resize_start_cursor = Some((
+        mapping::physical_to_logical(press_screen.0, scale),
+        mapping::physical_to_logical(press_screen.1, scale),
+    ));
+    // SAFETY: captures mouse input for this live window while the button is
+    // still held down.
+    unsafe {
+        let _ = SetCapture(hwnd);
     }
-    win.resize_last_host = Some(new_host);
-    let Some(grab) = win.resize_grab_guest else {
-        return;
-    };
+}
+
+/// Shared per-proposal work for native and custom resizes: sets the paint
+/// anchors, starts the synthetic guest pointer drag lazily, and streams the
+/// moved edge/corner to the guest.
+fn apply_sizing_target(
+    win: &mut Window,
+    edge: ResizeEdge,
+    grab: (f64, f64),
+    start_host: Rect,
+    new_host: Rect,
+) {
+    let (anchor_right, anchor_bottom) = resize_anchor_flags(edge);
+    win.anchor_right = anchor_right;
+    win.anchor_bottom = anchor_bottom;
+    if !win.resize_pointer_down {
+        // Drop the rounded region while the native frame is stretched; it is
+        // restored on exit so resizing does not rebuild a GDI region per step.
+        system::clear_rounded_region(win.hwnd);
+        emit_guest_pointer_move(win, grab.0, grab.1);
+        emit_pointer_button(win, true);
+        win.resize_pointer_down = true;
+        win.resize_last_guest = Some(grab);
+        win.emit(PresentEvent::ResizeActive {
+            surface: win.surface,
+            active: true,
+        });
+    }
     let target = guest_pointer_target(edge, grab, start_host, new_host);
     if win.resize_last_guest != Some(target) {
         emit_guest_pointer_move(win, target.0, target.1);
         win.resize_last_guest = Some(target);
     }
-    let phys = mapping::logical_rect_to_physical(new_host, scale);
-    let previous_suppress = win.suppress_user_events;
-    win.suppress_user_events = true;
-    // SAFETY: `win.hwnd` is live; the window keeps its z-order and activation
-    // while `WM_SIZE` refreshes client bounds and rounded region without
-    // emitting user geometry events.
-    let _ = unsafe {
-        SetWindowPos(
-            win.hwnd,
-            None,
-            phys.x,
-            phys.y,
-            phys.w,
-            phys.h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
+}
+
+/// Streams one `WM_SIZING` proposal to the synthetic guest edge/corner drag.
+/// The host window geometry is owned by Windows' native size loop; the frame
+/// is drawn 1:1 anchored to the fixed edges while the guest catches up.
+pub(super) fn handle_sizing(win: &mut Window, lparam: LPARAM) {
+    let Some(edge) = win.sizing_edge else {
+        return;
     };
-    win.suppress_user_events = previous_suppress;
+    let (Some(grab), Some(start_host)) = (win.resize_grab_guest, win.resize_start_host) else {
+        return;
+    };
+    if lparam.0 == 0 {
+        return;
+    }
+    // SAFETY: `lparam` points to a valid RECT for the duration of WM_SIZING.
+    let proposed = unsafe { *(lparam.0 as *const RECT) };
+    let scale = mapping::sanitize_scale(win.host_scale);
+    let new_host = Rect::from_corners(
+        mapping::physical_to_logical(proposed.left, scale),
+        mapping::physical_to_logical(proposed.top, scale),
+        mapping::physical_to_logical(proposed.right, scale),
+        mapping::physical_to_logical(proposed.bottom, scale),
+    );
+    apply_sizing_target(win, edge, grab, start_host, new_host);
+}
+
+fn cursor_screen_pos() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid POINT output; no preconditions.
+    if unsafe { GetCursorPos(&mut point) }.is_ok() {
+        Some((point.x, point.y))
+    } else {
+        None
+    }
+}
+
+/// Follows the cursor while a capture-driven resize is active and moves the
+/// host window with it. Returns `true` when the resize owns the interaction.
+pub(super) fn update_custom_resize(win: &mut Window, hwnd: HWND) -> bool {
+    if win.resize_start_cursor.is_none() {
+        return false;
+    }
+    let Some(edge) = win.sizing_edge else {
+        return true;
+    };
+    let (Some(grab), Some(start_host), Some(start_cursor)) = (
+        win.resize_grab_guest,
+        win.resize_start_host,
+        win.resize_start_cursor,
+    ) else {
+        return true;
+    };
+    let Some((cursor_x, cursor_y)) = cursor_screen_pos() else {
+        return true;
+    };
+    let scale = mapping::sanitize_scale(win.host_scale);
+    let cursor = (
+        mapping::physical_to_logical(cursor_x, scale),
+        mapping::physical_to_logical(cursor_y, scale),
+    );
+    let new_host = proposed_host_rect(
+        edge,
+        start_host,
+        cursor.0.saturating_sub(start_cursor.0),
+        cursor.1.saturating_sub(start_cursor.1),
+    );
+    apply_sizing_target(win, edge, grab, start_host, new_host);
+    let content = mapping::logical_rect_to_physical(new_host, scale);
+    if content.w <= 0 || content.h <= 0 {
+        return true;
+    }
+    let outer = system::outer_rect_for_content(
+        content,
+        win.style,
+        win.ex_style,
+        mapping::dpi_for_scale(scale),
+    );
+    let mut current = RECT::default();
+    // SAFETY: `hwnd` is live and `current` is a valid RECT output.
+    if unsafe { GetWindowRect(hwnd, &mut current) }.is_err()
+        || current.left != outer.x
+        || current.top != outer.y
+        || current.right != outer.right()
+        || current.bottom != outer.bottom()
+    {
+        // SAFETY: `hwnd` is live; position/size only, z-order and activation
+        // are unchanged.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                outer.x,
+                outer.y,
+                outer.w,
+                outer.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+    true
+}
+
+/// Ends a capture-driven resize at the current rectangle.
+pub(super) fn finish_custom_resize(win: &mut Window, hwnd: HWND) -> bool {
+    if win.resize_start_cursor.is_none() {
+        return false;
+    }
+    finish_resize(win, hwnd);
+    // SAFETY: releases this thread's mouse capture if still held.
+    let _ = unsafe { ReleaseCapture() };
+    true
+}
+
+/// Ends a capture-driven resize after capture was already taken away (do not
+/// call `ReleaseCapture`, it could release the new owner's capture).
+pub(super) fn capture_lost_custom_resize(win: &mut Window, hwnd: HWND) {
+    if win.resize_start_cursor.is_some() {
+        finish_resize(win, hwnd);
+    }
 }
 
 fn clear_resize_state(win: &mut Window) -> bool {
@@ -444,19 +562,18 @@ fn clear_resize_state(win: &mut Window) -> bool {
         return false;
     }
     win.sizing_edge = None;
-    win.resize_start_cursor = None;
-    win.resize_start_guest = None;
     win.resize_start_host = None;
-    win.resize_last_host = None;
+    win.resize_start_cursor = None;
     win.resize_grab_guest = None;
     win.resize_last_guest = None;
+    win.anchor_right = false;
+    win.anchor_bottom = false;
     true
 }
 
-/// Ends a host resize after the mouse button was released, releases the
-/// synthetic guest button and starts the reconciliation guard.
-pub(super) fn finish_resize(win: &mut Window) {
-    handle_mouse_move(win);
+/// Ends a native resize loop after `WM_EXITSIZEMOVE`, releasing the synthetic
+/// guest button, restoring the rounded region and starting reconciliation.
+pub(super) fn finish_resize(win: &mut Window, hwnd: HWND) {
     if !clear_resize_state(win) {
         return;
     }
@@ -474,34 +591,13 @@ pub(super) fn finish_resize(win: &mut Window) {
     win.emit(PresentEvent::GeometrySettled {
         surface: win.surface,
     });
-    // SAFETY: `hwnd` is live; state was cleared before releasing capture so
-    // the resulting `WM_CAPTURECHANGED` cannot end the resize twice.
-    let _ = unsafe { ReleaseCapture() };
-}
-
-/// Ends a host resize when mouse capture is lost (alt-tab, focus change).
-pub(super) fn handle_capture_changed(win: &mut Window) {
-    if !clear_resize_state(win) {
-        return;
+    if win.rounded {
+        system::apply_rounded_region(hwnd, win.host_scale, win.client_phys.0, win.client_phys.1);
     }
-    if win.resize_pointer_down {
-        emit_pointer_button(win, false);
-        win.resize_pointer_down = false;
-    }
-    win.in_move = false;
-    win.last_target_phys = None;
-    win.resize_guard_until = Some(Instant::now() + Duration::from_millis(RESIZE_GUARD_MS));
-    win.emit(PresentEvent::ResizeActive {
-        surface: win.surface,
-        active: false,
-    });
-    win.emit(PresentEvent::GeometrySettled {
-        surface: win.surface,
-    });
 }
 
 /// Releases the synthetic guest pointer when a resizing window is hidden or
-/// destroyed without a normal button release.
+/// destroyed without a normal `WM_EXITSIZEMOVE`.
 pub(super) fn cancel_resize(win: &mut Window) {
     if !clear_resize_state(win) {
         return;
@@ -751,6 +847,16 @@ mod tests {
         assert_eq!(resize_cursor_for_hit(HTLEFT), Some(ResizeCursorKind::We));
         assert_eq!(edge_from_hit(0), None);
         assert_eq!(resize_cursor_for_hit(1), None);
+    }
+
+    #[test]
+    fn native_resize_anchors_follow_dragged_edges() {
+        assert_eq!(resize_anchor_flags(ResizeEdge::Left), (true, false));
+        assert_eq!(resize_anchor_flags(ResizeEdge::Top), (false, true));
+        assert_eq!(resize_anchor_flags(ResizeEdge::TopLeft), (true, true));
+        assert_eq!(resize_anchor_flags(ResizeEdge::BottomRight), (false, false));
+        assert_eq!(resize_anchor_flags(ResizeEdge::TopRight), (false, true));
+        assert_eq!(resize_anchor_flags(ResizeEdge::BottomLeft), (true, false));
     }
 
     #[test]

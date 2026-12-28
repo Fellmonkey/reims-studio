@@ -15,6 +15,7 @@ use reims_stream::layout::{LayoutSolver, SurfaceLifecycle, WindowTree, visible_f
 use reims_stream::session_sm::{FailureReason, SessionEvent, SessionPhase};
 use reims_stream::types::{MAC_DESKTOP_SURFACE_ID, Rect, Size, StreamView, SurfaceId, WindowEvent};
 
+use super::geometry_flow::RESIZE_REDRAW_DELAY_MS;
 use super::occlusion_flow::visible_region_grew;
 use super::rfb_io::{RfbCommand, RfbFailure, RfbNotice};
 use super::runtime::{Engine, PendingResync, lock_frame};
@@ -283,7 +284,9 @@ impl Engine {
         self.clean_fill_dirty.clear();
         self.active_resizes.clear();
         self.active_moves.clear();
+        self.pending_resize_expose.clear();
         self.hard_resync = None;
+        self.resync_live_surface = None;
         self.capture_suppressed = false;
         self.pending_geometry.clear();
         self.resize_reconcile.clear();
@@ -313,7 +316,9 @@ impl Engine {
             self.clean_fill_dirty.clear();
             self.active_resizes.clear();
             self.active_moves.clear();
+            self.pending_resize_expose.clear();
             self.hard_resync = None;
+            self.resync_live_surface = None;
             self.capture_suppressed = false;
         }
         self.snapshot_dirty = true;
@@ -399,6 +404,17 @@ impl Engine {
         {
             pending.full_ready = true;
         }
+        for pending in self.pending_resize_expose.values_mut() {
+            if full
+                || covers_frame
+                || region
+                    .rects()
+                    .iter()
+                    .any(|rect| !rect.intersection(pending.target_rect).is_empty())
+            {
+                pending.frame_ready = true;
+            }
+        }
         self.capture_suppressed = false;
         let mut damaged = region;
         if full && !frame_rect.is_empty() {
@@ -470,7 +486,9 @@ impl Engine {
                 PresentEvent::ResizeActive { surface, active } => {
                     if active {
                         self.active_resizes.insert(surface);
+                        self.pending_resize_expose.remove(&surface);
                         self.hard_resync = None;
+                        self.resync_live_surface = None;
                     } else {
                         self.active_resizes.remove(&surface);
                         if self.view == StreamView::AppWindows
@@ -478,6 +496,7 @@ impl Engine {
                             && self.active_moves.is_empty()
                         {
                             self.schedule_hard_resync(now);
+                            self.resync_live_surface = Some(surface);
                         }
                     }
                     self.frame_dirty = true;
@@ -486,6 +505,7 @@ impl Engine {
                     if active {
                         self.active_moves.insert(surface);
                         self.hard_resync = None;
+                        self.resync_live_surface = None;
                     } else {
                         self.active_moves.remove(&surface);
                         if self.view == StreamView::AppWindows
@@ -589,6 +609,51 @@ impl Engine {
                 expose.push((surface, rect));
             }
         }
+        // Live-resize crops rebuild their DIB only after the guest bounds held
+        // briefly and a fresh RFB frame arrived; until then the previous buffer
+        // stays anchored on screen and no partial blits may reallocate it.
+        let mut blocked_resize: BTreeSet<SurfaceId> = BTreeSet::new();
+        if !self.pending_resize_expose.is_empty() {
+            let mut ready = Vec::new();
+            let mut missing = Vec::new();
+            for (&surface, pending) in &mut self.pending_resize_expose {
+                let Some(placement) = layout
+                    .placements
+                    .iter()
+                    .find(|placement| placement.surface == surface)
+                else {
+                    missing.push(surface);
+                    continue;
+                };
+                if pending.target_rect != placement.fb_rect {
+                    pending.target_rect = placement.fb_rect;
+                    pending.changed_at_ms = now;
+                    pending.frame_ready = false;
+                }
+                if pending.frame_ready
+                    && now.saturating_sub(pending.changed_at_ms) >= RESIZE_REDRAW_DELAY_MS
+                {
+                    ready.push(surface);
+                } else {
+                    blocked_resize.insert(surface);
+                }
+            }
+            for surface in missing {
+                self.pending_resize_expose.remove(&surface);
+            }
+            for surface in ready {
+                self.pending_resize_expose.remove(&surface);
+                if let Some(placement) = layout
+                    .placements
+                    .iter()
+                    .find(|placement| placement.surface == surface)
+                    && !placement.fb_rect.is_empty()
+                    && !expose.iter().any(|(planned, _)| *planned == surface)
+                {
+                    expose.push((surface, placement.fb_rect));
+                }
+            }
+        }
         let mut current_visible: Vec<(SurfaceId, Rect, DamageRegion)> = layout
             .placements
             .iter()
@@ -684,12 +749,15 @@ impl Engine {
                 &cache_fills,
             )
         };
-        if self.hard_resync.is_some() || !self.pending_geometry.is_empty() {
-            // While geometry is unsettled or a full resync is pending, master
-            // pixels and the window layout may be one or more frames apart.
-            // Keep every surface buffer frozen so stale or foreign pixels can
-            // never be written into a window.
-            blits.clear();
+        if !self.pending_geometry.is_empty() {
+            // Unsettled guest geometry can lag or lead the master frame; only
+            // an actively resized surface may keep updating its own DIB.
+            blits.retain(|surface_blits| self.active_resizes.contains(&surface_blits.surface));
+        } else if self.hard_resync.is_some() {
+            // Keep every surface frozen until the full resync except the
+            // surface whose live resize content is still updating.
+            let live = self.resync_live_surface;
+            blits.retain(|surface_blits| Some(surface_blits.surface) == live);
         } else if !self.active_moves.is_empty() {
             // Freeze every surface while a window moves. A clipped move that
             // rebuilt its buffer is the one case that still needs its new size
@@ -709,9 +777,12 @@ impl Engine {
                 .collect();
             blits.retain(|surface_blits| allow.contains(&surface_blits.surface));
         } else if !self.active_resizes.is_empty() {
-            // A host resize shows a stretched preview of the previous buffer
-            // until the settled geometry is repainted after the drag.
-            blits.clear();
+            // Background windows stay frozen while a live resize runs; the
+            // resized surface itself streams fresh frames.
+            blits.retain(|surface_blits| self.active_resizes.contains(&surface_blits.surface));
+        }
+        if !blocked_resize.is_empty() {
+            blits.retain(|surface_blits| !blocked_resize.contains(&surface_blits.surface));
         }
         self.clean_fill_dirty.clear();
         self.plan_revision = self.plan_revision.saturating_add(1);

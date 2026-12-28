@@ -227,29 +227,17 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         pre_zoom_offset: None,
         last_target_phys: Some(physical),
         in_move: false,
+        custom_move_grab: None,
         sizing_edge: None,
-        resize_start_cursor: None,
-        resize_start_guest: None,
+        anchor_right: false,
+        anchor_bottom: false,
         resize_start_host: None,
-        resize_last_host: None,
+        resize_start_cursor: None,
         resize_pointer_down: false,
         resize_grab_guest: None,
         resize_last_guest: None,
         resize_guard_until: None,
         focused_at: None,
-        move_active: false,
-        move_start_cursor: None,
-        move_start_host: None,
-        move_last_host: None,
-        move_grab_guest: None,
-        move_start_guest: None,
-        move_last_guest: None,
-        move_pointer_down: false,
-        move_hold_until: None,
-        move_anchor_deadline: None,
-        move_safe_point: None,
-        move_front_rects: Vec::new(),
-        move_display_points: (0, 0),
         zoom_timer_pending: false,
         rounded,
         owned: Vec::new(),
@@ -410,12 +398,10 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
                 let previous = win.desired_logical;
                 let was_zoom = previous.is_some_and(|rect| is_zoom_like(rect, state.display));
                 let now_zoom = is_zoom_like(desired_logical, state.display);
-                let idle = !win.in_move && win.sizing_edge.is_none() && !win.move_active;
+                let idle = !win.in_move && win.sizing_edge.is_none();
                 if idle && was_zoom != now_zoom {
                     // Zoom transitions re-anchor to the current monitor work
-                    // area even if a post-drop move hold is still running.
-                    win.move_hold_until = None;
-                    win.move_anchor_deadline = None;
+                    // area instead of spanning from the guest origin.
                     if now_zoom {
                         if win.pre_zoom_offset.is_none() {
                             win.pre_zoom_offset = Some(win.offset_logical);
@@ -431,26 +417,14 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
                             current.x.saturating_add(win.offset_logical.0),
                             current.y.saturating_add(win.offset_logical.1),
                         );
-                        let offset = (
-                            origin.0.saturating_sub(desired_logical.x),
-                            origin.1.saturating_sub(desired_logical.y),
-                        );
+                        let offset = drag::anchored_offset(origin, desired_logical);
                         win.offset_logical = match system::monitor_work_area(hwnd, scale) {
                             Some(work) => clamp_offset_to_work(desired_logical, work, offset),
                             None => offset,
                         };
                     }
-                    win.offset_logical
-                } else if let Some(anchor) = drag::move_anchor(win) {
-                    let offset = drag::anchored_offset(anchor, desired_logical);
-                    win.offset_logical = offset;
-                    if previous.is_some_and(|previous| previous != desired_logical) {
-                        drag::extend_move_hold(win);
-                    }
-                    offset
-                } else {
-                    win.offset_logical
                 }
+                win.offset_logical
             }
         }
         WindowRole::Sheet { .. } | WindowRole::Popup { .. } => owner_offset(state, &placement.role),
@@ -476,10 +450,7 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
         // SAFETY: `raw` is live; field reads are copied out immediately.
         let (last_target, in_move) = unsafe { ((*raw).last_target_phys, (*raw).in_move) };
         // SAFETY: `raw` is live and only this thread touches it.
-        let guarded = unsafe {
-            let win = &*raw;
-            resize::reconcile_guard_active(win) || drag::move_hold_active(win)
-        };
+        let guarded = unsafe { resize::reconcile_guard_active(&*raw) };
         // SAFETY: `hwnd` is live; IsIconic has no pointer preconditions.
         let iconic = unsafe { IsIconic(hwnd) }.as_bool();
         if last_target != Some(target_phys) && !iconic && !in_move && !guarded {
@@ -806,6 +777,15 @@ fn restack_moves(anchor: Option<HWND>, desired: &[HWND]) -> Vec<(HWND, Option<HW
 /// front-to-back `placements` order without lifting the whole group above
 /// foreign windows.
 pub(super) fn restack_if_needed(state: &mut HostState, placements: &[SurfacePlacement]) {
+    // Never reshuffle our windows while a native move/size loop owns one of
+    // them; the user's window must stay where Windows put it until the loop
+    // exits.
+    if state.windows.values().any(|&raw| {
+        // SAFETY: every pointer in `state.windows` is a live Window.
+        unsafe { (*raw).in_move }
+    }) {
+        return;
+    }
     let states = own_window_states(state);
     let desired_ids: Vec<SurfaceId> = placements
         .iter()

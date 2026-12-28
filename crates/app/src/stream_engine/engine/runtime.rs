@@ -61,6 +61,15 @@ pub(super) struct PendingResync {
     pub(super) full_ready: bool,
 }
 
+/// A live-resize surface waiting for its bounds to hold and a fresh RFB frame
+/// before rebuilding its DIB from the new crop.
+#[derive(Debug, Clone)]
+pub(super) struct PendingResizeExpose {
+    pub(super) target_rect: Rect,
+    pub(super) changed_at_ms: u64,
+    pub(super) frame_ready: bool,
+}
+
 /// Tracks a guest window activation that needs `Cmd+`` cycling because the
 /// focused window is not the frontmost window of its application yet.
 pub(super) struct FocusCycle {
@@ -165,7 +174,9 @@ pub(super) struct Engine {
     pub(super) clean_fill_dirty: BTreeSet<SurfaceId>,
     pub(super) active_resizes: BTreeSet<SurfaceId>,
     pub(super) active_moves: BTreeSet<SurfaceId>,
+    pub(super) pending_resize_expose: BTreeMap<SurfaceId, PendingResizeExpose>,
     pub(super) hard_resync: Option<PendingResync>,
+    pub(super) resync_live_surface: Option<SurfaceId>,
     pub(super) capture_suppressed: bool,
     pub(super) focus_cycle: Option<FocusCycle>,
     pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
@@ -283,7 +294,9 @@ impl Engine {
             clean_fill_dirty: BTreeSet::new(),
             active_resizes: BTreeSet::new(),
             active_moves: BTreeSet::new(),
+            pending_resize_expose: BTreeMap::new(),
             hard_resync: None,
+            resync_live_surface: None,
             capture_suppressed: false,
             focus_cycle: None,
             resize_reconcile: BTreeMap::new(),
@@ -427,7 +440,15 @@ impl Engine {
 
     fn wait_duration(&self) -> Duration {
         let now = self.now_ms();
-        let mut wait = LOOP_TICK;
+        let base = if self.active_resizes.is_empty() && self.active_moves.is_empty() {
+            LOOP_TICK
+        } else {
+            // Native resize/move loops stream pointer steps and frames at
+            // window-message rate; poll them promptly while the interaction
+            // is active.
+            Duration::from_millis(4)
+        };
+        let mut wait = base;
         if let Some(due) = self.input.next_due_ms() {
             let delta = due.saturating_sub(now);
             wait = wait.min(Duration::from_millis(delta));
@@ -495,7 +516,9 @@ impl Engine {
         self.clean_fill_dirty.clear();
         self.active_resizes.clear();
         self.active_moves.clear();
+        self.pending_resize_expose.clear();
         self.hard_resync = None;
+        self.resync_live_surface = None;
         self.capture_suppressed = false;
         self.focus_cycle = None;
         self.resize_reconcile.clear();

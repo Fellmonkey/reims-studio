@@ -66,7 +66,7 @@ pub(super) fn handle_nc_mouse(win: &mut Window, hwnd: HWND, msg: u32, lparam: LP
     if msg != WM_NCMOUSEMOVE {
         return false;
     }
-    if win.sizing_edge.is_some() || win.move_active || win.in_move {
+    if win.sizing_edge.is_some() || win.in_move {
         return true;
     }
     let Some((x, y)) = super::window::client_point_from_screen(hwnd, lparam) else {

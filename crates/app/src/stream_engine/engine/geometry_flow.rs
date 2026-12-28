@@ -4,11 +4,14 @@ use reims_platform::present::SurfacePlacement;
 use reims_stream::layout::Layout;
 use reims_stream::types::{Rect, StreamView, SurfaceId};
 
-use super::runtime::{Engine, PendingGeometry};
+use super::runtime::{Engine, PendingGeometry, PendingResizeExpose};
 
 /// Guest-driven geometry changes wait this long for bounds to settle before
 /// the host surface placement is updated.
 const GEOMETRY_SETTLE_MS: u64 = 100;
+/// A live resize surface waits this long after its bounds stop changing and
+/// for a fresh RFB frame before rebuilding its DIB from the new crop.
+pub(super) const RESIZE_REDRAW_DELAY_MS: u64 = 50;
 /// After a host-driven move/resize ends the host window keeps its rectangle
 /// until this delay allows the guest (and the settle guard) to catch up.
 const RESIZE_RECONCILE_DELAY_MS: u64 = 200;
@@ -49,7 +52,11 @@ impl Engine {
             .pending_geometry
             .values()
             .any(|pending| now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS);
-        if ready {
+        let resize_expose_ready = self.pending_resize_expose.values().any(|pending| {
+            pending.frame_ready
+                && now.saturating_sub(pending.changed_at_ms) >= RESIZE_REDRAW_DELAY_MS
+        });
+        if ready || resize_expose_ready {
             self.frame_dirty = true;
         }
         if self.resize_reconcile.is_empty() && self.hard_resync.is_none() {
@@ -95,6 +102,7 @@ impl Engine {
             if ready && idle {
                 let full = pending.full_ready;
                 self.hard_resync = None;
+                self.resync_live_surface = None;
                 if !full {
                     self.capture_suppressed = true;
                 }
@@ -128,7 +136,9 @@ impl Engine {
             self.clean_fill_dirty.clear();
             self.active_resizes.clear();
             self.active_moves.clear();
+            self.pending_resize_expose.clear();
             self.hard_resync = None;
+            self.resync_live_surface = None;
             self.capture_suppressed = false;
             self.geometry_immediate = false;
             return exposed;
@@ -137,6 +147,8 @@ impl Engine {
         let live: std::collections::BTreeSet<SurfaceId> =
             new_placements.iter().map(|p| p.surface).collect();
         self.settled_placements
+            .retain(|surface, _| live.contains(surface));
+        self.pending_resize_expose
             .retain(|surface, _| live.contains(surface));
         let pending_before = self.pending_geometry.len();
         self.pending_geometry
@@ -202,12 +214,10 @@ impl Engine {
                 applied.push(merged);
                 continue;
             }
-            if interacting
-                || self.active_resizes.contains(&surface)
-                || self.active_moves.contains(&surface)
-            {
+            let resizing = self.active_resizes.contains(&surface)
+                || self.resize_reconcile.contains_key(&surface);
+            if interacting || resizing {
                 let changed = placement_geometry_changed(&previous, &placement);
-                let resized = self.active_resizes.contains(&surface);
                 // A move keeps the surface buffer valid while the host window
                 // follows the cursor; when display clipping changes the visible
                 // crop (buffer dimensions change) the new buffer needs a full
@@ -219,11 +229,23 @@ impl Engine {
                 if changed {
                     self.invalidate_cached_surface(surface);
                     self.traffic_probe.insert(surface);
-                    // Active moves leave the window content in place and the
-                    // guest compositor damages both the new window rectangle
-                    // and the uncovered desktop; resizes and clipped moves
-                    // still need the full surface expose.
-                    if (resized || clipped) && !placement.fb_rect.is_empty() {
+                    if resizing {
+                        // Live resize: keep the previous buffer anchored while
+                        // waiting for a fresh frame after these bounds; the
+                        // full crop is exposed once the short guard passes.
+                        self.pending_resize_expose.insert(
+                            surface,
+                            PendingResizeExpose {
+                                target_rect: placement.fb_rect,
+                                changed_at_ms: now,
+                                frame_ready: false,
+                            },
+                        );
+                    } else if clipped && !placement.fb_rect.is_empty() {
+                        // Active moves leave the window content in place and
+                        // the guest compositor damages both the new rectangle
+                        // and the uncovered desktop; a clipped move exposes
+                        // its rebuilt buffer.
                         exposed.push((surface, placement.fb_rect));
                     }
                 }
@@ -297,6 +319,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|pending| pending.full_ready);
                 self.hard_resync = None;
+                self.resync_live_surface = None;
                 if !full || !frames_quiet {
                     // A fallback resync without a fresh full frame (or a
                     // capped commit while frames were still arriving) still

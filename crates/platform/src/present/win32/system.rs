@@ -38,15 +38,36 @@ use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON,
     ICONINFO, IDC_ARROW, IMAGE_ICON, IsZoomed, LR_LOADFROMFILE, LoadCursorW, LoadImageW,
-    RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETDRAGFULLWINDOWS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowTextW, SystemParametersInfoW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{PCSTR, PCWSTR};
 
 use super::super::cursor;
 use super::super::mapping;
 use super::window::wnd_proc;
+
+/// Whether Windows' "Show window contents while dragging" setting is enabled.
+/// When it is off the native modal move/size loops only draw an outline and
+/// snap the window at the end, so App windows drive their own live capture
+/// loop instead.
+pub(super) fn drag_full_windows() -> bool {
+    let mut enabled: i32 = 0;
+    // SAFETY: `enabled` is a valid i32 output for SPI_GETDRAGFULLWINDOWS and
+    // the call performs no UI action.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDRAGFULLWINDOWS,
+            0,
+            Some(std::ptr::from_mut(&mut enabled).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && enabled != 0
+}
 
 /// NUL-terminated UTF-16 encoding of `text`.
 pub(super) fn to_wide(text: &str) -> Vec<u16> {
@@ -256,6 +277,16 @@ pub(super) fn apply_rounded_region(hwnd: HWND, scale: f32, width: u32, height: u
         // SAFETY: SetWindowRgn failed, so this module still owns `region`.
         let _ = unsafe { DeleteObject(HGDIOBJ(region.0)) };
     }
+}
+
+/// Clears the rounded region while a native resize shows the rectangular
+/// growing frame; restored on exit.
+pub(super) fn clear_rounded_region(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: clearing the window region is valid for any live window.
+    let _ = unsafe { SetWindowRgn(hwnd, None, true) };
 }
 
 /// Outer window rectangle that gives `content` (physical client pixels) the

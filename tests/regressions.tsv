@@ -685,7 +685,7 @@ local/684	Zoom clicks targeted a fixed offset instead of the detected zoom cente
 local/685	Corner resize grabs landed where macOS treated the drag as a single edge	corner_grab_points_inset_rounded_corners
 local/686	Top and bottom resize hit bands were not symmetrical with left and right bands	edge_resize_hit_is_symmetrical_across_all_four_edges
 local/687	Resize drags began from a fixed edge midpoint instead of the clicked edge position	edge_grab_uses_the_clicked_point_and_avoids_midpoints_and_corners
-local/688	Guest geometry changes waited for the settle guard during an active host resize; active resizes now apply geometry immediately while freezing the stretched preview until a post-drop resync	active_resize_freezes_preview_and_resyncs_after_release
+local/688	Guest geometry changes waited for the settle guard during an active host resize; active resizes now apply geometry immediately while keeping the previous buffer anchored 1:1 until bounds settle and a fresh frame arrives before the post-drop resync	active_resize_freezes_preview_and_resyncs_after_release
 local/689	Restacking lifted our windows above foreign windows instead of reordering inside the band	restack_moves_reorder_inside_the_band_below_a_foreign_anchor
 local/690	Restacking raised our group above active foreign windows when an own window was foreground	band_anchor_keeps_our_group_on_top_when_own_window_is_foreground
 local/691	Restacking did not place the group below an active foreign foreground window	band_anchor_places_group_below_active_foreign_foreground
@@ -700,13 +700,13 @@ local/699	Focusing a non-front sibling window of a multi-window app did not rais
 local/700	App windows still created a separate host surface for the macOS menu bar strip	menubar_strip_is_absent_in_both_views
 local/701	Menu bar slots still produced a menu bar lifecycle surface in the registry	menu_bar_slot_never_creates_a_surface
 local/702	Active host moves waited for the geometry settle guard or re-exposed the moved window on every step	active_move_applies_guest_geometry_immediately_without_exposing_the_moved_window
-local/703	Synthetic guest window moves could press a caption point covered by a front guest window	safe_grab_skips_caption_points_covered_by_front_windows
-local/704	Synthetic guest window moves could target a fully covered caption	safe_grab_returns_none_when_caption_is_fully_covered
-local/705	Synthetic guest window moves targeted tiny or non-app windows	safe_grab_ignores_tiny_windows_and_non_app_roles
+local/703	Moving a window natively left the host offset anchored to a synthetic guest drag instead of updating the offset from the Windows move loop	native_move_offset_follows_host_origin_without_synthetic_guest_drag
+local/704	Native resize could not track left and top edges because the 1:1 frame had no anchored placement for those edges	native_resize_anchors_follow_dragged_edges
+local/705	A live resize showed a stretched old frame instead of a crisp 1:1 frame anchored to the fixed edges	anchored_paint_origin_follows_resize_edges
 local/706	Multi-monitor move offsets were vulnerable to clamping or overflow at negative coordinates	anchored_offset_keeps_negative_monitor_positions
 local/707	Moving a window clipped by the display recreated its buffer without repainting and left the window blank	active_move_clip_size_change_exposes_rebuilt_surface_buffer
-local/708	Dragging a window across monitors drove the synthetic guest pointer into the screen edge and triggered macOS window tiling	safe_move_target_keeps_pointer_away_from_guest_edges
-local/709	Moving a window across monitors shifted the guest window partly offscreen so the host window shrank to the clipped slice	guest_move_stays_inside_the_guest_display_so_host_keeps_full_size
+local/708	Resize previews stretched the previous surface buffer instead of painting the 1:1 frame anchored to the fixed edge	paint_uses_bitblt_only_when_dib_matches_client
+local/709	Live resize frames were frozen behind the post-drop resync instead of rebuilding from fresh frames while bounds settled	active_resize_live_frames_rebuild_after_bounds_quiet
 local/710	Guest cursor updates replaced the resize cursor during a host edge drag	guest_cursor_updates_do_not_override_active_host_interaction
 local/711	Stale master slices polluted a moved window's surface buffer during host drags	active_move_suppresses_master_blits_and_resyncs_after_release
 local/712	Windows key combinations were forwarded to the guest as Cmd shortcuts and conflicted with Windows hotkeys	app_windows_mode_keeps_windows_super_for_the_host
@@ -718,3 +718,5 @@ local/717	Zoom animation frames applied geometry before the master frame was syn
 local/718	Pointer moves over caption, border and corner hit zones were not forwarded so the guest pointer froze and jumped at window boundaries	nonclient_pointer_moves_forward_continuous_positions
 local/719	Zooming a window on the second monitor anchored it to the invisible guest display and spanned monitors instead of filling the current monitor	zoom_windows_anchor_to_the_current_monitor_work_area
 local/720	Continuous animation frames kept streaming after geometry settled and were captured as stale layout pixels instead of waiting for frames to quiet	geometry_resync_waits_for_continuous_frames_to_quiet
+local/721	During a live resize, the uncovered strip was filled with the title-bar colour instead of the window's dominant background	resize_fill_matches_the_dominant_content_colour_not_the_titlebar
+local/722	Background windows consumed live master frames while another window was resized, allowing stale slices to bleed into them	active_resize_streams_resized_surface_while_background_stays_frozen

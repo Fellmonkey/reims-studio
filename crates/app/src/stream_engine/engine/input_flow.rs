@@ -23,15 +23,15 @@ impl Engine {
             HostInputEvent::Blur { surface } => self.on_surface_blurred(surface, now),
             HostInputEvent::Leave { .. } => {}
             other => {
-                let is_move = matches!(
-                    other,
-                    HostInputEvent::PointerMove { .. } | HostInputEvent::PointerMoveGuest { .. }
-                );
+                let is_pointer_move = matches!(other, HostInputEvent::PointerMove { .. });
                 self.last_input_ms = Some(now);
                 self.feed_session(SessionEvent::UserInput { at_ms: now }, now);
                 let layout = self.layout.as_ref();
                 self.input.translate(&other, layout, now);
-                if !is_move {
+                if !is_pointer_move {
+                    // Synthetic absolute guest moves (resize/move drags),
+                    // buttons and keys go out without waiting for the next
+                    // pointer-move coalescing tick.
                     self.focus_cycle = None;
                     self.drain_input_batches(now);
                 }

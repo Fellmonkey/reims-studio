@@ -614,7 +614,7 @@ fn active_resize_freezes_preview_and_resyncs_after_release() {
     ));
     // Well inside GEOMETRY_SETTLE_MS and without fresh damage: active resize
     // geometry must reach the host immediately, while blits stay frozen for
-    // the stretched preview until the post-resize resync.
+    // the anchored 1:1 preview until the post-resize resync.
     let live = rig
         .backend
         .wait_present(Duration::from_millis(80), |plan| {
@@ -626,7 +626,7 @@ fn active_resize_freezes_preview_and_resyncs_after_release() {
     assert_eq!(live_placement.visible_rect, live_rect);
     assert!(
         blits_of(&live, surface).is_none(),
-        "active resize keeps the previous buffer frozen as a stretched preview"
+        "active resize keeps the previous buffer anchored until bounds settle and a fresh frame arrives"
     );
 
     rig.backend.send_event(PresentEvent::ResizeActive {

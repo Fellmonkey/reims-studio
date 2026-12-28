@@ -5,6 +5,7 @@
     reason = "the Surface Host Thread message pump and Win32 calls to apply frames and focus windows are unsafe by their APIs; every block carries a SAFETY comment"
 )]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,6 +71,42 @@ pub(super) fn apply_ops_to_buffer(
     dirty
 }
 
+thread_local! {
+    /// Address of the live [`HostState`] on the Surface Host Thread, used by
+    /// the window pump timer to apply frames while a native Windows move/size
+    /// loop is dispatching nested messages.
+    static PUMP_HOST: Cell<*mut HostState> = const { Cell::new(std::ptr::null_mut()) };
+    static PUMP_QUEUE: Cell<*const CommandQueue> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Installs the thread-local host/queue pointers used by the move/size pump.
+pub(super) fn install_pump(host: *mut HostState, queue: &CommandQueue) {
+    PUMP_HOST.with(|cell| cell.set(host));
+    PUMP_QUEUE.with(|cell| cell.set(queue as *const CommandQueue));
+}
+
+pub(super) fn clear_pump() {
+    PUMP_HOST.with(|cell| cell.set(std::ptr::null_mut()));
+    PUMP_QUEUE.with(|cell| cell.set(std::ptr::null()));
+}
+
+/// Drains queued `PresentCommand`s while a native modal move/size loop owns
+/// the message pump, so live frames keep flowing without stretching.
+pub(super) fn pump_host_commands() {
+    let host = PUMP_HOST.with(Cell::get);
+    let queue = PUMP_QUEUE.with(Cell::get);
+    if host.is_null() || queue.is_null() {
+        return;
+    }
+    // SAFETY: both pointers belong to the current Surface Host Thread and are
+    // installed for the lifetime of the pump loop; the outer loop does not
+    // hold a `&mut HostState` across message dispatch, so no other borrow is
+    // active during this nested timer callback.
+    unsafe {
+        let _ = (*host).process_queue(&*queue);
+    }
+}
+
 /// State living on the Surface Host Thread.
 pub(super) struct HostState {
     pub(super) host_scale: f32,
@@ -114,10 +151,15 @@ impl HostState {
     }
 
     /// Message pump loop: processes queued commands and dispatches Win32
-    /// messages until `Shutdown`, channel close or `WM_QUIT`.
-    pub(super) fn run(&mut self, queue: &CommandQueue) {
+    /// messages until `Shutdown`, channel close or `WM_QUIT`. Runs on a raw
+    /// pointer so nested modal loops can pump commands through the timer
+    /// callback without overlapping `&mut HostState` borrows.
+    pub(super) unsafe fn run_at(ptr: *mut HostState, queue: &CommandQueue) {
         loop {
-            if !self.process_queue(queue) {
+            // SAFETY: `ptr` is a live exclusive allocation owned by this
+            // thread; the temporary borrow ends before any message dispatch.
+            let alive = unsafe { (*ptr).process_queue(queue) };
+            if !alive {
                 break;
             }
             let mut message = MSG::default();
@@ -139,7 +181,10 @@ impl HostState {
                 DispatchMessageW(&message);
             }
         }
-        self.shutdown();
+        // SAFETY: the loop ended and no nested callback can still run.
+        unsafe {
+            (*ptr).shutdown();
+        }
     }
 
     fn process_queue(&mut self, queue: &CommandQueue) -> bool {
@@ -281,7 +326,6 @@ impl HostState {
                 surface::show_surface(raw);
             }
         }
-        super::drag::update_safe_points(self, &placements);
         surface::restack_if_needed(self, &placements);
         for hwnd in repaint {
             // SAFETY: `hwnd` belonged to a live surface window when queued;
@@ -401,7 +445,7 @@ impl HostState {
             // SAFETY: `raw` is a live Window owned by `self.windows`.
             unsafe {
                 let win = &*raw;
-                win.sizing_edge.is_some() || win.move_active
+                win.sizing_edge.is_some() || win.in_move
             }
         });
         for &raw in self.windows.values() {

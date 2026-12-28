@@ -254,12 +254,15 @@ requests a full (non-incremental) RFB refresh and commits the final placements
 together with a full redraw of every surface from the synchronized frame (or
 after a 300 ms fallback), so animation frames never poison background windows
 or the occlusion cache. Active host resizes apply guest geometry immediately
-but also freeze all blits, showing the previous buffer stretched as a preview
-until the post-drop full resync. While the user moves a surface the active
-geometries apply immediately and a clipped move that rebuilt its buffer keeps
-its immediate expose; after the drop the engine requests a full RFB refresh
-and, once the fresh frame arrives and geometry/reconciliation settle, clears
-and repaints every surface from that synchronized frame. Ownerless app sheets
+and queue a pending resize expose: the resized surface's previous buffer is
+drawn 1:1 anchored to the fixed edges while partial blits stay blocked until
+the bounds hold briefly (50 ms) and a fresh RFB frame arrives, then the full
+new crop is exposed; other surfaces stay frozen during the drag. After the
+drop the engine requests a full RFB refresh with the resized surface live so
+its frames keep streaming while the background resync completes, and the host
+rectangle reconciles to the final guest bounds. While the user moves a surface
+the active geometries apply immediately and a clipped move that rebuilt its
+buffer keeps its immediate expose. Ownerless app sheets
 and small ownerless popups are promoted to App nodes so panels such as a
 sign-in dialog or the guest clipboard HUD have their own host surface instead
 of being baked into other windows' master crops. A user move/resize event only
@@ -315,55 +318,52 @@ windows are borderless top-level windows (`WS_POPUP | WS_SYSMENU |
 WS_MINIMIZEBOX` with `WS_EX_APPWINDOW`) with owned borderless sheets/popups,
 best-effort DWM corner/border attributes disabled and a rounded window region
 (~10 logical px) refreshed on size/DPI; Mac mode keeps a framed overlapped
-window. Painting uses `BitBlt` when the client matches the DIB and halftone
-`StretchBlt` only when it differs. The Win32 command queue keeps every
+window. Painting copies 1:1 with `BitBlt` when the client matches the DIB;
+while a live resize runs ahead of the guest, the frame is drawn 1:1 anchored
+to the fixed edges and uncovered strips are filled with the window's dominant
+background colour instead of `StretchBlt`. The Win32 command queue keeps every
 incremental `Present` (no capacity drop). Each App window carries a per-surface
 host offset: the initial show is clamped into the primary work area, the target
-is `desired + offset` and is applied only when it changes and no move is in
-progress. During a capture-driven move the host window follows the cursor and
-the offset is re-anchored to the current host position while the guest window
-catches up and briefly after the drop, including negative multi-monitor
-coordinates; a fully visible guest window follows the host origin clamped to
-the guest display, so dragging to another monitor stops the guest window at the
-display edge and keeps the host window full size while the offset absorbs the
-travel, and dragging the host back realigns guest and host; sheets and popups
-inherit their owner's offset and the offset is discarded with the window. A
-zoomed guest window (nearly the full guest display) re-anchors the host window
-at the work-area origin of the monitor it currently occupies and restores the
-previous offset when unzoomed, so zooming on a second monitor fills that
-monitor instead of spanning from an invisible guest origin. A
-title-bar or border interaction activates the host window first (so it stays
-above foreign windows on the second monitor), a synthetic move avoids the
-guest display edges, and guest cursor updates cannot replace the resize cursor
-while a host move or resize is active. Non-client pointer moves over the
-caption, border and corner zones are forwarded like client moves so the guest
-pointer tracks continuously across window boundaries. Hit testing converts
-client pixels to guest window points and uses the
-placement's detected traffic-light centers (standard close (15.5, 15.5),
-minimize (38.5, 15.5), zoom (61.5, 15.5), inset Finder-style circles a little
-further in; close stays forwarded to the guest, minimize maps to `HTMINBUTTON`
-for host minimize to the taskbar, zoom maps to `HTMAXBUTTON` for a deferred
-synthetic Option-click at the detected zoom center, and the remaining button
-cluster is swallowed as `HTBORDER` so a stray raw click cannot enter macOS
-fullscreen). The title band (guest y < 28 pt, right of the button cluster) is
-`HTCAPTION` with `DragDetect`: a real drag starts a non-modal mouse-capture
-move (the host window follows the cursor and a synthetic guest title-bar drag
-from the clicked uncovered caption point moves the guest window to follow while
-it stays inside the guest display, so uncovered guest windows repaint live,
-whereas extra travel toward another monitor is absorbed by the host offset and
-the frozen surface buffer shows the full window there), while a click without
-drag, a double-click and right/middle caption clicks are forwarded to the
-guest. Each App window resizes from its host edges and corners
-with a non-modal mouse-capture drag (edge band and corner diagonal hit zones,
-resize cursors, the host window follows the cursor live on all four edges and
-corners, a temporary `StretchBlt` preview of the frozen previous buffer while
-the guest catches up, and a synthetic guest pointer drag in absolute guest
-display points that starts at the clicked edge position and follows the moved
-edges; the guest geometry is applied immediately during the active resize but
-surface blits stay frozen until a post-drop full resync, and a completed drag
-reconciles the host rectangle to the final guest bounds after a short guard).
-The streamed DIB is resized only when fresh blits for the new rectangle arrive,
-so a frozen window keeps its previous preview instead of a blank buffer.
+is `desired + offset` and is applied only when it changes and no native
+move/size loop owns the window. Caption drags run Windows' native modal move
+loop (`DefWindowProcW` on `HTCAPTION`) when full-window dragging is enabled
+and a capture-driven live loop when the system setting is off; both update the
+offset from `WM_MOVE` while the guest window stays in place, keeping negative
+multi-monitor coordinates and carrying owned sheets and popups with their
+owner; the offset is discarded with the window. A zoomed guest window (nearly the full guest
+display) re-anchors the host window at the work-area origin of the monitor it
+currently occupies and restores the previous offset when unzoomed, so zooming
+on a second monitor fills that monitor instead of spanning from an invisible
+guest origin. A title-bar or border interaction activates the host window first
+(so it stays above foreign windows on the second monitor), and guest cursor
+updates cannot replace the resize cursor while a host move or resize is active.
+Non-client pointer moves over the caption, border and corner zones are
+forwarded like client moves so the guest pointer tracks continuously across
+window boundaries. Hit testing converts client pixels to guest window points
+and uses the placement's detected traffic-light centers (standard close
+(15.5, 15.5), minimize (38.5, 15.5), zoom (61.5, 15.5), inset Finder-style
+circles a little further in; close stays forwarded to the guest, minimize maps
+to `HTMINBUTTON` for host minimize to the taskbar, zoom maps to `HTMAXBUTTON`
+for a deferred synthetic Option-click at the detected zoom center, and the
+remaining button cluster is swallowed as `HTBORDER` so a stray raw click cannot
+enter macOS fullscreen). The title band (guest y < 28 pt, right of the button
+cluster) is `HTCAPTION` with `DragDetect`: a real drag lets `DefWindowProcW`
+run Windows' native move loop (the guest window does not move and the host
+offset absorbs the travel, so every surface keeps its complete independent
+buffer), while a click without drag, a double-click and right/middle caption
+clicks are forwarded to the guest. Each App window resizes from its host edges
+and corners with Windows' native modal size loop (`WM_SYSCOMMAND`/`SC_SIZE`;
+edge band and corner diagonal hit zones, resize cursors) when full-window
+dragging is enabled, or a capture-driven live loop when it is off. Both paths
+drive a synthetic guest pointer drag in absolute guest display points from each
+proposal that starts at the clicked edge/corner and follows the moved edges,
+while the host frame stays 1:1 anchored to the fixed edges with uncovered strips
+filled from the window's dominant background colour. A window timer and
+`WM_SIZING` drain queued Present commands during the native modal loop; the
+resized window rebuilds its crop and streams live frames after the guest bounds
+hold briefly and a fresh frame arrives, other surfaces stay frozen during the
+drag, and a completed drag reconciles the host rectangle to the final guest
+bounds after a short guard while the post-drop full resync completes.
 Focusing a host surface selects the smart modifier context from that surface's
 application bundle (terminal bundles keep raw Ctrl) with the guest frontmost
 app as fallback; in App windows the Windows shortcut layout is always used

@@ -7,3 +7,4 @@ mod occlusion;
 mod pause;
 mod presentation;
 mod presentation_followup;
+mod resize_live;

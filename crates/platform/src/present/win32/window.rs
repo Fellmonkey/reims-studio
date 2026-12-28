@@ -1,149 +1,56 @@
-//! Surface window state, message handling and GDI painting.
+//! Surface window state, message handling and native/capture move and resize
+//! interaction.
 //!
-//! Each surface window owns a top-down 32bpp DIBSection. `Present` writes
-//! `BlitOp` rows into its memory and invalidates only the touched client
-//! rectangles; `WM_PAINT` copies the DIB to the window DC (scaled when the
-//! host window client size differs from the framebuffer rectangle).
+//! Each surface window owns a top-down 32bpp DIBSection managed by
+//! [`super::paint`]; `Present` writes `BlitOp` rows into its memory and
+//! invalidates only the touched client rectangles, and `WM_PAINT` copies the
+//! DIB 1:1 (or anchored with a matching background fill during a live resize).
 #![expect(
     unsafe_code,
-    reason = "Win32 window procedures, GDI painting and message queries are unsafe by their APIs; every block carries a SAFETY comment"
+    reason = "Win32 window procedures, message queries and window positioning are unsafe by their APIs; every block carries a SAFETY comment"
 )]
 
-use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use reims_stream::layout::{SurfacePlacement, WindowRole};
 use reims_stream::types::{Rect, SurfaceId};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BLACKNESS, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, HALFTONE, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
-    PatBlt, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
-};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
     GetWindowLongPtrW, HCURSOR, HICON, HTBORDER, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTMINBUTTON,
-    IsIconic, IsZoomed, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
-    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    IsIconic, IsZoomed, KillTimer, SC_SIZE, SIZE_MINIMIZED, SM_SWAPBUTTON, SW_MINIMIZE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN,
+    WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 use super::super::mapping;
 use super::super::{HostInputEvent, PointerButton, PresentEvent, PresentedRect};
 use super::drag;
 use super::drop::SurfaceDrop;
+use super::host;
 use super::input;
 use super::input::WM_MOUSELEAVE;
+use super::paint::{self, Dib};
 use super::resize;
 use super::system;
 use super::titlebar::{self, TitlebarHit};
 
-/// A top-down 32bpp BGRX DIBSection selected into a memory DC.
-pub(super) struct Dib {
-    hbmp: HBITMAP,
-    hdc: HDC,
-    old_bitmap: HGDIOBJ,
-    bits: *mut u8,
-    width: u32,
-    height: u32,
-    stride: u32,
-    len: usize,
-}
-
-impl Dib {
-    pub(super) fn new(width: u32, height: u32) -> Option<Self> {
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let width_i = i32::try_from(width).ok()?;
-        let height_i = i32::try_from(height).ok()?;
-        let stride = width.checked_mul(4)?;
-        let len = usize::try_from(stride)
-            .ok()?
-            .checked_mul(usize::try_from(height).ok()?)?;
-        let info = system::bitmap_info(width_i, height_i);
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `info` is a valid top-down 32bpp BITMAPINFO and `bits`
-        // receives the mapped pixel pointer on success.
-        let hbmp =
-            unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
-        if bits.is_null() {
-            delete_bitmap(hbmp);
-            return None;
-        }
-        // SAFETY: creates an unowned memory DC compatible with the screen.
-        let hdc = unsafe { CreateCompatibleDC(None) };
-        if hdc.0.is_null() {
-            delete_bitmap(hbmp);
-            return None;
-        }
-        // SAFETY: both handles are valid and `hbmp` is not selected elsewhere.
-        let old_bitmap = unsafe { SelectObject(hdc, HGDIOBJ(hbmp.0)) };
-        if old_bitmap.0.is_null() {
-            // SAFETY: `hdc` is the memory DC just created; it has no bitmap.
-            let _ = unsafe { DeleteDC(hdc) };
-            delete_bitmap(hbmp);
-            return None;
-        }
-        Some(Self {
-            hbmp,
-            hdc,
-            old_bitmap,
-            bits: bits.cast::<u8>(),
-            width,
-            height,
-            stride,
-            len,
-        })
-    }
-
-    pub(super) fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub(super) fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub(super) fn stride(&self) -> u32 {
-        self.stride
-    }
-
-    /// Mutable view of the DIB pixel memory; the exclusive borrow prevents
-    /// aliasing.
-    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `bits` points to `len` writable bytes allocated by GDI and
-        // owned by this DIB; the mutable borrow guarantees uniqueness.
-        unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) }
-    }
-}
-
-impl Drop for Dib {
-    fn drop(&mut self) {
-        // SAFETY: restores the original bitmap, then deletes the bitmap and
-        // memory DC created together in `Dib::new`.
-        unsafe {
-            let _ = SelectObject(self.hdc, self.old_bitmap);
-            let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
-            let _ = DeleteDC(self.hdc);
-        }
-    }
-}
-
-fn delete_bitmap(bitmap: HBITMAP) {
-    // SAFETY: the bitmap was created by this module and is not selected.
-    let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
-}
+/// Surface-window timer that drains pending Present commands while a native
+/// modal move/size loop owns the message pump.
+const HOST_PUMP_TIMER_ID: usize = 2;
+const HOST_PUMP_INTERVAL_MS: u32 = 8;
 
 /// State owned by one host surface window.
 pub(super) struct Window {
@@ -166,19 +73,24 @@ pub(super) struct Window {
     pub(super) pre_zoom_offset: Option<(i32, i32)>,
     /// Last physical content target this window was positioned to.
     pub(super) last_target_phys: Option<Rect>,
-    /// True while a native or capture-driven move/size interaction owns the
-    /// host window geometry.
+    /// Whether a native Windows move/size loop or a capture-driven fallback
+    /// drag owns the interaction.
     pub(super) in_move: bool,
+    /// Cursor offset from the window origin while a capture-driven move owns
+    /// the interaction (Windows full-drag setting off).
+    pub(super) custom_move_grab: Option<(i32, i32)>,
     /// Edge or corner currently being resized from the host border.
     pub(super) sizing_edge: Option<resize::ResizeEdge>,
-    /// Physical screen cursor position when the resize began.
-    pub(super) resize_start_cursor: Option<(i32, i32)>,
-    /// Guest window rectangle (display points) when the resize began.
-    pub(super) resize_start_guest: Option<Rect>,
+    /// Left-edge resize: keep the 1:1 frame aligned with the right client edge
+    /// while the host window runs ahead of the guest window.
+    pub(super) anchor_right: bool,
+    /// Top-edge resize: align the 1:1 frame with the bottom client edge.
+    pub(super) anchor_bottom: bool,
     /// Host logical window rectangle when the resize began.
     pub(super) resize_start_host: Option<Rect>,
-    /// Last applied host logical rectangle during the resize.
-    pub(super) resize_last_host: Option<Rect>,
+    /// Cursor screen position (host logical) when a capture-driven resize
+    /// began.
+    pub(super) resize_start_cursor: Option<(i32, i32)>,
     /// Whether the synthetic guest pointer is held for this resize.
     pub(super) resize_pointer_down: bool,
     /// Initial guest pointer grab point captured when the resize began.
@@ -190,37 +102,6 @@ pub(super) struct Window {
     /// When this window last received host focus (used to keep a just
     /// focused window on top while guest stacking catches up).
     pub(super) focused_at: Option<std::time::Instant>,
-    /// Whether a custom host move drag (mouse capture) is active.
-    pub(super) move_active: bool,
-    /// Cursor position when the custom move drag started.
-    pub(super) move_start_cursor: Option<(i32, i32)>,
-    /// Host logical window rectangle when the custom move drag started.
-    pub(super) move_start_host: Option<Rect>,
-    /// Last applied host logical rectangle during a custom move.
-    pub(super) move_last_host: Option<Rect>,
-    /// Guest title-bar point pressed for the synthetic guest move drag.
-    pub(super) move_grab_guest: Option<(f64, f64)>,
-    /// Guest window rectangle when the custom move started.
-    pub(super) move_start_guest: Option<Rect>,
-    /// Last guest point sent for the synthetic guest move drag.
-    pub(super) move_last_guest: Option<(f64, f64)>,
-    /// Whether the synthetic guest pointer is held for this move.
-    pub(super) move_pointer_down: bool,
-    /// Keep the host window at its dropped position until this deadline while
-    /// the guest window finishes catching up after a move drag.
-    pub(super) move_hold_until: Option<std::time::Instant>,
-    /// Hard upper bound on the post-drop move anchor, even if the guest keeps
-    /// reporting new bounds.
-    pub(super) move_anchor_deadline: Option<std::time::Instant>,
-    /// Guest caption point known to be uncovered in the last presented plan,
-    /// used to start a synthetic guest window move.
-    pub(super) move_safe_point: Option<(f64, f64)>,
-    /// Guest rectangles of presented surfaces in front of this one, used to
-    /// validate a clicked caption point before the synthetic guest move.
-    pub(super) move_front_rects: Vec<Rect>,
-    /// Guest display size in points for clamping synthetic move pointers
-    /// away from screen edges that trigger macOS window tiling.
-    pub(super) move_display_points: (u32, u32),
     /// A deferred synthetic zoom click timer is armed for this window.
     pub(super) zoom_timer_pending: bool,
     /// Borderless rounded surface (DWM attributes and window region).
@@ -248,6 +129,26 @@ pub(super) struct Window {
 }
 
 impl Window {
+    /// Drops capture-move bookkeeping without touching Win32 capture state.
+    pub(super) fn clear_custom_move(&mut self) -> bool {
+        if self.custom_move_grab.take().is_none() {
+            return false;
+        }
+        self.in_move = false;
+        true
+    }
+
+    /// Reports the settled host origin after a move drag or user move
+    /// without flooding the engine with one event per `WM_MOVE` step.
+    pub(super) fn emit_move_event(&self) {
+        let (x, y) = self.applied_logical_origin;
+        self.emit(PresentEvent::MovedByUser {
+            surface: self.surface,
+            x,
+            y,
+        });
+    }
+
     pub(super) fn emit(&self, event: PresentEvent) {
         let _ = self.events.send(event);
     }
@@ -317,26 +218,6 @@ impl Window {
     }
 }
 
-/// How a window client pixel is painted from its DIB.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PaintMode {
-    BitBlt,
-    StretchBlt,
-    Clear,
-}
-
-/// Chooses the paint path for a client area and optional DIB dimensions.
-pub(super) fn paint_mode(dib: Option<(u32, u32)>, client_w: u32, client_h: u32) -> PaintMode {
-    if client_w == 0 || client_h == 0 {
-        return PaintMode::Clear;
-    }
-    match dib {
-        Some((dib_w, dib_h)) if dib_w == client_w && dib_h == client_h => PaintMode::BitBlt,
-        Some(_) => PaintMode::StretchBlt,
-        None => PaintMode::Clear,
-    }
-}
-
 pub(super) use super::super::mapping::client_to_guest_local;
 
 impl Drop for Window {
@@ -350,72 +231,6 @@ impl Drop for Window {
     }
 }
 
-unsafe fn paint(win: &mut Window, hwnd: HWND) {
-    let mut paint = PAINTSTRUCT::default();
-    // SAFETY: `hwnd` is the live window currently receiving WM_PAINT and
-    // `paint` is a valid PAINTSTRUCT output.
-    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-    if hdc.0.is_null() {
-        return;
-    }
-    let mut rect = RECT::default();
-    // SAFETY: `hwnd` is live and `rect` is a valid RECT output.
-    if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        if width > 0 && height > 0 {
-            let client_w = u32::try_from(width).unwrap_or(0);
-            let client_h = u32::try_from(height).unwrap_or(0);
-            let dib_dims = win.dib.as_ref().map(|dib| (dib.width(), dib.height()));
-            match paint_mode(dib_dims, client_w, client_h) {
-                PaintMode::BitBlt => {
-                    if let Some(dib) = win.dib.as_ref() {
-                        // SAFETY: `hdc` is the paint DC; the DIB memory DC
-                        // holds a selected bitmap matching the client size.
-                        let _ = unsafe {
-                            BitBlt(hdc, 0, 0, width, height, Some(dib.hdc), 0, 0, SRCCOPY)
-                        };
-                    }
-                }
-                PaintMode::StretchBlt => {
-                    if let Some(dib) = win.dib.as_ref() {
-                        // SAFETY: `hdc` is the paint DC; the DIB memory DC
-                        // holds a selected bitmap of the dimensions read from
-                        // `dib`. During a live resize the last frame is
-                        // stretched to the full client area as a normal
-                        // temporary preview until fresh guest pixels arrive.
-                        unsafe {
-                            let _ = SetStretchBltMode(hdc, HALFTONE);
-                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                            let dib_w = i32::try_from(dib.width()).unwrap_or(i32::MAX);
-                            let dib_h = i32::try_from(dib.height()).unwrap_or(i32::MAX);
-                            let _ = StretchBlt(
-                                hdc,
-                                0,
-                                0,
-                                width,
-                                height,
-                                Some(dib.hdc),
-                                0,
-                                0,
-                                dib_w,
-                                dib_h,
-                                SRCCOPY,
-                            );
-                        }
-                    }
-                }
-                PaintMode::Clear => {
-                    // SAFETY: `hdc` is valid and BLACKNESS needs no GDI object.
-                    let _ = unsafe { PatBlt(hdc, 0, 0, width, height, BLACKNESS) };
-                }
-            }
-        }
-    }
-    // SAFETY: closes the paint session opened by BeginPaint above.
-    let _ = unsafe { EndPaint(hwnd, &paint) };
-}
-
 fn handle_size(win: &mut Window, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let kind = mapping::low_word(wparam.0);
     let packed = usize::try_from(lparam.0).unwrap_or(0);
@@ -425,7 +240,7 @@ fn handle_size(win: &mut Window, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     win.client_phys = (width, height);
-    if win.rounded {
+    if win.rounded && win.sizing_edge.is_none() && !win.in_move {
         system::apply_rounded_region(hwnd, win.host_scale, width, height);
     }
     let presented = win.drop_presented();
@@ -493,7 +308,7 @@ fn handle_move(win: &mut Window, hwnd: HWND) {
     if win.is_app()
         && let Some(desired) = win.desired_logical
     {
-        let new_offset = (logical_x - desired.x, logical_y - desired.y);
+        let new_offset = drag::anchored_offset((logical_x, logical_y), desired);
         if new_offset != win.offset_logical {
             let old_target = win.last_target_phys;
             win.offset_logical = new_offset;
@@ -517,11 +332,15 @@ fn handle_move(win: &mut Window, hwnd: HWND) {
         return;
     }
     win.applied_logical_origin = (logical_x, logical_y);
-    win.emit(PresentEvent::MovedByUser {
-        surface: win.surface,
-        x: logical_x,
-        y: logical_y,
-    });
+    if !win.in_move {
+        // Native modal moves and capture moves report once their drag ends
+        // instead of emitting (and logging) an event for every WM_MOVE.
+        win.emit(PresentEvent::MovedByUser {
+            surface: win.surface,
+            x: logical_x,
+            y: logical_y,
+        });
+    }
 }
 
 fn handle_dpi_changed(win: &mut Window, hwnd: HWND, lparam: LPARAM) {
@@ -619,8 +438,30 @@ fn handle_nc_lbutton_down(
     if let Some(edge) = resize::edge_from_hit(hit) {
         drag::activate_window(hwnd);
         let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-        if !maximized {
-            let _ = resize::begin_resize(win, hwnd, edge, lparam);
+        if !maximized && resize::prepare_resize(win, hwnd, edge, lparam) {
+            if system::drag_full_windows() {
+                // Start Windows' native modal size loop for this edge: it runs
+                // the host window at native frame rate, sends WM_SIZING for each
+                // proposal (which drives the synthetic guest edge drag) and keeps
+                // the pointer captured without a custom SetWindowPos loop.
+                let command = SC_SIZE.saturating_add(hit.saturating_sub(9));
+                // SAFETY: `hwnd` is live; SC_SIZE with WMSZ_* in the low word
+                // enters the default sizing loop for the hit-tested edge.
+                let _ = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        Some(WPARAM(command as usize)),
+                        Some(lparam),
+                    )
+                };
+            } else {
+                // Windows only draws an outline while resizing when "Show
+                // window contents while dragging" is off; drive the host
+                // rectangle live with mouse capture instead.
+                let (press_x, press_y) = mapping::split_lparam(lparam.0);
+                resize::start_capture_resize(win, hwnd, (press_x, press_y));
+            }
         }
         return Some(LRESULT(0));
     }
@@ -651,16 +492,23 @@ fn handle_nc_lbutton_down(
         };
         // SAFETY: `hwnd` is live; DragDetect blocks until the mouse moves
         // past the drag threshold or the button is released.
-        let click_client = client_point_from_screen(hwnd, lparam);
         drag::activate_window(hwnd);
         let dragged = unsafe { DragDetect(hwnd, point) }.as_bool();
         if dragged && primary_button_down() {
-            if drag::begin_move(win, hwnd, (screen_x, screen_y), click_client) {
+            if system::drag_full_windows() {
+                // SAFETY: the button is still held after DragDetect: let the
+                // default procedure run Windows' native modal move loop.
+                // Nothing is sent to the guest first, so macOS cannot start a
+                // competing window drag. The guest window stays in place and
+                // the host offset is updated from WM_MOVE.
+                return Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
+            }
+            // With the full-drag setting off the native loop only draws an
+            // outline; follow the pointer with mouse capture instead.
+            let (press_x, press_y) = mapping::split_lparam(lparam.0);
+            if drag::begin_custom_move(win, hwnd, (press_x, press_y)) {
                 return Some(LRESULT(0));
             }
-            // SAFETY: forwards to the default procedure, which runs the
-            // native modal move loop; nothing is sent to the guest first.
-            return Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
         }
         forward_screen_click(win, hwnd, lparam, PointerButton::Left, 1);
         return Some(LRESULT(0));
@@ -705,8 +553,9 @@ unsafe fn handle_message(
     if msg == WM_NCDESTROY {
         // SAFETY: `raw` points to the live Window until DestroyWindow returns.
         unsafe {
+            let _ = KillTimer(Some(hwnd), HOST_PUMP_TIMER_ID);
+            drag::cancel_custom_move(&mut *raw);
             resize::cancel_resize(&mut *raw);
-            drag::cancel_move(&mut *raw);
         }
         // SAFETY: clears the user-data slot before the window is freed.
         unsafe {
@@ -715,6 +564,18 @@ unsafe fn handle_message(
         // SAFETY: forwards the message to the default window procedure.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // Pumping Present commands inside the modal move/size loop can destroy
+    // this or another surface; run the pump before borrowing the Window and
+    // re-check that this window is still alive afterwards.
+    if msg == WM_SIZING || (msg == WM_TIMER && wparam.0 == HOST_PUMP_TIMER_ID) {
+        host::pump_host_commands();
+        // SAFETY: reading the user-data slot is valid for any window handle;
+        // a destroyed window reports zero.
+        let stored = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        if stored == 0 || stored as *mut Window != raw {
+            return LRESULT(0);
+        }
+    }
     // SAFETY: `raw` points to the Window owned by the host until after
     // DestroyWindow returns; the window procedure only runs on that thread
     // while the Window is alive.
@@ -722,13 +583,15 @@ unsafe fn handle_message(
     match msg {
         WM_PAINT => {
             // SAFETY: `raw` is valid for the duration of this call.
-            unsafe { paint(win, hwnd) };
+            unsafe { paint::paint(win, hwnd) };
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             handle_size(win, hwnd, wparam, lparam);
-            LRESULT(0)
+            // SAFETY: lets the default procedure apply any standard sizing
+            // side effects after the surface handled the message.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOVE => {
             handle_move(win, hwnd);
@@ -736,15 +599,24 @@ unsafe fn handle_message(
         }
         WM_ENTERSIZEMOVE => {
             win.in_move = true;
-            LRESULT(0)
+            // SAFETY: `hwnd` is live; the timer drains queued Present
+            // commands while the nested modal move/size loop runs.
+            let _ =
+                unsafe { SetTimer(Some(hwnd), HOST_PUMP_TIMER_ID, HOST_PUMP_INTERVAL_MS, None) };
+            // SAFETY: forwards the notification to the default procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CAPTURECHANGED => {
-            resize::handle_capture_changed(win);
-            drag::handle_capture_changed(win);
+            if !drag::capture_lost_custom_move(win) {
+                resize::capture_lost_custom_resize(win, hwnd);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
-            if resize::handle_zoom_timer(win, hwnd, wparam.0).is_some() {
+            if wparam.0 == HOST_PUMP_TIMER_ID {
+                // Commands were already pumped before borrowing the window.
+                LRESULT(0)
+            } else if resize::handle_zoom_timer(win, hwnd, wparam.0).is_some() {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the timer message to the default procedure.
@@ -753,7 +625,22 @@ unsafe fn handle_message(
         }
         WM_EXITSIZEMOVE => {
             win.in_move = false;
-            LRESULT(0)
+            // SAFETY: `hwnd` is live; clears the modal-loop pump timer.
+            let _ = unsafe { KillTimer(Some(hwnd), HOST_PUMP_TIMER_ID) };
+            if win.sizing_edge.is_some() {
+                resize::finish_resize(win, hwnd);
+            } else {
+                win.anchor_right = false;
+                win.anchor_bottom = false;
+                win.emit_move_event();
+            }
+            // SAFETY: forwards the notification to the default procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZING => {
+            resize::handle_sizing(win, lparam);
+            // SAFETY: lets the default procedure complete the proposal.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_NCHITTEST => {
             if win.is_app()
@@ -813,7 +700,10 @@ unsafe fn handle_message(
             }
         }
         WM_NCLBUTTONUP => {
-            if win.is_app() && mapping::low_word(wparam.0) == HTBORDER {
+            if drag::finish_custom_move(win)
+                || resize::finish_custom_resize(win, hwnd)
+                || (win.is_app() && mapping::low_word(wparam.0) == HTBORDER)
+            {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the message to the default procedure.
@@ -883,13 +773,11 @@ unsafe fn handle_message(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
-            if win.sizing_edge.is_some() {
-                resize::handle_mouse_move(win);
-                LRESULT(0)
-            } else if win.move_active {
-                drag::handle_move_mouse(win);
-                LRESULT(0)
-            } else if input::handle_mouse(win, hwnd, msg, wparam, lparam) {
+            if drag::update_custom_move(win, hwnd)
+                || resize::update_custom_resize(win, hwnd)
+                || win.in_move
+                || input::handle_mouse(win, hwnd, msg, wparam, lparam)
+            {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the message to the default procedure.
@@ -897,13 +785,11 @@ unsafe fn handle_message(
             }
         }
         WM_LBUTTONUP => {
-            if win.sizing_edge.is_some() {
-                resize::finish_resize(win);
-                LRESULT(0)
-            } else if win.move_active {
-                drag::finish_move(win);
-                LRESULT(0)
-            } else if input::handle_mouse(win, hwnd, msg, wparam, lparam) {
+            if drag::finish_custom_move(win)
+                || resize::finish_custom_resize(win, hwnd)
+                || win.in_move
+                || input::handle_mouse(win, hwnd, msg, wparam, lparam)
+            {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the message to the default procedure.
@@ -912,7 +798,7 @@ unsafe fn handle_message(
         }
         WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            if input::handle_mouse(win, hwnd, msg, wparam, lparam) {
+            if win.in_move || input::handle_mouse(win, hwnd, msg, wparam, lparam) {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the message to the default procedure.
@@ -987,17 +873,6 @@ pub(super) unsafe extern "system" fn wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn paint_uses_bitblt_only_when_dib_matches_client() {
-        assert_eq!(paint_mode(Some((603, 505)), 603, 505), PaintMode::BitBlt);
-        assert_eq!(
-            paint_mode(Some((603, 505)), 754, 631),
-            PaintMode::StretchBlt
-        );
-        assert_eq!(paint_mode(Some((603, 505)), 0, 505), PaintMode::Clear);
-        assert_eq!(paint_mode(None, 603, 505), PaintMode::Clear);
-    }
 
     #[test]
     fn client_to_guest_local_scales_by_visible_rect() {

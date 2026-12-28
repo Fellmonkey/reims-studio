@@ -16,7 +16,7 @@ Stream profiles needs a stop and start.
 
 | Area | Status |
 |---|---|
-| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with capture-driven caption moving that also moves the guest window, per-window offsets, edge/corner resizing and traffic-light handling; the macOS menu bar strip is not presented, and focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; clipboard changes still need live verification. |
+| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with native Windows caption moving, 1:1 anchored live edge/corner resizing with synthetic guest pointer drags, per-window offsets, traffic-light handling and native keyboard/clipboard ergonomics; the macOS menu bar strip is not presented, and focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; clipboard changes still need live verification. |
 | Linux x86-64 host | Preview implementation. Native presentation backends are implemented and selected from the session environment: Wayland when `WAYLAND_DISPLAY` names a session (`xdg_toplevel` surfaces, `FocusLive` geometry policy) or X11 when only `DISPLAY` is set (MIT-SHM surfaces with a `PutImage` fallback, `Mirror` geometry policy). Live verification on real Linux desktops is still pending. |
 | UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards, and the live app library with icons, install/uninstall dialogs and progress banners; Settings has **App windows** (including the package helper toggle), **Power** and **Shortcuts and file types** cards; profile changes that need a restart are confirmed in a dialog. |
 | Guest app management | **Wired end to end.** The launcher attaches a fresh app-job service to every bridge session, owns the per-VM app registry (`runtime/apps.json`) and icon cache, and drives the Apps page, `--launch-app`, `--install-app` and the `app` CLI commands through guest `list_apps`, `launch`, `install`, `uninstall`, `raise_window` and root `install_pkg` jobs. Apps under `/System/Applications` and related system roots are listed read-only; `.pkg` installs need the opt-in package helper. Live checks on Windows covered `app sync`/`app list`, `.app` install, open (including a system app) and uninstall; real `.dmg`/`.pkg` installs, the package helper flow, host shortcuts/file associations and Linux shortcuts still need live verification. |
@@ -421,34 +421,37 @@ leaves `apps.json` and both icon caches alone.
   guest window instead of entering macOS fullscreen. The rest of the button
   cluster is swallowed by the host so a stray click cannot reach the guest as a
   raw click. The top title band (guest y < 28 pt, right of the cluster) is a
-  caption: a drag there runs a non-modal mouse-capture move, while a click
-  without drag, a double-click and right/middle clicks are forwarded to the
-  guest. The move drives a matching synthetic guest title-bar drag from the
-  clicked uncovered caption point, so the guest window follows the host window
-  while it stays inside the guest display; sheets and popups follow their owner.
-  Toward another monitor the guest window stops at its display edge (no
-  synthetic pointer edge-tiling and no clipped host window) while the
-  per-surface host offset absorbs the extra travel, and dragging back follows
-  the host window until guest and host realign; closing the window resets the
-  offset. During the drag every surface buffer stays frozen so a layout that
-  leads or lags the master frame cannot copy overlapping windows into another
-  window; after the drop the engine requests a full RFB refresh and repaints all
-  surfaces from that fresh full frame once geometry settles. Title-bar and
-  border interactions activate the host window first so it stays above foreign
-  windows on the second monitor. The initial position is clamped into the
-  primary work area.
+  caption: a drag there runs Windows' native modal move loop (`DefWindowProcW`
+  on `HTCAPTION` after `DragDetect`) when the system's "Show window contents
+  while dragging" setting is enabled; when that setting is off (the native
+  loop only draws an outline) a capture-driven loop moves the host window live
+  with the same offset behavior. A click without drag, a double-click and
+  right/middle clicks are forwarded to the guest. The move only moves the host
+  window: the guest window stays in place and the per-surface host offset is
+  updated from `WM_MOVE`, so owned sheets and popups follow their owner across
+  monitors (including negative multi-monitor coordinates) without a synthetic
+  guest title-bar drag. Title-bar and border interactions activate the host
+  window first so it stays above foreign windows on the second monitor. The
+  initial position is clamped into the primary work area.
 - On Windows, App windows also resize from their host edges and corners: edge
-  bands and corner zones show the system resize cursors, a non-modal mouse
-  capture drag moves the host window with the cursor on all four edges and
-  corners while the previous surface buffer is shown as a stretched preview,
-  and drives the guest window through a synthetic pointer drag sent in absolute
-  guest display points that starts at the clicked edge position and follows the
-  moved edges. Guest geometry is applied immediately while the resize is
-  active; blits stay frozen during the drag so stale master frames cannot leave
-  ghost strips. When the drag ends the engine requests a full RFB refresh, the
-  host rectangle reconciles to the final guest bounds (preserving the
-  per-surface offset) and every surface repaints from the synchronized frame,
-  so an application minimum or maximum size snaps the host window back.
+  bands and corner zones show the system resize cursors and a press starts
+  Windows' native modal size loop (`WM_SYSCOMMAND`/`SC_SIZE`) for that edge or
+  corner when full-window dragging is enabled, or a capture-driven live loop
+  when it is off. Each `WM_SIZING` proposal (or its equivalent per-move proposal
+  in the capture loop) is streamed to a synthetic guest pointer drag in absolute
+  guest display points that starts at the clicked edge/corner position and
+  follows the moved edges, so the guest window resizes live with the host
+  rectangle. A window timer and `WM_SIZING` drain queued Present commands during
+  the native modal loop. The previous surface buffer is drawn 1:1 anchored to
+  the fixed edges and uncovered strips are filled with the window's dominant
+  background colour (never stretched); once the guest bounds hold for about
+  50 ms and a fresh RFB frame has arrived, the resized surface rebuilds its
+  buffer from the new crop and streams live frames, while other surfaces stay
+  frozen so stale master frames cannot leave ghost strips. When the drag ends
+  the engine requests a full RFB refresh, the resized window keeps streaming
+  while the background resync completes, and the host rectangle reconciles to
+  the final guest bounds (preserving the per-surface offset), so an application
+  minimum or maximum size or a guest display edge snaps the host window back.
 - On Windows, the guest pointer keeps tracking the host cursor over the
   caption, border and corner hit zones too (`WM_NCMOUSEMOVE` is forwarded the
   same as client moves), so crossing window boundaries or corners does not
@@ -766,10 +769,13 @@ guest agent:
   guest repaints it, and a window area never exposed in the guest frame cannot
   be recovered (confirmed pixels of previously visible areas are retained and
   filled into covered parts). Host edge resizing follows the guest window
-  through synthetic pointer drags; if the grabbed edge is clipped or covered by
-  another guest window, the guest window is at the screen's menu bar or dock
-  boundary, or the guest application enforces its own minimum/maximum size, the
-  host rectangle snaps back to the final guest bounds after the drag. Traffic-light centers are
+  through synthetic pointer drags; during the drag the frame stays 1:1 anchored
+  to the fixed edges with the uncovered area filled from the window's dominant
+  background colour, and live frames rebuild after the bounds hold briefly. If
+  the grabbed edge is clipped or covered by another guest window, the guest
+  window is at the screen's menu bar or dock boundary, or the guest application
+  enforces its own minimum/maximum size, the host rectangle snaps back to the
+  final guest bounds after the drag. Traffic-light centers are
   detected from saturated title-strip pixels: gray buttons on an inactive window
   of an inset style (such as Finder) fall back to the standard centers, so a
   first click in such a window's button cluster activates the window and is

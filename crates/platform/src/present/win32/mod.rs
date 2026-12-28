@@ -25,6 +25,7 @@ mod drag;
 mod drop;
 mod host;
 mod input;
+mod paint;
 mod resize;
 mod surface;
 mod system;
@@ -177,15 +178,23 @@ fn run_surface_thread(
             return;
         }
     };
-    let mut state = HostState::new(host, drag, events);
+    let state = Box::new(HostState::new(host, drag, events));
+    let state_ptr = Box::into_raw(state);
+    host::install_pump(state_ptr, &queue);
     if ready.send(Ok(thread_id)).is_err() {
-        drop(state);
+        host::clear_pump();
+        // SAFETY: `state_ptr` came from `Box::into_raw` and no pump runs.
+        drop(unsafe { Box::from_raw(state_ptr) });
         // SAFETY: balances the successful OleInitialize in this thread.
         unsafe { OleUninitialize() };
         return;
     }
-    state.run(&queue);
-    drop(state);
+    // SAFETY: `state_ptr` is a live allocation on this thread and the pump
+    // pointer is cleared before reclaiming it.
+    unsafe { HostState::run_at(state_ptr, &queue) };
+    host::clear_pump();
+    // SAFETY: `run_at` returned, so nested callbacks can no longer run.
+    drop(unsafe { Box::from_raw(state_ptr) });
     stop.store(true, Ordering::Relaxed);
     // SAFETY: balances the successful OleInitialize in this thread after all
     // windows and OLE drop targets have been destroyed.
