@@ -45,9 +45,10 @@ impl Engine {
     /// Marks the frame dirty once a held geometry change is ready to apply
     /// and expires user move/resize reconciliation deadlines.
     pub(super) fn advance_geometry_settle(&mut self, now: u64) {
-        let ready = self.pending_geometry.values().any(|pending| {
-            now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS || pending.fresh_damage
-        });
+        let ready = self
+            .pending_geometry
+            .values()
+            .any(|pending| now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS);
         if ready {
             self.frame_dirty = true;
         }
@@ -62,8 +63,7 @@ impl Engine {
                 continue;
             }
             if let Some(pending) = self.pending_geometry.get(&surface) {
-                let pending_ready = now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS
-                    || pending.fresh_damage;
+                let pending_ready = now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS;
                 if !pending_ready {
                     let next = pending
                         .changed_at_ms
@@ -87,16 +87,24 @@ impl Engine {
             self.frame_dirty = true;
         }
         if let Some(pending) = self.hard_resync.as_ref() {
+            let ready = pending.full_ready || now >= pending.fallback_at;
             let idle = self.active_moves.is_empty()
                 && self.active_resizes.is_empty()
                 && self.pending_geometry.is_empty()
                 && self.resize_reconcile.is_empty();
-            let ready = pending.full_ready || now >= pending.fallback_at;
-            if idle && ready {
+            if ready && idle {
+                let full = pending.full_ready;
                 self.hard_resync = None;
+                if !full {
+                    self.capture_suppressed = true;
+                }
                 self.clean_fill_dirty.clear();
                 self.redraw_all = true;
                 self.force_present = true;
+                self.frame_dirty = true;
+            } else if ready {
+                // Pending geometry applies in the next reconcile; keep the
+                // loop presenting until it can commit with the fresh frame.
                 self.frame_dirty = true;
             }
         }
@@ -121,6 +129,7 @@ impl Engine {
             self.active_resizes.clear();
             self.active_moves.clear();
             self.hard_resync = None;
+            self.capture_suppressed = false;
             self.geometry_immediate = false;
             return exposed;
         }
@@ -129,8 +138,10 @@ impl Engine {
             new_placements.iter().map(|p| p.surface).collect();
         self.settled_placements
             .retain(|surface, _| live.contains(surface));
+        let pending_before = self.pending_geometry.len();
         self.pending_geometry
             .retain(|surface, _| live.contains(surface));
+        let mut changed_targets = self.pending_geometry.len() != pending_before;
         if self.geometry_immediate {
             self.geometry_immediate = false;
             self.pending_geometry.clear();
@@ -166,6 +177,7 @@ impl Engine {
                 .collect();
             return exposed;
         }
+        let interacting = !self.active_resizes.is_empty() || !self.active_moves.is_empty();
         let mut applied = Vec::with_capacity(new_placements.len());
         for placement in new_placements {
             let surface = placement.surface;
@@ -181,14 +193,19 @@ impl Engine {
                 continue;
             };
             if placement_same_layout(&previous, &placement) {
-                self.pending_geometry.remove(&surface);
+                if self.pending_geometry.remove(&surface).is_some() {
+                    changed_targets = true;
+                }
                 let mut merged = placement;
                 merged.traffic_lights = previous.traffic_lights;
                 self.settled_placements.insert(surface, merged.clone());
                 applied.push(merged);
                 continue;
             }
-            if self.active_resizes.contains(&surface) || self.active_moves.contains(&surface) {
+            if interacting
+                || self.active_resizes.contains(&surface)
+                || self.active_moves.contains(&surface)
+            {
                 let changed = placement_geometry_changed(&previous, &placement);
                 let resized = self.active_resizes.contains(&surface);
                 // A move keeps the surface buffer valid while the host window
@@ -213,33 +230,84 @@ impl Engine {
                 applied.push(placement);
                 continue;
             }
+            // Guest-driven changes of an existing window are held back until
+            // the bounds settle and a fresh full frame synchronizes the master
+            // with the final layout; the old placement stays presented (and
+            // all blits stay frozen) in the meantime.
             let entry = self
                 .pending_geometry
                 .entry(surface)
                 .or_insert_with(|| PendingGeometry {
                     target: placement.clone(),
                     changed_at_ms: now,
-                    fresh_damage: false,
                 });
             if entry.target != placement {
                 entry.target = placement.clone();
                 entry.changed_at_ms = now;
-                entry.fresh_damage = false;
+                changed_targets = true;
             }
-            let ready =
-                now.saturating_sub(entry.changed_at_ms) >= GEOMETRY_SETTLE_MS || entry.fresh_damage;
+            applied.push(previous);
+        }
+        if changed_targets && self.hard_resync.is_some() {
+            // A full frame requested for an earlier target may predate the
+            // latest bounds; request a new one once the target settles.
+            self.hard_resync = None;
+        }
+        if !self.pending_geometry.is_empty() {
+            self.occlusion.invalidate_pending();
+            let targets_settled = self
+                .pending_geometry
+                .values()
+                .all(|pending| now.saturating_sub(pending.changed_at_ms) >= GEOMETRY_SETTLE_MS);
+            if targets_settled && self.hard_resync.is_none() {
+                self.schedule_hard_resync(now);
+            }
+            let frames_quiet = self
+                .last_rfb_frame_ms
+                .is_none_or(|last| now.saturating_sub(last) >= GEOMETRY_SETTLE_MS);
+            let cap_reached = self
+                .hard_resync
+                .as_ref()
+                .is_some_and(|pending| now >= pending.fallback_at.saturating_add(400));
+            let ready = targets_settled
+                && (frames_quiet || cap_reached)
+                && self
+                    .hard_resync
+                    .as_ref()
+                    .is_some_and(|pending| pending.full_ready || now >= pending.fallback_at);
             if ready {
-                let changed = placement_geometry_changed(&previous, &placement);
-                self.settled_placements.insert(surface, placement.clone());
-                self.pending_geometry.remove(&surface);
-                if changed {
-                    self.invalidate_cached_surface(surface);
-                    self.traffic_probe.insert(surface);
-                    exposed.push((surface, placement.fb_rect));
+                for placement in &mut applied {
+                    if let Some(entry) = self.pending_geometry.remove(&placement.surface) {
+                        let target = entry.target;
+                        let previous = self.settled_placements.get(&target.surface).cloned();
+                        let changed = previous
+                            .as_ref()
+                            .is_none_or(|previous| placement_geometry_changed(previous, &target));
+                        self.settled_placements
+                            .insert(target.surface, target.clone());
+                        if changed {
+                            self.invalidate_cached_surface(target.surface);
+                            self.traffic_probe.insert(target.surface);
+                        }
+                        *placement = target;
+                    }
                 }
-                applied.push(placement);
-            } else {
-                applied.push(previous);
+                let full = self
+                    .hard_resync
+                    .as_ref()
+                    .is_some_and(|pending| pending.full_ready);
+                self.hard_resync = None;
+                if !full || !frames_quiet {
+                    // A fallback resync without a fresh full frame (or a
+                    // capped commit while frames were still arriving) still
+                    // commits the settled geometry, but waits for a fresh
+                    // frame before capturing occlusion pixels from the master.
+                    self.capture_suppressed = true;
+                }
+                self.clean_fill_dirty.clear();
+                self.redraw_all = true;
+                self.force_present = true;
+                self.frame_dirty = true;
             }
         }
         layout.placements = applied;

@@ -377,6 +377,7 @@ pub(super) fn begin_resize(win: &mut Window, hwnd: HWND, edge: ResizeEdge, lpara
     win.resize_pointer_down = true;
     win.resize_grab_guest = Some(grab);
     win.resize_last_guest = Some(grab);
+    win.pre_zoom_offset = None;
     win.in_move = true;
     emit_guest_pointer_move(win, grab.0, grab.1);
     emit_pointer_button(win, true);

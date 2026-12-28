@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use reims_stream::layout::{PlacementGeometry, SurfacePlacement, WindowRole};
-use reims_stream::types::{Rect, SurfaceId};
+use reims_stream::types::{Rect, Size, SurfaceId};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -91,6 +91,46 @@ fn rounded_role(role: &WindowRole) -> bool {
     matches!(
         role,
         WindowRole::App | WindowRole::Sheet { .. } | WindowRole::Popup { .. }
+    )
+}
+
+/// A guest window that fills nearly the whole display is treated as zoomed.
+fn is_zoom_like(rect: Rect, display: Size) -> bool {
+    if display.w == 0 || display.h == 0 || rect.w <= 0 || rect.h <= 0 {
+        return false;
+    }
+    i64::from(rect.w) * 10 >= i64::from(display.w) * 9
+        && i64::from(rect.h) * 10 >= i64::from(display.h) * 8
+}
+
+/// Offset placing a zoomed guest window at the top-left of the host monitor.
+fn zoom_anchor_offset(desired: Rect, work: Rect) -> (i32, i32) {
+    (
+        work.x.saturating_sub(desired.x),
+        work.y.saturating_sub(desired.y),
+    )
+}
+
+/// Clamps `offset` so the translated `desired` rectangle stays inside `work`.
+fn clamp_offset_to_work(desired: Rect, work: Rect, offset: (i32, i32)) -> (i32, i32) {
+    if work.w <= 0 || work.h <= 0 {
+        return offset;
+    }
+    let x = desired.x.saturating_add(offset.0);
+    let y = desired.y.saturating_add(offset.1);
+    let clamped_x = if desired.w >= work.w {
+        work.x
+    } else {
+        x.clamp(work.x, work.right().saturating_sub(desired.w))
+    };
+    let clamped_y = if desired.h >= work.h {
+        work.y
+    } else {
+        y.clamp(work.y, work.bottom().saturating_sub(desired.h))
+    };
+    (
+        clamped_x.saturating_sub(desired.x),
+        clamped_y.saturating_sub(desired.y),
     )
 }
 
@@ -184,6 +224,7 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         applied_logical_origin: (target_logical.x, target_logical.y),
         desired_logical: Some(desired_logical),
         offset_logical,
+        pre_zoom_offset: None,
         last_target_phys: Some(physical),
         in_move: false,
         sizing_edge: None,
@@ -366,8 +407,41 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
             // desired rectangle and anchor hold.
             unsafe {
                 let win = &mut *raw;
-                if let Some(anchor) = drag::move_anchor(win) {
-                    let previous = win.desired_logical;
+                let previous = win.desired_logical;
+                let was_zoom = previous.is_some_and(|rect| is_zoom_like(rect, state.display));
+                let now_zoom = is_zoom_like(desired_logical, state.display);
+                let idle = !win.in_move && win.sizing_edge.is_none() && !win.move_active;
+                if idle && was_zoom != now_zoom {
+                    // Zoom transitions re-anchor to the current monitor work
+                    // area even if a post-drop move hold is still running.
+                    win.move_hold_until = None;
+                    win.move_anchor_deadline = None;
+                    if now_zoom {
+                        if win.pre_zoom_offset.is_none() {
+                            win.pre_zoom_offset = Some(win.offset_logical);
+                        }
+                        if let Some(work) = system::monitor_work_area(hwnd, scale) {
+                            win.offset_logical = zoom_anchor_offset(desired_logical, work);
+                        }
+                    } else if let Some(saved) = win.pre_zoom_offset.take() {
+                        win.offset_logical = saved;
+                    } else {
+                        let current = previous.unwrap_or(desired_logical);
+                        let origin = (
+                            current.x.saturating_add(win.offset_logical.0),
+                            current.y.saturating_add(win.offset_logical.1),
+                        );
+                        let offset = (
+                            origin.0.saturating_sub(desired_logical.x),
+                            origin.1.saturating_sub(desired_logical.y),
+                        );
+                        win.offset_logical = match system::monitor_work_area(hwnd, scale) {
+                            Some(work) => clamp_offset_to_work(desired_logical, work, offset),
+                            None => offset,
+                        };
+                    }
+                    win.offset_logical
+                } else if let Some(anchor) = drag::move_anchor(win) {
                     let offset = drag::anchored_offset(anchor, desired_logical);
                     win.offset_logical = offset;
                     if previous.is_some_and(|previous| previous != desired_logical) {
@@ -446,19 +520,6 @@ fn update_window(state: &mut HostState, raw: *mut Window, placement: &SurfacePla
                 system::apply_rounded_region(hwnd, scale, client_w, client_h);
             }
         }
-    }
-    let fb = placement.fb_rect;
-    if let (Ok(width), Ok(height)) = (u32::try_from(fb.w), u32::try_from(fb.h))
-        && width > 0
-        && height > 0
-        // SAFETY: `raw` is live; `ensure_dib` only allocates GDI objects.
-        && !unsafe { (*raw).ensure_dib(width, height) }
-    {
-        let _ = state.events.send(super::super::PresentEvent::Fault(
-            PresentFault::PresentationFailed {
-                surface: placement.surface,
-            },
-        ));
     }
     // SAFETY: `raw` is live; field reads are copied out immediately.
     let (app, title, identity_changed) = unsafe {
@@ -1014,5 +1075,32 @@ mod tests {
             clamp_offset(Rect::new(900, 700, 200, 100), work),
             (-240, -160)
         );
+    }
+
+    #[test]
+    fn zoom_windows_anchor_to_the_current_monitor_work_area() {
+        let display = Size { w: 1920, h: 1080 };
+        assert!(is_zoom_like(Rect::new(0, 30, 1920, 960), display));
+        assert!(!is_zoom_like(Rect::new(72, 164, 743, 605), display));
+        assert!(!is_zoom_like(
+            Rect::new(0, 0, 1920, 960),
+            Size { w: 0, h: 0 }
+        ));
+        // Zooming a window that sits on the second monitor places it at that
+        // monitor's work-area origin instead of offsetting it across monitors.
+        let desired = Rect::new(0, 30, 1920, 960);
+        let secondary = Rect::new(-1920, 0, 1920, 1040);
+        assert_eq!(zoom_anchor_offset(desired, secondary), (-1920, -30));
+        assert_eq!(
+            translated(desired, (-1920, -30)),
+            Rect::new(-1920, 0, 1920, 960)
+        );
+        // Restoring without a saved offset keeps the window inside the work area.
+        let small = Rect::new(72, 164, 743, 605);
+        let offset = clamp_offset_to_work(small, secondary, (-2600, -2000));
+        assert_eq!(translated(small, offset), Rect::new(-1920, 0, 743, 605));
+        let primary = Rect::new(0, 0, 1920, 1040);
+        let offset = clamp_offset_to_work(small, primary, (1900, 950));
+        assert_eq!(translated(small, offset), Rect::new(1177, 435, 743, 605));
     }
 }

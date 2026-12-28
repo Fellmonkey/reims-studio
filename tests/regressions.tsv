@@ -620,8 +620,8 @@ local/619	installer remove must delete the image, detach installer_attached and 
 local/620	Removing installer.img while suspended must refuse when suspend media includes the installer and allow otherwise	suspend_referencing_installer_refuses_but_unrelated_suspend_allows
 local/621	Later damage in another window used per-present occlusion cache fills and rewrote earlier fresh pixels, making the image revert or ghost	later_damage_in_another_window_never_uses_cache_ops_or_rewrites_the_first
 local/622	A title-only window snapshot forced a full surface redraw instead of updating the title in place	title_only_snapshot_updates_title_without_redrawing_surfaces
-local/623	A guest window move was applied immediately or redrew every surface instead of settling and exposing only the moved surface	guest_move_is_held_until_settled_then_exposes_only_the_moved_surface
-local/624	Fresh damage for a pending guest geometry change waited for the settle timer instead of applying the new placement immediately	fresh_damage_for_pending_geometry_applies_the_new_placement
+local/623	A guest window move was applied immediately or resynced stale frames instead of settling and synchronizing every surface from a fresh frame	guest_move_waits_for_settle_then_resyncs_surfaces
+local/624	Pending guest geometry applied on partial damage before master and layout were synchronized instead of waiting for settle and a full resync	pending_geometry_waits_for_settle_then_full_resync
 local/625	Focus picked the smart modifier context from the stale guest frontmost app instead of the focused surface's app	focus_uses_the_focused_surface_for_modifier_context
 local/626	A key sent right after focusing an App window did not raise the guest window without moving the pointer	focus_emits_raise_request_without_pointer_motion_or_delayed_click
 local/627	A forwarded click on the focused surface sent an extra synthetic title-bar click and pointer motion	forwarded_click_reaches_guest_without_focus_pointer_motion
@@ -685,7 +685,7 @@ local/684	Zoom clicks targeted a fixed offset instead of the detected zoom cente
 local/685	Corner resize grabs landed where macOS treated the drag as a single edge	corner_grab_points_inset_rounded_corners
 local/686	Top and bottom resize hit bands were not symmetrical with left and right bands	edge_resize_hit_is_symmetrical_across_all_four_edges
 local/687	Resize drags began from a fixed edge midpoint instead of the clicked edge position	edge_grab_uses_the_clicked_point_and_avoids_midpoints_and_corners
-local/688	Guest geometry changes waited for the settle guard during an active host resize instead of applying immediately	active_resize_applies_guest_geometry_immediately_and_restores_settle_guard
+local/688	Guest geometry changes waited for the settle guard during an active host resize; active resizes now apply geometry immediately while freezing the stretched preview until a post-drop resync	active_resize_freezes_preview_and_resyncs_after_release
 local/689	Restacking lifted our windows above foreign windows instead of reordering inside the band	restack_moves_reorder_inside_the_band_below_a_foreign_anchor
 local/690	Restacking raised our group above active foreign windows when an own window was foreground	band_anchor_keeps_our_group_on_top_when_own_window_is_foreground
 local/691	Restacking did not place the group below an active foreign foreground window	band_anchor_places_group_below_active_foreign_foreground
@@ -712,3 +712,9 @@ local/711	Stale master slices polluted a moved window's surface buffer during ho
 local/712	Windows key combinations were forwarded to the guest as Cmd shortcuts and conflicted with Windows hotkeys	app_windows_mode_keeps_windows_super_for_the_host
 local/713	Other surface buffers still consumed stale master frames while a window moved over them	active_move_freezes_overlapping_surfaces_until_full_resync
 local/714	Ownerless app panels such as the FaceTime sign-in sheet or overlayd panel were dropped from the layout and baked into other windows	ownerless_sheets_and_small_popups_are_presented_as_app_windows
+local/715	Starting the VM in App windows mode at the macOS login screen showed no usable surface and forced a manual switch to Mac mode	app_windows_login_presents_the_mac_desktop_until_signed_in
+local/716	App windows mode honored Raw modifier presets instead of mapping host Ctrl to guest Cmd so Windows clipboard shortcuts work in Mac apps	app_windows_mode_always_uses_windows_shortcut_layout
+local/717	Zoom animation frames applied geometry before the master frame was synchronized and poisoned background windows with ghost frames	zoom_animation_holds_geometry_and_requests_full_resync
+local/718	Pointer moves over caption, border and corner hit zones were not forwarded so the guest pointer froze and jumped at window boundaries	nonclient_pointer_moves_forward_continuous_positions
+local/719	Zooming a window on the second monitor anchored it to the invisible guest display and spanned monitors instead of filling the current monitor	zoom_windows_anchor_to_the_current_monitor_work_area
+local/720	Continuous animation frames kept streaming after geometry settled and were captured as stale layout pixels instead of waiting for frames to quiet	geometry_resync_waits_for_continuous_frames_to_quiet

@@ -18,7 +18,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, CreateRoundRectRgn,
-    DIB_RGB_COLORS, DeleteObject, HBITMAP, HBRUSH, HGDIOBJ, RGBQUAD, ScreenToClient, SetWindowRgn,
+    DIB_RGB_COLORS, DeleteObject, GetMonitorInfoW, HBITMAP, HBRUSH, HGDIOBJ,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGBQUAD, ScreenToClient,
+    SetWindowRgn,
 };
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
@@ -278,6 +280,33 @@ pub(super) fn outer_rect_for_content(
     } else {
         content
     }
+}
+
+/// Work area of the monitor nearest to `hwnd`, in host logical pixels.
+pub(super) fn monitor_work_area(hwnd: HWND, scale: f32) -> Option<Rect> {
+    // SAFETY: `hwnd` is a live window; the call has no pointer preconditions
+    // and falls back to the nearest monitor when the window is off-screen.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `info` is a valid MONITORINFO with `cbSize` set and `monitor` is
+    // the handle returned above; the call only writes into `info`.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let scale = mapping::sanitize_scale(scale);
+    let work = Rect::from_corners(
+        mapping::physical_to_logical(info.rcWork.left, scale),
+        mapping::physical_to_logical(info.rcWork.top, scale),
+        mapping::physical_to_logical(info.rcWork.right, scale),
+        mapping::physical_to_logical(info.rcWork.bottom, scale),
+    );
+    (work.w > 0 && work.h > 0).then_some(work)
 }
 
 /// BITMAPINFO for a top-down 32bpp BI_RGB DIB with a negative height.

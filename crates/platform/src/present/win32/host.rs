@@ -262,8 +262,19 @@ impl HostState {
             }
         }
         let mut repaint = Vec::new();
+        let dims: HashMap<SurfaceId, (u32, u32)> = placements
+            .iter()
+            .map(|placement| {
+                let width = u32::try_from(placement.fb_rect.w.max(0)).unwrap_or(0);
+                let height = u32::try_from(placement.fb_rect.h.max(0)).unwrap_or(0);
+                (placement.surface, (width, height))
+            })
+            .collect();
         for surface_blits in &blits {
-            self.present_surface(surface_blits, &frames, &mut repaint);
+            let Some(&target_dims) = dims.get(&surface_blits.surface) else {
+                continue;
+            };
+            self.present_surface(surface_blits, &frames, &mut repaint, target_dims);
         }
         for surface in created {
             if let Some(&raw) = self.windows.get(&surface) {
@@ -291,29 +302,23 @@ impl HostState {
         surface_blits: &SurfaceBlits,
         frames: &FrameSet,
         repaint: &mut Vec<HWND>,
+        target_dims: (u32, u32),
     ) {
         let Some(&raw) = self.windows.get(&surface_blits.surface) else {
             return;
         };
-        // SAFETY: `raw` is a live Window owned by `self.windows`.
-        let (hwnd, dib_w, dib_h, client_w, client_h) = unsafe {
-            let win = &*raw;
-            let (cw, ch) = win.client_phys;
-            let (dw, dh) = win
-                .dib
-                .as_ref()
-                .map_or((0, 0), |dib| (dib.width(), dib.height()));
-            (win.hwnd, dw, dh, cw, ch)
-        };
-        if dib_w == 0 || dib_h == 0 {
-            return;
-        }
         // SAFETY: `raw` is a live Window owned by `self.windows` and is only
         // accessed on this thread.
         let win = unsafe { &mut *raw };
+        let (target_w, target_h) = target_dims;
+        if target_w == 0 || target_h == 0 || !win.ensure_dib(target_w, target_h) {
+            return;
+        }
+        let (hwnd, client_w, client_h) = (win.hwnd, win.client_phys.0, win.client_phys.1);
         let Some(dib) = win.dib.as_mut() else {
             return;
         };
+        let (dib_w, dib_h) = (dib.width(), dib.height());
         if surface_blits.clears {
             dib.bytes_mut().fill(0);
         }

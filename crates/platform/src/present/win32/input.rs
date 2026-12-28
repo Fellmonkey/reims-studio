@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::super::mapping;
@@ -56,6 +56,42 @@ fn track_pointer_leave(win: &mut Window, hwnd: HWND) {
     if unsafe { TrackMouseEvent(&mut track) }.is_ok() {
         win.pointer_tracked = true;
     }
+}
+
+/// Handles `WM_NCMOUSEMOVE` over caption, border and corner hit zones so the
+/// guest pointer keeps following the cursor across window boundaries instead
+/// of freezing in the last client point and jumping when the pointer re-enters
+/// a client area.
+pub(super) fn handle_nc_mouse(win: &mut Window, hwnd: HWND, msg: u32, lparam: LPARAM) -> bool {
+    if msg != WM_NCMOUSEMOVE {
+        return false;
+    }
+    if win.sizing_edge.is_some() || win.move_active || win.in_move {
+        return true;
+    }
+    let Some((x, y)) = super::window::client_point_from_screen(hwnd, lparam) else {
+        return true;
+    };
+    track_pointer_leave(win, hwnd);
+    let (w, h) = win.client_phys;
+    win.emit(nc_pointer_event(win.surface, x, y, w, h));
+    true
+}
+
+fn nc_pointer_event(
+    surface: reims_stream::types::SurfaceId,
+    x: f64,
+    y: f64,
+    surface_w: u32,
+    surface_h: u32,
+) -> PresentEvent {
+    PresentEvent::Input(HostInputEvent::PointerMove {
+        surface,
+        x,
+        y,
+        surface_w,
+        surface_h,
+    })
 }
 
 /// Handles pointer, button and wheel messages. Returns `true` when the
@@ -210,4 +246,29 @@ pub(super) fn handle_key(
         text,
     }));
     Some(LRESULT(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reims_stream::types::app_surface_id;
+
+    #[test]
+    fn nonclient_pointer_moves_forward_continuous_positions() {
+        let surface = app_surface_id(42);
+        match nc_pointer_event(surface, 12.0, 3.0, 800, 600) {
+            PresentEvent::Input(HostInputEvent::PointerMove {
+                surface: s,
+                x,
+                y,
+                surface_w,
+                surface_h,
+            }) => {
+                assert_eq!(s, surface);
+                assert_eq!((x, y), (12.0, 3.0));
+                assert_eq!((surface_w, surface_h), (800, 600));
+            }
+            other => panic!("expected pointer move, got {other:?}"),
+        }
+    }
 }

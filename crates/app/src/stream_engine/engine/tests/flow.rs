@@ -257,6 +257,38 @@ fn view_switch_app_windows_and_mac_mode_without_reconnect() {
 }
 
 #[test]
+fn app_windows_login_presents_the_mac_desktop_until_signed_in() {
+    use crate::stream_engine::engine::session::presentation_view_for;
+    use reims_stream::session_sm::{DegradeReason, SessionPhase};
+
+    let login = SessionPhase::Degraded {
+        reason: DegradeReason::NoAquaSession,
+    };
+    assert_eq!(
+        presentation_view_for(StreamView::AppWindows, &login),
+        StreamView::MacMode,
+        "App windows shows the full desktop login surface instead of an empty view"
+    );
+    assert_eq!(
+        presentation_view_for(StreamView::MacMode, &login),
+        StreamView::MacMode
+    );
+    assert_eq!(
+        presentation_view_for(StreamView::AppWindows, &SessionPhase::Live),
+        StreamView::AppWindows,
+        "once signed in the selected App windows view is presented again"
+    );
+    assert_eq!(
+        presentation_view_for(StreamView::AppWindows, &SessionPhase::Stopped),
+        StreamView::AppWindows
+    );
+    assert_eq!(
+        presentation_view_for(StreamView::MacMode, &SessionPhase::Live),
+        StreamView::MacMode
+    );
+}
+
+#[test]
 fn disconnect_reports_effect_and_reconnects_with_backoff() {
     use reims_stream::session_sm::{DegradeReason, SessionPhase};
 

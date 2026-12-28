@@ -45,13 +45,12 @@ pub(super) enum EngineInput {
     RfbWake,
 }
 
-/// A guest-driven placement change waiting for bounds to settle and/or fresh
-/// frame damage before it is applied to the host surface.
+/// A guest-driven placement change waiting for bounds to settle and/or a
+/// synchronized full frame before it is applied to the host surface.
 #[derive(Debug, Clone)]
 pub(super) struct PendingGeometry {
     pub(super) target: SurfacePlacement,
     pub(super) changed_at_ms: u64,
-    pub(super) fresh_damage: bool,
 }
 
 /// A post-move framebuffer resynchronization waiting for a fresh full frame
@@ -167,6 +166,7 @@ pub(super) struct Engine {
     pub(super) active_resizes: BTreeSet<SurfaceId>,
     pub(super) active_moves: BTreeSet<SurfaceId>,
     pub(super) hard_resync: Option<PendingResync>,
+    pub(super) capture_suppressed: bool,
     pub(super) focus_cycle: Option<FocusCycle>,
     pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
     pub(super) force_present: bool,
@@ -189,6 +189,7 @@ pub(super) struct Engine {
     pub(super) last_input_ms: Option<u64>,
     pub(super) start: Instant,
     pub(super) last_windows_rx_ms: Option<u64>,
+    pub(super) last_rfb_frame_ms: Option<u64>,
     pub(super) windows_stale: bool,
     pub(super) idle_power: IdlePower,
     pub(super) snapshot_revision: u64,
@@ -283,6 +284,7 @@ impl Engine {
             active_resizes: BTreeSet::new(),
             active_moves: BTreeSet::new(),
             hard_resync: None,
+            capture_suppressed: false,
             focus_cycle: None,
             resize_reconcile: BTreeMap::new(),
             force_present: false,
@@ -305,6 +307,7 @@ impl Engine {
             last_input_ms: None,
             start: Instant::now(),
             last_windows_rx_ms: None,
+            last_rfb_frame_ms: None,
             windows_stale: false,
             idle_power: IdlePower::new(),
             snapshot_revision: 0,
@@ -493,6 +496,7 @@ impl Engine {
         self.active_resizes.clear();
         self.active_moves.clear();
         self.hard_resync = None;
+        self.capture_suppressed = false;
         self.focus_cycle = None;
         self.resize_reconcile.clear();
         self.force_present = false;

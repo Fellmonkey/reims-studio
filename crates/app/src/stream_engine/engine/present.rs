@@ -23,9 +23,9 @@ use super::window_feed::WindowUpdate;
 
 /// Lowest application surface id (`app_surface_id(0) + 1`).
 const FIRST_APP_SURFACE_ID: u64 = 1_u64 << 32;
-/// Fallback delay for the post-move full framebuffer resync when no full RFB
-/// frame has arrived yet.
-const RESYNC_FALLBACK_MS: u64 = 300;
+/// Fallback delay for a full framebuffer resync when no full RFB frame has
+/// arrived yet.
+pub(super) const RESYNC_FALLBACK_MS: u64 = 300;
 
 /// Cache id (guest window id) of an application surface, when cacheable.
 fn cache_id(surface: SurfaceId) -> Option<u32> {
@@ -105,7 +105,7 @@ impl Engine {
             Some(snapshot) => WindowTree::build(snapshot, self.view),
             None => WindowTree::default(),
         };
-        let sync_tree = if self.view == StreamView::MacMode {
+        let sync_tree = if self.presentation_view() == StreamView::MacMode {
             WindowTree {
                 nodes: Vec::new(),
                 display_points: tree.display_points,
@@ -228,6 +228,17 @@ impl Engine {
         }
     }
 
+    /// Starts a full-framebuffer resynchronization: blits stay frozen until a
+    /// fresh full frame arrives (or the fallback deadline expires) and the
+    /// geometry is idle, then every surface is repainted from that frame.
+    pub(super) fn schedule_hard_resync(&mut self, now: u64) {
+        self.hard_resync = Some(PendingResync {
+            fallback_at: now.saturating_add(RESYNC_FALLBACK_MS),
+            full_ready: false,
+        });
+        self.rfb_send(RfbCommand::RequestFullRefresh);
+    }
+
     pub(super) fn update_modifier_context(&mut self) {
         let focused_bundle = self
             .focused_surface
@@ -273,6 +284,9 @@ impl Engine {
         self.active_resizes.clear();
         self.active_moves.clear();
         self.hard_resync = None;
+        self.capture_suppressed = false;
+        self.pending_geometry.clear();
+        self.resize_reconcile.clear();
         self.rebuild_tree(now);
         self.mark_redraw_all();
         self.snapshot_dirty = true;
@@ -300,6 +314,7 @@ impl Engine {
             self.active_resizes.clear();
             self.active_moves.clear();
             self.hard_resync = None;
+            self.capture_suppressed = false;
         }
         self.snapshot_dirty = true;
     }
@@ -384,16 +399,7 @@ impl Engine {
         {
             pending.full_ready = true;
         }
-        for pending in self.pending_geometry.values_mut() {
-            if full
-                || region
-                    .rects()
-                    .iter()
-                    .any(|rect| !rect.intersection(pending.target.fb_rect).is_empty())
-            {
-                pending.fresh_damage = true;
-            }
-        }
+        self.capture_suppressed = false;
         let mut damaged = region;
         if full && !frame_rect.is_empty() {
             damaged.add(frame_rect);
@@ -405,6 +411,7 @@ impl Engine {
         self.mark_traffic_damage(&damaged);
         self.damage.union_assign(&damaged);
         self.frame_dirty = true;
+        self.last_rfb_frame_ms = Some(now);
         self.frame_times.push_back(now);
         while self.frame_times.len() > 256 {
             self.frame_times.pop_front();
@@ -463,8 +470,15 @@ impl Engine {
                 PresentEvent::ResizeActive { surface, active } => {
                     if active {
                         self.active_resizes.insert(surface);
+                        self.hard_resync = None;
                     } else {
                         self.active_resizes.remove(&surface);
+                        if self.view == StreamView::AppWindows
+                            && self.active_resizes.is_empty()
+                            && self.active_moves.is_empty()
+                        {
+                            self.schedule_hard_resync(now);
+                        }
                     }
                     self.frame_dirty = true;
                 }
@@ -474,12 +488,11 @@ impl Engine {
                         self.hard_resync = None;
                     } else {
                         self.active_moves.remove(&surface);
-                        if self.view == StreamView::AppWindows && self.active_moves.is_empty() {
-                            self.hard_resync = Some(PendingResync {
-                                fallback_at: now.saturating_add(RESYNC_FALLBACK_MS),
-                                full_ready: false,
-                            });
-                            self.rfb_send(RfbCommand::RequestFullRefresh);
+                        if self.view == StreamView::AppWindows
+                            && self.active_moves.is_empty()
+                            && self.active_resizes.is_empty()
+                        {
+                            self.schedule_hard_resync(now);
                         }
                     }
                     self.frame_dirty = true;
@@ -541,11 +554,12 @@ impl Engine {
             };
         }
         self.update_display_command();
+        let presentation_view = self.presentation_view();
         let mut layout = LayoutSolver::solve(
             &tree,
             &self.registry,
             self.policy,
-            self.view,
+            presentation_view,
             &self.host,
             (fb_w, fb_h),
         );
@@ -670,16 +684,16 @@ impl Engine {
                 &cache_fills,
             )
         };
-        if self.hard_resync.is_some() {
-            // While the full post-move frame is pending, master pixels and
-            // the window layout may be one or more frames apart. Keep every
-            // surface buffer frozen until the full resync replaces them.
+        if self.hard_resync.is_some() || !self.pending_geometry.is_empty() {
+            // While geometry is unsettled or a full resync is pending, master
+            // pixels and the window layout may be one or more frames apart.
+            // Keep every surface buffer frozen so stale or foreign pixels can
+            // never be written into a window.
             blits.clear();
         } else if !self.active_moves.is_empty() {
-            // Freeze every surface while a window moves so layouts that lead
-            // or lag the master frame cannot leak overlapping windows into
-            // other buffers. A clipped move that rebuilt its buffer is the
-            // one case that still needs its new size exposed.
+            // Freeze every surface while a window moves. A clipped move that
+            // rebuilt its buffer is the one case that still needs its new size
+            // exposed.
             let allow: BTreeSet<SurfaceId> = plan_placements
                 .iter()
                 .filter(|placement| self.active_moves.contains(&placement.surface))
@@ -695,13 +709,15 @@ impl Engine {
                 .collect();
             blits.retain(|surface_blits| allow.contains(&surface_blits.surface));
         } else if !self.active_resizes.is_empty() {
-            blits.retain(|surface_blits| self.active_resizes.contains(&surface_blits.surface));
+            // A host resize shows a stretched preview of the previous buffer
+            // until the settled geometry is repainted after the drag.
+            blits.clear();
         }
         self.clean_fill_dirty.clear();
         self.plan_revision = self.plan_revision.saturating_add(1);
         let plan = PresentPlan {
             revision: self.plan_revision,
-            view: self.view,
+            view: presentation_view,
             placements: plan_placements.clone(),
             blits,
             cursor: self.cursor.clone(),
@@ -759,6 +775,20 @@ impl Engine {
 
     fn apply_surface_identity(&mut self, placement: &SurfacePlacement) {
         if placement.surface == MAC_DESKTOP_SURFACE_ID {
+            // App windows uses the full desktop only for the macOS login
+            // screen; keep its title distinct from the Mac mode window.
+            let title = if self.view == StreamView::AppWindows {
+                "Sign in"
+            } else {
+                "Mac mode"
+            };
+            if self.titles.get(&placement.surface).map(String::as_str) != Some(title) {
+                self.present_send(PresentCommand::SetTitle {
+                    surface: placement.surface,
+                    title: title.to_owned(),
+                });
+                self.titles.insert(placement.surface, title.to_owned());
+            }
             return;
         }
         let node = self.tree.node(placement.surface);

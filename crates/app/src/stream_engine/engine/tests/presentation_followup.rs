@@ -222,6 +222,130 @@ fn visible_growth_reveal_exposes_without_new_damage() {
 }
 
 #[test]
+fn zoom_animation_holds_geometry_and_requests_full_resync() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let front = app_surface_id(42);
+    let back = app_surface_id(43);
+    let small = Rect::new(0, 0, 360, 450);
+    let full = Rect::new(0, 0, 1440, 900);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![
+            app_window(42, small.x, small.y, small.w, small.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, front) && placements_with_surface(plan, back)
+        })
+        .expect("initial plan");
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(120));
+    let requests_before = rig.rfb.full_requests();
+
+    // Zoom animation frames change the front bounds faster than the settle
+    // guard: the layout stays on the old placement and all blits stay frozen.
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![
+            app_window(42, 0, 0, 720, 600),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    rig.windows.send_snapshot(presentation_snapshot(
+        3,
+        vec![
+            app_window(42, full.x, full.y, full.w, full.h),
+            app_window(43, full.x, full.y, full.w, full.h),
+        ],
+        Some(501),
+    ));
+    std::thread::sleep(Duration::from_millis(40));
+    let held = rig.backend.last_present().expect("held plan");
+    assert!(
+        held.revision == initial.revision
+            || placement(&held, front).is_some_and(|p| p.visible_rect == small),
+        "zoom animation must not jump the layout before settling"
+    );
+    assert!(
+        held.blits.iter().all(|blits| blits.ops.is_empty()),
+        "geometry animation freezes all surface blits"
+    );
+
+    let grown = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && placement(plan, front).is_some_and(|p| p.visible_rect == full)
+        })
+        .expect("zoomed placement after settle and resync");
+    assert!(
+        rig.rfb.full_requests() > requests_before,
+        "settled geometry requests a fresh full frame"
+    );
+    let front_placement = placement(&grown, front).expect("zoomed front placement");
+    let front_dib = Rect::new(0, 0, front_placement.fb_rect.w, front_placement.fb_rect.h);
+    assert!(master_ops_cover(
+        blits_of(&grown, front).expect("zoomed front blits"),
+        front_dib
+    ));
+    assert!(
+        blits_of(&grown, back).is_none_or(|blits| blits.ops.is_empty()),
+        "fully covered back window must not receive stale blits"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn geometry_resync_waits_for_continuous_frames_to_quiet() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    let old = Rect::new(100, 80, 400, 300);
+    let moved = Rect::new(360, 80, 400, 300);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, old.x, old.y, old.w, old.h)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![app_window(42, moved.x, moved.y, moved.w, moved.h)],
+        Some(501),
+    ));
+    // Continuous damage frames during an animation keep the layout held even
+    // after the settle timer and fallback deadline; the master has not
+    // stopped changing yet.
+    for _ in 0..9 {
+        rig.rfb.queue_update(10, 10, 4, 4, 0xCC);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let held = rig.backend.last_present().expect("held plan");
+    assert!(
+        held.revision == initial.revision
+            || placement(&held, surface).is_some_and(|p| p.visible_rect == old),
+        "continuous frame damage must keep the geometry held"
+    );
+    let settled = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision
+                && placement(plan, surface).is_some_and(|p| p.visible_rect == moved)
+        })
+        .expect("resync applies after frames stop arriving");
+    assert!(blits_of(&settled, surface).is_some());
+    rig.shutdown();
+}
+
+#[test]
 fn held_geometry_blocks_occlusion_captures_and_confirmation() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let front = app_surface_id(42);
@@ -285,17 +409,15 @@ fn held_geometry_blocks_occlusion_captures_and_confirmation() {
         ],
         Some(501),
     ));
+    // A feed update while the geometry is still held must not promote the
+    // capture of the held layout into clean pixels, and the damage presented
+    // during the hold must not blit stale master pixels into the back window.
+    send_heartbeat(&rig);
+    std::thread::sleep(Duration::from_millis(20));
     let damage_plan = rig
         .backend
-        .wait_present(T, |plan| {
-            plan.revision > initial.revision
-                && blits_of(plan, back).is_some_and(|blits| {
-                    op_dst_rect(blits).into_iter().any(|(source, rect)| {
-                        source == BlitSource::Master && !rect.intersection(damage_fb).is_empty()
-                    })
-                })
-        })
-        .expect("damage plan while geometry is held");
+        .wait_present(T, |plan| plan.revision > initial.revision)
+        .expect("plan while geometry is held");
     assert_eq!(
         placement(&damage_plan, front)
             .expect("front placement")
@@ -303,20 +425,29 @@ fn held_geometry_blocks_occlusion_captures_and_confirmation() {
         Rect::new(0, 0, 360, 450),
         "front geometry must still be held while the damage is presented"
     );
-
-    // A feed update while the geometry is still held must not promote the
-    // capture of the held layout into clean pixels.
-    send_heartbeat(&rig);
-    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        blits_of(&damage_plan, back).is_none_or(|blits| blits.ops.is_empty()),
+        "held geometry freezes surface blits until the resync"
+    );
 
     let settled = rig
         .backend
         .wait_present(T, |plan| {
-            plan.revision > damage_plan.revision
+            plan.revision > initial.revision
                 && placement(plan, front).is_some_and(|p| p.visible_rect == second_change)
         })
         .expect("settled geometry plan");
-    let _ = settled;
+    let settled_placement = placement(&settled, front).expect("settled front placement");
+    let settled_dib = Rect::new(
+        0,
+        0,
+        settled_placement.fb_rect.w,
+        settled_placement.fb_rect.h,
+    );
+    assert!(master_ops_cover(
+        blits_of(&settled, front).expect("settled front blits"),
+        settled_dib
+    ));
 
     // Add a new window covering the damaged area: the redrawn back window
     // must not fill it from a polluted cache.
@@ -451,7 +582,7 @@ fn zoom_click_route_targets_the_detected_button_center() {
 }
 
 #[test]
-fn active_resize_applies_guest_geometry_immediately_and_restores_settle_guard() {
+fn active_resize_freezes_preview_and_resyncs_after_release() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let surface = app_surface_id(42);
     let initial_rect = Rect::new(100, 80, 400, 300);
@@ -482,7 +613,8 @@ fn active_resize_applies_guest_geometry_immediately_and_restores_settle_guard() 
         Some(501),
     ));
     // Well inside GEOMETRY_SETTLE_MS and without fresh damage: active resize
-    // geometry must reach the host immediately with an expose of the new rect.
+    // geometry must reach the host immediately, while blits stay frozen for
+    // the stretched preview until the post-resize resync.
     let live = rig
         .backend
         .wait_present(Duration::from_millis(80), |plan| {
@@ -491,10 +623,10 @@ fn active_resize_applies_guest_geometry_immediately_and_restores_settle_guard() 
         })
         .expect("live resize geometry must not wait for the settle guard");
     let live_placement = placement(&live, surface).expect("live placement");
-    let live_dib = Rect::new(0, 0, live_placement.fb_rect.w, live_placement.fb_rect.h);
+    assert_eq!(live_placement.visible_rect, live_rect);
     assert!(
-        master_ops_cover(blits_of(&live, surface).expect("live blits"), live_dib),
-        "live geometry change must expose the new framebuffer rectangle"
+        blits_of(&live, surface).is_none(),
+        "active resize keeps the previous buffer frozen as a stretched preview"
     );
 
     rig.backend.send_event(PresentEvent::ResizeActive {

@@ -88,7 +88,7 @@ fn title_only_snapshot_updates_title_without_redrawing_surfaces() {
 }
 
 #[test]
-fn guest_move_is_held_until_settled_then_exposes_only_the_moved_surface() {
+fn guest_move_waits_for_settle_then_resyncs_surfaces() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let moved = app_surface_id(42);
     let still = app_surface_id(43);
@@ -148,25 +148,22 @@ fn guest_move_is_held_until_settled_then_exposes_only_the_moved_surface() {
         .expect("moved surface blits");
     assert!(moved_blits.clears, "moved surface is exposed");
     assert!(!moved_blits.ops.is_empty());
-    assert!(
-        settled
-            .blits
-            .iter()
-            .all(|blits| blits.surface == moved || !blits.clears),
-        "unchanged surfaces must not be cleared"
-    );
-    assert!(
-        settled
-            .blits
-            .iter()
-            .all(|blits| blits.surface == moved || blits.ops.is_empty()),
-        "unchanged surfaces must not receive blits"
-    );
+    for placement in &settled.placements {
+        if placement.fb_rect.is_empty()
+            || settled.blits.iter().any(|b| b.surface == placement.surface)
+        {
+            continue;
+        }
+        panic!(
+            "full resync must repaint every visible surface: {:?}",
+            placement.surface
+        );
+    }
     rig.shutdown();
 }
 
 #[test]
-fn fresh_damage_for_pending_geometry_applies_the_new_placement() {
+fn pending_geometry_waits_for_settle_then_full_resync() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let surface = app_surface_id(42);
     rig.windows.send_snapshot(presentation_snapshot(

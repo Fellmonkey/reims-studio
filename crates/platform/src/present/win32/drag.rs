@@ -293,6 +293,7 @@ pub(super) fn begin_move(
     win.move_pointer_down = false;
     win.move_hold_until = None;
     win.move_anchor_deadline = None;
+    win.pre_zoom_offset = None;
     win.in_move = true;
     win.emit(PresentEvent::MoveActive {
         surface: win.surface,
@@ -464,6 +465,7 @@ fn publish_host_origin(win: &mut Window) {
     let scale = mapping::sanitize_scale(win.host_scale);
     let logical_x = mapping::physical_to_logical(origin.x, scale);
     let logical_y = mapping::physical_to_logical(origin.y, scale);
+    win.pre_zoom_offset = None;
     if let Some(desired) = win.desired_logical {
         win.offset_logical = anchored_offset((logical_x, logical_y), desired);
     }

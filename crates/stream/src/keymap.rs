@@ -140,18 +140,29 @@ impl SmartModifierConfig {
     /// - `Smart` returns [`ModifierMap::raw`] for terminals and
     ///   [`ModifierMap::macos`] otherwise.
     ///
-    /// In every mode [`ModifierContext::keep_host_super`] clears the host
-    /// Super target so the Windows/Command key is not forwarded to the guest.
+    /// In App windows mode ([`ModifierContext::keep_host_super`]) the active
+    /// map is always the Windows-style smart layout regardless of `mode`:
+    /// terminals keep raw Ctrl and other applications get Ctrl as guest Cmd,
+    /// while the host Super target is cleared so the Windows key stays with
+    /// the host.
     #[must_use]
     pub fn config_for(&self, base: &ModifierMap, ctx: &ModifierContext) -> ModifierMap {
-        let mut map = match self.mode {
-            SmartModifierMode::Raw => *base,
-            SmartModifierMode::Mac => ModifierMap::macos(),
-            SmartModifierMode::Smart => {
-                if self.is_terminal(ctx) {
-                    ModifierMap::raw()
-                } else {
-                    ModifierMap::macos()
+        let mut map = if ctx.keep_host_super {
+            if self.is_terminal(ctx) {
+                ModifierMap::raw()
+            } else {
+                ModifierMap::macos()
+            }
+        } else {
+            match self.mode {
+                SmartModifierMode::Raw => *base,
+                SmartModifierMode::Mac => ModifierMap::macos(),
+                SmartModifierMode::Smart => {
+                    if self.is_terminal(ctx) {
+                        ModifierMap::raw()
+                    } else {
+                        ModifierMap::macos()
+                    }
                 }
             }
         };

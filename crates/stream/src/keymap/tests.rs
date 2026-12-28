@@ -290,10 +290,20 @@ fn smart_config_selects_profiles() {
     };
     let raw_kept = raw.config_for(&base, &host_super);
     assert_eq!(raw_kept.super_key, ModifierTarget::None);
-    assert_eq!(raw_kept.ctrl, base.ctrl);
+    assert_eq!(raw_kept.ctrl, ModifierTarget::Meta);
+    assert_eq!(raw_kept.alt, ModifierTarget::Alt);
     let mac_kept = mac.config_for(&base, &host_super);
     assert_eq!(mac_kept.super_key, ModifierTarget::None);
     assert_eq!(mac_kept.ctrl, ModifierTarget::Meta);
+    let terminal_super = ModifierContext {
+        bundle: Some("com.apple.Terminal".to_owned()),
+        is_terminal: false,
+        keep_host_super: true,
+    };
+    let terminal_map = smart.config_for(&base, &terminal_super);
+    assert_eq!(terminal_map.ctrl, ModifierTarget::Ctrl);
+    assert_eq!(terminal_map.alt, ModifierTarget::Alt);
+    assert_eq!(terminal_map.super_key, ModifierTarget::None);
 
     let custom = SmartModifierConfig {
         mode: SmartModifierMode::Smart,
@@ -487,6 +497,45 @@ fn app_windows_mode_keeps_windows_super_for_the_host() {
         release(&mut state, HostKey::ControlLeft, &map),
         vec![key("meta_l", false)]
     );
+}
+
+#[test]
+fn app_windows_mode_always_uses_windows_shortcut_layout() {
+    let base = ModifierMap {
+        ctrl: ModifierTarget::Alt,
+        alt: ModifierTarget::Meta,
+        super_key: ModifierTarget::Ctrl,
+        shift: ModifierTarget::None,
+    };
+    let config = SmartModifierConfig {
+        mode: SmartModifierMode::Raw,
+        terminal_bundles: Vec::new(),
+    };
+    let app = ModifierContext {
+        bundle: Some("com.apple.TextEdit".to_owned()),
+        is_terminal: false,
+        keep_host_super: true,
+    };
+    let map = config.config_for(&base, &app);
+    assert_eq!(map.ctrl, ModifierTarget::Meta);
+    assert_eq!(map.alt, ModifierTarget::Alt);
+    assert_eq!(map.shift, ModifierTarget::Shift);
+    assert_eq!(map.super_key, ModifierTarget::None);
+    let terminal = ModifierContext {
+        bundle: Some("com.apple.Terminal".to_owned()),
+        is_terminal: true,
+        keep_host_super: true,
+    };
+    let terminal_map = config.config_for(&base, &terminal);
+    assert_eq!(terminal_map.ctrl, ModifierTarget::Ctrl);
+    assert_eq!(terminal_map.super_key, ModifierTarget::None);
+    // Outside App windows the selected Raw mode keeps the configured map.
+    let mac = ModifierContext {
+        bundle: Some("com.apple.TextEdit".to_owned()),
+        is_terminal: false,
+        keep_host_super: false,
+    };
+    assert_eq!(config.config_for(&base, &mac), base);
 }
 
 #[test]

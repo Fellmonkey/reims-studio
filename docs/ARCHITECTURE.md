@@ -239,29 +239,30 @@ confirmed `clean` pixels stay available behind other guest windows, fresh RFB
 damage invalidates only the cached pixels of windows whose visible region
 changed, captures go to `pending` and are promoted only after a later
 window-feed update (including heartbeats), and capture/confirmation is skipped
-while guest geometry is settling, a host move or resize is active, or a host
-move/resize is reconciling.
-Cache fills only paint occluded (non-visible) regions and never replace
-visible master pixels; confirmed pixels of covered regions are proactively
-filled into the surface buffer after promotion so a host-moved covering window
-reveals stored window pixels instead of black. Window-list deltas update
-metadata in place and a title-only update sends no Present; a full redraw is
-reserved for stack changes, view switches, showing surfaces, `Reconfigure` and
-session resync. Guest-driven geometry changes pass a 100 ms settle guard
-(applied earlier when fresh RFB damage hits the new rectangle) and are applied
-immediately while the user is moving or resizing that surface; surfaces whose
-visible region grows (for example below a window that shrinks back or moves
-away) are exposed too so the revealed pixels are repainted from the master
-frame, while an active host move freezes every surface buffer: the window
-layout can lead or lag the master framebuffer while the guest window moves, so
-no master slices are copied into any surface until the move ends. After the
-drop the engine requests a full (non-incremental) RFB refresh and, once the
-fresh full frame arrives and geometry/reconciliation settle, clears and repaints
-every surface from that synchronized frame (a clipped move that rebuilt its
-buffer keeps its immediate expose). Ownerless app sheets and small ownerless
-popups are promoted to App nodes so panels such as a sign-in dialog or the
-guest clipboard HUD have their own host surface instead of being baked into
-other windows' master crops. A user move/resize event only
+while guest geometry is settling, a host move or resize is active, a full
+resync is pending, or a host move/resize is reconciling. Cache fills only paint
+occluded (non-visible) regions and never replace visible master pixels;
+confirmed pixels of covered regions are proactively filled into the surface
+buffer after promotion so a host-moved covering window reveals stored window
+pixels instead of black. Window-list deltas update metadata in place and a
+title-only update sends no Present; a full redraw is reserved for stack
+changes, view switches, showing surfaces, `Reconfigure`, synchronized geometry
+resyncs and session resync. Guest-driven geometry changes of existing windows
+pass a 100 ms settle guard and keep the previous placement presented (all
+surface blits frozen) while the bounds fluctuate; once settled the engine
+requests a full (non-incremental) RFB refresh and commits the final placements
+together with a full redraw of every surface from the synchronized frame (or
+after a 300 ms fallback), so animation frames never poison background windows
+or the occlusion cache. Active host resizes apply guest geometry immediately
+but also freeze all blits, showing the previous buffer stretched as a preview
+until the post-drop full resync. While the user moves a surface the active
+geometries apply immediately and a clipped move that rebuilt its buffer keeps
+its immediate expose; after the drop the engine requests a full RFB refresh
+and, once the fresh frame arrives and geometry/reconciliation settle, clears
+and repaints every surface from that synchronized frame. Ownerless app sheets
+and small ownerless popups are promoted to App nodes so panels such as a
+sign-in dialog or the guest clipboard HUD have their own host surface instead
+of being baked into other windows' master crops. A user move/resize event only
 reports the geometry effect. Own surface windows are restacked only
 inside their own z-order band (anchored below a foreign window or the active
 foreign foreground window, never `HWND_TOPMOST`) and only when the desired guest
@@ -327,10 +328,17 @@ the guest display, so dragging to another monitor stops the guest window at the
 display edge and keeps the host window full size while the offset absorbs the
 travel, and dragging the host back realigns guest and host; sheets and popups
 inherit their owner's offset and the offset is discarded with the window. A
+zoomed guest window (nearly the full guest display) re-anchors the host window
+at the work-area origin of the monitor it currently occupies and restores the
+previous offset when unzoomed, so zooming on a second monitor fills that
+monitor instead of spanning from an invisible guest origin. A
 title-bar or border interaction activates the host window first (so it stays
 above foreign windows on the second monitor), a synthetic move avoids the
 guest display edges, and guest cursor updates cannot replace the resize cursor
-while a host move or resize is active. Hit testing converts client pixels to guest window points and uses the
+while a host move or resize is active. Non-client pointer moves over the
+caption, border and corner zones are forwarded like client moves so the guest
+pointer tracks continuously across window boundaries. Hit testing converts
+client pixels to guest window points and uses the
 placement's detected traffic-light centers (standard close (15.5, 15.5),
 minimize (38.5, 15.5), zoom (61.5, 15.5), inset Finder-style circles a little
 further in; close stays forwarded to the guest, minimize maps to `HTMINBUTTON`
@@ -348,17 +356,25 @@ drag, a double-click and right/middle caption clicks are forwarded to the
 guest. Each App window resizes from its host edges and corners
 with a non-modal mouse-capture drag (edge band and corner diagonal hit zones,
 resize cursors, the host window follows the cursor live on all four edges and
-corners, a temporary `StretchBlt` preview while the guest catches up, and a
-synthetic guest pointer drag in absolute guest display points that starts at
-the clicked edge position and follows the moved edges; the guest geometry is
-applied immediately during the active resize so fresh frames keep flowing, and
-a completed drag reconciles the host rectangle to the final guest bounds after
-a short guard). Focusing a host surface selects the smart modifier context from
-that surface's application bundle (terminal bundles keep raw Ctrl) with the
-guest frontmost app as fallback; in App windows the host Windows/Super key is
-mapped to None and keys pressed while it is held are suppressed so Windows
-hotkeys stay on the host while Ctrl still acts as Cmd outside terminals. In App
-windows focus emits a raise effect and
+corners, a temporary `StretchBlt` preview of the frozen previous buffer while
+the guest catches up, and a synthetic guest pointer drag in absolute guest
+display points that starts at the clicked edge position and follows the moved
+edges; the guest geometry is applied immediately during the active resize but
+surface blits stay frozen until a post-drop full resync, and a completed drag
+reconciles the host rectangle to the final guest bounds after a short guard).
+The streamed DIB is resized only when fresh blits for the new rectangle arrive,
+so a frozen window keeps its previous preview instead of a blank buffer.
+Focusing a host surface selects the smart modifier context from that surface's
+application bundle (terminal bundles keep raw Ctrl) with the guest frontmost
+app as fallback; in App windows the Windows shortcut layout is always used
+(Ctrl maps to guest Cmd outside terminals, raw Ctrl in terminals) and the host
+Windows/Super key is mapped to None with keys pressed while it is held
+suppressed, so Windows hotkeys stay on the host while Ctrl shortcuts and the
+clipboard work in Mac applications. While the session is at the macOS login
+screen (`Degraded{NoAquaSession}`) App windows presents the layout as Mac mode
+under a **Sign in** window and switches to application surfaces once signed
+in, without changing the user's selected view. In App windows focus emits a
+raise effect and
 submits the guest's `raise_window` job without moving the guest pointer, and
 when the focused window is not the frontmost window of its application the
 engine cycles the app's windows with `Cmd+`` (bounded) until that window is

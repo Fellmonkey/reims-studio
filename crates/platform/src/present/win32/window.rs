@@ -33,9 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
     WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 use super::super::mapping;
@@ -161,6 +161,9 @@ pub(super) struct Window {
     /// Per-window host offset in logical pixels (used by App windows and
     /// inherited from the owner by sheets/popups).
     pub(super) offset_logical: (i32, i32),
+    /// Offset before the guest window was zoomed to fill the display, restored
+    /// when the guest reports the unzoomed bounds again.
+    pub(super) pre_zoom_offset: Option<(i32, i32)>,
     /// Last physical content target this window was positioned to.
     pub(super) last_target_phys: Option<Rect>,
     /// True while a native or capture-driven move/size interaction owns the
@@ -334,27 +337,7 @@ pub(super) fn paint_mode(dib: Option<(u32, u32)>, client_w: u32, client_h: u32) 
     }
 }
 
-/// Maps a client pixel to guest window-local points using the visible guest
-/// rectangle (the ratio of guest points to the framebuffer/client extent).
-pub(super) fn client_to_guest_local(
-    client_x: f64,
-    client_y: f64,
-    client_size: (u32, u32),
-    visible: Rect,
-) -> (f64, f64) {
-    let (w, h) = client_size;
-    let local_x = if w == 0 {
-        0.0
-    } else {
-        client_x * f64::from(visible.w) / f64::from(w)
-    };
-    let local_y = if h == 0 {
-        0.0
-    } else {
-        client_y * f64::from(visible.h) / f64::from(h)
-    };
-    (local_x, local_y)
-}
+pub(super) use super::super::mapping::client_to_guest_local;
 
 impl Drop for Window {
     fn drop(&mut self) {
@@ -514,6 +497,7 @@ fn handle_move(win: &mut Window, hwnd: HWND) {
         if new_offset != win.offset_logical {
             let old_target = win.last_target_phys;
             win.offset_logical = new_offset;
+            win.pre_zoom_offset = None;
             let target_logical = Rect::new(
                 desired.x.saturating_add(new_offset.0),
                 desired.y.saturating_add(new_offset.1),
@@ -929,6 +913,14 @@ unsafe fn handle_message(
         WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             if input::handle_mouse(win, hwnd, msg, wparam, lparam) {
+                LRESULT(0)
+            } else {
+                // SAFETY: forwards the message to the default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            if input::handle_nc_mouse(win, hwnd, msg, lparam) {
                 LRESULT(0)
             } else {
                 // SAFETY: forwards the message to the default procedure.

@@ -76,6 +76,7 @@ impl Engine {
         if !self.active_resizes.is_empty()
             || !self.active_moves.is_empty()
             || self.hard_resync.is_some()
+            || self.capture_suppressed
             || !self.pending_geometry.is_empty()
             || !self.resize_reconcile.is_empty()
         {
@@ -132,6 +133,7 @@ impl Engine {
         if !self.active_resizes.is_empty()
             || !self.active_moves.is_empty()
             || self.hard_resync.is_some()
+            || self.capture_suppressed
             || !self.pending_geometry.is_empty()
             || !self.resize_reconcile.is_empty()
         {

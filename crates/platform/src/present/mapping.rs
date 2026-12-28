@@ -354,3 +354,26 @@ pub fn high_word_i16(value: usize) -> i32 {
 pub fn low_word(value: usize) -> u32 {
     u32::from((value & 0xFFFF) as u16)
 }
+
+/// Maps a client pixel to guest window-local points using the visible guest
+/// rectangle (the ratio of guest points to the framebuffer/client extent).
+#[must_use]
+pub fn client_to_guest_local(
+    client_x: f64,
+    client_y: f64,
+    client_size: (u32, u32),
+    visible: Rect,
+) -> (f64, f64) {
+    let (w, h) = client_size;
+    let local_x = if w == 0 {
+        0.0
+    } else {
+        client_x * f64::from(visible.w) / f64::from(w)
+    };
+    let local_y = if h == 0 {
+        0.0
+    } else {
+        client_y * f64::from(visible.h) / f64::from(h)
+    };
+    (local_x, local_y)
+}

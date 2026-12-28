@@ -35,13 +35,16 @@ Stream profiles needs a stop and start.
   QEMU's data directory at startup. Current bundles ship the QEMU keymaps under
   `share/qemu/keymaps/`; older bundles without them fail to start VNC and need
   an engine update.
-- **A signed-in macOS Aqua session.** There is no auto-login yet. A cold boot
-  shows the macOS login screen in Mac mode; the guest window helper and agent
-  report windows only after a user signs in. Without an Aqua session the Stream
+- **A signed-in macOS Aqua session.** A cold boot can sign in without leaving
+  App windows: while macOS is at the login screen, App windows presents the
+  full login desktop as a **Sign in** window (the selected App windows view is
+  kept) and switches to the application windows once the user types the
+  password and the Aqua session appears. The guest window helper and agent
+  report windows only after a user signs in; without an Aqua session the Stream
   session reports `degraded:no_aqua_session` / `waiting_for_login` after about
-  15 seconds and App windows stays empty until sign-in. Sign in through a
-  streamed window (Mac mode is the easiest) and the session moves to `live` by
-  itself.
+  15 seconds. Provisioned VMs can enable automatic login; otherwise sign in
+  through the streamed login window (Mac mode is the same desktop in a framed
+  window), and the session moves to `live` by itself.
 - **A running Reims Studio instance.** `stream start`, `stream view`,
   `stream pause`, `stream resume`, `--launch-app`, `--install-app` and the
   GUI-backed `app` CLI commands (`install`, `open`, `remove`, `sync`) are
@@ -437,13 +440,27 @@ leaves `apps.json` and both icon caches alone.
 - On Windows, App windows also resize from their host edges and corners: edge
   bands and corner zones show the system resize cursors, a non-modal mouse
   capture drag moves the host window with the cursor on all four edges and
-  corners (a temporary stretch preview while the guest catches up, then crisp
-  live guest frames), and drives the guest window through a synthetic pointer
-  drag sent in absolute guest display points that starts at the clicked edge
-  position and follows the moved edges. Guest geometry is applied immediately
-  while the resize is active. When the drag ends, the host rectangle reconciles
-  to the final guest bounds (preserving the per-surface offset), so an
-  application minimum or maximum size snaps the host window back.
+  corners while the previous surface buffer is shown as a stretched preview,
+  and drives the guest window through a synthetic pointer drag sent in absolute
+  guest display points that starts at the clicked edge position and follows the
+  moved edges. Guest geometry is applied immediately while the resize is
+  active; blits stay frozen during the drag so stale master frames cannot leave
+  ghost strips. When the drag ends the engine requests a full RFB refresh, the
+  host rectangle reconciles to the final guest bounds (preserving the
+  per-surface offset) and every surface repaints from the synchronized frame,
+  so an application minimum or maximum size snaps the host window back.
+- On Windows, the guest pointer keeps tracking the host cursor over the
+  caption, border and corner hit zones too (`WM_NCMOUSEMOVE` is forwarded the
+  same as client moves), so crossing window boundaries or corners does not
+  freeze the pointer and then teleport it when a client area is re-entered.
+- Zooming an App window (green button Option-click or title-bar double-click)
+  anchors the zoomed host window at the work-area origin of the monitor it
+  currently occupies instead of offsetting it by the guest window's old
+  position; unzooming restores the previous offset when it is still known or
+  keeps the window inside the current monitor. Guest-driven geometry changes
+  (including zoom animations) are held until the bounds settle and a fresh full
+  frame arrives, then all surfaces repaint from that frame so background
+  windows never receive ghost copies of animation frames.
 - On Windows, own surface windows are restacked only inside their z-order band
   below any foreign window above them (never above an active foreign app), and
   a just-focused window stays on top while guest stacking catches up.
@@ -461,14 +478,17 @@ leaves `apps.json` and both icon caches alone.
   preview commands (see [ARCHITECTURE.md](ARCHITECTURE.md#stream-display-profile-and-host-application-windows)).
 - The base modifier mapping follows the four `[keymap]` rows of `vm.toml`
   (`ctrl`, `alt`, `super_key`, `shift` mapped to Ctrl, Alt, Meta, Shift or
-  None). The smart modifier policy is currently fixed to the default and is
-  chosen from the focused host surface's application bundle (falling back to
-  the guest frontmost app when the surface has no bundle): host Ctrl acts as
-  guest Cmd outside terminal applications, while known terminal bundles keep
-  raw Ctrl. In App windows the host Windows/Super key and any keys held with it
-  are not forwarded to the guest, so Windows key combinations stay with the
-  host hotkeys instead of reaching the guest as Cmd shortcuts. Focusing an App
-  window raises the guest window through a
+  None). The smart modifier policy maps host Ctrl to guest Cmd outside terminal
+  applications, while known terminal bundles keep raw Ctrl, and is chosen from
+  the focused host surface's application bundle (falling back to the guest
+  frontmost app when the surface has no bundle). In App windows that Windows
+  shortcut layout is always used (even if a Raw/Mac preset is configured for
+  Mac mode), so Ctrl+C/V/X/A/Z and other Windows shortcuts act as Cmd shortcuts
+  in macOS applications and the clipboard works normally. The host
+  Windows/Super key and any keys held with it are not forwarded to the guest,
+  so Windows key combinations stay with the host hotkeys instead of reaching
+  the guest as Cmd shortcuts. Focusing an App window raises the guest window
+  through a
   non-pointer `raise_window` job and a `RaiseWindow` engine effect (without
   moving the guest pointer) so keys typed right after switching reach that
   window; when the focused window is not the frontmost window of a multi-window
@@ -730,8 +750,9 @@ guest agent:
   not implemented (the mismatch is reported only when resuming).
 - **One Stream session per launcher**; no adoption of a running Stream VM after
   a launcher restart.
-- **No auto-login**: sign in through Mac mode or a streamed window after a cold
-  boot.
+- **No passwordless auto-login**: after a cold boot sign in through the App
+  windows **Sign in** desktop window (or switch to Mac mode), unless the VM was
+  provisioned with automatic login.
 - **Suspend and hibernation are unavailable** in the Stream profile; only the
   live App windows ↔ Mac mode switch is supported.
 - **Windows App window limits.** Native dragging moves only the host window

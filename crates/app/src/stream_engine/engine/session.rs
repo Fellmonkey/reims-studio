@@ -1,6 +1,9 @@
 //! Session machine integration, QMP lifecycle effects and password install.
 
-use reims_stream::session_sm::{FailureReason, LogTag, SessionEffect, SessionEvent, SessionPhase};
+use reims_stream::session_sm::{
+    DegradeReason, FailureReason, LogTag, SessionEffect, SessionEvent, SessionPhase,
+};
+use reims_stream::types::StreamView;
 
 use crate::stream_engine::qmp_mux::{QmpMuxError, QmpMuxState, QmpPriority, QmpReply};
 
@@ -65,7 +68,16 @@ impl Engine {
             SessionPhase::Live => {
                 self.idle_power.on_resumed(now);
                 self.flush_pending_inputs();
+                self.rebuild_tree(now);
                 self.mark_redraw_all();
+                self.frame_dirty = true;
+            }
+            SessionPhase::Degraded {
+                reason: DegradeReason::NoAquaSession,
+            } if self.view == StreamView::AppWindows => {
+                self.rebuild_tree(now);
+                self.mark_redraw_all();
+                self.frame_dirty = true;
             }
             SessionPhase::Failed { reason } => {
                 self.emit(EngineEffect::Failed { reason });
@@ -318,20 +330,27 @@ impl Engine {
         ));
     }
 
+    /// Presentation view used by the layout: Mac mode always shows the full
+    /// desktop, and App windows falls back to the full desktop login surface
+    /// while macOS has no Aqua session so the password can be typed without
+    /// switching views. The user's selected view stays unchanged.
+    pub(super) fn presentation_view(&self) -> StreamView {
+        presentation_view_for(self.view, self.session.phase())
+    }
+
     /// Effective surfaces visibility: hidden until the session reaches Live
-    /// or is showing the Mac mode login screen in `Degraded{NoAquaSession}`.
+    /// or shows the full desktop login screen in `Degraded{NoAquaSession}`.
     pub(super) fn output_enabled(&self) -> bool {
         self.surfaces_visible || self.login_desktop_visible()
     }
 
     pub(super) fn login_desktop_visible(&self) -> bool {
-        self.view == reims_stream::types::StreamView::MacMode
-            && matches!(
-                self.session.phase(),
-                SessionPhase::Degraded {
-                    reason: reims_stream::session_sm::DegradeReason::NoAquaSession
-                }
-            )
+        matches!(
+            self.session.phase(),
+            SessionPhase::Degraded {
+                reason: DegradeReason::NoAquaSession
+            }
+        )
     }
 
     /// True while an input event may be delivered immediately.
@@ -350,4 +369,20 @@ impl Engine {
 fn password_backoff(attempt: u32) -> u32 {
     let shift = attempt.saturating_sub(1).min(3);
     (PASSWORD_BACKOFF_BASE_MS << shift).min(PASSWORD_BACKOFF_MAX_MS)
+}
+
+/// Resolves the view whose layout is presented for the current session phase.
+pub(super) fn presentation_view_for(view: StreamView, phase: &SessionPhase) -> StreamView {
+    if view == StreamView::MacMode
+        || matches!(
+            phase,
+            SessionPhase::Degraded {
+                reason: DegradeReason::NoAquaSession
+            }
+        )
+    {
+        StreamView::MacMode
+    } else {
+        view
+    }
 }
