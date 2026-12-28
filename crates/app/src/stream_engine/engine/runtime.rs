@@ -54,6 +54,16 @@ pub(super) struct PendingGeometry {
     pub(super) fresh_damage: bool,
 }
 
+/// Tracks a guest window activation that needs `Cmd+`` cycling because the
+/// focused window is not the frontmost window of its application yet.
+pub(super) struct FocusCycle {
+    pub(super) surface: SurfaceId,
+    pub(super) pid: i32,
+    pub(super) window_id: u32,
+    pub(super) attempts_left: u8,
+    pub(super) next_at_ms: u64,
+}
+
 /// Input item buffered while the session is paused or waking.
 pub(super) enum PendingInput {
     /// Serialized QMP `input-send-event` command.
@@ -147,6 +157,7 @@ pub(super) struct Engine {
     pub(super) visible_regions: BTreeMap<SurfaceId, DamageRegion>,
     pub(super) clean_fill_dirty: BTreeSet<SurfaceId>,
     pub(super) active_resizes: BTreeSet<SurfaceId>,
+    pub(super) focus_cycle: Option<FocusCycle>,
     pub(super) resize_reconcile: BTreeMap<SurfaceId, u64>,
     pub(super) force_present: bool,
     pub(super) damage: DamageRegion,
@@ -260,6 +271,7 @@ impl Engine {
             visible_regions: BTreeMap::new(),
             clean_fill_dirty: BTreeSet::new(),
             active_resizes: BTreeSet::new(),
+            focus_cycle: None,
             resize_reconcile: BTreeMap::new(),
             force_present: false,
             damage: DamageRegion::empty(),
@@ -347,6 +359,7 @@ impl Engine {
         self.poll_password(now);
         self.poll_lifecycle_replies(now);
         self.drain_input_batches(now);
+        self.advance_focus_cycle(now);
         self.feed_session(SessionEvent::Tick { now_ms: now }, now);
         self.check_windows_stale(now);
         self.evaluate_idle_power(now);
@@ -466,6 +479,7 @@ impl Engine {
         self.visible_regions.clear();
         self.clean_fill_dirty.clear();
         self.active_resizes.clear();
+        self.focus_cycle = None;
         self.resize_reconcile.clear();
         self.force_present = false;
         self.damage = DamageRegion::empty();

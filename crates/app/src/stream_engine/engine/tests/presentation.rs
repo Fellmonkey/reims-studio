@@ -375,6 +375,57 @@ fn focus_emits_raise_request_without_pointer_motion_or_delayed_click() {
 }
 
 #[test]
+fn focus_cycles_sibling_guest_windows_until_the_target_is_frontmost() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let front = app_surface_id(42);
+    let back = app_surface_id(43);
+    let mut front_window = app_window(42, 100, 80, 400, 300);
+    front_window.pid = 600;
+    front_window.bundle = String::from("com.apple.TextEdit");
+    front_window.app = String::from("TextEdit");
+    let mut back_window = app_window(43, 600, 100, 300, 200);
+    back_window.pid = 600;
+    back_window.bundle = String::from("com.apple.TextEdit");
+    back_window.app = String::from("TextEdit");
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![front_window.clone(), back_window.clone()],
+        Some(600),
+    ));
+    rig.backend
+        .wait_present(T, |plan| {
+            placements_with_surface(plan, front) && placements_with_surface(plan, back)
+        })
+        .expect("initial plan");
+    rig.backend
+        .send_event(PresentEvent::Input(HostInputEvent::Focus { surface: back }));
+    let cycle_down = |rig: &Rig| {
+        qmp_events(rig)
+            .iter()
+            .filter(|event| *event == &key_event("grave_accent", true))
+            .count()
+    };
+    assert!(
+        wait_until(T, || cycle_down(&rig) >= 1),
+        "focusing a non-front sibling window must cycle the app's windows"
+    );
+    rig.windows.send_snapshot(presentation_snapshot(
+        2,
+        vec![back_window, front_window],
+        Some(600),
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = cycle_down(&rig);
+    std::thread::sleep(Duration::from_millis(420));
+    assert_eq!(
+        cycle_down(&rig),
+        settled,
+        "cycling must stop once the target window is frontmost"
+    );
+    rig.shutdown();
+}
+
+#[test]
 fn forwarded_click_reaches_guest_without_focus_pointer_motion() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let surface = app_surface_id(42);

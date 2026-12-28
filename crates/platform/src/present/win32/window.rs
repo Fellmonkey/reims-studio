@@ -183,6 +183,9 @@ pub(super) struct Window {
     pub(super) resize_last_guest: Option<(f64, f64)>,
     /// Reconciliation guard deadline after a host resize ends.
     pub(super) resize_guard_until: Option<std::time::Instant>,
+    /// When this window last received host focus (used to keep a just
+    /// focused window on top while guest stacking catches up).
+    pub(super) focused_at: Option<std::time::Instant>,
     /// A deferred synthetic zoom click timer is armed for this window.
     pub(super) zoom_timer_pending: bool,
     /// Borderless rounded surface (DWM attributes and window region).
@@ -844,6 +847,7 @@ unsafe fn handle_message(
             LRESULT(0)
         }
         WM_SETFOCUS => {
+            win.focused_at = Some(std::time::Instant::now());
             win.emit(PresentEvent::Input(super::super::HostInputEvent::Focus {
                 surface: win.surface,
             }));

@@ -194,6 +194,7 @@ fn create_window(state: &mut HostState, placement: &SurfacePlacement) -> Option<
         resize_grab_guest: None,
         resize_last_guest: None,
         resize_guard_until: None,
+        focused_at: None,
         zoom_timer_pending: false,
         rounded,
         owned: Vec::new(),
@@ -730,10 +731,40 @@ pub(super) fn restack_if_needed(state: &mut HostState, placements: &[SurfacePlac
         return;
     }
     state.last_desired_order = desired_ids;
-    let desired = desired_own_order(
+    let mut desired = desired_own_order(
         placements.iter().map(|placement| placement.surface),
         &states,
     );
+    // Keep a just-focused own window on top of our band while the guest
+    // stacking order catches up (app activation or window cycling in flight).
+    let recently_focused = {
+        let now = std::time::Instant::now();
+        let mut recent: Option<(std::time::Instant, HWND)> = None;
+        for (&surface, &raw) in &state.windows {
+            let Some(own) = states.get(&surface) else {
+                continue;
+            };
+            if !own.active() {
+                continue;
+            }
+            // SAFETY: every pointer in `state.windows` is a live Window.
+            let Some(at) = (unsafe { (*raw).focused_at }) else {
+                continue;
+            };
+            if now.duration_since(at) <= std::time::Duration::from_millis(700)
+                && recent.is_none_or(|(current, _)| at > current)
+            {
+                recent = Some((at, own.hwnd));
+            }
+        }
+        recent.map(|(_, hwnd)| hwnd)
+    };
+    if let Some(hwnd) = recently_focused
+        && let Some(position) = desired.iter().position(|candidate| *candidate == hwnd)
+    {
+        let focused = desired.remove(position);
+        desired.insert(0, focused);
+    }
     let active = active_own_hwnds(&states);
     let mut context = EnumOwnContext {
         active: &active,

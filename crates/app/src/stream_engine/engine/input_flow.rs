@@ -7,7 +7,7 @@ use reims_stream::types::{StreamView, SurfaceId};
 
 use crate::stream_engine::qmp_mux::QmpPriority;
 
-use super::runtime::{Engine, PendingInput};
+use super::runtime::{Engine, FocusCycle, PendingInput};
 use super::types::EngineEffect;
 
 /// Maximum number of input items buffered while paused or waking.
@@ -32,6 +32,7 @@ impl Engine {
                 let layout = self.layout.as_ref();
                 self.input.translate(&other, layout, now);
                 if !is_move {
+                    self.focus_cycle = None;
                     self.drain_input_batches(now);
                 }
             }
@@ -49,13 +50,14 @@ impl Engine {
         self.focused_surface = Some(surface);
         self.pending_focus_hint = Some(surface);
         self.update_modifier_context();
-        self.request_focus_activation(surface);
+        self.request_focus_activation(surface, now);
     }
 
     /// Releases every held key and button when a surface loses focus.
     pub(super) fn on_surface_blurred(&mut self, surface: SurfaceId, now: u64) {
         if self.focused_surface == Some(surface) {
             self.focused_surface = None;
+            self.focus_cycle = None;
             self.update_modifier_context();
         }
         let batches = self.input.flush_all_releases(now);
@@ -65,7 +67,7 @@ impl Engine {
     /// Asks the guest to raise the focused App window without moving the
     /// guest pointer: the configured handler submits `raise_window`
     /// immediately and the effect reports the activation.
-    fn request_focus_activation(&mut self, surface: SurfaceId) {
+    fn request_focus_activation(&mut self, surface: SurfaceId, now: u64) {
         if self.view != StreamView::AppWindows {
             return;
         }
@@ -86,6 +88,89 @@ impl Engine {
             surface,
             pid,
             window_id,
+        });
+        // Application activation alone cannot raise a specific window among
+        // sibling windows of the same app. When the focused window is not the
+        // frontmost one of its app, cycle through the app's windows with the
+        // standard keyboard shortcut until that window is frontmost.
+        let sibling_count = self
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.visible
+                    && matches!(node.role, WindowRole::App)
+                    && node.key.pid == pid
+                    && node.key.window_id != 0
+            })
+            .count();
+        let already_front = self
+            .tree
+            .nodes
+            .iter()
+            .find(|node| {
+                node.visible && matches!(node.role, WindowRole::App) && node.key.pid == pid
+            })
+            .is_some_and(|front| front.key.window_id == window_id);
+        if sibling_count > 1 && !already_front {
+            let attempts = u8::try_from(sibling_count.min(6))
+                .unwrap_or(6)
+                .saturating_add(1);
+            self.focus_cycle = Some(FocusCycle {
+                surface,
+                pid,
+                window_id,
+                attempts_left: attempts,
+                next_at_ms: now.saturating_add(180),
+            });
+        } else {
+            self.focus_cycle = None;
+        }
+    }
+
+    /// Sends the standard guest shortcut to cycle windows of the focused
+    /// application until the focused guest window becomes frontmost among its
+    /// siblings, or gives up after the bounded attempts.
+    pub(super) fn advance_focus_cycle(&mut self, now: u64) {
+        let Some(cycle) = self.focus_cycle.take() else {
+            return;
+        };
+        if self.focused_surface != Some(cycle.surface) || self.view != StreamView::AppWindows {
+            return;
+        }
+        let front = self.tree.nodes.iter().find(|node| {
+            node.visible
+                && matches!(node.role, WindowRole::App)
+                && node.key.pid == cycle.pid
+                && node.key.window_id != 0
+        });
+        let Some(front) = front else {
+            return;
+        };
+        if front.key.window_id == cycle.window_id {
+            return;
+        }
+        if now < cycle.next_at_ms {
+            self.focus_cycle = Some(cycle);
+            return;
+        }
+        if cycle.attempts_left == 0 {
+            return;
+        }
+        let events = vec![
+            key_event("meta_l", true),
+            key_event("grave_accent", true),
+            key_event("grave_accent", false),
+            key_event("meta_l", false),
+        ];
+        let receiver = self.qmp.input_events(events);
+        self.input_replies.push(receiver);
+        self.focus_cycle = Some(FocusCycle {
+            surface: cycle.surface,
+            pid: cycle.pid,
+            window_id: cycle.window_id,
+            attempts_left: cycle.attempts_left.saturating_sub(1),
+            next_at_ms: now.saturating_add(220),
         });
     }
 

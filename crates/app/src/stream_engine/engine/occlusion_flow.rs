@@ -34,6 +34,37 @@ pub(super) fn visible_region_grew(new: &DamageRegion, previous: &DamageRegion) -
 }
 
 impl Engine {
+    /// Applies fresh RFB damage to the occlusion cache for the windows whose
+    /// visible pixels changed, so fresh master pixels can never be rolled back
+    /// while confirmed pixels hidden behind other guest windows stay available.
+    pub(super) fn invalidate_occlusion_for_damage(&mut self, damaged: &DamageRegion) {
+        if let Some(layout) = self.layout.as_ref() {
+            let mut affected = Vec::new();
+            for placement in &layout.placements {
+                let id = placement.key.window_id;
+                if id == 0 || placement.fb_rect.is_empty() {
+                    continue;
+                }
+                let visible = visible_fb_region(layout, placement.surface);
+                let mut region = DamageRegion::empty();
+                for &rect in visible.rects() {
+                    let part = damaged.intersect(rect);
+                    if !part.is_empty() {
+                        region.union_assign(&part);
+                    }
+                }
+                if !region.is_empty() {
+                    affected.push((id, region));
+                }
+            }
+            for (id, region) in affected {
+                self.occlusion.invalidate_window_region(id, &region);
+            }
+        } else {
+            self.occlusion.invalidate_region(damaged);
+        }
+    }
+
     /// Promotes pending clean captures confirmed by the latest feed update.
     /// Later exposes use the confirmed clean regions for cache fills.
     ///

@@ -410,35 +410,9 @@ impl Engine {
             damaged.add(frame_rect);
         }
         // Fresh damage invalidates cached clean/pending pixels of the windows
-        // whose visible pixels changed, so the cache can never roll back newer
-        // pixels; confirmed pixels behind other guest windows stay available
-        // for later reveals. Without a presented layout, fall back to a full
-        // invalidation.
-        if let Some(layout) = self.layout.as_ref() {
-            let mut affected = Vec::new();
-            for placement in &layout.placements {
-                let id = placement.key.window_id;
-                if id == 0 || placement.fb_rect.is_empty() {
-                    continue;
-                }
-                let visible = visible_fb_region(layout, placement.surface);
-                let mut region = DamageRegion::empty();
-                for &rect in visible.rects() {
-                    let part = damaged.intersect(rect);
-                    if !part.is_empty() {
-                        region.union_assign(&part);
-                    }
-                }
-                if !region.is_empty() {
-                    affected.push((id, region));
-                }
-            }
-            for (id, region) in affected {
-                self.occlusion.invalidate_window_region(id, &region);
-            }
-        } else {
-            self.occlusion.invalidate_region(&damaged);
-        }
+        // whose visible pixels changed; confirmed pixels hidden behind other
+        // guest windows stay available for later reveals.
+        self.invalidate_occlusion_for_damage(&damaged);
         self.mark_traffic_damage(&damaged);
         self.damage.union_assign(&damaged);
         self.frame_dirty = true;
