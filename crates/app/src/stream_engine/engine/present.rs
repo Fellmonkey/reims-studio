@@ -216,6 +216,7 @@ impl Engine {
         self.resize_reconcile.remove(&surface);
         self.clear_traffic_state(surface);
         self.visible_regions.remove(&surface);
+        self.clean_fill_dirty.remove(&surface);
     }
 
     /// Drops cached pixels and pending captures of `surface`.
@@ -288,6 +289,7 @@ impl Engine {
         self.traffic_lights.clear();
         self.traffic_probe.clear();
         self.visible_regions.clear();
+        self.clean_fill_dirty.clear();
         self.active_resizes.clear();
         self.rebuild_tree(now);
         self.mark_redraw_all();
@@ -312,6 +314,7 @@ impl Engine {
             self.traffic_lights.clear();
             self.traffic_probe.clear();
             self.visible_regions.clear();
+            self.clean_fill_dirty.clear();
             self.active_resizes.clear();
         }
         self.snapshot_dirty = true;
@@ -406,9 +409,36 @@ impl Engine {
         if full && !frame_rect.is_empty() {
             damaged.add(frame_rect);
         }
-        // Fresh damage invalidates cached clean/pending pixels before the
-        // next plan so the cache can never roll back newer pixels.
-        self.occlusion.invalidate_region(&damaged);
+        // Fresh damage invalidates cached clean/pending pixels of the windows
+        // whose visible pixels changed, so the cache can never roll back newer
+        // pixels; confirmed pixels behind other guest windows stay available
+        // for later reveals. Without a presented layout, fall back to a full
+        // invalidation.
+        if let Some(layout) = self.layout.as_ref() {
+            let mut affected = Vec::new();
+            for placement in &layout.placements {
+                let id = placement.key.window_id;
+                if id == 0 || placement.fb_rect.is_empty() {
+                    continue;
+                }
+                let visible = visible_fb_region(layout, placement.surface);
+                let mut region = DamageRegion::empty();
+                for &rect in visible.rects() {
+                    let part = damaged.intersect(rect);
+                    if !part.is_empty() {
+                        region.union_assign(&part);
+                    }
+                }
+                if !region.is_empty() {
+                    affected.push((id, region));
+                }
+            }
+            for (id, region) in affected {
+                self.occlusion.invalidate_window_region(id, &region);
+            }
+        } else {
+            self.occlusion.invalidate_region(&damaged);
+        }
         self.mark_traffic_damage(&damaged);
         self.damage.union_assign(&damaged);
         self.frame_dirty = true;
@@ -578,6 +608,7 @@ impl Engine {
         if self.view != StreamView::AppWindows {
             self.settled_placements.clear();
             self.pending_geometry.clear();
+            self.clean_fill_dirty.clear();
             self.active_resizes.clear();
             self.geometry_immediate = false;
             return exposed;
@@ -775,7 +806,12 @@ impl Engine {
             plan_placements.push(mac.clone());
         }
         let geometry_changed = plan_placements != self.presented_placements;
-        if damage.is_empty() && expose.is_empty() && !geometry_changed && !self.force_present {
+        if damage.is_empty()
+            && expose.is_empty()
+            && !geometry_changed
+            && !self.force_present
+            && self.clean_fill_dirty.is_empty()
+        {
             self.damage = damage;
             self.frame_dirty = false;
             self.layout = Some(layout);
@@ -799,8 +835,9 @@ impl Engine {
                 .find(|(id, _)| *id == surface)
                 .map(|(_, dims)| *dims)
         };
-        let fill_surfaces: BTreeSet<SurfaceId> =
+        let mut fill_surfaces: BTreeSet<SurfaceId> =
             expose.iter().map(|(surface, _)| *surface).collect();
+        fill_surfaces.extend(self.clean_fill_dirty.iter().copied());
         let mut cache_frames = Vec::new();
         let blits = {
             let mut cache_fills = Vec::new();
@@ -828,6 +865,7 @@ impl Engine {
                 &cache_fills,
             )
         };
+        self.clean_fill_dirty.clear();
         self.plan_revision = self.plan_revision.saturating_add(1);
         let plan = PresentPlan {
             revision: self.plan_revision,

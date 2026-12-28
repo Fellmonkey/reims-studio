@@ -48,7 +48,38 @@ impl Engine {
         {
             return;
         }
-        let _ = self.occlusion.confirm(self.list_epoch, now);
+        let promoted = self.occlusion.confirm(self.list_epoch, now);
+        if promoted.is_empty() {
+            return;
+        }
+        let mut marked = false;
+        for node in &self.tree.nodes {
+            if !promoted.contains(&node.key.window_id)
+                || !self.visible_surfaces.contains(&node.surface)
+            {
+                continue;
+            }
+            // Visible pixels are painted from the master frame on every
+            // damage/expose; only confirmed pixels currently hidden behind
+            // other guest windows need a cache fill into the DIB.
+            let has_occluded = self.layout.as_ref().is_some_and(|layout| {
+                layout
+                    .placements
+                    .iter()
+                    .find(|placement| placement.surface == node.surface)
+                    .is_some_and(|placement| {
+                        let visible = visible_fb_region(layout, placement.surface);
+                        visible.area() < placement.fb_rect.area()
+                    })
+            });
+            if has_occluded {
+                self.clean_fill_dirty.insert(node.surface);
+                marked = true;
+            }
+        }
+        if marked {
+            self.frame_dirty = true;
+        }
     }
 
     /// Captures currently visible (uncovered) pixels of affected windows into
