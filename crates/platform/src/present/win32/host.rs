@@ -84,7 +84,6 @@ pub(super) struct HostState {
     pub(super) cursor: HCURSOR,
     owns_cursor: bool,
     arrow: HCURSOR,
-    pub(super) last_z_order: Vec<SurfaceId>,
     pub(super) drop_enabled: HashMap<SurfaceId, bool>,
     last_focus_hint: Option<SurfaceId>,
 }
@@ -105,7 +104,6 @@ impl HostState {
             cursor: arrow,
             owns_cursor: false,
             arrow,
-            last_z_order: Vec::new(),
             drop_enabled: HashMap::new(),
             last_focus_hint: None,
         }

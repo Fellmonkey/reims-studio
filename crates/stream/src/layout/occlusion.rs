@@ -95,7 +95,8 @@ struct CacheEntry {
 /// free the whole entry. Damage regions are subtracted from `clean` and
 /// pending captures through [`OcclusionCache::invalidate_region`], and
 /// [`OcclusionCache::invalidate_pending`] drops pending captures after a
-/// cover/geometry change.
+/// cover/geometry change, and [`OcclusionCache::invalidate_window_region`]
+/// subtracts damage from a single window without affecting the others.
 #[derive(Debug)]
 pub struct OcclusionCache {
     limits: CacheLimits,
@@ -388,39 +389,55 @@ impl OcclusionCache {
         }
     }
 
-    /// Subtracts `damage` (master coordinates) from every cached window's
-    /// confirmed `clean` region and from every pending capture batch.
+    /// Subtracts `damage` (master coordinates) from cached window `id`'s
+    /// confirmed `clean` region and pending capture batches, leaving every
+    /// other cached window untouched.
     ///
     /// Pixels that may have changed on screen can therefore never be served
-    /// from the cache until a later capture and confirmation. Subtracting is
-    /// exact while the remainder fits the region budget and under-approximates
-    /// (drops excess pieces) otherwise, so it never keeps a damaged pixel.
+    /// from this window's cache until a later capture and confirmation.
+    /// Subtracting is exact while the remainder fits the region budget and
+    /// under-approximates (drops excess pieces) otherwise, so it never keeps a
+    /// damaged pixel. No-op when `id` is not cached or `damage` is empty.
+    pub fn invalidate_window_region(&mut self, id: u32, damage: &DamageRegion) {
+        if damage.is_empty() {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        let mut clean = entry.clean.clone();
+        for &rect in damage.rects() {
+            if clean.is_empty() {
+                break;
+            }
+            clean = clean.subtract(rect);
+        }
+        entry.clean = clean;
+        let mut kept = Vec::with_capacity(entry.pending.len());
+        for mut batch in std::mem::take(&mut entry.pending) {
+            for &rect in damage.rects() {
+                if batch.region.is_empty() {
+                    break;
+                }
+                batch.region = batch.region.subtract(rect);
+            }
+            if !batch.region.is_empty() {
+                kept.push(batch);
+            }
+        }
+        entry.pending = kept;
+    }
+
+    /// Subtracts `damage` (master coordinates) from every cached window's
+    /// confirmed `clean` region and from every pending capture batch by
+    /// calling [`OcclusionCache::invalidate_window_region`] for each entry.
     pub fn invalidate_region(&mut self, damage: &DamageRegion) {
         if damage.is_empty() {
             return;
         }
-        for entry in self.entries.values_mut() {
-            let mut clean = entry.clean.clone();
-            for &rect in damage.rects() {
-                if clean.is_empty() {
-                    break;
-                }
-                clean = clean.subtract(rect);
-            }
-            entry.clean = clean;
-            let mut kept = Vec::with_capacity(entry.pending.len());
-            for mut batch in std::mem::take(&mut entry.pending) {
-                for &rect in damage.rects() {
-                    if batch.region.is_empty() {
-                        break;
-                    }
-                    batch.region = batch.region.subtract(rect);
-                }
-                if !batch.region.is_empty() {
-                    kept.push(batch);
-                }
-            }
-            entry.pending = kept;
+        let ids: Vec<u32> = self.entries.keys().copied().collect();
+        for id in ids {
+            self.invalidate_window_region(id, damage);
         }
     }
 
