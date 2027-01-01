@@ -16,9 +16,10 @@ by `.github/workflows/build-yav-probe.yml`.
 
 - macOS 14.0 or newer, with the Xcode command line tools (`swiftc`, `lipo`,
   `codesign`).
-- `windows` and `capture-window` need **Screen Recording** permission for the
-  calling terminal/app. Without it the commands print a JSON error with
-  `"error": "screen_recording_not_granted"` and exit 3 without prompting.
+- `windows`, `capture-window` and `alias-test` need **Screen Recording**
+  permission for the calling terminal/app. Without it the commands print a JSON
+  error with `"error": "screen_recording_not_granted"` and exit 3 without
+  prompting.
 - `ax-dump`, `ax-menu`, `ax-press` and `ax-resize` need **Accessibility**
   permission. Without it they print `"error": "accessibility_not_trusted"`
   and exit 3. `AXIsProcessTrusted()` is reported on every result.
@@ -113,6 +114,72 @@ mean/variance of sampled luma for the first and last frames. Frames are
 statistics only; if no frame arrives the command still exits 0 with
 `frames: 0`. Occluded/covered windows are measured as delivered by
 ScreenCaptureKit; no visibility or occlusion behavior is claimed.
+
+`stats.alias` reports the same IOSurface/Metal alias instrumentation as
+`alias-test` (bounded to the first 240 frames, with detail `sample_records` for
+the first 8; `config` includes `iosurface_metal_alias: true` and
+`alias_pool_depth: 3`). The alias path does not lock or copy pixel bytes; the
+existing checksum/luma sampling in `stats.observed` is a separate read-only
+measurement path. Alias failures are informational only and do not change
+`capture-window`'s exit code.
+
+### `alias-test`
+
+```sh
+./yav_probe alias-test 12345 --seconds 3
+./yav_probe alias-test --title "Example Window" --frames 120 --fps 60
+./yav_probe alias-test --title "TextEdit" --width 1280 --height 800 --seconds 2 --frames 30
+```
+
+`alias-test` uses the same `SCContentFilter(desktopIndependentWindow:)` window
+selection and `SCStreamConfiguration` as `capture-window` (raw
+`kCVPixelFormatType_32BGRA`, `showsCursor = false`,
+`ignoreShadowsSingleWindow = true`, `queueDepth = 3`, `capturesAudio = false`,
+`minimumFrameInterval` from `--fps`; no H.264/HEVC or other VideoToolbox
+encoding is requested). `--seconds` is a hard cap (default 3); `--frames N`
+stops early once at least N frames have arrived (whichever comes first).
+
+Each captured `CVPixelBuffer` (up to 240 frames per run) is checked for an
+IOSurface backing (`CVPixelBufferGetIOSurface`) and aliased to an `MTLTexture`
+through a shared `CVMetalTextureCache` created from
+`MTLCreateSystemDefaultDevice()` using
+`CVMetalTextureCacheCreateTextureFromImage` with `kCVPixelFormatType_32BGRA`
+mapped to `MTLPixelFormat.bgra8Unorm` and `MTLTextureUsage.shaderRead`. The
+alias path reads only buffer and surface metadata; it never locks the base
+address or copies pixel bytes (`cpu_copy_performed: false`). The alias ring
+keeps at most 3 `CVMetalTexture` handles (one per `queueDepth` slot), evicting
+the oldest, and `CVMetalTextureCacheFlush` runs when capture stops.
+
+The JSON summary has `config` (including `iosurface_metal_alias: true` and
+`alias_pool_depth: 3`), `window`, `matched_window_count`, `frames`, `samples`,
+`empty_samples`, `observed` (pixel format/dimensions/bytesPerRow when a frame
+arrived), and `alias`:
+
+- `metal_available`, `device_name`, `cache_created`, `cache_create_status`;
+- `samples`, `surfaces_present`, `surfaces_absent`, `alias_ok`, `alias_failed`;
+- `unique_surfaces`, `unique_surface_ids` (bounded list, at most 16),
+  `unique_surface_ids_truncated`, `pool_depth_target` (3), `ring_capacity` (3),
+  `ring_evictions`, `ring_surface_ids` (surface IDs still in the ring at flush,
+  at most 3), `max_concurrent_alias_textures`, `distinct_aliases`;
+- `same_iosurface_ok`, `same_iosurface_mismatch`, `same_iosurface_unavailable`,
+  `texture_property_mismatches`;
+- `cpu_copy_performed` (always false), `cache_flushed`, `alias_samples_capped`,
+  `alias_sample_limit` (240), `last_alias_cv_return`, `failure_reasons`,
+  `primary_error`, `ok`, and bounded `sample_records` for the first 8 samples
+  (surface presence, `surface_id`, `surface_seed`, surface dimensions,
+  bytesPerRow, pixel format and plane count, `alias_attempted`, `alias_ok`,
+  `alias_error`, texture width/height/pixel format/storage mode/usage,
+  texture IOSurface id/matches, and `ring_live_textures`).
+
+Exit code is 0 whenever capture ran, even when alias verification failed; in
+that case `ok` is false, `error` names the primary issue (`metal_unavailable`,
+`texture_cache_unavailable`, `no_frames`, `iosurface_absent`, or the alias
+failure reason / `alias_failed`), and `failure_reasons` has the counts.
+Runtime capture failures (missing Screen Recording permission, window not
+found, stream start/stop error) exit nonzero (3 for permission, 1 for runtime).
+The final Vulkan `VkImage` import is outside this guest CLI; `alias-test`
+reports only the IOSurface-to-MTLTexture alias layer so it can be correlated
+with host-side import evidence.
 
 ### `ax-dump`, `ax-menu`, `ax-press`, `ax-resize`
 
@@ -218,3 +285,11 @@ WindowServer, loginwindow, Finder and Dock are protected and never emitted.
 6. **Service trim audit** — follow `trim/README.md`: baseline idle RAM/VRAM,
    `__DATA_CONST` dirty pages and disabled-service state, apply a generated
    profile in the guest, reboot, re-measure and compare.
+7. **IOSurface→Metal alias path** — run `alias-test` on the target window
+   (`--frames 120` or `--seconds 2`) and record `config` (32BGRA,
+   `queueDepth: 3`, no video encoding), `observed`, and `alias`:
+   `metal_available`, `cache_created`, `samples == alias_ok`,
+   `alias_failed == 0`, `surfaces_present`, `unique_surfaces`,
+   `max_concurrent_alias_textures <= 3`, `same_iosurface_mismatch == 0`,
+   `cpu_copy_performed: false`, and `cache_flushed: true`. `capture-window`
+   also embeds the same instrumentation as `stats.alias`.

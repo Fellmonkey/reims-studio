@@ -11,8 +11,13 @@
 //   windows           SCShareableContent.current windows/displays compared
 //                     with CGWindowListCopyWindowInfo (frame/shadow margins)
 //   capture-window    SCStream over SCContentFilter(desktopIndependentWindow:)
-//                     with frame statistics (no encode; optional first-frame
-//                     raw BGRA or PPM dump)
+//                     with frame statistics plus IOSurface/Metal alias
+//                     instrumentation (no encode; optional first-frame raw
+//                     BGRA or PPM dump)
+//   alias-test        SCStream over the same window with queueDepth=3 raw
+//                     32BGRA frames, aliasing up to 3 IOSurface-backed
+//                     CVPixelBuffers to MTLTextures via CVMetalTextureCache
+//                     (zero-copy; no lock/copy of pixel bytes, no encode)
 //   ax-dump           bounded Accessibility tree dump
 //   ax-menu           app kAXMenuBarAttribute tree (titles, actions, shortcuts)
 //   ax-press          locate an AX element and perform kAXPressAction
@@ -21,10 +26,10 @@
 //                     SLEventPostToPid (no private headers, no cursor move);
 //                     effect is not asserted
 //
-// Permissions: windows/capture-window require Screen Recording; ax-* require
-// Accessibility (AXIsProcessTrusted). bg-input reports trust/preflight but
-// does not require them to attempt the call. Only public APIs plus dlsym of
-// SLEventPostToPid are used.
+// Permissions: windows/capture-window/alias-test require Screen Recording;
+// ax-* require Accessibility (AXIsProcessTrusted). bg-input reports
+// trust/preflight but does not require them to attempt the call. Only public
+// APIs plus dlsym of SLEventPostToPid are used.
 //
 // Build (universal example):
 //   swiftc -O -swift-version 5 -target arm64e-apple-macosx14.0 yav_probe.swift -o yav_probe.arm64e
@@ -40,6 +45,8 @@ import CoreVideo
 import Darwin
 import Dispatch
 import Foundation
+import IOSurface
+import Metal
 import ScreenCaptureKit
 
 let probeVersion = "0.1.0"
@@ -657,6 +664,382 @@ func cmdWindows(_ args: [String]) {
     exit(0)
 }
 
+// MARK: - IOSurface / Metal alias instrumentation
+
+func metalStorageModeName(_ mode: MTLStorageMode) -> String {
+    switch mode {
+    case .shared: return "shared"
+    case .managed: return "managed"
+    case .private: return "private"
+    default: return "other(\(mode.rawValue))"
+    }
+}
+
+func metalPixelFormatName(_ format: MTLPixelFormat) -> String {
+    if format == .bgra8Unorm { return "bgra8Unorm" }
+    return "other(\(format.rawValue))"
+}
+
+// Aliases ScreenCaptureKit CVPixelBuffers to MTLTextures through a
+// CVMetalTextureCache without locking the base address or copying pixel bytes.
+// Only CVPixelBuffer/IOSurface metadata is read. The alias ring keeps at most
+// `poolDepth` CVMetalTexture handles (queueDepth=3), replacing the oldest, and
+// the cache is flushed once when capture stops.
+final class MetalAliasTracker {
+    private struct RingEntry {
+        let cvTexture: CVMetalTexture
+        let surfaceID: UInt32
+    }
+
+    private let poolDepthTarget: Int
+    private let maxAliasSamples: Int
+    private let maxSampleRecords: Int
+    private let maxUniqueSurfaceIDs = 16
+
+    private let lock = NSLock()
+    private let device: MTLDevice?
+    private let textureCache: CVMetalTextureCache?
+    private let deviceName: String
+    private let cacheCreateStatus: CVReturn?
+    private let cacheCreated: Bool
+
+    private var sampledCount = 0
+    private var surfacesPresent = 0
+    private var surfacesAbsent = 0
+    private var aliasOKCount = 0
+    private var aliasFailedCount = 0
+    private var sameIOSurfaceOKCount = 0
+    private var sameIOSurfaceMismatchCount = 0
+    private var textureIOSurfaceUnavailableCount = 0
+    private var propertyMismatchCount = 0
+    private var aliasCapReached = false
+    private var uniqueSurfaceIDs: [UInt32] = []
+    private var uniqueSurfaceIDSet = Set<UInt32>()
+    private var uniqueSurfaceIDsTruncated = false
+    private var failureReasons: [String: Int] = [:]
+    private var lastAliasCVReturn: Int?
+    private var sampleRecords: [[String: Any]] = []
+    private var ring: [RingEntry] = []
+    private var ringSurfaceIDsAtFinish: [Int] = []
+    private var ringEvictions = 0
+    private var maxLiveAliasTextures = 0
+    private var cacheFlushed = false
+    private var finished = false
+
+    init(poolDepth: Int = 3, maxSamples: Int = 240, maxSampleRecords: Int = 8) {
+        self.poolDepthTarget = max(1, poolDepth)
+        self.maxAliasSamples = max(1, maxSamples)
+        self.maxSampleRecords = max(0, maxSampleRecords)
+        let createdDevice = MTLCreateSystemDefaultDevice()
+        self.device = createdDevice
+        if let createdDevice = createdDevice {
+            self.deviceName = cleanString(createdDevice.name, maxBytes: 128)
+            var createdCache: CVMetalTextureCache?
+            let status = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, createdDevice, nil, &createdCache)
+            self.cacheCreateStatus = status
+            if status == kCVReturnSuccess, let cache = createdCache {
+                self.textureCache = cache
+                self.cacheCreated = true
+            } else {
+                self.textureCache = nil
+                self.cacheCreated = false
+            }
+        } else {
+            self.deviceName = ""
+            self.cacheCreateStatus = nil
+            self.textureCache = nil
+            self.cacheCreated = false
+        }
+    }
+
+    private func noteFailureLocked(_ reason: String) {
+        failureReasons[reason, default: 0] += 1
+    }
+
+    private func appendSampleRecordLocked(_ record: [String: Any]) {
+        if sampleRecords.count < maxSampleRecords {
+            sampleRecords.append(record)
+        }
+    }
+
+    func record(pixelBuffer: CVPixelBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        if sampledCount >= maxAliasSamples {
+            aliasCapReached = true
+            return
+        }
+        sampledCount += 1
+        let sampleIndex = sampledCount - 1
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let cvPlaneCount = CVPixelBufferGetPlaneCount(pixelBuffer)
+
+        var sampleRecord: [String: Any] = [
+            "sample_index": sampleIndex,
+            "width": width,
+            "height": height,
+            "bytes_per_row": bytesPerRow,
+            "pixel_format_code": Int(pixelFormat),
+            "pixel_format": fourCharCode(pixelFormat),
+            "cv_plane_count": cvPlaneCount,
+        ]
+
+        guard let unmanagedSurface = CVPixelBufferGetIOSurface(pixelBuffer) else {
+            surfacesAbsent += 1
+            aliasFailedCount += 1
+            noteFailureLocked("iosurface_absent")
+            sampleRecord["surface_present"] = false
+            sampleRecord["alias_attempted"] = false
+            sampleRecord["alias_ok"] = false
+            sampleRecord["alias_error"] = "iosurface_absent"
+            sampleRecord["ring_live_textures"] = ring.count
+            appendSampleRecordLocked(sampleRecord)
+            return
+        }
+
+        let surface = unmanagedSurface.takeUnretainedValue()
+        surfacesPresent += 1
+        let surfaceID = IOSurfaceGetID(surface)
+        let surfaceSeed = IOSurfaceGetSeed(surface)
+        let surfaceWidth = IOSurfaceGetWidth(surface)
+        let surfaceHeight = IOSurfaceGetHeight(surface)
+        let surfaceBytesPerRow = IOSurfaceGetBytesPerRow(surface)
+        let surfacePixelFormat = IOSurfaceGetPixelFormat(surface)
+        let surfacePlaneCount = IOSurfaceGetPlaneCount(surface)
+        if uniqueSurfaceIDSet.insert(surfaceID).inserted {
+            if uniqueSurfaceIDs.count < maxUniqueSurfaceIDs {
+                uniqueSurfaceIDs.append(surfaceID)
+            } else {
+                uniqueSurfaceIDsTruncated = true
+            }
+        }
+        sampleRecord["surface_present"] = true
+        sampleRecord["surface_id"] = Int(surfaceID)
+        sampleRecord["surface_seed"] = Int(surfaceSeed)
+        sampleRecord["surface_width"] = surfaceWidth
+        sampleRecord["surface_height"] = surfaceHeight
+        sampleRecord["surface_bytes_per_row"] = surfaceBytesPerRow
+        sampleRecord["surface_pixel_format_code"] = Int(surfacePixelFormat)
+        sampleRecord["surface_pixel_format"] = fourCharCode(surfacePixelFormat)
+        sampleRecord["surface_plane_count"] = surfacePlaneCount
+
+        var aliasAttempted = false
+        var aliasError: String? = nil
+        var textureRecord: [String: Any] = [:]
+
+        if pixelFormat != kCVPixelFormatType_32BGRA {
+            aliasError = "pixel_format_not_32bgra"
+        } else if device == nil {
+            aliasError = "metal_unavailable"
+        } else if !cacheCreated || textureCache == nil {
+            aliasError = "texture_cache_unavailable"
+        } else if width <= 0 || height <= 0 {
+            aliasError = "invalid_dimensions"
+        } else if let cache = textureCache {
+            aliasAttempted = true
+            var cvTexture: CVMetalTexture?
+            let attributes: [String: Any] = [
+                kCVMetalTextureUsage as String: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)
+            ]
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                cache,
+                pixelBuffer,
+                attributes as CFDictionary,
+                .bgra8Unorm,
+                width,
+                height,
+                0,
+                &cvTexture
+            )
+            lastAliasCVReturn = Int(status)
+            if status != kCVReturnSuccess {
+                aliasError = "create_texture_from_image_failed"
+            } else if let cvTexture = cvTexture {
+                if let texture = CVMetalTextureGetTexture(cvTexture) {
+                    let textureWidth = texture.width
+                    let textureHeight = texture.height
+                    let textureFormat = texture.pixelFormat
+                    let textureStorageMode = texture.storageMode
+                    let textureUsage = texture.usage
+                    var textureSurfaceID: UInt32? = nil
+                    if let textureSurface = texture.iosurface {
+                        textureSurfaceID = IOSurfaceGetID(textureSurface)
+                    }
+                    let sameSurface: Bool
+                    if let textureSurfaceID = textureSurfaceID {
+                        sameSurface = textureSurfaceID == surfaceID
+                    } else {
+                        sameSurface = false
+                    }
+                    textureRecord = [
+                        "texture_width": textureWidth,
+                        "texture_height": textureHeight,
+                        "texture_pixel_format": metalPixelFormatName(textureFormat),
+                        "texture_pixel_format_code": Int(textureFormat.rawValue),
+                        "texture_storage_mode": metalStorageModeName(textureStorageMode),
+                        "texture_usage_shader_read": textureUsage.contains(.shaderRead),
+                        "texture_iosurface_matches": sameSurface,
+                    ]
+                    if let textureSurfaceID = textureSurfaceID {
+                        textureRecord["texture_iosurface_id"] = Int(textureSurfaceID)
+                    } else {
+                        textureRecord["texture_iosurface_id"] = NSNull()
+                    }
+                    if textureWidth != width || textureHeight != height || textureFormat != .bgra8Unorm || !textureUsage.contains(.shaderRead) {
+                        propertyMismatchCount += 1
+                        aliasError = "texture_property_mismatch"
+                    } else if let textureSurfaceID = textureSurfaceID {
+                        if textureSurfaceID != surfaceID {
+                            sameIOSurfaceMismatchCount += 1
+                            aliasError = "texture_iosurface_mismatch"
+                        } else {
+                            sameIOSurfaceOKCount += 1
+                            aliasOKCount += 1
+                            if ring.count >= poolDepthTarget {
+                                ring.removeFirst()
+                                ringEvictions += 1
+                            }
+                            ring.append(RingEntry(cvTexture: cvTexture, surfaceID: surfaceID))
+                            if ring.count > maxLiveAliasTextures {
+                                maxLiveAliasTextures = ring.count
+                            }
+                        }
+                    } else {
+                        textureIOSurfaceUnavailableCount += 1
+                        aliasError = "texture_iosurface_unavailable"
+                    }
+                } else {
+                    aliasError = "texture_nil"
+                }
+            } else {
+                aliasError = "cvmetal_texture_nil"
+            }
+        } else {
+            aliasError = "texture_cache_unavailable"
+        }
+
+        if let aliasError = aliasError {
+            aliasFailedCount += 1
+            noteFailureLocked(aliasError)
+            sampleRecord["alias_ok"] = false
+            sampleRecord["alias_error"] = aliasError
+        } else {
+            sampleRecord["alias_ok"] = true
+            sampleRecord["alias_error"] = NSNull()
+        }
+        sampleRecord["alias_attempted"] = aliasAttempted
+        for (key, value) in textureRecord {
+            sampleRecord[key] = value
+        }
+        sampleRecord["ring_live_textures"] = ring.count
+        appendSampleRecordLocked(sampleRecord)
+    }
+
+    func finish() {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return }
+        finished = true
+        ringSurfaceIDsAtFinish = ring.map { Int($0.surfaceID) }
+        ring.removeAll(keepingCapacity: false)
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+            cacheFlushed = true
+        }
+    }
+
+    private func primaryErrorLocked() -> String? {
+        if sampledCount == 0 { return "no_frames" }
+        if surfacesPresent == 0 { return "iosurface_absent" }
+        if device == nil { return "metal_unavailable" }
+        if !cacheCreated { return "texture_cache_unavailable" }
+        if aliasFailedCount > 0 {
+            if failureReasons.count == 1 {
+                return failureReasons.keys.first
+            }
+            return "alias_failed"
+        }
+        if aliasOKCount == 0 { return "alias_failed" }
+        return nil
+    }
+
+    private func passedLocked() -> Bool {
+        return device != nil && cacheCreated && sampledCount > 0
+            && surfacesPresent == sampledCount && aliasFailedCount == 0
+            && aliasOKCount == sampledCount && sameIOSurfaceOKCount == aliasOKCount
+            && propertyMismatchCount == 0
+    }
+
+    func errorCode() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return primaryErrorLocked()
+    }
+
+    func passed() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return passedLocked()
+    }
+
+    func summary() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let primaryError = primaryErrorLocked()
+        var output: [String: Any] = [
+            "ok": passedLocked(),
+            "metal_available": device != nil,
+            "device_name": deviceName,
+            "cache_created": cacheCreated,
+            "samples": sampledCount,
+            "surfaces_present": surfacesPresent,
+            "surfaces_absent": surfacesAbsent,
+            "alias_ok": aliasOKCount,
+            "alias_failed": aliasFailedCount,
+            "unique_surfaces": uniqueSurfaceIDSet.count,
+            "unique_surface_ids": uniqueSurfaceIDs.map { Int($0) },
+            "unique_surface_ids_truncated": uniqueSurfaceIDsTruncated,
+            "pool_depth_target": poolDepthTarget,
+            "ring_capacity": poolDepthTarget,
+            "ring_evictions": ringEvictions,
+            "ring_surface_ids": ringSurfaceIDsAtFinish,
+            "max_concurrent_alias_textures": maxLiveAliasTextures,
+            "distinct_aliases": aliasOKCount,
+            "same_iosurface_ok": sameIOSurfaceOKCount,
+            "same_iosurface_mismatch": sameIOSurfaceMismatchCount,
+            "same_iosurface_unavailable": textureIOSurfaceUnavailableCount,
+            "texture_property_mismatches": propertyMismatchCount,
+            "alias_samples_capped": aliasCapReached,
+            "alias_sample_limit": maxAliasSamples,
+            "cpu_copy_performed": false,
+            "cache_flushed": cacheFlushed,
+            "failure_reasons": failureReasons,
+            "sample_records": sampleRecords,
+        ]
+        if let status = cacheCreateStatus {
+            output["cache_create_status"] = Int(status)
+        } else {
+            output["cache_create_status"] = NSNull()
+        }
+        if let cvReturn = lastAliasCVReturn {
+            output["last_alias_cv_return"] = cvReturn
+        } else {
+            output["last_alias_cv_return"] = NSNull()
+        }
+        if let primaryError = primaryError {
+            output["primary_error"] = primaryError
+        } else {
+            output["primary_error"] = NSNull()
+        }
+        return output
+    }
+}
+
 // MARK: - capture-window
 
 typealias SLEventPostToPidFn = @convention(c) (pid_t, CGEvent) -> Void
@@ -676,12 +1059,42 @@ func percentile(_ sorted: [Double], _ fraction: Double) -> Double {
     return sorted[index]
 }
 
+func captureConfigInfo(
+    width: Int,
+    height: Int,
+    derivedWidth: Int,
+    derivedHeight: Int,
+    widthOverridden: Bool,
+    heightOverridden: Bool,
+    fps: Double
+) -> [String: Any] {
+    return [
+        "width": width,
+        "height": height,
+        "derived_width": derivedWidth,
+        "derived_height": derivedHeight,
+        "width_overridden": widthOverridden,
+        "height_overridden": heightOverridden,
+        "pixel_format": "32BGRA",
+        "pixel_format_code": Int(kCVPixelFormatType_32BGRA),
+        "shows_cursor": false,
+        "ignore_shadows_single_window": true,
+        "queue_depth": 3,
+        "captures_audio": false,
+        "fps": roundTo(fps, 3),
+        "minimum_frame_interval_ms": roundTo(1000.0 / fps, 3),
+        "iosurface_metal_alias": true,
+        "alias_pool_depth": 3,
+    ]
+}
+
 final class CaptureCollector: NSObject, SCStreamOutput, SCStreamDelegate {
     private let lock = NSLock()
     private let startWall: Double
     private let outputPath: String?
     private let outputFormat: String
     private let gapThresholdMs: Double
+    private let aliasTracker: MetalAliasTracker
     private let maxStoredIntervals = 50_000
     private let maxGapRecords = 64
     private let maxDistinctChecksums = 256
@@ -732,11 +1145,18 @@ final class CaptureCollector: NSObject, SCStreamOutput, SCStreamDelegate {
     private var writeError: String?
     private var streamStopError: String?
 
-    init(startWall: Double, outputPath: String?, outputFormat: String, expectedIntervalMs: Double) {
+    init(
+        startWall: Double,
+        outputPath: String?,
+        outputFormat: String,
+        expectedIntervalMs: Double,
+        aliasTracker: MetalAliasTracker
+    ) {
         self.startWall = startWall
         self.outputPath = outputPath
         self.outputFormat = outputFormat
         self.gapThresholdMs = max(2.0 * expectedIntervalMs, 100.0)
+        self.aliasTracker = aliasTracker
         super.init()
     }
 
@@ -796,6 +1216,7 @@ final class CaptureCollector: NSObject, SCStreamOutput, SCStreamDelegate {
         lastWallMs = wallMs
         lastPtsMs = rawPtsMs
         lastFrameWallMs = wallMs
+        aliasTracker.record(pixelBuffer: pixelBuffer)
         inspectPixelsLocked(pixelBuffer)
     }
 
@@ -978,6 +1399,7 @@ final class CaptureCollector: NSObject, SCStreamOutput, SCStreamDelegate {
             "gap_count": gapCount,
             "gap_threshold_ms": roundTo(gapThresholdMs, 3),
             "gaps": gapRecords,
+            "alias": aliasTracker.summary(),
         ]
         if let value = firstPtsMs { output["first_pts_ms"] = roundTo(value, 3) }
         if let value = lastPtsMs { output["last_pts_ms"] = roundTo(value, 3) }
@@ -1041,6 +1463,10 @@ final class CaptureCollector: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock()
         defer { lock.unlock() }
         return writeError != nil
+    }
+
+    func finishAliases() {
+        aliasTracker.finish()
     }
 }
 
@@ -1185,11 +1611,13 @@ func cmdCaptureWindow(_ args: [String]) {
     configuration.minimumFrameInterval = frameIntervalCMTime(fps: fps)
 
     let filter = SCContentFilter(desktopIndependentWindow: selectedWindow)
+    let aliasTracker = MetalAliasTracker(poolDepth: 3)
     let collector = CaptureCollector(
         startWall: ProcessInfo.processInfo.systemUptime,
         outputPath: outputPath,
         outputFormat: resolvedOutputFormat,
-        expectedIntervalMs: 1000.0 / fps
+        expectedIntervalMs: 1000.0 / fps,
+        aliasTracker: aliasTracker
     )
     let stream = SCStream(filter: filter, configuration: configuration, delegate: collector)
     let sampleQueue = DispatchQueue(label: "studio.reims.yav-probe.capture", qos: .userInitiated)
@@ -1220,6 +1648,7 @@ func cmdCaptureWindow(_ args: [String]) {
         if case .failure(let error) = startResult {
             let ns = error as NSError
             let permissionFailure = !preflight || (ns.domain == "SCStreamError" && ns.code == -3801)
+            collector.finishAliases()
             fail(
                 "capture_start_failed",
                 "SCStream.startCapture failed: \(error.localizedDescription)",
@@ -1255,6 +1684,7 @@ func cmdCaptureWindow(_ args: [String]) {
     }
     _ = waitForSemaphore(stopSemaphore, timeout: 5.0)
     try? stream.removeStreamOutput(collector, type: .screen)
+    collector.finishAliases()
 
     var stopErrorValue: Any = NSNull()
     if let stopResult = stopBox.get() {
@@ -1265,22 +1695,15 @@ func cmdCaptureWindow(_ args: [String]) {
     let finishedAt = isoNow()
     let stats = collector.summary()
     let outputFailed = collector.outputFailed()
-    let configInfo: [String: Any] = [
-        "width": requestedWidth,
-        "height": requestedHeight,
-        "derived_width": derivedWidth,
-        "derived_height": derivedHeight,
-        "width_overridden": overrideWidth != nil,
-        "height_overridden": overrideHeight != nil,
-        "pixel_format": "32BGRA",
-        "pixel_format_code": Int(kCVPixelFormatType_32BGRA),
-        "shows_cursor": false,
-        "ignore_shadows_single_window": true,
-        "queue_depth": 3,
-        "captures_audio": false,
-        "fps": roundTo(fps, 3),
-        "minimum_frame_interval_ms": roundTo(1000.0 / fps, 3),
-    ]
+    let configInfo = captureConfigInfo(
+        width: requestedWidth,
+        height: requestedHeight,
+        derivedWidth: derivedWidth,
+        derivedHeight: derivedHeight,
+        widthOverridden: overrideWidth != nil,
+        heightOverridden: overrideHeight != nil,
+        fps: fps
+    )
     let output: [String: Any] = [
         "ok": !outputFailed,
         "command": "capture-window",
@@ -1300,10 +1723,402 @@ func cmdCaptureWindow(_ args: [String]) {
             "Frames are raw 32BGRA surfaces; no video encoding is requested.",
             "Default capture width/height is window frame in points multiplied by the display backing scale; override with --width/--height.",
             "Frame counts and intervals are measurements only; occlusion or off-screen behavior is not asserted.",
+            "Each sampled frame's IOSurface is aliased to an MTLTexture through CVMetalTextureCache for instrumentation (stats.alias); the alias path never locks or copies pixel bytes. Existing checksum/luma sampling reads pixels separately.",
         ],
     ]
     emitJSON(output)
     exit(outputFailed ? 1 : 0)
+}
+
+// MARK: - alias-test
+
+final class AliasTestCollector: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let lock = NSLock()
+    private let aliasTracker: MetalAliasTracker
+
+    private var sampleCount = 0
+    private var frameCount = 0
+    private var emptySampleCount = 0
+    private var observedPixelFormat: UInt32?
+    private var observedWidth = 0
+    private var observedHeight = 0
+    private var observedBytesPerRow = 0
+    private var streamStopError: String?
+
+    init(aliasTracker: MetalAliasTracker) {
+        self.aliasTracker = aliasTracker
+        super.init()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        sampleCount += 1
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            emptySampleCount += 1
+            return
+        }
+        frameCount += 1
+        if observedPixelFormat == nil {
+            observedPixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+            observedWidth = CVPixelBufferGetWidth(pixelBuffer)
+            observedHeight = CVPixelBufferGetHeight(pixelBuffer)
+            observedBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        }
+        aliasTracker.record(pixelBuffer: pixelBuffer)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
+        let ns = error as NSError
+        streamStopError = "\(cleanString(error.localizedDescription, maxBytes: 256)) (domain=\(ns.domain), code=\(ns.code))"
+        lock.unlock()
+    }
+
+    func frameCountSnapshot() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return frameCount
+    }
+
+    func stopError() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return streamStopError
+    }
+
+    func finishAliases() {
+        aliasTracker.finish()
+    }
+
+    func aliasPassed() -> Bool {
+        return aliasTracker.passed()
+    }
+
+    func aliasErrorCode() -> String? {
+        return aliasTracker.errorCode()
+    }
+
+    func summary() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        var output: [String: Any] = [
+            "samples": sampleCount,
+            "frames": frameCount,
+            "empty_samples": emptySampleCount,
+            "alias": aliasTracker.summary(),
+        ]
+        if let format = observedPixelFormat {
+            output["observed"] = [
+                "pixel_format_code": Int(format),
+                "pixel_format": fourCharCode(format),
+                "width": observedWidth,
+                "height": observedHeight,
+                "bytes_per_row": observedBytesPerRow,
+            ]
+        }
+        if let error = streamStopError {
+            output["stream_stop_error"] = error
+        }
+        return output
+    }
+}
+
+func cmdAliasTest(_ args: [String]) {
+    currentCommand = "alias-test"
+    let parsed = parseOptions(
+        args,
+        valueOptions: ["title", "seconds", "frames", "width", "height", "fps"],
+        flagOptions: ["json"],
+        maxPositional: 1
+    )
+    let seconds = doubleArg(parsed, "seconds", min: 0.1, max: 300.0, default: 3.0)
+    let fps = doubleArg(parsed, "fps", min: 1.0, max: 240.0, default: 60.0)
+    var requestedFrames: Int? = nil
+    if parsed.values["frames"] != nil {
+        requestedFrames = intArg(parsed, "frames", min: 1, max: 100000, default: 1)
+    }
+    let preflight = CGPreflightScreenCaptureAccess()
+
+    let positionalID = parsed.positional.first
+    let titleNeedle = parsed.values["title"]
+    if positionalID != nil && titleNeedle != nil {
+        usageFail("specify either a windowID positional argument or --title, not both")
+    }
+    if positionalID == nil && titleNeedle == nil {
+        usageFail("alias-test requires a windowID or --title SUBSTRING")
+    }
+    var requestedWindowID: UInt32? = nil
+    if let raw = positionalID {
+        guard let value = UInt32(raw), value > 0 else {
+            usageFail("windowID must be a positive 32-bit integer")
+        }
+        requestedWindowID = value
+    }
+    if (parsed.values["width"] != nil) != (parsed.values["height"] != nil) {
+        usageFail("--width and --height must be provided together")
+    }
+    let overrideWidth = parsed.values["width"] != nil ? intArg(parsed, "width", min: 1, max: 16384, default: 0) : nil
+    let overrideHeight = parsed.values["height"] != nil ? intArg(parsed, "height", min: 1, max: 16384, default: 0) : nil
+    if let needle = titleNeedle, needle.isEmpty {
+        usageFail("--title must not be empty")
+    }
+
+    if !preflight {
+        fail(
+            "screen_recording_not_granted",
+            "Screen Recording permission is not granted (CGPreflightScreenCaptureAccess() == false); capture cannot start",
+            exit: 3,
+            extra: ["screen_recording_preflight": false, "accessibility_trusted": AXIsProcessTrusted()]
+        )
+    }
+
+    let content: SCShareableContent
+    switch currentShareableContent() {
+    case .success(let value):
+        content = value
+    case .failure(let error):
+        fail(
+            "shareable_content_failed",
+            "SCShareableContent.current failed: \(error.localizedDescription)",
+            exit: 1,
+            extra: [
+                "screen_recording_preflight": preflight,
+                "underlying_error": errorInfo(error),
+            ]
+        )
+    }
+
+    var matchedCount = 1
+    let selectedWindow: SCWindow
+    if let wantedID = requestedWindowID {
+        guard let match = content.windows.first(where: { $0.windowID == wantedID }) else {
+            fail(
+                "window_not_found",
+                "No shareable window with windowID \(wantedID)",
+                exit: 1,
+                extra: ["screen_recording_preflight": preflight]
+            )
+        }
+        selectedWindow = match
+    } else {
+        let needle = (titleNeedle ?? "").lowercased()
+        let matches = content.windows.filter { window in
+            let title = (window.title ?? "").lowercased()
+            return !title.isEmpty && title.contains(needle)
+        }
+        let sorted = matches.sorted { a, b in
+            if a.isOnScreen != b.isOnScreen { return a.isOnScreen }
+            return a.windowID < b.windowID
+        }
+        matchedCount = sorted.count
+        guard let first = sorted.first else {
+            fail(
+                "window_not_found",
+                "No shareable window title contains '\(titleNeedle ?? "")'",
+                exit: 1,
+                extra: ["screen_recording_preflight": preflight]
+            )
+        }
+        selectedWindow = first
+    }
+
+    let windowInfo = scWindowJSON(selectedWindow, displays: content.displays)
+    let scale = (windowInfo["scale"] as? Double) ?? 1.0
+    guard selectedWindow.frame.width >= 1, selectedWindow.frame.height >= 1 else {
+        fail(
+            "invalid_window_frame",
+            "Selected window has an empty frame: \(rectJSON(selectedWindow.frame))",
+            exit: 1,
+            extra: ["window": windowInfo]
+        )
+    }
+    let derivedWidth = min(16384, max(1, Int((Double(selectedWindow.frame.width) * scale).rounded())))
+    let derivedHeight = min(16384, max(1, Int((Double(selectedWindow.frame.height) * scale).rounded())))
+    let requestedWidth = overrideWidth ?? derivedWidth
+    let requestedHeight = overrideHeight ?? derivedHeight
+
+    let configuration = SCStreamConfiguration()
+    configuration.width = requestedWidth
+    configuration.height = requestedHeight
+    configuration.pixelFormat = kCVPixelFormatType_32BGRA
+    configuration.showsCursor = false
+    configuration.ignoreShadowsSingleWindow = true
+    configuration.queueDepth = 3
+    configuration.capturesAudio = false
+    configuration.minimumFrameInterval = frameIntervalCMTime(fps: fps)
+
+    let filter = SCContentFilter(desktopIndependentWindow: selectedWindow)
+    let aliasTracker = MetalAliasTracker(poolDepth: 3)
+    let collector = AliasTestCollector(aliasTracker: aliasTracker)
+    let stream = SCStream(filter: filter, configuration: configuration, delegate: collector)
+    let sampleQueue = DispatchQueue(label: "studio.reims.yav-probe.alias-test", qos: .userInitiated)
+    do {
+        try stream.addStreamOutput(collector, type: .screen, sampleHandlerQueue: sampleQueue)
+    } catch {
+        collector.finishAliases()
+        fail(
+            "stream_output_failed",
+            "SCStream.addStreamOutput failed: \(error.localizedDescription)",
+            exit: 1,
+            extra: ["window": windowInfo, "underlying_error": errorInfo(error)]
+        )
+    }
+
+    let startedAt = isoNow()
+    let startBox = ResultBox<Void>()
+    let startSemaphore = DispatchSemaphore(value: 0)
+    stream.startCapture { error in
+        if let error = error {
+            startBox.set(.failure(error))
+        } else {
+            startBox.set(.success(()))
+        }
+        startSemaphore.signal()
+    }
+    let startCompleted = waitForSemaphore(startSemaphore, timeout: 15.0)
+    if let startResult = startBox.get() {
+        if case .failure(let error) = startResult {
+            let ns = error as NSError
+            let permissionFailure = !preflight || (ns.domain == "SCStreamError" && ns.code == -3801)
+            collector.finishAliases()
+            fail(
+                "capture_start_failed",
+                "SCStream.startCapture failed: \(error.localizedDescription)",
+                exit: permissionFailure ? 3 : 1,
+                extra: [
+                    "screen_recording_preflight": preflight,
+                    "window": windowInfo,
+                    "underlying_error": errorInfo(error),
+                    "stats": collector.summary(),
+                ]
+            )
+        }
+    } else {
+        fail(
+            "capture_start_failed",
+            startCompleted ? "startCapture completion produced no result" : "startCapture completion timed out",
+            exit: 1,
+            extra: ["window": windowInfo]
+        )
+    }
+
+    let captureDeadline = Date(timeIntervalSinceNow: seconds)
+    while true {
+        if let maxFrames = requestedFrames, collector.frameCountSnapshot() >= maxFrames {
+            break
+        }
+        let remaining = captureDeadline.timeIntervalSinceNow
+        if remaining <= 0 { break }
+        pumpRunLoop(for: min(0.02, remaining))
+    }
+
+    let stopBox = ResultBox<Void>()
+    let stopSemaphore = DispatchSemaphore(value: 0)
+    stream.stopCapture { error in
+        if let error = error {
+            stopBox.set(.failure(error))
+        } else {
+            stopBox.set(.success(()))
+        }
+        stopSemaphore.signal()
+    }
+    let stopCompleted = waitForSemaphore(stopSemaphore, timeout: 5.0)
+    try? stream.removeStreamOutput(collector, type: .screen)
+    collector.finishAliases()
+
+    var stopErrorValue: Any = NSNull()
+    var stopFailed = false
+    if let stopResult = stopBox.get() {
+        if case .failure(let error) = stopResult {
+            stopErrorValue = errorInfo(error)
+            stopFailed = true
+        }
+    } else if !stopCompleted {
+        let timeoutError = NSError(
+            domain: "studio.reims.yav_probe",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "stopCapture completion timed out"]
+        )
+        stopErrorValue = errorInfo(timeoutError)
+        stopFailed = true
+    }
+
+    let finishedAt = isoNow()
+    let stats = collector.summary()
+    let aliasPassed = collector.aliasPassed()
+    let aliasError = collector.aliasErrorCode()
+    let delegateStopError = collector.stopError()
+    let captureStopFailed = stopFailed || delegateStopError != nil
+    let finalErrorCode: String?
+    if captureStopFailed {
+        finalErrorCode = "stream_stop_error"
+    } else {
+        finalErrorCode = aliasError
+    }
+
+    let configInfo = captureConfigInfo(
+        width: requestedWidth,
+        height: requestedHeight,
+        derivedWidth: derivedWidth,
+        derivedHeight: derivedHeight,
+        widthOverridden: overrideWidth != nil,
+        heightOverridden: overrideHeight != nil,
+        fps: fps
+    )
+    let framesValue = (stats["frames"] as? Int) ?? 0
+    let samplesValue = (stats["samples"] as? Int) ?? 0
+    let emptySamplesValue = (stats["empty_samples"] as? Int) ?? 0
+    let aliasSection = (stats["alias"] as? [String: Any]) ?? [String: Any]()
+
+    var output: [String: Any] = [
+        "ok": !captureStopFailed && aliasPassed,
+        "command": "alias-test",
+        "started_utc": startedAt,
+        "finished_utc": finishedAt,
+        "requested_duration_seconds": roundTo(seconds, 3),
+        "screen_recording_preflight": preflight,
+        "filter": "SCContentFilter(desktopIndependentWindow:)",
+        "window": windowInfo,
+        "matched_window_count": matchedCount,
+        "config": configInfo,
+        "frames": framesValue,
+        "samples": samplesValue,
+        "empty_samples": emptySamplesValue,
+        "alias": aliasSection,
+        "alias_passed": aliasPassed,
+        "capture_completed": !captureStopFailed,
+        "start_error": NSNull(),
+        "stop_error": stopErrorValue,
+        "effect_asserted": false,
+        "timestamp_utc": isoNow(),
+        "notes": [
+            "Raw 32BGRA ScreenCaptureKit frames only; no VideoToolbox or other video encoding is requested.",
+            "Alias path maps kCVPixelFormatType_32BGRA to MTLPixelFormat.bgra8Unorm with MTLTextureUsage.shaderRead via CVMetalTextureCacheCreateTextureFromImage; it never locks the CVPixelBuffer base address or copies pixel bytes.",
+            "Alias ring keeps at most 3 CVMetalTexture aliases (queueDepth=3), replacing the oldest, and flushes the CVMetalTextureCache when capture stops; up to 240 frames are sampled per run.",
+            "Exit code is 0 when capture ran even if aliasing failed; ok is false and error names the alias failure (for example metal_unavailable or iosurface_absent). Capture/stream runtime failures exit 1.",
+            "This probe covers the ScreenCaptureKit IOSurface to Metal texture alias layer only; Vulkan VkImage import is outside the guest probe.",
+        ],
+    ]
+    if let observed = stats["observed"] {
+        output["observed"] = observed
+    }
+    if let streamStopError = stats["stream_stop_error"] {
+        output["stream_stop_error"] = streamStopError
+    }
+    if let requestedFrames = requestedFrames {
+        output["requested_frames"] = requestedFrames
+    } else {
+        output["requested_frames"] = NSNull()
+    }
+    if let finalErrorCode = finalErrorCode {
+        output["error"] = finalErrorCode
+    } else {
+        output["error"] = NSNull()
+    }
+    emitJSON(output)
+    exit(captureStopFailed ? 1 : 0)
 }
 
 // MARK: - Accessibility helpers
@@ -2395,8 +3210,34 @@ func helpText() -> String {
           --out FILE, --out-format raw|ppm, --json.
           Statistics include frame count, first/last PTS and wall times, interval
           summaries, idle gaps, pixel format/dimensions/bytesPerRow, sampled
-          checksums and mean/variance of the first and last frame. Requires Screen
-          Recording. --out writes the first frame as raw BGRA (default) or PPM.
+          checksums and mean/variance of the first and last frame. stats.alias
+          reports IOSurface/Metal alias instrumentation: each sampled frame's
+          IOSurface is aliased to an MTLTexture via CVMetalTextureCache with
+          MTLTextureUsage.shaderRead (no lock/copy of pixel bytes), with a
+          bounded ring of 3 aliases and CVMetalTextureCacheFlush on stop.
+          Requires Screen Recording. --out writes the first frame as raw BGRA
+          (default) or PPM.
+
+      alias-test <windowID> [options]
+      alias-test --title SUBSTRING [options]
+          Apply the same SCStreamConfiguration as capture-window
+          (pixelFormat=32BGRA, showsCursor=false, ignoreShadowsSingleWindow=true,
+          queueDepth=3, capturesAudio=false, no video encoding) and alias
+          captured CVPixelBuffers to MTLTextures without locking or copying
+          pixel bytes. A ring of at most 3 CVMetalTexture aliases is kept and
+          the cache is flushed when capture stops. Prints one JSON summary with
+          config, window, frames, observed pixel format/dimensions, and alias
+          stats (metal_available, device_name, cache_created, samples,
+          surfaces_present, alias_ok, alias_failed, unique_surfaces,
+          pool_depth_target=3, max_concurrent_alias_textures, distinct_aliases,
+          cpu_copy_performed=false, sample_records, failure_reasons).
+          Options: --seconds N (default 3, hard cap), --frames N (stop after N
+          frames or --seconds), --fps N (default 60), --title SUBSTRING,
+          --width W --height H, --json.
+          Exit 0 when capture ran even if alias failed (ok=false, error set to
+          metal_unavailable / iosurface_absent / alias_failed / ...); exit 1
+          only for runtime capture failures such as window not found or stream
+          error. Requires Screen Recording.
 
       ax-dump [--pid P | --bundle ID] [--max-depth N] [--max-nodes N] [--json]
           Dump a bounded Accessibility tree (role, subrole, title, description,
@@ -2446,7 +3287,7 @@ func cmdVersion() -> Never {
         "version": probeVersion,
         "arch": hostArch(),
         "host_os": cleanString(ProcessInfo.processInfo.operatingSystemVersionString, maxBytes: 128),
-        "subcommands": ["windows", "capture-window", "ax-dump", "ax-menu", "ax-press", "ax-resize", "bg-input"],
+        "subcommands": ["windows", "capture-window", "alias-test", "ax-dump", "ax-menu", "ax-press", "ax-resize", "bg-input"],
     ])
     exit(0)
 }
@@ -2472,6 +3313,8 @@ case "windows":
     cmdWindows(subArgs)
 case "capture-window":
     cmdCaptureWindow(subArgs)
+case "alias-test":
+    cmdAliasTest(subArgs)
 case "ax-dump":
     cmdAxDump(subArgs)
 case "ax-menu":
