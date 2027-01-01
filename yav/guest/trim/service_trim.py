@@ -31,83 +31,341 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-# Core login, window, session, security and directory services. No profile may
-# disable these; tests enforce the disjointness.
+# Core login, window, session, security, directory, network, audio and power
+# services. No profile may disable these; tests enforce the disjointness.
 PROTECTED_LABELS: frozenset[str] = frozenset(
     {
         "com.apple.WindowServer",
         "com.apple.loginwindow",
         "com.apple.finder",
+        "com.apple.Finder",
         "com.apple.dock",
         "com.apple.Dock",
         "com.apple.SystemUIServer",
         "com.apple.WindowManager",
         "com.apple.controlcenter",
         "com.apple.notificationcenterui",
+        "com.apple.usernoted",
         "com.apple.notifyd",
         "com.apple.configd",
         "com.apple.opendirectoryd",
+        "com.apple.gssd",
         "com.apple.securityd",
+        "com.apple.securityd.system",
+        "com.apple.security.cryptexd",
         "com.apple.trustd",
+        "com.apple.tccd",
+        "com.apple.tccd.system",
+        "com.apple.xprotectd",
+        "com.apple.security.syspolicy",
         "com.apple.launchd",
         "com.apple.xpc.launchd",
         "com.apple.coreservicesd",
+        "com.apple.coreservices.launchservicesd",
+        "com.apple.runningboardd",
+        "com.apple.cfprefsd.xpc.agent",
+        "com.apple.cfprefsd.xpc.daemon",
+        "com.apple.sandboxd",
+        "com.apple.secinitd",
         "com.apple.distnoted",
+        "com.apple.distnoted.xpc.agent",
+        "com.apple.distnoted.xpc.daemon",
+        "com.apple.systemsettingsagent",
         "com.apple.universalaccessd",
+        "com.apple.universalaccesscontrol",
         "com.apple.accessibility",
+        "com.apple.accessibility.AXVisualSupportAgent",
+        "com.apple.accessibility.axassetsd",
+        "com.apple.AssistiveControl",
+        "com.apple.VoiceOver",
+        "com.apple.ScreenReaderUIServer",
+        "com.apple.logind",
+        "com.apple.sessionlogoutd",
+        "com.apple.UserEventAgent-Aqua",
+        "com.apple.UserEventAgent-CryptexContainer",
+        "com.apple.UserEventAgent-LoginWindow",
+        "com.apple.UserEventAgent-System",
+        "com.apple.mDNSResponder",
+        "com.apple.mDNSResponderHelper",
+        "com.apple.airportd",
+        "com.apple.bluetoothd",
+        "com.apple.neagent",
+        "com.apple.nesessionmanager",
+        "com.apple.alf.agent",
+        "com.apple.alf.useragent",
+        "com.apple.audio.coreaudiod",
+        "com.apple.audio.AudioComponentRegistrar",
+        "com.apple.audio.AudioComponentRegistrar.daemon",
+        "com.apple.audio.systemsoundserverd",
+        "com.apple.audio.micactivityd",
+        "com.apple.audiomxd",
+        "com.apple.bluetoothaudiod",
+        "com.apple.usbaudiod",
+        "com.apple.diskarbitrationd",
+        "com.apple.DiskArbitrationAgent",
+        "com.apple.apfsd",
+        "com.apple.fseventsd",
+        "com.apple.powerd",
+        "com.apple.powerd.swd",
+        "com.apple.thermald",
+        "com.apple.thermalmonitord",
+        "com.apple.watchdogd",
+        "com.apple.syslogd",
+        "com.apple.logd",
+        "com.apple.hidd",
+        "com.apple.timed",
+        "com.apple.sntpd",
+        "com.apple.kernelmanagerd",
+        "com.apple.KernelEventAgent",
+        "com.apple.dynamic_pager",
+        "com.apple.corestorage.corestoraged",
     }
 )
 
 # Candidate optional background work, grouped by purpose so the conservative
 # intent of each profile is visible. Adding a label here only marks it for
 # disabling in the generated plist; it does not change a running guest.
+# Labels were selected from the system launchd label listing of a live
+# macOS 26.7.3 guest; the committed fixture in live_26_7_3_labels.txt records
+# the chosen labels so tests can detect drift or invented candidates.
 _SOFTWARE_UPDATE = [
-    # Periodic update checks and download/install preparation.
+    # Periodic update checks, App Store update agents and install preparation.
     "com.apple.softwareupdated",
+    "com.apple.mobile.softwareupdated",
+    "com.apple.SoftwareUpdateNotificationManager",
+    "com.apple.UpdateSettings",
+    "com.apple.suhelperd",
+    "com.apple.appstoreagent",
+    "com.apple.appstored",
 ]
 
 _PHOTOS_AND_MEDIA = [
-    # Background photo/video analysis and library maintenance.
+    # Background photo/video analysis, library maintenance and photo sync.
     "com.apple.photoanalysisd",
     "com.apple.photolibraryd",
     "com.apple.mediaanalysisd",
+    "com.apple.cloudphotod",
+    "com.apple.UserPictureSyncAgent",
 ]
 
 _CLOUD_SYNC = [
-    # Document/photo cloud sync daemons; local files and window serving are unaffected.
+    # Document/photo cloud sync, settings sync and iCloud notification agents;
+    # local files and window serving are unaffected.
     "com.apple.bird",
     "com.apple.cloudd",
-    "com.apple.cloudphotosd",
+    "com.apple.cloudpaird",
+    "com.apple.CloudSettingsSyncAgent",
+    "com.apple.syncdefaultsd",
+    "com.apple.protectedcloudstorage.protectedcloudkeysyncing",
+    "com.apple.iCloudNotificationAgent",
+    "com.apple.iCloudUserNotifications",
+    "com.apple.icloudwebd",
+    "com.apple.icloudmailagent",
 ]
 
-_SUGGESTIONS_AND_INDEXING = [
-    # Metadata indexer, menu-bar search agent and suggestion daemons.
-    # Disabling mds limits content search in the test guest.
-    "com.apple.metadata.mds",
-    "com.apple.Spotlight",
+_SUGGESTIONS = [
+    # Menu-bar search, suggestion and parsecd harnesses. Disabling mds limits
+    # content search in the test guest.
     "com.apple.suggestd",
     "com.apple.parsecd",
+    "com.apple.searchtoold",
+]
+
+_INDEXING = [
+    # Metadata indexers, Spotlight knowledge stores, mdworker helpers and
+    # Quick Look thumbnail helpers.
+    "com.apple.metadata.mds",
+    "com.apple.metadata.mds.index",
+    "com.apple.metadata.mds.index.readonly",
+    "com.apple.metadata.mds.scan",
+    "com.apple.metadata.mds.spindump",
+    "com.apple.metadata.mdbulkimport",
+    "com.apple.metadata.mdflagwriter",
+    "com.apple.metadata.mdwrite",
+    "com.apple.Spotlight",
+    "com.apple.corespotlightd",
+    "com.apple.corespotlightservice",
+    "com.apple.managedcorespotlightd",
+    "com.apple.spotlightknowledged",
+    "com.apple.spotlightknowledged.importer",
+    "com.apple.spotlightknowledged.updater",
+    "com.apple.mdworker.application",
+    "com.apple.mdworker.mail",
+    "com.apple.mdworker.shared",
+    "com.apple.mdworker.single.arm64",
+    "com.apple.mdworker.single.x86_64",
+    "com.apple.mdworker.sizing",
+    "com.apple.quicklook.ThumbnailsAgent",
+    "com.apple.quicklook.ui.helper",
+    "com.apple.quicklook",
 ]
 
 _ANALYTICS_AND_LOCATION = [
-    # Telemetry, location and routine learning; unused by capture/AX tests.
+    # Telemetry, diagnostics reporting, location and routine learning; unused
+    # by capture/AX tests.
     "com.apple.analyticsd",
-    "com.apple.geod",
+    "com.apple.analyticsagent",
+    "com.apple.osanalytics.osanalyticshelper",
+    "com.apple.metrickitd",
+    "com.apple.systemstats.analysis",
+    "com.apple.systemstats.daily",
+    "com.apple.systemstats.microstackshot_periodic",
+    "com.apple.rtcreportingd",
+    "com.apple.SubmitDiagInfo",
+    "com.apple.diagnostics_agent",
+    "com.apple.geoanalyticsd",
+    "com.apple.geodMachServiceBridge",
+    "com.apple.CoreLocationAgent",
+    "com.apple.locationd",
+    "com.apple.locationaccessstored",
     "com.apple.routined",
 ]
 
 _COMMUNICATIONS = [
-    # Push, identity and messaging agents; notifications/accounts go offline.
+    # Push, identity, FaceTime/call history and messaging agents; notifications
+    # and messaging accounts go offline while local capture keeps working.
     "com.apple.apsd",
     "com.apple.identityservicesd",
     "com.apple.imagent",
-    "com.apple.assistantd",
+    "com.apple.imautomatichistorydeletionagent",
+    "com.apple.imklaunchagent",
+    "com.apple.imtransferagent",
+    "com.apple.idsremoteurlconnectionagent",
+    "com.apple.facetimemessagestored",
+    "com.apple.callhistoryd",
+    "com.apple.CallHistoryPluginHelper",
+    "com.apple.CallHistorySyncHelper",
+    "com.apple.callintelligenced",
+    "com.apple.telephonyutilities.callservicesd",
+    "com.apple.securemessagingagent",
+    "com.apple.StatusKitAgent",
 ]
 
-_CONTINUITY = [
-    # Proximity sharing and discovery agents.
+_ASSISTANT_AND_INTELLIGENCE = [
+    # Siri/assistant, dictation, handwriting and Apple Intelligence agents.
+    "com.apple.assistantd",
+    "com.apple.assistant_service",
+    "com.apple.assistant_cdmd",
+    "com.apple.corespeechd",
+    "com.apple.corespeechd.system",
+    "com.apple.siriactionsd",
+    "com.apple.siriinferenced",
+    "com.apple.siriknowledged",
+    "com.apple.sirittsd",
+    "com.apple.SiriTTSTrainingAgent",
+    "com.apple.Siri.agent",
+    "com.apple.DictationIM",
+    "com.apple.handwritingd",
+    "com.apple.generativeexperiencesd",
+    "com.apple.intelligencecontextd",
+    "com.apple.intelligenceflowd",
+    "com.apple.intelligenceplatformd",
+    "com.apple.intelligencetasksd",
+    "com.apple.intelligentroutingd",
+    "com.apple.textunderstandingd",
+    "com.apple.naturallanguaged",
+    "com.apple.translationd",
+]
+
+_BACKGROUND_LEARNING = [
+    # Duet, Proactive, Biome and knowledge-store learning agents.
+    "com.apple.coreduetd",
+    "com.apple.duetexpertd",
+    "com.apple.knowledge-agent",
+    "com.apple.knowledgeconstructiond",
+    "com.apple.proactived",
+    "com.apple.proactiveeventtrackerd",
+    "com.apple.BiomeAgent",
+    "com.apple.biomed",
+    "com.apple.biomesyncd",
+]
+
+_DIAGNOSTICS_EXTRAS = [
+    # Secondary telemetry/analytics agents kept out of the swift profile.
+    "com.apple.inputanalyticsd",
+    "com.apple.wifianalyticsd",
+    "com.apple.wifivelocityd",
+]
+
+_CONTINUITY_AND_AIRPLAY = [
+    # Proximity sharing, AirPlay, Sidecar/Continuity camera helpers.
     "com.apple.rapportd",
+    "com.apple.rapportd-user",
     "com.apple.sharingd",
+    "com.apple.nearbyd",
+    "com.apple.AirPlayUIAgent",
+    "com.apple.AirPlayXPCHelper",
+    "com.apple.mediacontinuityd",
+    "com.apple.replicatord",
+]
+
+_MEDIA_AND_ENTERTAINMENT = [
+    # Media library/remote agents, Music, TV, News and Books background agents.
+    # No separate Podcasts or Health labels exist in the 26.7.3 listing.
+    "com.apple.AMPLibraryAgent",
+    "com.apple.amp.mediasharingd",
+    "com.apple.mediaremoteagent",
+    "com.apple.mediaremoted",
+    "com.apple.musicd",
+    "com.apple.itunescloudd",
+    "com.apple.videosubscriptionsd",
+    "com.apple.newsd",
+    "com.apple.bookassetd",
+    "com.apple.bookdatastored",
+]
+
+_HOME_AND_WEATHER = [
+    # Home automation/energy/events and Weather background agents.
+    "com.apple.homed",
+    "com.apple.homeenergyd",
+    "com.apple.homeeventsd",
+    "com.apple.weatherd",
+]
+
+_PERSONAL_SYNC = [
+    # Contacts, data-access and reminders sync agents.
+    "com.apple.contactsd",
+    "com.apple.dataaccess.dataaccessd",
+    "com.apple.remindd",
+]
+
+_TIME_MACHINE_AND_SYNC = [
+    # Time Machine backup agents and iCloud backup helper.
+    "com.apple.backupd",
+    "com.apple.backupd-helper",
+    "com.apple.TMHelperAgent",
+    "com.apple.SecureBackupDaemon",
+]
+
+_TIME_SYNC_EXTRAS = [
+    # Timezone updates and audio-clock sync helpers; core timed/sntpd stay protected.
+    "com.apple.timezoneupdates.tzd",
+    "com.apple.timezoneupdates.tznotify",
+    "com.apple.timesync.audioclocksyncd",
+    "com.apple.tzlinkd",
+]
+
+_APP_STORE = [
+    # App Store catalog, account and download agents beyond the update checkers.
+    "com.apple.appstorecomponentsd",
+    "com.apple.storeaccountd",
+    "com.apple.storeassetd",
+    "com.apple.storedownloadd",
+]
+
+_FIND_MY = [
+    # Find My beaconing/location agents and device registration.
+    "com.apple.findmy.findmybeaconingd",
+    "com.apple.findmy.findmylocateagent",
+    "com.apple.icloud.findmydeviced",
+]
+
+_SPEECH_SYNTHESIS = [
+    # Speech synthesis helpers used by Siri/dictation; kept out of swift in
+    # case an accessibility tool depends on system speech.
+    "com.apple.speech.speechsynthesisd.arm64",
+    "com.apple.speech.speechsynthesisd.x86_64",
+    "com.apple.speech.synthesisserver",
 ]
 
 # Each profile is the sorted, de-duplicated union of the groups named below.
@@ -121,25 +379,39 @@ _PROFILE_GROUPS: dict[str, tuple[tuple[str, ...], ...]] = {
         tuple(_SOFTWARE_UPDATE),
         tuple(_PHOTOS_AND_MEDIA),
         tuple(_CLOUD_SYNC),
-        tuple(_SUGGESTIONS_AND_INDEXING),
+        tuple(_SUGGESTIONS),
+        tuple(_INDEXING),
     ),
     "swift": (
         tuple(_SOFTWARE_UPDATE),
         tuple(_PHOTOS_AND_MEDIA),
         tuple(_CLOUD_SYNC),
+        tuple(_SUGGESTIONS),
         tuple(_ANALYTICS_AND_LOCATION),
         tuple(_COMMUNICATIONS),
-        ("com.apple.suggestd",),
-        ("com.apple.parsecd",),
+        tuple(_ASSISTANT_AND_INTELLIGENCE),
+        tuple(_BACKGROUND_LEARNING),
     ),
     "full": (
         tuple(_SOFTWARE_UPDATE),
         tuple(_PHOTOS_AND_MEDIA),
         tuple(_CLOUD_SYNC),
-        tuple(_SUGGESTIONS_AND_INDEXING),
+        tuple(_SUGGESTIONS),
+        tuple(_INDEXING),
         tuple(_ANALYTICS_AND_LOCATION),
         tuple(_COMMUNICATIONS),
-        tuple(_CONTINUITY),
+        tuple(_ASSISTANT_AND_INTELLIGENCE),
+        tuple(_BACKGROUND_LEARNING),
+        tuple(_DIAGNOSTICS_EXTRAS),
+        tuple(_CONTINUITY_AND_AIRPLAY),
+        tuple(_MEDIA_AND_ENTERTAINMENT),
+        tuple(_HOME_AND_WEATHER),
+        tuple(_PERSONAL_SYNC),
+        tuple(_TIME_MACHINE_AND_SYNC),
+        tuple(_TIME_SYNC_EXTRAS),
+        tuple(_APP_STORE),
+        tuple(_FIND_MY),
+        tuple(_SPEECH_SYNTHESIS),
     ),
 }
 
@@ -150,20 +422,23 @@ PROFILES: dict[str, tuple[str, ...]] = {
 
 PROFILE_DESCRIPTIONS: dict[str, str] = {
     "minimal": (
-        "Most conservative list: update checks, photo/media analysis and cloud document sync only. "
-        "Core UI, login, networking and accessibility services stay untouched."
+        "Most conservative list: software update and App Store update checks, photo/media analysis "
+        "and cloud sync only. Core UI, login, network, audio and accessibility services stay untouched."
     ),
     "webkit": (
-        "minimal plus metadata indexing and suggestion daemons for browser-rendering runs "
-        "where background indexing would add idle churn."
+        "minimal plus Spotlight/metadata indexing, Quick Look helpers and suggestion daemons for "
+        "browser-rendering runs where background indexing would add idle churn."
     ),
     "swift": (
-        "minimal plus analytics, location, suggestion, push and messaging agents for "
-        "automation/probe runs; accessibility and window services stay enabled."
+        "minimal plus suggestions, analytics/telemetry, location, Siri/assistant, Apple Intelligence, "
+        "background learning, push and messaging agents for automation/probe runs; indexing, speech "
+        "synthesis, accessibility and window services stay enabled."
     ),
     "full": (
-        "Widest safe candidate list: union of all groups above including proximity sharing agents. "
-        "Still excludes every protected core service; research profile, not a vendor preset."
+        "Widest safe candidate list: union of all groups, adding diagnostics telemetry, "
+        "continuity/AirPlay, media/news/music/books, home/weather, personal sync, Time Machine, "
+        "time-sync extras, App Store, Find My and speech synthesis. Excludes every protected core "
+        "service; research profile, not a vendor preset."
     ),
 }
 

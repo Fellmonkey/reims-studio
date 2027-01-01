@@ -23,10 +23,17 @@ observations to test, not a promise of memory savings on every macOS release.
 
 | Profile | Intended use | Included groups |
 | --- | --- | --- |
-| `minimal` | Most conservative trim for any idle-measurement run | software update checks, photo/media analysis, cloud document sync |
-| `webkit` | Browser-rendering test guest where indexing adds idle churn | `minimal` + metadata indexing and suggestion daemons |
-| `swift` | Automation and probe runs (capture/AX/background input) | `minimal` + analytics, location, suggestion, push/messaging agents |
-| `full` | Research profile with the widest safe candidate list | union of all groups, including proximity sharing agents; still excludes every protected service |
+| `minimal` | Most conservative trim for any idle-measurement run | software update and App Store update checks, photo/media analysis, cloud sync |
+| `webkit` | Browser-rendering test guest where indexing adds idle churn | `minimal` + Spotlight/metadata indexing, Quick Look helpers, suggestion daemons |
+| `swift` | Automation and probe runs (capture/AX/background input) | `minimal` + suggestions, analytics/telemetry, location, Siri/assistant, Apple Intelligence, background learning, push/messaging agents |
+| `full` | Research profile with the widest safe candidate list | union of all groups, adding diagnostics telemetry, continuity/AirPlay, media/news/music/books, home/weather, personal sync, Time Machine, time-sync extras, App Store, Find My and speech synthesis; still excludes every protected service |
+
+Profile candidates are drawn from the system launchd label listing of a live
+macOS 26.7.3 guest. `live_26_7_3_labels.txt` records the selected labels as a
+committed fixture; tests check that every profile label appears there, has a
+launchd label shape (no `.plist` suffix), and stays out of `PROTECTED_LABELS`.
+`minimal` is a subset of the other profiles, `webkit` and `swift` are subsets
+of `full`, and `full` is the union of every group.
 
 Inspect the exact labels with:
 

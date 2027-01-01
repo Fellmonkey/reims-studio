@@ -126,7 +126,14 @@ process. `host-sample` reports per-sample values plus median/mean/min/max in
    best sample. Collect host samples with the same 30 s cadence.
 3. **Generate the plist on the host.** Choose `minimal`, `webkit`, `swift` or
    `full` and inspect labels with
-   `python yav/guest/trim/service_trim.py --list-profiles`. Generate XML:
+   `python yav/guest/trim/service_trim.py --list-profiles`. Profiles are
+   cumulative tiers: `minimal` covers update checks, media analysis and cloud
+   sync; `webkit` adds indexing/suggestions; `swift` adds telemetry, location,
+   Siri/assistant, Apple Intelligence, background learning and push/messaging;
+   `full` is the union with continuity/AirPlay, media, home/weather, Time
+   Machine, App Store and other optional agents. Protected core session,
+   network, audio, security and accessibility labels are never emitted, and
+   labels absent on a given macOS release are ignored by launchd. Generate XML:
 
    ```sh
    python yav/guest/trim/service_trim.py --profile minimal --dry-run > disabled.plist

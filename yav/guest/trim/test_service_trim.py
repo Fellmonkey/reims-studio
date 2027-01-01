@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,18 @@ if str(SCRIPTS) not in sys.path:
 import service_trim  # noqa: E402
 
 PROFILE_NAMES = ("minimal", "webkit", "swift", "full")
+LIVE_LABELS_PATH = SCRIPTS / "live_26_7_3_labels.txt"
+LABEL_PATTERN = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$")
+
+
+def load_live_labels() -> list[str]:
+    labels: list[str] = []
+    for raw_line in LIVE_LABELS_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        labels.append(line)
+    return labels
 
 
 def run_main(argv: list[str]) -> tuple[int, str, str]:
@@ -45,6 +58,36 @@ class ProfileDataTests(unittest.TestCase):
             self.assertEqual(list(labels), sorted(set(labels)), name)
             self.assertTrue(all(isinstance(label, str) and label for label in labels))
 
+    def test_profile_sizes_meet_minimums(self) -> None:
+        minimums = {"minimal": 20, "webkit": 35, "swift": 55, "full": 100}
+        sizes = [len(service_trim.PROFILES[name]) for name in PROFILE_NAMES]
+        for name, minimum in minimums.items():
+            self.assertGreaterEqual(
+                len(service_trim.PROFILES[name]), minimum, f"{name} is too small"
+            )
+        # Profiles are strictly ordered from conservative to widest.
+        self.assertEqual(sizes, sorted(set(sizes)))
+
+    def test_profiles_only_use_labels_from_live_listing(self) -> None:
+        live = load_live_labels()
+        self.assertEqual(live, sorted(set(live)))
+        live_set = set(live)
+        for name in PROFILE_NAMES:
+            missing = sorted(set(service_trim.PROFILES[name]) - live_set)
+            self.assertFalse(missing, f"{name} has labels not in live snapshot: {missing}")
+        # The snapshot documents the widest profile; adding or removing labels
+        # requires refreshing this verified fixture too.
+        self.assertEqual(live_set, set(service_trim.PROFILES["full"]))
+
+    def test_profile_labels_have_launchd_shape(self) -> None:
+        for name in PROFILE_NAMES:
+            for label in service_trim.PROFILES[name]:
+                self.assertFalse(label.endswith(".plist"), label)
+                self.assertEqual(label, label.strip(), label)
+                self.assertNotIn(" ", label)
+                self.assertRegex(label, LABEL_PATTERN)
+                self.assertGreaterEqual(label.count("."), 2, label)
+
     def test_protected_labels_are_never_in_a_profile(self) -> None:
         for name in PROFILE_NAMES:
             overlap = service_trim.PROTECTED_LABELS.intersection(service_trim.PROFILES[name])
@@ -56,7 +99,29 @@ class ProfileDataTests(unittest.TestCase):
             "com.apple.WindowServer",
             "com.apple.loginwindow",
             "com.apple.finder",
+            "com.apple.Finder",
             "com.apple.dock",
+            "com.apple.Dock",
+        ):
+            self.assertIn(label, service_trim.PROTECTED_LABELS)
+
+    def test_core_system_labels_are_protected(self) -> None:
+        for label in (
+            "com.apple.opendirectoryd",
+            "com.apple.securityd",
+            "com.apple.tccd",
+            "com.apple.universalaccessd",
+            "com.apple.VoiceOver",
+            "com.apple.mDNSResponder",
+            "com.apple.airportd",
+            "com.apple.bluetoothd",
+            "com.apple.audio.coreaudiod",
+            "com.apple.audio.systemsoundserverd",
+            "com.apple.diskarbitrationd",
+            "com.apple.powerd",
+            "com.apple.thermald",
+            "com.apple.timed",
+            "com.apple.sntpd",
         ):
             self.assertIn(label, service_trim.PROTECTED_LABELS)
 
@@ -75,9 +140,17 @@ class ProfileDataTests(unittest.TestCase):
         self.assertTrue(minimal <= full)
         self.assertTrue(webkit <= full)
         self.assertTrue(swift <= full)
+        # swift keeps webkit's suggestions but omits the metadata indexers;
+        # full is the union that adds both.
+        self.assertNotIn("com.apple.metadata.mds", swift)
+        self.assertIn("com.apple.metadata.mds", webkit)
+        self.assertIn("com.apple.suggestd", swift)
+        self.assertIn("com.apple.metadata.mds", full)
         # The profiles differ so the names are meaningful.
         self.assertNotEqual(minimal, webkit)
+        self.assertNotEqual(minimal, swift)
         self.assertNotEqual(webkit, full)
+        self.assertNotEqual(swift, full)
 
     def test_unknown_profile_raises_key_error(self) -> None:
         with self.assertRaises(KeyError):
