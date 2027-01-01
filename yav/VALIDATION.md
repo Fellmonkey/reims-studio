@@ -329,6 +329,52 @@ Limitations: synthetic fixtures cannot cover every macOS release's output
 variation, so unknown lines are skipped with warnings and raw files are kept;
 `host-sample` does not collect CPU percentages, frame timing or disk metrics
 (those are recorded separately in the procedures above); `host-sample` supports
-Windows and Linux hosts only; the `vmmap-summary.txt` fallback uses the last
-parseable size token on `__DATA_CONST` rows, so prefer full `vmmap` output with
-bracketed virtual/resident/dirty/swap columns when available.
+Windows and Linux hosts only; the `vmmap-summary.txt` fallback reads the
+third size column after `__DATA_CONST` (dirty size) and ignores the trailing
+region count, but full `vmmap` output with bracketed
+virtual/resident/dirty/swap columns is still preferred.
+
+## Recorded live run (2027-01-01)
+
+A first live run in a macOS 26.7.3 (build 25G342) x86_64 guest with 4 vCPUs and
+8 GiB RAM under the Stream `app_windows` profile (headless QEMU with the
+reims-gpu virtual device) verified the harness and the Gate 0 probe end to end.
+The guest had 16 restored application windows and is therefore a noisy
+development baseline, not a clean-snapshot baseline; values are directional.
+
+- Probe permissions were granted to Terminal in System Settings (Screen &
+  System Audio Recording and Accessibility). After Terminal was reopened:
+  `windows` returned 1 display and 67 windows with Screen Recording and
+  Accessibility trusted; `ax-menu` returned top-level menus Apple, Terminal,
+  Shell, Edit, View, Window and Help with full menu item trees; `ax-press`
+  activated Terminal's "New Window" menu item (`performed=true`, AX error
+  success); `ax-resize` set position and size (`settable=true`, AX error
+  success, before 877x499 at (184, 30), after 1003x499 at (100, 100));
+  `bg-input` resolved `SLEventPostToPid` from SkyLight and called it
+  (`available=true`, `called=true`, 2 events, effect not asserted).
+- Raw window capture (`capture-window`) collected 32BGRA frames at 877x499 with
+  `showsCursor=false`, `ignoreShadowsSingleWindow=true`, `queueDepth=3`,
+  `capturesAudio=false`; a 4 s static window run delivered 3 frames in a
+  36.5 ms span with one distinct checksum, zero gaps and no further frames
+  while idle. An occluded window (1920x924, mean luma ~254) also captured
+  frames. The `alias-test` mode aliased 3/3 IOSurface-backed frames to
+  `bgra8Unorm` `MTLTexture` via `CVMetalTextureCache` (`pool_depth_target=3`,
+  `max_concurrent_alias_textures=3`, 3 unique surfaces, no copy, no failures).
+- `windows` compared ScreenCaptureKit frames with `CGWindowList` bounds for
+  all 67 windows: zero nonzero deltas and `shadow_margin_detected=false`
+  everywhere, so no 75 pt transparent shadow margin was observed on this
+  guest/release (treat the margin as unconfirmed until seen on a real release).
+- Resource snapshot before trim: 550 processes, RSS sum 6774.4 MiB, free RAM
+  40.2 MiB, active 3168.6 MiB, inactive 2928.4 MiB, wired 1253.6 MiB,
+  compressor 0, swap 0; GPU `VRAM,totalMB=4218`, `vramFreeBytes=15 MiB`, used
+  4203 MiB; launchd disabled 3; cryptexd `__DATA_CONST` dirty 4096 B; host
+  QEMU working set median 9021.3 MiB (private 2719.7 MiB), launcher 176.3 MiB.
+- After installing the `minimal` profile (7 labels, without `--existing`
+  merge) and rebooting: 524 processes (-26), RSS sum 6376.2 MiB (-398.2 MiB,
+  -5.9%), free RAM 73.5 MiB, active 2930.4 MiB, disabled 7; VRAM and cryptexd
+  `__DATA_CONST` unchanged; host QEMU working set 8981.2 MiB (private
+  2562.8 MiB). The original `disabled.plist` was restored with a matching
+  SHA-256 afterward.
+- `stream pause` (QMP stop) left QEMU working set unchanged (9021.3 to
+  9021.1 MiB) and private bytes unchanged, confirming that automatic balloon
+  reclaim is still needed (Gate 1).
