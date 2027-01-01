@@ -1205,6 +1205,7 @@ fn facts_fixture() -> host_facts::Facts {
         kvm_ignore_msrs: Some(true),
         udmabuf_accessible: false,
         udmabuf_group: Some(String::from("kvm")),
+        udmabuf_list_limit: Some(32_768),
         desktop_session: true,
         vulkan_loader: false,
         vulkan_probed: false,
@@ -1263,6 +1264,7 @@ fn diagnose_builds_preflight_input_from_facts() {
     assert!(input.linux.kvm_accessible);
     assert!(!input.linux.udmabuf_accessible);
     assert_eq!(input.linux.vm_max_map_count, Some(65_530));
+    assert_eq!(input.linux.udmabuf_list_limit, Some(32_768));
     assert_eq!(input.linux.min_ttl_ms, Some(1000));
     assert!(input.linux.udev_rule_present);
     assert!(!input.linux.usb_devices_usable);

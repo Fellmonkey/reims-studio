@@ -11,9 +11,7 @@ use crate::PreflightInput;
 use crate::PreflightReport;
 use crate::VulkanInput;
 use crate::WhpxState;
-use crate::preflight::desktop_check;
-use crate::preflight::sound_check;
-use crate::preflight::usb_check;
+use crate::preflight::{desktop_check, sound_check, usb_check};
 use reims_core::contracts::{CpuVendor, HostOs};
 
 fn input(os: HostOs) -> PreflightInput {
@@ -39,6 +37,7 @@ fn input(os: HostOs) -> PreflightInput {
             kvm_accessible: true,
             kvm_ignore_msrs: Some(true),
             udmabuf_accessible: true,
+            udmabuf_list_limit: Some(32_768),
             vm_max_map_count: Some(1_048_576),
             min_ttl_ms: Some(0),
             udev_rule_present: true,
@@ -670,6 +669,7 @@ fn grouped_input_reproduces_the_flat_scenario() {
             kvm_accessible: true,
             kvm_ignore_msrs: Some(true),
             udmabuf_accessible: true,
+            udmabuf_list_limit: Some(32_768),
             vm_max_map_count: Some(1_048_576),
             min_ttl_ms: Some(0),
             udev_rule_present: true,
@@ -795,6 +795,7 @@ fn rule_tables_keep_the_finding_order() {
             "kvm",
             "kvm_ignore_msrs",
             "udmabuf",
+            "udmabuf.list_limit",
             "color_depth",
             "vulkan",
             "vulkan_ge_13",

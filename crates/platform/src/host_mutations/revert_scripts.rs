@@ -5,7 +5,8 @@ use crate::proc::powershell_single_quoted;
 use super::commands::elevated_powershell;
 use super::constants::{
     BRIDGE_NAME, DISK_UDEV_FILE, KVM_IGNORE_MSRS_FILE, KVM_IGNORE_MSRS_MODPROBE_FILE, MIN_TTL_FILE,
-    MIN_TTL_TMPFILES_FILE, SYSCTL_FILE, UDEV_FILE, UDMABUF_LOAD_FILE,
+    MIN_TTL_TMPFILES_FILE, SYSCTL_FILE, UDEV_FILE, UDMABUF_LIST_LIMIT_FILE,
+    UDMABUF_LIST_LIMIT_MODPROBE_FILE, UDMABUF_LOAD_FILE,
 };
 use super::runner::probe::feature_was_enabled;
 
@@ -88,6 +89,19 @@ pub(crate) fn tap_bridge_remove_command(tap_guid: &str) -> String {
 #[must_use]
 pub(crate) fn udmabuf_remove_script() -> String {
     format!("rm -f {UDMABUF_LOAD_FILE} && {{ modprobe -r udmabuf 2>/dev/null || true; }}")
+}
+
+/// Script removing the owned udmabuf list_limit modprobe file and restoring the
+/// previous runtime value when one was recorded as numeric.
+#[must_use]
+pub(crate) fn udmabuf_list_limit_remove_script(previous: Option<&str>) -> String {
+    let previous = previous.filter(|value| value.parse::<u64>().is_ok());
+    match previous {
+        Some(value) => format!(
+            "rm -f {UDMABUF_LIST_LIMIT_MODPROBE_FILE} && {{ printf {value} > {UDMABUF_LIST_LIMIT_FILE} 2>/dev/null || true; }}"
+        ),
+        None => format!("rm -f {UDMABUF_LIST_LIMIT_MODPROBE_FILE}"),
+    }
 }
 
 /// Conditional group-member removal shared by kvm and disk-group cleanup.

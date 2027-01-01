@@ -10,12 +10,14 @@ use super::revert_scripts::{
     bridge_prepare_remove_script, hyperv_remove_command, hyperv_remove_command_for,
     kvm_group_remove_command, kvm_ignore_msrs_remove_script, linux_tap_remove_script,
     max_map_count_remove_script, min_ttl_remove_script, raw_disks_remove_script,
-    tap_bridge_remove_command, udmabuf_remove_script, usb_udev_remove_script, whpx_remove_command,
+    tap_bridge_remove_command, udmabuf_list_limit_remove_script, udmabuf_remove_script,
+    usb_udev_remove_script, whpx_remove_command,
 };
 use super::{
     BRIDGE_NAME, DISK_UDEV_FILE, DISK_UDEV_RULE, KVM_IGNORE_MSRS_FILE,
     KVM_IGNORE_MSRS_MODPROBE_FILE, MIN_TTL_FILE, MIN_TTL_TMPFILES_FILE, MutationSpec, SYSCTL_FILE,
-    UDEV_FILE, UDEV_RULE, UDMABUF_LOAD_FILE, validated_username,
+    UDEV_FILE, UDEV_RULE, UDMABUF_LIST_LIMIT_FILE, UDMABUF_LIST_LIMIT_MODPROBE_FILE,
+    UDMABUF_LOAD_FILE, validated_username,
 };
 
 #[test]
@@ -132,6 +134,21 @@ fn linux_apply_commands_match_pinned_strings() {
         "modprobe udmabuf && printf 'udmabuf\\n' > /etc/modules-load.d/reims-studio.conf"
     );
     assert_eq!(UDMABUF_LOAD_FILE, "/etc/modules-load.d/reims-studio.conf");
+
+    assert_eq!(
+        MutationSpec::UdmabufListLimit { target: 32_768 }.command_preview(),
+        "if [ -e /sys/module/udmabuf/parameters/list_limit ]; then printf 32768 > \
+         /sys/module/udmabuf/parameters/list_limit; fi && printf 'options udmabuf \
+         list_limit=32768\\n' > /etc/modprobe.d/reims-studio-udmabuf.conf"
+    );
+    assert_eq!(
+        UDMABUF_LIST_LIMIT_FILE,
+        "/sys/module/udmabuf/parameters/list_limit"
+    );
+    assert_eq!(
+        UDMABUF_LIST_LIMIT_MODPROBE_FILE,
+        "/etc/modprobe.d/reims-studio-udmabuf.conf"
+    );
 
     assert_eq!(
         MutationSpec::KvmGroup {
@@ -440,6 +457,14 @@ fn spec_validation_and_identifiers() {
     assert_eq!(MutationSpec::Udmabuf.id(), "udmabuf");
     assert_eq!(MutationSpec::Udmabuf.kind(), "udmabuf");
     assert_eq!(
+        MutationSpec::UdmabufListLimit { target: 32_768 }.id(),
+        "udmabuf.list_limit"
+    );
+    assert_eq!(
+        MutationSpec::UdmabufListLimit { target: 32_768 }.kind(),
+        "udmabuf.list_limit"
+    );
+    assert_eq!(
         MutationSpec::KvmGroup {
             user: String::from("alice")
         }
@@ -549,6 +574,11 @@ fn spec_validation_and_identifiers() {
         .is_err()
     );
     assert!(MutationSpec::MaxMapCount { target: 0 }.validate().is_err());
+    assert!(
+        MutationSpec::UdmabufListLimit { target: 0 }
+            .validate()
+            .is_err()
+    );
     assert!(
         MutationSpec::LinuxTap {
             vm: String::from(" "),
@@ -701,6 +731,18 @@ fn revert_scripts_are_idempotent_and_scoped() {
         "rm -f /etc/modules-load.d/reims-studio.conf && { modprobe -r udmabuf 2>/dev/null || true; }"
     );
     assert_eq!(
+        udmabuf_list_limit_remove_script(Some("64")),
+        "rm -f /etc/modprobe.d/reims-studio-udmabuf.conf && { printf 64 > /sys/module/udmabuf/parameters/list_limit 2>/dev/null || true; }"
+    );
+    assert_eq!(
+        udmabuf_list_limit_remove_script(None),
+        "rm -f /etc/modprobe.d/reims-studio-udmabuf.conf"
+    );
+    assert_eq!(
+        udmabuf_list_limit_remove_script(Some("bogus")),
+        "rm -f /etc/modprobe.d/reims-studio-udmabuf.conf"
+    );
+    assert_eq!(
         kvm_group_remove_command("alice"),
         "if getent group kvm 2>/dev/null | cut -d: -f4 | tr ',' '\\n' | grep -qx 'alice'; then gpasswd -d 'alice' kvm; fi"
     );
@@ -791,6 +833,8 @@ fn linux_revert_scripts_propagate_failures_and_are_idempotent() {
         min_ttl_remove_script(Some("100")),
         min_ttl_remove_script(None),
         kvm_ignore_msrs_remove_script(),
+        udmabuf_list_limit_remove_script(Some("64")),
+        udmabuf_list_limit_remove_script(None),
         usb_udev_remove_script(),
         raw_disks_remove_script("alice", Some("absent")),
         raw_disks_remove_script("alice", Some("member")),

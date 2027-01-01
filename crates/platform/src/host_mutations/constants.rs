@@ -19,6 +19,12 @@ pub const KVM_IGNORE_MSRS_FILE: &str = "/sys/module/kvm/parameters/ignore_msrs";
 pub const BRIDGE_NAME: &str = "reimsbr0";
 /// Modules-load file persisting udmabuf.
 pub const UDMABUF_LOAD_FILE: &str = "/etc/modules-load.d/reims-studio.conf";
+/// Sysfs parameter for the udmabuf buffer-list limit.
+pub const UDMABUF_LIST_LIMIT_FILE: &str = "/sys/module/udmabuf/parameters/list_limit";
+/// Dedicated modprobe persistence file for the udmabuf list_limit parameter.
+pub const UDMABUF_LIST_LIMIT_MODPROBE_FILE: &str = "/etc/modprobe.d/reims-studio-udmabuf.conf";
+/// Minimum udmabuf list_limit that keeps large guest buffers off the copy path.
+pub const UDMABUF_LIST_LIMIT_TARGET: u64 = 32_768;
 /// Sysctl persistence file for vm.max_map_count.
 pub const SYSCTL_FILE: &str = "/etc/sysctl.d/99-reims-studio.conf";
 /// Tmpfiles persistence file for the MGLRU min_ttl_ms fix.
@@ -42,6 +48,11 @@ pub(crate) const SYS_CLASS_NET: &str = "/sys/class/net";
 /// Expected modules-load file content for udmabuf.
 pub(crate) fn udmabuf_load_content() -> String {
     String::from("udmabuf\n")
+}
+
+/// Expected modprobe persistence content for the udmabuf list_limit target.
+pub(crate) fn udmabuf_list_limit_modprobe_content(target: u64) -> String {
+    format!("options udmabuf list_limit={target}\n")
 }
 
 /// Expected sysctl persistence content for `target`.

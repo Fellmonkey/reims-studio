@@ -5,13 +5,13 @@ use std::path::Path;
 use super::super::commands::{
     bridge_prepare_command, content_fingerprint, hyperv_hypervisor_command, kvm_group_command,
     kvm_ignore_msrs_command, linux_tap_commands, max_map_count_command, min_ttl_command,
-    raw_disks_command, tap_bridge_command, tap_install_command, udmabuf_command, usb_udev_command,
-    whpx_command,
+    raw_disks_command, tap_bridge_command, tap_install_command, udmabuf_command,
+    udmabuf_list_limit_command, usb_udev_command, whpx_command,
 };
 use super::super::constants::{
-    KVM_IGNORE_MSRS_FILE, MAX_MAP_COUNT_FILE, MIN_TTL_FILE, disk_udev_content,
-    kvm_ignore_msrs_modprobe_content, min_ttl_tmpfiles_content, sysctl_content,
-    udmabuf_load_content, usb_udev_content,
+    KVM_IGNORE_MSRS_FILE, MAX_MAP_COUNT_FILE, MIN_TTL_FILE, UDMABUF_LIST_LIMIT_FILE,
+    disk_udev_content, kvm_ignore_msrs_modprobe_content, min_ttl_tmpfiles_content, sysctl_content,
+    udmabuf_list_limit_modprobe_content, udmabuf_load_content, usb_udev_content,
 };
 use super::super::revert_scripts::{
     hyperv_remove_command_for, max_map_count_remove_script, min_ttl_remove_script,
@@ -103,6 +103,24 @@ pub(super) fn apply(spec: &MutationSpec) -> Result<RunnerEvidence, RunnerError> 
             Ok(RunnerEvidence {
                 fingerprint: Some(content_fingerprint(udmabuf_load_content().as_bytes())),
                 previous: None,
+            })
+        }
+        MutationSpec::UdmabufListLimit { target } => {
+            let previous =
+                exec::read_u64(Path::new(UDMABUF_LIST_LIMIT_FILE)).map(|value| value.to_string());
+            if let Err(error) = exec::run_linux_elevated(&udmabuf_list_limit_command(*target)) {
+                let _ = exec::run_linux_elevated(
+                    &super::super::revert_scripts::udmabuf_list_limit_remove_script(
+                        previous.as_deref(),
+                    ),
+                );
+                return Err(error);
+            }
+            Ok(RunnerEvidence {
+                fingerprint: Some(content_fingerprint(
+                    udmabuf_list_limit_modprobe_content(*target).as_bytes(),
+                )),
+                previous,
             })
         }
         MutationSpec::KvmGroup { user } => {

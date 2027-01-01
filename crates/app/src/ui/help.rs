@@ -148,6 +148,16 @@ pub(crate) const HELP: &[HelpEntry] = &[
         docs: &[],
     },
     HelpEntry {
+        code: Some("udmabuf.list_limit"),
+        title_key: "help-udmabuf-list-limit-title",
+        description_key: "help-udmabuf-list-limit-description",
+        steps: &[
+            "help-udmabuf-list-limit-step-1",
+            "help-udmabuf-list-limit-step-2",
+        ],
+        docs: &[],
+    },
+    HelpEntry {
         code: Some("kvm"),
         title_key: "help-kvm-title",
         description_key: "help-kvm-description",

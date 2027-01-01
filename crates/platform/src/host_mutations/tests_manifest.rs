@@ -20,6 +20,7 @@ fn valid_specs(root: &std::path::Path) -> Vec<MutationSpec> {
             tap_guid: String::from("{12345678-9ABC-DEF0-1122-334455667788}"),
         },
         MutationSpec::Udmabuf,
+        MutationSpec::UdmabufListLimit { target: 32_768 },
         MutationSpec::KvmGroup {
             user: String::from("alice"),
         },
@@ -104,22 +105,27 @@ fn manifest_roundtrip_private_permissions_and_atomic_rewrite() {
     assert_eq!(value["journal"].as_array().map(Vec::len), Some(specs.len()));
     assert_eq!(value["mutations"][0]["id"], json!("autostart"));
     assert_eq!(value["mutations"][0]["spec"]["type"], json!("autostart"));
-    assert_eq!(value["mutations"][13]["spec"]["type"], json!("linux-tap"));
     assert_eq!(
-        value["mutations"][14]["spec"]["type"],
+        value["mutations"][6]["spec"]["type"],
+        json!("udmabuf.list_limit")
+    );
+    assert_eq!(value["mutations"][6]["spec"]["target"], json!(32_768));
+    assert_eq!(value["mutations"][14]["spec"]["type"], json!("linux-tap"));
+    assert_eq!(
+        value["mutations"][15]["spec"]["type"],
         json!("app-shortcut")
     );
     assert_eq!(
-        value["mutations"][15]["spec"]["type"],
+        value["mutations"][16]["spec"]["type"],
         json!("app-file-associations")
     );
     assert_eq!(
-        value["mutations"][14]["spec"]["bundle_id"],
+        value["mutations"][15]["spec"]["bundle_id"],
         json!("com.apple.Safari")
     );
-    assert_eq!(value["mutations"][14]["spec"]["install_icon"], json!(true));
+    assert_eq!(value["mutations"][15]["spec"]["install_icon"], json!(true));
     assert_eq!(
-        value["mutations"][15]["spec"]["install_args"],
+        value["mutations"][16]["spec"]["install_args"],
         json!(["--install-app"])
     );
 
@@ -444,6 +450,49 @@ fn manifest_rejects_invalid_app_integration_specs() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn udmabuf_list_limit_manifest_records_target_and_rejects_zero() {
+    let root = temp_root();
+    let fake = FakeRunner::new();
+    let layer = layer(root.path(), &fake);
+    let spec = MutationSpec::UdmabufListLimit { target: 32_768 };
+    layer.apply(&spec).expect("apply");
+    let stored = record(&layer, "udmabuf.list_limit").expect("record");
+    assert_eq!(stored.spec, spec);
+    let value: Value = serde_json::from_slice(&manifest_raw(&layer)).expect("manifest JSON");
+    assert_eq!(
+        value["mutations"][0]["spec"]["type"],
+        json!("udmabuf.list_limit")
+    );
+    assert_eq!(value["mutations"][0]["spec"]["target"], json!(32_768));
+    assert_eq!(
+        load_manifest(&layer)
+            .get_record("udmabuf.list_limit")
+            .expect("reloaded record")
+            .spec,
+        spec
+    );
+
+    let zero = json!({
+        "version": 1,
+        "mutations": [{
+            "id": "udmabuf.list_limit",
+            "spec": {"type": "udmabuf.list_limit", "target": 0},
+            "applied_at": 10,
+            "fingerprint": null,
+            "previous": null,
+            "last_error": null,
+        }],
+        "journal": [],
+    });
+    let path = root.path().join("zero-target.json");
+    std::fs::write(&path, serde_json::to_vec(&zero).expect("encode")).expect("write");
+    assert!(
+        super::manifest::Manifest::load(&path).is_err(),
+        "a zero target must be rejected when decoding"
+    );
 }
 
 #[test]

@@ -4,15 +4,16 @@ use std::path::Path;
 
 use super::super::constants::{
     DISK_UDEV_FILE, KVM_IGNORE_MSRS_MODPROBE_FILE, MIN_TTL_TMPFILES_FILE, SYSCTL_FILE, UDEV_FILE,
-    UDMABUF_LOAD_FILE, disk_udev_content, kvm_ignore_msrs_modprobe_content,
-    min_ttl_tmpfiles_content, sysctl_content, udmabuf_load_content, usb_udev_content,
+    UDMABUF_LIST_LIMIT_MODPROBE_FILE, UDMABUF_LOAD_FILE, disk_udev_content,
+    kvm_ignore_msrs_modprobe_content, min_ttl_tmpfiles_content, sysctl_content,
+    udmabuf_list_limit_modprobe_content, udmabuf_load_content, usb_udev_content,
 };
 use super::super::revert_scripts::{
     bridge_prepare_remove_script, hyperv_remove_command_for, kvm_group_remove_command,
     kvm_ignore_msrs_remove_script, linux_tap_remove_script, max_map_count_remove_script,
     min_ttl_remove_script, raw_disks_remove_script, tap_bridge_remove_command,
-    tap_windows_target_remove_command, udmabuf_remove_script, usb_udev_remove_script,
-    whpx_remove_command,
+    tap_windows_target_remove_command, udmabuf_list_limit_remove_script, udmabuf_remove_script,
+    usb_udev_remove_script, whpx_remove_command,
 };
 use super::super::spec::MutationSpec;
 use super::super::types::{HostMutationRecord, RevertMode, RunnerError};
@@ -71,6 +72,18 @@ pub(super) fn revert(
                 return Ok(());
             }
             exec::run_linux_elevated(&udmabuf_remove_script())
+        }
+        MutationSpec::UdmabufListLimit { target } => {
+            let expected = udmabuf_list_limit_modprobe_content(*target);
+            if !exec::recorded_file_allows_revert(
+                Path::new(UDMABUF_LIST_LIMIT_MODPROBE_FILE),
+                record,
+                &expected,
+            )? {
+                return Ok(());
+            }
+            let previous = record.and_then(|record| record.previous.as_deref());
+            exec::run_linux_elevated(&udmabuf_list_limit_remove_script(previous))
         }
         MutationSpec::KvmGroup { user } => {
             let previous = record.and_then(|record| record.previous.as_deref());

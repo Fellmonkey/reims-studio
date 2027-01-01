@@ -433,6 +433,7 @@ finding-xkbcommon-x11-ok = libxkbcommon-x11 присутствует: графи
 finding-xkbcommon-x11-blocker = Отсутствует libxkbcommon-x11.so.0: графический интерфейс падает при запуске до открытия окон. Установите libxkbcommon-x11-0 (в Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD.
 finding-udmabuf-group = Дайте доступ на чтение и запись к /dev/udmabuf для гостей с AMD. Он принадлежит группе { $group }.
+finding-udmabuf-list-limit-low = udmabuf list_limit = { $value }, ниже { $target }: буферы гостя сверх лимита копируются, что может стоить гигабайты трафика памяти. Поднимите до { $target } в настройке хоста.
 finding-vulkan-no-loader = Загрузчик Vulkan не найден; установите среду выполнения Vulkan для драйвера вашей видеокарты.
 finding-vulkan-no-vulkaninfo = vulkaninfo не установлен: список GPU проверить не удалось.
 finding-vulkan-no-gpu = Vulkan GPU не найден; гостю не на чем отображать графику.
@@ -915,6 +916,8 @@ fix-hyperv-hypervisor-done = Уже включено. У WHPX есть свой 
 fix-hyperv-hypervisor-pending = Windows запросит права администратора; после включения перезагрузитесь.
 fix-udmabuf-title = Загрузить udmabuf
 fix-udmabuf-detail = Память гостя достигает GPU через /dev/udmabuf; без него гость может падать на 4K.
+fix-udmabuf-list-limit-title = Поднять udmabuf list_limit
+fix-udmabuf-list-limit-detail = udmabuf list_limit = { $value }, ниже { $target }: буферы гостя сверх лимита копируются, что может стоить гигабайты трафика памяти. Исправление поднимает параметр модуля и закрепляет options udmabuf list_limit={ $target } в modprobe.d.
 fix-kvm-title = Добавить этого пользователя в kvm
 fix-kvm-detail = Войдите снова после этого изменения для доступа к /dev/kvm.
 fix-kvm-ignore-msrs-title = Включить kvm.ignore_msrs
@@ -999,6 +1002,10 @@ help-udmabuf-title = Загрузить модуль ядра udmabuf
 help-udmabuf-description = Память гостя попадает в GPU через /dev/udmabuf. Без него гость может падать при разрешении 4K.
 help-udmabuf-step-1 = Нажмите «Применить исправление» под этой находкой.
 help-udmabuf-step-2 = Если /dev/udmabuf так и не появился, перезагрузите ПК и нажмите «Повторить проверку».
+help-udmabuf-list-limit-title = Поднять udmabuf list_limit
+help-udmabuf-list-limit-description = udmabuf list_limit ограничивает число списков буферов, которые модуль отслеживает перед копированием буферов гостя. Ниже 32768 крупные буферы копируются, что может стоить гигабайты трафика памяти.
+help-udmabuf-list-limit-step-1 = Нажмите «Применить исправление», чтобы записать 32768 в /sys/module/udmabuf/parameters/list_limit (если он есть) и закрепить options udmabuf list_limit=32768 в /etc/modprobe.d/reims-studio-udmabuf.conf.
+help-udmabuf-list-limit-step-2 = Нажмите «Повторить проверку» в Doctor, чтобы проверить изменение.
 help-kvm-title = Получить доступ к /dev/kvm
 help-kvm-description = Группа kvm даёт доступ к устройству аппаратной виртуализации. Без неё ВМ не запускается или работает очень медленно.
 help-kvm-step-1 = Нажмите «Применить исправление», чтобы добавить пользователя в группу kvm.

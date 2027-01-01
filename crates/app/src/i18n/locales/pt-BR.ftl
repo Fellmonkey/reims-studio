@@ -432,6 +432,7 @@ finding-xkbcommon-x11-ok = libxkbcommon-x11 está presente: a interface gráfica
 finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 está ausente: a interface gráfica fecha ao iniciar antes de qualquer janela. Instale libxkbcommon-x11-0 (no Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Conceda acesso de leitura e escrita a /dev/udmabuf para convidados AMD.
 finding-udmabuf-group = Conceda acesso de leitura e escrita a /dev/udmabuf para convidados AMD. Ele pertence ao grupo { $group }.
+finding-udmabuf-list-limit-low = udmabuf list_limit é { $value }, abaixo de { $target }: buffers do convidado acima do limite são copiados, o que pode custar gigabytes de tráfego de memória. Aumente para { $target } em Ajuste do host.
 finding-vulkan-no-loader = Nenhum carregador Vulkan encontrado; instale o ambiente de execução Vulkan para o driver da sua GPU.
 finding-vulkan-no-vulkaninfo = O vulkaninfo não está instalado: a lista de GPUs não pôde ser verificada.
 finding-vulkan-no-gpu = Nenhuma GPU compatível com Vulkan encontrada; o convidado não tem como gerar a imagem.
@@ -890,6 +891,8 @@ fix-hyperv-hypervisor-done = Já ativado. O WHPX tem seu hipervisor.
 fix-hyperv-hypervisor-pending = O Windows pedirá direitos de administrador; reinicie depois de ativar.
 fix-udmabuf-title = Carregar o módulo udmabuf
 fix-udmabuf-detail = A memória do sistema convidado chega à GPU via /dev/udmabuf; sem ele, o convidado pode falhar em resolução 4K.
+fix-udmabuf-list-limit-title = Aumentar udmabuf list_limit
+fix-udmabuf-list-limit-detail = udmabuf list_limit é { $value }, abaixo de { $target }: buffers do convidado acima do limite são copiados, o que pode custar gigabytes de tráfego de memória. A correção aumenta o parâmetro do módulo e persiste options udmabuf list_limit={ $target } no modprobe.d.
 fix-kvm-title = Adicionar este usuário ao kvm
 fix-kvm-detail = Entre novamente após esta alteração para acessar /dev/kvm.
 fix-kvm-ignore-msrs-title = Ativar kvm.ignore_msrs
@@ -974,6 +977,10 @@ help-udmabuf-title = Carregar o módulo de kernel udmabuf
 help-udmabuf-description = A memória do convidado chega à GPU por /dev/udmabuf. Sem ele, o convidado pode travar em resoluções 4K.
 help-udmabuf-step-1 = Clique em Aplicar correção neste achado.
 help-udmabuf-step-2 = Se /dev/udmabuf continuar ausente, reinicie o PC e clique em Repetir verificações.
+help-udmabuf-list-limit-title = Aumentar udmabuf list_limit
+help-udmabuf-list-limit-description = udmabuf list_limit limita quantas listas de buffers o módulo rastreia antes de copiar buffers do convidado. Abaixo de 32768, buffers maiores são copiados, o que pode custar gigabytes de tráfego de memória.
+help-udmabuf-list-limit-step-1 = Clique em Aplicar correção para escrever 32768 em /sys/module/udmabuf/parameters/list_limit quando existir e persistir options udmabuf list_limit=32768 em /etc/modprobe.d/reims-studio-udmabuf.conf.
+help-udmabuf-list-limit-step-2 = Clique em Repetir verificações no Doctor para conferir a mudança.
 help-kvm-title = Obter acesso a /dev/kvm
 help-kvm-description = O grupo kvm dá acesso ao dispositivo de virtualização por hardware. Sem ele, a VM não inicia ou fica muito lenta.
 help-kvm-step-1 = Clique em Aplicar correção para adicionar seu usuário ao grupo kvm.

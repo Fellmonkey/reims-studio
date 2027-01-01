@@ -31,6 +31,7 @@
 //!         kvm_accessible: false,
 //!         kvm_ignore_msrs: Some(true),
 //!         udmabuf_accessible: false,
+//!         udmabuf_list_limit: Some(32_768),
 //!         vm_max_map_count: Some(1_048_576),
 //!         min_ttl_ms: Some(0),
 //!         udev_rule_present: true,
@@ -72,6 +73,8 @@
 use reims_core::contracts::{CpuVendor, HostOs};
 
 use crate::cpu::CpuTopology;
+
+mod udmabuf;
 
 /// Severity of one Pre-Flight finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -259,6 +262,8 @@ pub struct LinuxInput {
     pub kvm_ignore_msrs: Option<bool>,
     /// Whether `/dev/udmabuf` is readable and writable.
     pub udmabuf_accessible: bool,
+    /// Udmabuf `list_limit` module parameter; `None` when unknown/unavailable.
+    pub udmabuf_list_limit: Option<u64>,
     /// Current `vm.max_map_count`.
     pub vm_max_map_count: Option<u64>,
     /// MGLRU thrashing guard in milliseconds.
@@ -449,7 +454,8 @@ const LINUX_RULES: &[Rule] = &[
     kernel_rule,
     kvm_rule,
     kvm_ignore_msrs_rule,
-    udmabuf_rule,
+    udmabuf::udmabuf_rule,
+    udmabuf::udmabuf_list_limit_rule,
     bridge_linux_rule,
 ];
 
@@ -862,36 +868,6 @@ fn kvm_ignore_msrs_check(value: Option<bool>, kvm_accessible: bool) -> Option<Fi
             Vec::new(),
         )),
         None => None,
-    }
-}
-
-fn udmabuf_rule(input: &PreflightInput, context: &mut CheckContext) {
-    if input.linux.udmabuf_accessible {
-        context.push(Finding::new(
-            "udmabuf",
-            Level::Ok,
-            "/dev/udmabuf is accessible.",
-        ));
-    } else if input.gpu.amd_gpu == Some(false) {
-        context.push(Finding::new(
-            "udmabuf",
-            Level::Ok,
-            "/dev/udmabuf is not accessible, but no AMD GPU is present, so AMD guests are not in play.",
-        ));
-    } else if input.gpu.amd_gpu == Some(true) {
-        context.push(Finding::new(
-            "udmabuf",
-            Level::Blocker,
-            "Grant read and write access to /dev/udmabuf for AMD guests.",
-        ));
-    } else {
-        context.push(Finding::keyed(
-            "udmabuf",
-            Level::Warning,
-            "unknown-vendor",
-            "/dev/udmabuf is not accessible and the GPU vendor is unknown; AMD guests would be blocked.",
-            Vec::new(),
-        ));
     }
 }
 

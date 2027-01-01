@@ -10,7 +10,8 @@ use crate::proc::powershell_single_quoted;
 use super::constants::{
     BRIDGE_NAME, DISK_UDEV_FILE, DISK_UDEV_RULE, KVM_IGNORE_MSRS_FILE, KVM_IGNORE_MSRS_MODPROBE,
     KVM_IGNORE_MSRS_MODPROBE_FILE, MIN_TTL_FILE, MIN_TTL_TMPFILES_FILE, MIN_TTL_TMPFILES_LINE,
-    SYSCTL_FILE, UDEV_FILE, UDEV_RULE, UDMABUF_LOAD_FILE,
+    SYSCTL_FILE, UDEV_FILE, UDEV_RULE, UDMABUF_LIST_LIMIT_FILE, UDMABUF_LIST_LIMIT_MODPROBE_FILE,
+    UDMABUF_LOAD_FILE,
 };
 use super::spec::MutationSpec;
 
@@ -243,6 +244,16 @@ pub(crate) fn tap_install_command(driver_dir: &Path, launcher_exe: &Path) -> Str
 #[must_use]
 pub(crate) fn udmabuf_command() -> String {
     format!("modprobe udmabuf && printf 'udmabuf\\n' > {UDMABUF_LOAD_FILE}")
+}
+
+/// Command raising udmabuf's list_limit at runtime when the parameter is
+/// present, and persisting it through a dedicated modprobe.d file.
+#[must_use]
+pub(crate) fn udmabuf_list_limit_command(target: u64) -> String {
+    format!(
+        "if [ -e {UDMABUF_LIST_LIMIT_FILE} ]; then printf {target} > {UDMABUF_LIST_LIMIT_FILE}; fi && \
+         printf 'options udmabuf list_limit={target}\\n' > {UDMABUF_LIST_LIMIT_MODPROBE_FILE}"
+    )
 }
 
 /// Command adding the invoking user to `group` via the shared kvm form.

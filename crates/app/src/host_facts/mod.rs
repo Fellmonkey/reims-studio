@@ -20,7 +20,8 @@ mod windows;
 
 use linux::{
     cpu_vendor_from_proc, filesystem, linux_color_depth, linux_cpu_counts, linux_kvm_ignore_msrs,
-    linux_screen_resolution, linux_virtualization_enabled, linux_xkbcommon_x11_present,
+    linux_screen_resolution, linux_udmabuf_list_limit, linux_virtualization_enabled,
+    linux_xkbcommon_x11_present,
 };
 
 /// Whether `libxkbcommon-x11.so.0` is present for the GUI launch.
@@ -48,7 +49,7 @@ fn env_value_set(value: Option<&std::ffi::OsStr>) -> bool {
 /// host-mutation module: one source of truth for the probes here and the
 /// elevated commands the app builds from them.
 pub(crate) use reims_platform::host_mutations::{
-    KVM_IGNORE_MSRS_FILE, MIN_TTL_FILE, UDEV_FILE, UDEV_RULE,
+    KVM_IGNORE_MSRS_FILE, MIN_TTL_FILE, UDEV_FILE, UDEV_RULE, UDMABUF_LIST_LIMIT_FILE,
 };
 
 /// The `kvm.ignore_msrs` module parameter (`Y`/`N`), or `None` when
@@ -57,6 +58,12 @@ pub(crate) use reims_platform::host_mutations::{
 /// min_ttl fix's only-offer-when-wrong shape.
 pub(crate) fn kvm_ignore_msrs() -> Option<bool> {
     linux_kvm_ignore_msrs()
+}
+
+/// The `udmabuf` `list_limit` module parameter, or `None` when the module
+/// is not loaded or the parameter cannot be read.
+pub(crate) fn udmabuf_list_limit() -> Option<u64> {
+    linux_udmabuf_list_limit()
 }
 
 /// Whether upstream's USB passthrough rule is installed.
@@ -129,6 +136,8 @@ pub struct Facts {
     pub udmabuf_accessible: bool,
     /// Owner group of `/dev/udmabuf`, for a useful hint.
     pub udmabuf_group: Option<String>,
+    /// The `udmabuf` `list_limit` module parameter. `None` when unknown.
+    pub udmabuf_list_limit: Option<u64>,
     /// Whether this process has a desktop session.
     pub desktop_session: bool,
     /// Vulkan loader found on this host.
@@ -461,6 +470,11 @@ pub fn collect(root: &Path) -> Facts {
         udmabuf_group: std::fs::metadata("/dev/udmabuf")
             .ok()
             .and_then(|meta| group_name(&meta)),
+        udmabuf_list_limit: if linux {
+            linux_udmabuf_list_limit()
+        } else {
+            None
+        },
         desktop_session: if linux {
             // Any graphical session variable counts, not the native-Wayland
             // predicate: an X11 or XWayland desktop is a session too. Empty

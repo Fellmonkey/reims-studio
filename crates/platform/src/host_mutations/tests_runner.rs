@@ -25,6 +25,7 @@ fn all_specs(root: &std::path::Path) -> Vec<MutationSpec> {
             tap_guid: String::from("{12345678-9ABC-DEF0-1122-334455667788}"),
         },
         MutationSpec::Udmabuf,
+        MutationSpec::UdmabufListLimit { target: 32_768 },
         MutationSpec::KvmGroup {
             user: String::from("alice"),
         },

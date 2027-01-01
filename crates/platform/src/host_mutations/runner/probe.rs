@@ -5,9 +5,10 @@ use std::path::Path;
 use super::super::constants::{
     BRIDGE_NAME, DISK_UDEV_FILE, DISK_UDEV_RULE, GROUPS_FILE, KVM_IGNORE_MSRS_FILE,
     KVM_IGNORE_MSRS_MODPROBE_FILE, MAX_MAP_COUNT_FILE, MIN_TTL_FILE, MIN_TTL_TMPFILES_FILE,
-    SYS_CLASS_NET, SYSCTL_FILE, UDEV_FILE, UDEV_RULE, UDMABUF_DEVICE, UDMABUF_LOAD_FILE,
-    disk_udev_content, kvm_ignore_msrs_modprobe_content, min_ttl_tmpfiles_content, sysctl_content,
-    udmabuf_load_content, usb_udev_content,
+    SYS_CLASS_NET, SYSCTL_FILE, UDEV_FILE, UDEV_RULE, UDMABUF_DEVICE, UDMABUF_LIST_LIMIT_FILE,
+    UDMABUF_LIST_LIMIT_MODPROBE_FILE, UDMABUF_LOAD_FILE, disk_udev_content,
+    kvm_ignore_msrs_modprobe_content, min_ttl_tmpfiles_content, sysctl_content,
+    udmabuf_list_limit_modprobe_content, udmabuf_load_content, usb_udev_content,
 };
 use super::super::revert_scripts::{
     tap_bridge_probe_script, tap_windows_adapter_guid_script, tap_windows_probe_script,
@@ -239,6 +240,39 @@ fn probe_udmabuf(record: Option<&HostMutationRecord>) -> HostProbe {
     }
 }
 
+fn probe_udmabuf_list_limit(target: u64, record: Option<&HostMutationRecord>) -> HostProbe {
+    let runtime = exec::read_u64(Path::new(UDMABUF_LIST_LIMIT_FILE));
+    let expected = udmabuf_list_limit_modprobe_content(target);
+    let Some(record) = record else {
+        if runtime.is_some_and(|value| value >= target) {
+            return HostProbe::Present;
+        }
+        return match std::fs::read(UDMABUF_LIST_LIMIT_MODPROBE_FILE) {
+            Ok(bytes) => unowned_exact_file_probe(&bytes, &expected),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
+            Err(_) => HostProbe::Stale(String::from(
+                "cannot read the udmabuf modprobe persistence file",
+            )),
+        };
+    };
+    match std::fs::read(UDMABUF_LIST_LIMIT_MODPROBE_FILE) {
+        Ok(bytes) => {
+            if !exec::recorded_bytes_match(record, &bytes, &expected) {
+                return HostProbe::Stale(String::from("persistence file changed"));
+            }
+            match runtime {
+                Some(value) if value >= target => HostProbe::Owned,
+                Some(_) => HostProbe::Stale(String::from("runtime value lower than target")),
+                None => HostProbe::Owned,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HostProbe::Absent,
+        Err(_) => HostProbe::Stale(String::from(
+            "cannot read the udmabuf modprobe persistence file",
+        )),
+    }
+}
+
 fn probe_kvm_group(user: &str, record: Option<&HostMutationRecord>) -> HostProbe {
     match system_group_has_member_checked("kvm", user) {
         Some(member) => present_owned(member, record),
@@ -417,6 +451,7 @@ fn probe_linux_tap(tap: &str, record: Option<&HostMutationRecord>) -> HostProbe 
 fn probe_linux(spec: &MutationSpec, record: Option<&HostMutationRecord>) -> HostProbe {
     match spec {
         MutationSpec::Udmabuf => probe_udmabuf(record),
+        MutationSpec::UdmabufListLimit { target } => probe_udmabuf_list_limit(*target, record),
         MutationSpec::KvmGroup { user } => probe_kvm_group(user, record),
         MutationSpec::MaxMapCount { target } => probe_max_map_count(*target, record),
         MutationSpec::MinTtl => probe_min_ttl(record),

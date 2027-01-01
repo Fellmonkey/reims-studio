@@ -181,6 +181,10 @@ fn spec_to_value(spec: &MutationSpec) -> Value {
             "tap_guid": tap_guid,
         }),
         MutationSpec::Udmabuf => json!({ "type": "udmabuf" }),
+        MutationSpec::UdmabufListLimit { target } => json!({
+            "type": "udmabuf.list_limit",
+            "target": target,
+        }),
         MutationSpec::KvmGroup { user } => json!({
             "type": "kvm",
             "user": user,
@@ -375,6 +379,12 @@ fn decode_spec(value: &Value) -> Result<MutationSpec, String> {
         "udmabuf" => {
             check_spec_fields(object, &["type"])?;
             MutationSpec::Udmabuf
+        }
+        "udmabuf.list_limit" => {
+            check_spec_fields(object, &["type", "target"])?;
+            MutationSpec::UdmabufListLimit {
+                target: get_u64(object, "target", "spec")?,
+            }
         }
         "kvm" => {
             check_spec_fields(object, &["type", "user"])?;

@@ -65,6 +65,7 @@ pub(crate) fn preflight_input(
             kvm_accessible: facts.kvm_accessible,
             kvm_ignore_msrs: facts.kvm_ignore_msrs,
             udmabuf_accessible: facts.udmabuf_accessible,
+            udmabuf_list_limit: facts.udmabuf_list_limit,
             vm_max_map_count: facts.vm_max_map_count,
             min_ttl_ms: facts.min_ttl_ms,
             udev_rule_present: facts.udev_rule_present,

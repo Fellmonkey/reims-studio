@@ -56,6 +56,7 @@ impl HostRunner for LocalRunner {
             | MutationSpec::TapWindows { .. }
             | MutationSpec::TapBridge { .. } => cfg!(windows),
             MutationSpec::Udmabuf
+            | MutationSpec::UdmabufListLimit { .. }
             | MutationSpec::KvmGroup { .. }
             | MutationSpec::MaxMapCount { .. }
             | MutationSpec::MinTtl

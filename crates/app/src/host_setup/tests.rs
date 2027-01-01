@@ -185,6 +185,7 @@ fn linux_fixes_emit_expected_commands() {
     let (want, raise) = map_count_target(memory_mib);
     let broken = LinuxState {
         udmabuf: false,
+        udmabuf_list_limit: Some(32_768),
         kvm: false,
         maps: want - 1,
         min_ttl: 1_000,
@@ -281,6 +282,7 @@ fn linux_fixes_emit_expected_commands() {
 
     let healthy = LinuxState {
         udmabuf: true,
+        udmabuf_list_limit: Some(32_768),
         kvm: true,
         maps: want,
         min_ttl: 0,
@@ -302,6 +304,7 @@ fn kvm_fix_is_skipped_without_a_validated_invoking_user() {
     let (want, _) = map_count_target(memory_mib);
     let broken = LinuxState {
         udmabuf: false,
+        udmabuf_list_limit: Some(32_768),
         kvm: false,
         maps: want,
         min_ttl: 0,
@@ -374,6 +377,7 @@ fn raw_disk_fix_renders_the_disk_group_udev_rule() {
     let (want, _) = map_count_target(8192);
     let broken = LinuxState {
         udmabuf: true,
+        udmabuf_list_limit: Some(32_768),
         kvm: true,
         maps: want,
         min_ttl: 0,
@@ -410,6 +414,7 @@ fn bridge_prepare_fix_creates_the_empty_shared_bridge() {
     let (want, _) = map_count_target(8192);
     let missing = LinuxState {
         udmabuf: true,
+        udmabuf_list_limit: Some(32_768),
         kvm: true,
         maps: want,
         min_ttl: 0,
@@ -457,6 +462,7 @@ fn kvm_ignore_msrs_fix_writes_y_and_persists_in_modprobe() {
     let (want, _) = map_count_target(8192);
     let off = LinuxState {
         udmabuf: true,
+        udmabuf_list_limit: Some(32_768),
         kvm: true,
         maps: want,
         min_ttl: 0,
@@ -495,6 +501,62 @@ fn kvm_ignore_msrs_fix_writes_y_and_persists_in_modprobe() {
                 .iter()
                 .all(|fix| fix.code != "kvm_ignore_msrs"),
             "value {value:?} needs no fix (already on, or unreadable)"
+        );
+    }
+}
+
+/// The `udmabuf.list_limit` fix: offered only when the sysfs parameter is
+/// readable and below the 32768 target. The fix writes the module parameter
+/// when present and persists the `options udmabuf list_limit=32768` line in a
+/// dedicated modprobe.d file.
+#[test]
+fn udmabuf_list_limit_fix_raises_parameter_and_persists_in_modprobe() {
+    let (want, _) = map_count_target(8192);
+    let low = LinuxState {
+        udmabuf: true,
+        udmabuf_list_limit: Some(64),
+        kvm: true,
+        maps: want,
+        min_ttl: 0,
+        kvm_ignore_msrs: Some(true),
+        udev: true,
+        disk_udev: true,
+        reims_bridge: true,
+    };
+    let fixes = linux_fixes_for(8192, &low, Some("alice"));
+    let fix = fixes
+        .iter()
+        .find(|fix| fix.code == "udmabuf.list_limit")
+        .expect("udmabuf.list_limit fix present when the limit is low");
+    assert!(!fix.done && !fix.restart, "{fix:?}");
+    assert_eq!(
+        fix.command,
+        "if [ -e /sys/module/udmabuf/parameters/list_limit ]; then printf 32768 > \
+         /sys/module/udmabuf/parameters/list_limit; fi && printf 'options udmabuf \
+         list_limit=32768\\n' > /etc/modprobe.d/reims-studio-udmabuf.conf"
+    );
+    let spec = fix.mutation.as_ref().expect("mutation spec");
+    assert_eq!(spec.command_preview(), fix.command);
+    assert_eq!(
+        spec.id(),
+        "udmabuf.list_limit",
+        "manifest id matches the finding code"
+    );
+    assert!(
+        crate::host_setup::FIX_CODES.contains(&"udmabuf.list_limit"),
+        "the fix code must be registered for the help ratchet"
+    );
+
+    for value in [Some(32_768), Some(65_536), None] {
+        let state = LinuxState {
+            udmabuf_list_limit: value,
+            ..low
+        };
+        assert!(
+            linux_fixes_for(8192, &state, Some("alice"))
+                .iter()
+                .all(|fix| fix.code != "udmabuf.list_limit"),
+            "value {value:?} needs no fix (at target, above, or unreadable)"
         );
     }
 }
@@ -614,6 +676,7 @@ fn linux_fixes_carry_matching_mutation_specs() {
     let (want, _) = map_count_target(memory_mib);
     let broken = LinuxState {
         udmabuf: false,
+        udmabuf_list_limit: Some(32_768),
         kvm: false,
         maps: want - 1,
         min_ttl: 1_000,
@@ -637,6 +700,7 @@ fn linux_fixes_carry_matching_mutation_specs() {
     }
     let missing_user = LinuxState {
         udmabuf: true,
+        udmabuf_list_limit: Some(32_768),
         kvm: false,
         maps: want,
         min_ttl: 0,

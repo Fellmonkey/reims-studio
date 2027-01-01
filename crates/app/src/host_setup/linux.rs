@@ -4,8 +4,8 @@
 
 use std::path::Path;
 
-use reims_platform::host_mutations::MutationSpec;
 pub(crate) use reims_platform::host_mutations::{DISK_UDEV_FILE, DISK_UDEV_RULE};
+use reims_platform::host_mutations::{MutationSpec, UDMABUF_LIST_LIMIT_TARGET};
 use reims_platform::map_count_target;
 
 use super::HostFix;
@@ -64,6 +64,8 @@ pub(super) fn disk_group_command(captured_user: Option<&str>) -> Option<String> 
 /// Host state the Linux fixes react to, probed once per call.
 pub(super) struct LinuxState {
     pub(super) udmabuf: bool,
+    /// The `udmabuf` `list_limit` module parameter; `None` unreadable.
+    pub(super) udmabuf_list_limit: Option<u64>,
     pub(super) kvm: bool,
     pub(super) maps: u64,
     pub(super) min_ttl: u64,
@@ -80,6 +82,7 @@ pub(super) struct LinuxState {
 fn linux_state() -> LinuxState {
     LinuxState {
         udmabuf: Path::new("/dev/udmabuf").exists(),
+        udmabuf_list_limit: crate::host_facts::udmabuf_list_limit(),
         kvm: std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -116,6 +119,33 @@ pub(super) fn linux_fixes_for(
         done: state.udmabuf,
         restart: false,
     });
+
+    if let Some(limit) = state.udmabuf_list_limit
+        && limit < UDMABUF_LIST_LIMIT_TARGET
+    {
+        let target = UDMABUF_LIST_LIMIT_TARGET;
+        let spec = MutationSpec::UdmabufListLimit { target };
+        let command = spec.command_preview();
+        out.push(HostFix {
+            code: "udmabuf.list_limit",
+            title: String::from("Raise udmabuf list_limit"),
+            detail: format!(
+                "udmabuf list_limit is {limit}, below {target}: guest buffers past the limit \
+                 are copied, which can cost gigabytes of memory traffic. The fix raises the \
+                 module parameter and persists options udmabuf list_limit={target} in \
+                 modprobe.d."
+            ),
+            variant: "",
+            params: vec![
+                (String::from("value"), limit.to_string()),
+                (String::from("target"), target.to_string()),
+            ],
+            command,
+            mutation: Some(spec),
+            done: false,
+            restart: false,
+        });
+    }
 
     if !state.kvm {
         // Never emit `usermod -aG kvm "$USER"`: the elevated shell runs as

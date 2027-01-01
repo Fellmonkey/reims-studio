@@ -174,6 +174,19 @@ pub(super) fn linux_kvm_ignore_msrs() -> Option<bool> {
     parse_ignore_msrs(&text)
 }
 
+/// Parses the `udmabuf` `list_limit` sysfs parameter. Non-numeric or empty
+/// text stays unknown rather than becoming a guessed zero.
+pub(super) fn parse_udmabuf_list_limit(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// Reads `/sys/module/udmabuf/parameters/list_limit`; `None` when the module
+/// is not loaded or the parameter cannot be read.
+pub(super) fn linux_udmabuf_list_limit() -> Option<u64> {
+    let text = std::fs::read_to_string(super::UDMABUF_LIST_LIMIT_FILE).ok()?;
+    parse_udmabuf_list_limit(&text)
+}
+
 /// The soname winit's `xkbcommon-dl` dlopens during GUI initialisation.
 /// The exact `.so.0` name matters: the base `libxkbcommon.so.0` does not
 /// satisfy it, and on a clean Xubuntu 24.04 the `-x11` package is absent by
@@ -300,6 +313,7 @@ mod tests {
     use crate::host_facts::linux::parse_cpu_counts;
     use crate::host_facts::linux::parse_cpu_flags;
     use crate::host_facts::linux::parse_ignore_msrs;
+    use crate::host_facts::linux::parse_udmabuf_list_limit;
     use crate::host_facts::linux::parse_xdpyinfo_depth;
     use crate::host_facts::linux::parse_xrandr_current;
     use reims_core::prelude::CpuVendor;
@@ -483,6 +497,16 @@ screen #0:
         // other digits stay unknown instead of becoming a guess.
         for text in ["", " \n", "garbage", "yes", "no", "2", "Y N"] {
             assert_eq!(parse_ignore_msrs(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn udmabuf_list_limit_parses_integers_and_rejects_garbage() {
+        assert_eq!(parse_udmabuf_list_limit("64\n"), Some(64));
+        assert_eq!(parse_udmabuf_list_limit(" 32768 "), Some(32_768));
+        assert_eq!(parse_udmabuf_list_limit("0"), Some(0));
+        for text in ["", " \n", "garbage", "-1", "1.5", "32768 64"] {
+            assert_eq!(parse_udmabuf_list_limit(text), None, "{text:?}");
         }
     }
 

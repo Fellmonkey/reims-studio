@@ -76,6 +76,7 @@ pub(crate) const FIX_CODES: &[&str] = &[
     "hyperv_hypervisor",
     "tap-windows",
     "udmabuf",
+    "udmabuf.list_limit",
     "kvm",
     "vm.max_map_count",
     "lru_gen min_ttl_ms",

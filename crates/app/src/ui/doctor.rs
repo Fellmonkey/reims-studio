@@ -52,8 +52,8 @@ impl Area {
             "whpx" | "hyperv_hypervisor" | "whpx_reset" => Self::Windows,
             "color_depth" | "wgpu" | "vulkan" | "vulkan_ge_13" | "gpu" | "wayland_nvidia"
             | "vm-suspend" | "xkbcommon_x11" => Self::Graphics,
-            "kernel" | "kvm" | "udmabuf" | "vm.max_map_count" | "lru_gen min_ttl_ms" | "usb"
-            | "amd_debug_kernel" | "bridge-linux" => Self::Linux,
+            "kernel" | "kvm" | "udmabuf" | "udmabuf.list_limit" | "vm.max_map_count"
+            | "lru_gen min_ttl_ms" | "usb" | "amd_debug_kernel" | "bridge-linux" => Self::Linux,
             "audio" => Self::Audio,
             _ => Self::Other,
         }

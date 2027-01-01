@@ -432,6 +432,7 @@ finding-xkbcommon-x11-ok = libxkbcommon-x11 est présent : l'interface graphique
 finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 est manquant : l'interface graphique plante au démarrage avant toute fenêtre. Installez libxkbcommon-x11-0 (sur Debian/Ubuntu : sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = Donnez un accès en lecture et écriture à /dev/udmabuf pour les invités AMD.
 finding-udmabuf-group = Donnez un accès en lecture et écriture à /dev/udmabuf pour les invités AMD. Il appartient au groupe { $group }.
+finding-udmabuf-list-limit-low = udmabuf list_limit vaut { $value }, sous { $target } : les tampons de l'invité au-delà de la limite sont copiés, ce qui peut coûter des gigaoctets de trafic mémoire. Élevez-le à { $target } dans Réglage de l'hôte.
 finding-vulkan-no-loader = Aucun chargeur Vulkan trouvé ; installez l'environnement d'exécution Vulkan pour le pilote de votre GPU.
 finding-vulkan-no-vulkaninfo = vulkaninfo n'est pas installé : la liste des GPU n'a pas pu être vérifiée.
 finding-vulkan-no-gpu = Aucun GPU compatible avec Vulkan trouvé ; l'invité n'a rien avec quoi générer l'image.
@@ -890,6 +891,8 @@ fix-hyperv-hypervisor-done = Déjà activé. WHPX dispose de son hyperviseur.
 fix-hyperv-hypervisor-pending = Windows demandera les droits administrateur ; redémarrez après l'activation.
 fix-udmabuf-title = Charger le module udmabuf
 fix-udmabuf-detail = La mémoire de l'invité atteint le GPU via /dev/udmabuf ; sans lui, l'invité peut échouer en résolution 4K.
+fix-udmabuf-list-limit-title = Élever udmabuf list_limit
+fix-udmabuf-list-limit-detail = udmabuf list_limit vaut { $value }, sous { $target } : les tampons de l'invité au-delà de la limite sont copiés, ce qui peut coûter des gigaoctets de trafic mémoire. Le correctif élève le paramètre du module et persiste options udmabuf list_limit={ $target } dans modprobe.d.
 fix-kvm-title = Ajouter cet utilisateur à kvm
 fix-kvm-detail = Reconnectez-vous après ce changement pour accéder à /dev/kvm.
 fix-kvm-ignore-msrs-title = Activer kvm.ignore_msrs
@@ -974,6 +977,10 @@ help-udmabuf-title = Charger le module noyau udmabuf
 help-udmabuf-description = La mémoire de l'invité atteint le GPU via /dev/udmabuf. Sans lui, l'invité peut planter en 4K.
 help-udmabuf-step-1 = Cliquez sur Appliquer le correctif sous ce constat.
 help-udmabuf-step-2 = Si /dev/udmabuf manque toujours, redémarrez le PC puis cliquez sur Relancer les vérifications.
+help-udmabuf-list-limit-title = Élever udmabuf list_limit
+help-udmabuf-list-limit-description = udmabuf list_limit limite le nombre de listes de tampons que le module suit avant de copier les tampons de l'invité. Sous 32768, les tampons plus grands sont copiés, ce qui peut coûter des gigaoctets de trafic mémoire.
+help-udmabuf-list-limit-step-1 = Cliquez sur Appliquer le correctif pour écrire 32768 dans /sys/module/udmabuf/parameters/list_limit lorsqu'il existe et persister options udmabuf list_limit=32768 dans /etc/modprobe.d/reims-studio-udmabuf.conf.
+help-udmabuf-list-limit-step-2 = Cliquez sur Relancer les vérifications dans Doctor pour vérifier le changement.
 help-kvm-title = Accéder à /dev/kvm
 help-kvm-description = Le groupe kvm donne accès au périphérique de virtualisation matérielle. Sans lui, la VM refuse de démarrer ou tourne très lentement.
 help-kvm-step-1 = Cliquez sur Appliquer le correctif pour ajouter votre utilisateur au groupe kvm.

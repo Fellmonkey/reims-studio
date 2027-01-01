@@ -444,6 +444,7 @@ finding-xkbcommon-x11-ok = libxkbcommon-x11 موجود: يمكن بدء الوا
 finding-xkbcommon-x11-blocker = libxkbcommon-x11.so.0 مفقود: تنهار الواجهة الرسومية عند بدء التشغيل قبل أي نافذة. ثبّت libxkbcommon-x11-0 (على Debian/Ubuntu: sudo apt install libxkbcommon-x11-0).
 finding-udmabuf-blocker = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD.
 finding-udmabuf-group = امنح حق القراءة والكتابة في /dev/udmabuf لضيوف AMD. وهو مملوك لمجموعة { $group }.
+finding-udmabuf-list-limit-low = udmabuf list_limit يساوي { $value }، أقل من { $target }: تُنسخ مخازن الضيف فوق الحد، ما قد يكلف غيغابايتات من حركة الذاكرة. ارفعه إلى { $target } في ضبط المضيف.
 finding-vulkan-no-loader = لم يُعثر على برنامج تحميل Vulkan؛ ثبّت بيئة تشغيل Vulkan لبرنامج تشغيل وحدة GPU الخاصة بك.
 finding-vulkan-no-vulkaninfo = vulkaninfo غير مثبّت: تعذّر التحقق من قائمة وحدات GPU.
 finding-vulkan-no-gpu = لم يُعثر على وحدة GPU متوافقة مع Vulkan؛ ليس لدى نظام الضيف ما يُنشئ به الصورة.
@@ -970,6 +971,8 @@ fix-hyperv-hypervisor-done = مفعّل بالفعل. يعمل WHPX على Hyper
 fix-hyperv-hypervisor-pending = سيطلب Windows حقوق المسؤول؛ أعد التشغيل بعد التفعيل.
 fix-udmabuf-title = تحميل وحدة udmabuf
 fix-udmabuf-detail = تصل ذاكرة نظام الضيف إلى وحدة GPU عبر /dev/udmabuf؛ وبدون هذا الجهاز قد يتعطل نظام الضيف عند دقة 4K.
+fix-udmabuf-list-limit-title = رفع udmabuf list_limit
+fix-udmabuf-list-limit-detail = udmabuf list_limit يساوي { $value }، أقل من { $target }: تُنسخ مخازن الضيف فوق الحد، ما قد يكلف غيغابايتات من حركة الذاكرة. يرفع الإصلاح معامل الوحدة ويثبّت options udmabuf list_limit={ $target } في modprobe.d.
 fix-kvm-title = إضافة هذا المستخدم إلى kvm
 fix-kvm-detail = سجّل الدخول مرة أخرى بعد هذا التغيير للوصول إلى /dev/kvm.
 fix-kvm-ignore-msrs-title = تفعيل kvm.ignore_msrs
@@ -1054,6 +1057,10 @@ help-udmabuf-title = تحميل وحدة النواة udmabuf
 help-udmabuf-description = تصل ذاكرة الضيف إلى وحدة GPU عبر /dev/udmabuf. بدونها قد يتعطل الضيف عند دقة 4K.
 help-udmabuf-step-1 = اضغط «تطبيق الإصلاح» تحت هذه النتيجة.
 help-udmabuf-step-2 = إذا بقي /dev/udmabuf مفقودًا، أعد تشغيل الحاسوب ثم اضغط «إعادة تشغيل الفحوصات».
+help-udmabuf-list-limit-title = رفع udmabuf list_limit
+help-udmabuf-list-limit-description = يحدّ udmabuf list_limit من عدد قوائم المخازن التي تتبعها الوحدة قبل نسخ مخازن الضيف. تحت 32768 تُنسخ المخازن الأكبر، ما قد يكلف غيغابايتات من حركة الذاكرة.
+help-udmabuf-list-limit-step-1 = اضغط «تطبيق الإصلاح» لكتابة 32768 في /sys/module/udmabuf/parameters/list_limit عند وجوده وتثبيت options udmabuf list_limit=32768 في /etc/modprobe.d/reims-studio-udmabuf.conf.
+help-udmabuf-list-limit-step-2 = اضغط «إعادة تشغيل الفحوصات» في Doctor للتحقق من التغيير.
 help-kvm-title = الوصول إلى /dev/kvm
 help-kvm-description = تمنح مجموعة kvm الوصول إلى جهاز المحاكاة الافتراضية العتادي. بدونها يرفض الجهاز الظاهري البدء أو يعمل ببطء شديد.
 help-kvm-step-1 = اضغط «تطبيق الإصلاح» لإضافة مستخدمك إلى مجموعة kvm.

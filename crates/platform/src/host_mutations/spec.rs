@@ -9,7 +9,8 @@ use super::app_integration::shortcut;
 use super::commands::{self, validated_interface_name, validated_username};
 use super::constants::{
     BRIDGE_NAME, DISK_UDEV_FILE, KVM_IGNORE_MSRS_MODPROBE, KVM_IGNORE_MSRS_MODPROBE_FILE,
-    MIN_TTL_TMPFILES_FILE, SYSCTL_FILE, UDEV_FILE, UDMABUF_LOAD_FILE,
+    MIN_TTL_TMPFILES_FILE, SYSCTL_FILE, UDEV_FILE, UDMABUF_LIST_LIMIT_FILE,
+    UDMABUF_LIST_LIMIT_MODPROBE_FILE, UDMABUF_LOAD_FILE,
 };
 
 /// One reversible host mutation.
@@ -40,6 +41,11 @@ pub enum MutationSpec {
     },
     /// Load and persist the udmabuf module.
     Udmabuf,
+    /// Raise and persist the udmabuf list_limit module parameter.
+    UdmabufListLimit {
+        /// Target runtime value.
+        target: u64,
+    },
     /// Add a user to the kvm group.
     KvmGroup {
         /// Validated login name.
@@ -123,6 +129,7 @@ impl MutationSpec {
             Self::TapWindows { .. } => String::from("tap-windows"),
             Self::TapBridge { tap_guid } => format!("tap-bridge:{tap_guid}"),
             Self::Udmabuf => String::from("udmabuf"),
+            Self::UdmabufListLimit { .. } => String::from("udmabuf.list_limit"),
             Self::KvmGroup { user } => format!("kvm:{user}"),
             Self::MaxMapCount { .. } => String::from("vm.max_map_count"),
             Self::MinTtl => String::from("lru_gen min_ttl_ms"),
@@ -146,6 +153,7 @@ impl MutationSpec {
             Self::TapWindows { .. } => "tap-windows",
             Self::TapBridge { .. } => "tap-bridge",
             Self::Udmabuf => "udmabuf",
+            Self::UdmabufListLimit { .. } => "udmabuf.list_limit",
             Self::KvmGroup { .. } => "kvm",
             Self::MaxMapCount { .. } => "vm.max_map_count",
             Self::MinTtl => "lru_gen min_ttl_ms",
@@ -169,6 +177,7 @@ impl MutationSpec {
             Self::TapWindows { .. } => String::from("TAP-Windows adapter"),
             Self::TapBridge { tap_guid } => tap_guid.clone(),
             Self::Udmabuf => String::from("/dev/udmabuf"),
+            Self::UdmabufListLimit { .. } => String::from(UDMABUF_LIST_LIMIT_FILE),
             Self::KvmGroup { user } => format!("kvm group ({user})"),
             Self::MaxMapCount { .. } => String::from("vm.max_map_count"),
             Self::MinTtl => String::from("/sys/kernel/mm/lru_gen/min_ttl_ms"),
@@ -226,6 +235,9 @@ impl MutationSpec {
                 format!("Join TAP-Windows adapter {tap_guid} to the Windows network bridge")
             }
             Self::Udmabuf => String::from("Load the udmabuf module and persist it across boots"),
+            Self::UdmabufListLimit { target } => {
+                format!("Raise udmabuf list_limit to {target} and persist it across boots")
+            }
             Self::KvmGroup { user } => {
                 format!("Add {user} to the kvm group for /dev/kvm access")
             }
@@ -275,6 +287,7 @@ impl MutationSpec {
             } => commands::tap_install_command(driver_dir, launcher_exe),
             Self::TapBridge { tap_guid } => commands::tap_bridge_command(tap_guid),
             Self::Udmabuf => commands::udmabuf_command(),
+            Self::UdmabufListLimit { target } => commands::udmabuf_list_limit_command(*target),
             Self::KvmGroup { user } => commands::kvm_group_command(user),
             Self::MaxMapCount { target } => commands::max_map_count_command(*target),
             Self::MinTtl => commands::min_ttl_command(),
@@ -329,6 +342,12 @@ impl MutationSpec {
             Self::Udmabuf => vec![
                 String::from("Load udmabuf"),
                 format!("Persist udmabuf in {UDMABUF_LOAD_FILE}"),
+            ],
+            Self::UdmabufListLimit { target } => vec![
+                format!("Set udmabuf list_limit to {target} when the parameter is present"),
+                format!(
+                    "Persist udmabuf list_limit={target} in {UDMABUF_LIST_LIMIT_MODPROBE_FILE}"
+                ),
             ],
             Self::KvmGroup { user } => vec![
                 format!("Add {user} to the kvm group"),
@@ -444,6 +463,10 @@ impl MutationSpec {
             Self::Udmabuf => vec![
                 format!("Remove {UDMABUF_LOAD_FILE}"),
                 String::from("Unload udmabuf best-effort"),
+            ],
+            Self::UdmabufListLimit { .. } => vec![
+                format!("Remove {UDMABUF_LIST_LIMIT_MODPROBE_FILE}"),
+                String::from("Restore the previous list_limit when it was numeric"),
             ],
             Self::KvmGroup { user } => vec![format!(
                 "Remove {user} from the kvm group unless it was already a member before applying"
@@ -580,6 +603,14 @@ impl MutationSpec {
                 if *target == 0 {
                     return Err(String::from(
                         "vm.max_map_count target must be greater than zero",
+                    ));
+                }
+                Ok(())
+            }
+            Self::UdmabufListLimit { target } => {
+                if *target == 0 {
+                    return Err(String::from(
+                        "udmabuf list_limit target must be greater than zero",
                     ));
                 }
                 Ok(())
