@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_receives_the_latest_view_and_shared_handles_stay_equal() {
+    fn menubar_subscribe_receives_the_latest_view_and_shared_handles_stay_equal() {
         let raw = MenubarFeed::new();
         let wrapped = BridgeMenubarFeed::from_feed(raw.clone());
         assert_eq!(raw, wrapped.handle());

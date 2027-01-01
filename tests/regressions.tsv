@@ -748,3 +748,23 @@ local/747	The RFB damage sequence advanced on cursor/bell/cut-text/desktop-size-
 local/748	The RFB damage sequence did not reset for a new client or saturate at the maximum	frame_seq_resets_with_new_client_and_saturates
 local/749	Presentation plans lacked the RFB damage frame sequence needed to correlate host presentation with guest updates	rfb_damage_advances_plan_frame_seq_once_per_update_not_per_rect
 local/750	Presentation plans had no geometry snapshot sequence and could not distinguish pre-snapshot plans from sequenced ones	presentation_plan_geometry_seq_is_none_until_first_snapshot
+local/751	Menu bar wire snapshot did not normalize/serialize the strict v1 shape	menubar_snapshot_normalizes_and_serializes_wire_shape
+local/752	Menu bar snapshot accepted invalid instance, seq, pid or string bounds	menubar_snapshot_rejects_bad_inst_seq_pid_and_strings
+local/753	Menu bar snapshot bypassed menu count, item node, depth or title limits	menubar_snapshot_enforces_menu_item_and_depth_limits
+local/754	Menu bar routes answered instead of 503 when no feed was configured	menubar_routes_answer_503_without_a_configured_feed
+local/755	Menu bar bridge routes skipped the bearer token check	menubar_requires_the_bridge_bearer_token
+local/756	Menu bar snapshot did not round-trip through GET/POST /menubar	menubar_snapshot_round_trips_through_http
+local/757	Menubar bridge accepted bad JSON, invalid schema, oversized body or stale sequence	menubar_rejects_bad_json_schema_oversize_and_stale_sequences
+local/758	Menubar feed view lost revision, identity or staleness tracking	menubar_feed_view_tracks_revision_identity_staleness_and_watch
+local/759	Menubar bridge config builder or equality broke	menubar_config_builder_and_equality
+local/760	Menubar parser panicked on arbitrary bytes	menubar_arbitrary_bytes_never_panic
+local/761	Menubar lines interfered with the window feed tracker or window sequence	menubar_lines_forward_independently_of_window_tracker
+local/762	Invalid or oversized menubar lines were not dropped	menubar_invalid_and_oversized_lines_are_dropped
+local/763	Menubar post gate backed off on statuses other than 404/503	menubar_post_gate_backs_off_only_for_missing_route_or_disabled_feed
+local/764	post_menubar framing or status mapping was wrong	post_menubar_frames_one_json_line_with_bearer_token_and_maps_status
+local/765	Menubar feed liveness did not wait then turn stale after three seconds	menubar_liveness_waits_then_turns_stale_after_three_seconds
+local/766	Menubar app handle did not report sequence, identity or invalid lines	menubar_handle_reports_sequence_identity_and_invalid_lines
+local/767	Menubar HTTP snapshot omitted menu bar fields or freshness metadata	http_snapshot_exposes_menu_bar_fields_and_freshness_metadata
+local/768	Menubar watch subscription or shared handle equality broke	menubar_subscribe_receives_the_latest_view_and_shared_handles_stay_equal
+local/769	Bridge session accessors did not expose the attached menubar feed	session_accessors_expose_the_attached_menubar_feed
+local/770	Bridge setup did not attach a menubar feed handle	bridge_setup_attaches_a_menubar_feed_handle
