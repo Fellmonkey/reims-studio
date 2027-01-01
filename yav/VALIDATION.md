@@ -248,6 +248,29 @@ python yav/bench/reclaim_bench.py --list-primitives
   QEMU VM working-set drop. Gate 1 acceptance still depends on `YavBalloon` +
   QEMU integration and the host-sample procedure above.
 
+#### Balloon trigger and stutter policy (pre-kext)
+
+The host-side scheduler that will drive the balloon is locked down before the
+kext/QEMU hand-off exists in `yav/bench/balloon_policy.py` (stdlib only):
+
+- **Triggers:** inflate only when the guest is idle for at least 15 s, when
+  host/guest memory pressure crosses the configured free-ratio threshold (10%
+  default), or on a bounded pre-QMP-stop request. Steps are capped (64 MiB
+  default), the balloonable ceiling is capped (512 MiB default), and a 10 s
+  cooldown prevents repeated inflation.
+- **Stutter kill-switch:** any frame gap above `max(2 * frame_interval, 100 ms)`
+  while pages are held or within the 10 s window after a reclaim latches a
+  persistent restricted mode: held pages are released (`deflate`), active
+  pressure requests are blocked (`stutter_restrict`), and only idle/pre-stop
+  reclaim remains allowed until an explicit reset.
+- **Decisions and metrics:** ticks return `hold`/`inflate`/`deflate` with a reason
+  token; `--scenario FILE` or `--builtin all --json` emits the
+  `yav.bench.balloon_policy.v1` timeline and summary (inflated/deflated bytes,
+  pressure/idle/pre-stop counts, blocked attempts, latch). Thresholds are
+  configurable placeholders until live balloon/QEMU measurements calibrate
+  them; 65 deterministic tests cover thresholds, caps, cooldown, stutter latch
+  reset and CLI schema/exit codes.
+
 ### Hibernate
 
 1. Record running guest state and service checks (window list, a capture, an AX
