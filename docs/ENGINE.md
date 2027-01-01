@@ -495,6 +495,16 @@ guard, full-state save/restore) are in upstream `steelbrain/reims-vgpu-v11.2.0`
 refresh latency and 1 ms USB keyboard polling changes for master/development
 live in the pinned `qemu-reims-vgpu` `feat/window-stream` fork branch.
 
+Before moving `VGPU_REF` to a newer upstream commit, check whether it merges an
+engine-owned clipboard (a QEMU clipboard property or a `reims-vgpu` window
+clipboard): the launcher's guest-agent/guest-bridge clipboard is the sole
+active owner today, and enabling a second owner would double-sync. Confirm that
+Window/Stream start arguments still add no `-object win32-clipboard`,
+`qemu-vdagent`, `virtserialport`, `spicevmc` or clipboard `-device`/`-chardev`
+options, that RFB `SetEncodings` still excludes `0xC0A1E5CE` and `-318`, that no
+`ClientCutText` is sent, and that incoming `ServerCutText` remains notice-only
+(run the clipboard guard rows in `tests/regressions.tsv`).
+
 ## Upstream mutations in CI
 
 QEMU's upstream build does not match our bundle layout in a few places, so the

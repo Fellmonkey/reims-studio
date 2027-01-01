@@ -567,6 +567,18 @@ relay, clipboard staging and drop rules are the same as in
 
 - The per-VM `[clipboard]` policy controls sync direction and kinds; text is
   on by default, files and images are opt-in.
+- Clipboard sync is owned solely by the guest agent and guest bridge in both
+  Window and Stream (`app_windows` / `mac_mode`). The launcher never passes
+  QEMU clipboard plumbing in Window or Stream start arguments
+  (`-object win32-clipboard`, `qemu-vdagent`, `virtserialport`, `spicevmc`, or
+  clipboard-related `-device`/`-chardev` pairs). The Stream RFB client
+  advertises only Raw, DesktopSize, ExtendedDesktopSize, AlphaCursor and
+  RichCursor, never announces the extended-clipboard (`0xC0A1E5CE`) or
+  ClipboardAvailability (`-318`) pseudo-encodings, and never sends
+  `ClientCutText`; an incoming `ServerCutText` is surfaced only as a
+  non-secret notice/log line and is never written to the host clipboard. Keep
+  exactly one owner if an engine-side clipboard is adopted later; regression
+  tests lock these invariants.
 - Host capture retries a transiently busy or unreadable clipboard on the next
   tick without advancing the captured clipboard sequence; a settled absent
   format or empty read advances it. Typed file/image capture distinguishes an
@@ -594,7 +606,10 @@ relay, clipboard staging and drop rules are the same as in
 - Limits: clipboard sync follows the active mirror only (a non-active VM's
   bridge clipboard contour is not synchronized), files and images are read in
   separate platform calls, and an exotic file source that advertises neither
-  paths nor the standard file types cannot be distinguished from text.
+  paths nor the standard file types cannot be distinguished from text. Host
+  clipboard capture and apply run in the launcher tick, so a VM started through
+  the CLI headless path without the GUI only gets the guest-side bridge routes,
+  not host clipboard sync.
 
 ### Guest app service and host app pipeline
 

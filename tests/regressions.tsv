@@ -734,3 +734,12 @@ local/733	Older engines without stop --timeout lost their legacy plain stop path
 local/734	A hung reims-ctl stop child raced the launcher QMP quit fallback and could duplicate the stop	hung_stop_falls_back_to_one_qmp_quit_without_duplicating_stop
 local/735	A stop that powered the VM off unasked with exit status 3 was treated as a failed stop	stop_powered_off_unasked_exit_three_is_a_completed_stop
 local/736	The engine headless-mode override rejected heights 360..639 that the launcher can emit, silently ignoring the per-start size	headless_mode_patch_accepts_launcher_height_minimum
+local/737	yav/ referenced studio crates or studio crates depended on yav without a boundary guard	yav_workspace_stays_independent_of_studio_crates
+local/738	root workspace stopped excluding yav or a studio member depended on a yav package	root_workspace_excludes_yav_and_members_do_not_depend_on_yav
+local/739	the yav independence guard silently stopped catching studio references	yav_reference_guard_catches_studio_imports_and_manifests
+local/740	Stream start fragment could silently activate a second QEMU clipboard path beside the guest bridge	stream_fragment_never_activates_a_second_clipboard_path
+local/741	Full Stream start argv could carry QEMU clipboard object/device/chardev plumbing	stream_start_argv_never_activates_a_second_clipboard_path
+local/742	Window start argv could gain QEMU clipboard flags	window_start_argv_never_activates_a_second_clipboard_path
+local/743	RFB client could advertise extended-clipboard or clipboard-availability encodings	advertised_encodings_exclude_clipboard_extensions
+local/744	RFB client could send ClientCutText during connect or normal damage flow	client_never_sends_client_cut_text_during_connect_and_damage
+local/745	Incoming ServerCutText could trigger an outgoing RFB clipboard reply or host clipboard write	server_cut_text_surfaces_without_outgoing_or_clipboard_write
