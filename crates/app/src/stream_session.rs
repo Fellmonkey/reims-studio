@@ -119,8 +119,10 @@ pub(crate) fn ensure_stream_supported(root: &Path, engine_id: &str) -> Result<()
 ///
 /// The endpoint is published before `reims-ctl start`; the engine retries
 /// reading it and the session password is installed by the engine over QMP
-/// `set_password` before the RFB connection is dialed. A failed start removes
-/// the ephemeral runtime files again.
+/// `set_password` before the RFB connection is dialed. The per-start fragment
+/// carries the configured headless resolution capped by
+/// [`effective_headless_max_res`](reims_core::prelude::effective_headless_max_res).
+/// A failed start removes the ephemeral runtime files again.
 ///
 /// # Errors
 ///
@@ -130,6 +132,7 @@ pub(crate) fn start_vm_stream(
     client: &CtlClient,
     root: &Path,
     name: &str,
+    config: &VmConfig,
     view: CoreView,
 ) -> Result<(), String> {
     if !client.window_stream_supported() {
@@ -143,7 +146,7 @@ pub(crate) fn start_vm_stream(
             "cannot publish the Stream VNC endpoint for {name}: {error}"
         ));
     }
-    let fragment = match runtime.fragment() {
+    let fragment = match runtime.fragment(config) {
         Ok(fragment) => fragment,
         Err(error) => {
             let _ = cleanup_stream_runtime(root, name);

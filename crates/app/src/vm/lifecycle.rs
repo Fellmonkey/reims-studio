@@ -182,7 +182,9 @@ fn start_vm_sync_with_view(
     // a newer start's session must survive this one's failure.
     let network_token = open_network_session(&job.root, &job.name, &start_config)?;
     let start_result = match stream_view {
-        Some(view) => crate::stream_session::start_vm_stream(&client, &job.root, &job.name, view),
+        Some(view) => {
+            crate::stream_session::start_vm_stream(&client, &job.root, &job.name, &config, view)
+        }
         None => client
             .start(&job.name, set_legacy_aspect_lock_env)
             .map_err(|error| error.to_string()),

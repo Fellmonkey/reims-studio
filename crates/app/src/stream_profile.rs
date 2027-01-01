@@ -10,10 +10,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rand::RngExt as _;
-use reims_core::prelude::{StreamView, VmConfig};
+use reims_core::prelude::{
+    Resolution, StreamView, VmConfig, effective_headless_max_res, nearest_shape, reduced_ratio,
+    shape_step,
+};
 
 use crate::actions::ctl::join_tokens;
 use crate::fsutil;
+
+/// Per-start environment variable the stream engine reads at launch for the
+/// headless display mode (`<width>x<height>`).
+pub(crate) const HEADLESS_MODE_ENV: &str = "REIMS_VGPU_HEADLESS_MODE";
+
+/// Width the stream engine accepts in [`HEADLESS_MODE_ENV`], in pixels.
+const HEADLESS_MODE_MIN_WIDTH: u32 = 640;
+/// Height the stream engine accepts in [`HEADLESS_MODE_ENV`], in pixels.
+const HEADLESS_MODE_MIN_HEIGHT: u32 = 360;
+/// Largest side the stream engine accepts in [`HEADLESS_MODE_ENV`], in pixels.
+const HEADLESS_MODE_MAX_SIDE: u32 = 7680;
 
 /// Published VNC endpoint (`unix:<abs path>` or `tcp:127.0.0.1:<port>`).
 pub(crate) const ENDPOINT_FILE: &str = "stream.endpoint";
@@ -136,15 +150,81 @@ impl StreamEndpoint {
     }
 }
 
+/// The headless display mode for one Stream start: the VM's configured
+/// resolution, capped by [`effective_headless_max_res`].
+///
+/// This is a maximum, never a target: a VM configured smaller than the cap
+/// keeps its configured size. When the configured resolution exceeds the cap,
+/// [`capped_headless_resolution`] scales it down while preserving its shape,
+/// using the contract's shape helpers so the emitted mode is aligned to the
+/// engine's accepted steps and stays inside the engine's valid range.
+#[must_use]
+pub(crate) fn headless_mode_resolution(config: &VmConfig) -> Resolution {
+    capped_headless_resolution(config.resolution, effective_headless_max_res(config))
+}
+
+/// The pure cap policy behind [`headless_mode_resolution`].
+///
+/// A configured resolution already within `cap` is returned unchanged. One
+/// that exceeds `cap` is fitted to the largest multiple of its nearest
+/// supported shape step that fits both the cap and the configured size; if no
+/// such aligned shape is inside the engine's accepted range, the result is the
+/// per-side minimum of the configured size and the cap instead.
+#[must_use]
+pub(crate) fn capped_headless_resolution(configured: Resolution, cap: Resolution) -> Resolution {
+    let bounded = Resolution {
+        width: configured.width.min(cap.width),
+        height: configured.height.min(cap.height),
+    };
+    if configured.width == 0 || configured.height == 0 || cap.width == 0 || cap.height == 0 {
+        return bounded;
+    }
+    if bounded == configured {
+        return configured;
+    }
+    scaled_shape_within_cap(configured, cap).unwrap_or(bounded)
+}
+
+/// The configured shape scaled to the largest aligned mode inside `cap`, or
+/// `None` when the shape helpers admit no in-range mode.
+fn scaled_shape_within_cap(configured: Resolution, cap: Resolution) -> Option<Resolution> {
+    let (width, height) = reduced_ratio(configured.width, configured.height);
+    let (shape_width, shape_height) = nearest_shape(width, height);
+    let (step_width, step_height) = shape_step(shape_width, shape_height);
+    if step_width == 0 || step_height == 0 {
+        return None;
+    }
+    let steps = (cap.width / step_width).min(cap.height / step_height);
+    if steps == 0 {
+        return None;
+    }
+    let width = step_width.checked_mul(steps)?;
+    let height = step_height.checked_mul(steps)?;
+    let valid = width <= configured.width
+        && height <= configured.height
+        && width <= cap.width
+        && height <= cap.height
+        && width >= HEADLESS_MODE_MIN_WIDTH
+        && height >= HEADLESS_MODE_MIN_HEIGHT
+        && width <= HEADLESS_MODE_MAX_SIDE
+        && height <= HEADLESS_MODE_MAX_SIDE;
+    valid.then_some(Resolution { width, height })
+}
+
+/// The `KEY=VALUE` pair passed as one `--env` argument for one Stream start.
+#[must_use]
+pub(crate) fn headless_mode_env(config: &VmConfig) -> String {
+    let mode = headless_mode_resolution(config);
+    format!("{HEADLESS_MODE_ENV}={mode}")
+}
+
 /// The per-start Stream fragment handed to `reims-ctl start`:
 /// `--headless --extra-args <extra_args> --env <each env pair>`.
 ///
 /// The fragment is applied per start and never written to `vm.toml` or the
-/// registration's persisted `extra_args`. At present
-/// `--headless` itself sets `REIMS_VGPU_WINDOW=0`, and the engine contract
-/// names no other per-launch environment variable yet, so `env` stays empty
-/// until the engine contract names the headless-resolution switch. The
-/// field and the `--env` argv path are in place for that bump.
+/// registration's persisted `extra_args`. Besides `--headless` itself
+/// (which sets the engine's headless window mode), `env` carries the
+/// per-start [`HEADLESS_MODE_ENV`] headless size cap as one `--env` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct StreamFragment {
     /// One shell-quoted `--extra-args` value.
@@ -154,8 +234,9 @@ pub(crate) struct StreamFragment {
 }
 
 impl StreamFragment {
-    /// Builds the Stream fragment for `endpoint`:
-    /// `-vnc <endpoint>,password=on,display=gfx -set drive.disk.detect-zeroes=on`.
+    /// Builds the Stream fragment for `endpoint` and `config`:
+    /// `-vnc <endpoint>,password=on,display=gfx -set drive.disk.detect-zeroes=on`
+    /// with [`HEADLESS_MODE_ENV`] in `env`.
     ///
     /// `extra_args` is rendered through the launcher's one token quoter so
     /// a runtime path containing whitespace stays one QEMU token.
@@ -163,7 +244,10 @@ impl StreamFragment {
     /// # Errors
     ///
     /// Returns the endpoint formatting failure.
-    pub(crate) fn for_endpoint(endpoint: &StreamEndpoint) -> Result<Self, String> {
+    pub(crate) fn for_endpoint(
+        endpoint: &StreamEndpoint,
+        config: &VmConfig,
+    ) -> Result<Self, String> {
         let vnc = endpoint.vnc_argument()?;
         let tokens = [
             String::from("-vnc"),
@@ -173,7 +257,7 @@ impl StreamFragment {
         ];
         Ok(Self {
             extra_args: join_tokens(&tokens),
-            env: Vec::new(),
+            env: vec![headless_mode_env(config)],
         })
     }
 }
@@ -235,13 +319,13 @@ impl StreamRuntime {
         StreamEndpoint::unix(self.socket_path.clone())
     }
 
-    /// Builds the per-start Stream fragment for this runtime.
+    /// Builds the per-start Stream fragment for this runtime and `config`.
     ///
     /// # Errors
     ///
     /// Returns the endpoint formatting failure.
-    pub(crate) fn fragment(&self) -> Result<StreamFragment, String> {
-        StreamFragment::for_endpoint(&self.endpoint())
+    pub(crate) fn fragment(&self, config: &VmConfig) -> Result<StreamFragment, String> {
+        StreamFragment::for_endpoint(&self.endpoint(), config)
     }
 
     /// The current per-launch VNC password.

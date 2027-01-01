@@ -1,9 +1,11 @@
 use super::{
-    ENDPOINT_FILE, PASSWORD_FILE, SESSION_VIEW_FILE, StreamEndpoint, StreamFragment, StreamRuntime,
-    cleanup_stream_runtime, generate_vnc_password, initial_stream_view, read_session_view,
-    read_stream_endpoint, read_stream_password, vnc_socket_path, write_session_view,
+    ENDPOINT_FILE, HEADLESS_MODE_ENV, PASSWORD_FILE, SESSION_VIEW_FILE, StreamEndpoint,
+    StreamFragment, StreamRuntime, capped_headless_resolution, cleanup_stream_runtime,
+    generate_vnc_password, headless_mode_env, headless_mode_resolution, initial_stream_view,
+    read_session_view, read_stream_endpoint, read_stream_password, vnc_socket_path,
+    write_session_view,
 };
-use reims_core::prelude::{DefaultViewMode, StreamView, VmConfig};
+use reims_core::prelude::{DefaultViewMode, Resolution, StreamView, VmConfig};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -78,34 +80,245 @@ fn stream_endpoint_parses_and_formats_contract_lines() {
 #[test]
 fn stream_fragment_quotes_vnc_endpoint_and_enables_detect_zeroes() {
     let plain = StreamEndpoint::unix("/tmp/reims/vnc.sock");
-    let fragment = StreamFragment::for_endpoint(&plain).expect("fragment");
+    let config = VmConfig::new("vm1");
+    let fragment = StreamFragment::for_endpoint(&plain, &config).expect("fragment");
     assert_eq!(
         fragment.extra_args,
         "-vnc unix:/tmp/reims/vnc.sock,password=on,display=gfx \
          -set drive.disk.detect-zeroes=on"
     );
-    // `--headless` already sets REIMS_VGPU_WINDOW=0 and the contract names
-    // no other per-launch environment variable yet.
-    assert!(fragment.env.is_empty());
+    assert_eq!(
+        fragment.env,
+        vec![String::from("REIMS_VGPU_HEADLESS_MODE=1920x1080")]
+    );
     assert!(!fragment.extra_args.contains("--env"));
 
     // A portable root with spaces stays one quoted QEMU token.
     let spaced = StreamEndpoint::unix("C:/Users/me/Reims Studio/vms/vm1/runtime/vnc.sock");
-    let fragment = StreamFragment::for_endpoint(&spaced).expect("spaced fragment");
+    let mut small = VmConfig::new("vm1");
+    small.resolution = Resolution {
+        width: 1280,
+        height: 720,
+    };
+    let fragment = StreamFragment::for_endpoint(&spaced, &small).expect("spaced fragment");
     assert_eq!(
         fragment.extra_args,
         "-vnc \"unix:C:/Users/me/Reims Studio/vms/vm1/runtime/vnc.sock,\
          password=on,display=gfx\" -set drive.disk.detect-zeroes=on"
     );
+    assert_eq!(
+        fragment.env,
+        vec![String::from("REIMS_VGPU_HEADLESS_MODE=1280x720")]
+    );
 
     // The designed loopback TCP fallback keeps the contract's option order.
     let tcp = StreamEndpoint::TcpLoopback { port: 5915 };
-    let fragment = StreamFragment::for_endpoint(&tcp).expect("tcp fragment");
+    let fragment = StreamFragment::for_endpoint(&tcp, &config).expect("tcp fragment");
     assert_eq!(
         fragment.extra_args,
         "-vnc 127.0.0.1:15,display=gfx,password=on,ipv4=on,ipv6=off \
          -set drive.disk.detect-zeroes=on"
     );
+    assert_eq!(
+        fragment.env,
+        vec![String::from("REIMS_VGPU_HEADLESS_MODE=1920x1080")]
+    );
+}
+
+/// The default headless cap is 1920x1080, matching the default guest
+/// resolution: a default VM starts its Stream display at 1920x1080.
+#[test]
+fn headless_mode_default_cap_matches_default_resolution() {
+    let config = VmConfig::new("vm1");
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1920,
+            height: 1080,
+        }
+    );
+    assert_eq!(
+        capped_headless_resolution(
+            Resolution {
+                width: 1920,
+                height: 1080,
+            },
+            Resolution {
+                width: 1920,
+                height: 1080,
+            },
+        ),
+        Resolution {
+            width: 1920,
+            height: 1080,
+        }
+    );
+}
+
+/// A configured resolution larger than the cap clamps down to the cap,
+/// including when the cap is the default 1920x1080.
+#[test]
+fn headless_mode_clamps_a_larger_configured_resolution() {
+    let mut config = VmConfig::new("vm1");
+    config.resolution = Resolution {
+        width: 3840,
+        height: 2160,
+    };
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1920,
+            height: 1080,
+        },
+        "the default 1920x1080 cap clamps a 4K configured resolution"
+    );
+
+    config.headless_max_res = Some(Resolution {
+        width: 1280,
+        height: 720,
+    });
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1280,
+            height: 720,
+        }
+    );
+    assert_eq!(
+        headless_mode_resolution(&config),
+        capped_headless_resolution(config.resolution, config.headless_max_res.unwrap())
+    );
+}
+
+/// The cap is a maximum, not a target: a VM configured below the cap keeps
+/// its configured resolution unchanged.
+#[test]
+fn headless_mode_does_not_enlarge_a_smaller_configured_resolution() {
+    let mut config = VmConfig::new("vm1");
+    config.resolution = Resolution {
+        width: 1280,
+        height: 720,
+    };
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1280,
+            height: 720,
+        },
+        "the default cap must not enlarge a 1280x720 VM"
+    );
+
+    config.resolution = Resolution {
+        width: 1024,
+        height: 768,
+    };
+    config.headless_max_res = Some(Resolution {
+        width: 2560,
+        height: 1440,
+    });
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1024,
+            height: 768,
+        },
+        "an explicit larger cap must not enlarge the configured resolution"
+    );
+}
+
+/// Clamping a resolution with a non-default shape preserves its ratio (and
+/// uses the contract shape steps so the emitted mode is aligned).
+#[test]
+fn headless_mode_preserves_shape_when_clamping() {
+    let mut config = VmConfig::new("vm1");
+    config.resolution = Resolution {
+        width: 1920,
+        height: 1200,
+    };
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1728,
+            height: 1080,
+        },
+        "16:10 clamps to 1728x1080 under the default 16:9 cap"
+    );
+
+    config.resolution = Resolution {
+        width: 1600,
+        height: 1200,
+    };
+    config.headless_max_res = Some(Resolution {
+        width: 1280,
+        height: 720,
+    });
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 960,
+            height: 720,
+        },
+        "4:3 clamps to 960x720 inside a 1280x720 cap"
+    );
+
+    // A non-step resolution snaps to the nearest supported shape step when
+    // the cap clamps it.
+    config.resolution = Resolution {
+        width: 1366,
+        height: 768,
+    };
+    config.headless_max_res = Some(Resolution {
+        width: 1280,
+        height: 720,
+    });
+    assert_eq!(
+        headless_mode_resolution(&config),
+        Resolution {
+            width: 1280,
+            height: 720,
+        }
+    );
+}
+
+/// When no aligned shape inside the cap is within the engine's accepted
+/// headless-mode range, the policy falls back to the per-side minimum.
+#[test]
+fn headless_mode_falls_back_to_bounded_size_when_shape_cannot_fit() {
+    let config = capped_headless_resolution(
+        Resolution {
+            width: 7680,
+            height: 480,
+        },
+        Resolution {
+            width: 640,
+            height: 360,
+        },
+    );
+    assert_eq!(
+        config,
+        Resolution {
+            width: 640,
+            height: 360,
+        }
+    );
+    assert!(config.width >= 640);
+    assert!(config.height >= 360);
+    assert!(config.width <= 7680 && config.height <= 7680);
+}
+
+/// The env pair is one unquoted `KEY=VALUE` string.
+#[test]
+fn headless_mode_env_formats_one_key_value_pair() {
+    let mut config = VmConfig::new("vm1");
+    config.resolution = Resolution {
+        width: 1920,
+        height: 1200,
+    };
+    let pair = headless_mode_env(&config);
+    assert_eq!(HEADLESS_MODE_ENV, "REIMS_VGPU_HEADLESS_MODE");
+    assert_eq!(pair, "REIMS_VGPU_HEADLESS_MODE=1728x1080");
+    assert_eq!(pair, format!("{HEADLESS_MODE_ENV}=1728x1080"));
+    assert!(!pair.contains([' ', '"', '\'', '\n', '\r']));
 }
 
 #[test]
@@ -165,7 +378,10 @@ fn stream_runtime_prepare_writes_private_files_and_cleans_stale_state() {
         StreamEndpoint::Unix(runtime.socket_path.clone())
     );
     assert_eq!(
-        runtime.fragment().expect("fragment").extra_args,
+        runtime
+            .fragment(&VmConfig::new("vm1"))
+            .expect("fragment")
+            .extra_args,
         format!(
             "-vnc unix:{},password=on,display=gfx -set drive.disk.detect-zeroes=on",
             runtime.socket_path.to_string_lossy().replace('\\', "/")
@@ -224,6 +440,39 @@ fn stream_runtime_prepare_writes_private_files_and_cleans_stale_state() {
     );
     // Cleanup is idempotent for a VM that never ran Stream.
     cleanup_stream_runtime(root, "missing-vm").expect("missing runtime is success");
+}
+
+/// The runtime fragment carries the configured headless cap in its env, and
+/// only there (never in `extra_args` or persisted state).
+#[test]
+fn stream_runtime_fragment_uses_configured_headless_mode() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let runtime = StreamRuntime::prepare(root, "vm1", StreamView::AppWindows).expect("prepare");
+
+    let mut config = VmConfig::new("vm1");
+    config.resolution = Resolution {
+        width: 2560,
+        height: 1600,
+    };
+    let fragment = runtime.fragment(&config).expect("fragment");
+    assert_eq!(
+        fragment.env,
+        vec![String::from("REIMS_VGPU_HEADLESS_MODE=1728x1080")]
+    );
+    assert_eq!(fragment.env, vec![headless_mode_env(&config)]);
+    assert!(!fragment.extra_args.contains(HEADLESS_MODE_ENV));
+    assert!(!fragment.extra_args.contains("--env"));
+
+    config.headless_max_res = Some(Resolution {
+        width: 1280,
+        height: 720,
+    });
+    let fragment = runtime.fragment(&config).expect("capped fragment");
+    assert_eq!(
+        fragment.env,
+        vec![String::from("REIMS_VGPU_HEADLESS_MODE=1152x720")]
+    );
 }
 
 #[test]

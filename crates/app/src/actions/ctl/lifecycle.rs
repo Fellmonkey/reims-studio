@@ -296,7 +296,8 @@ impl CtlClient {
     }
 
     /// Starts a registered VM in the Stream display profile:
-    /// `reims-ctl start <name> --headless --extra-args <vnc args> [--env ...]`.
+    /// `reims-ctl start <name> --headless --extra-args <vnc args> --env
+    /// REIMS_VGPU_HEADLESS_MODE=<width>x<height>`.
     /// The fragment is per-start only and never written to `vm.toml` or the
     /// registration's persisted `extra_args`; Window-profile starts keep
     /// [`Self::start`] byte-for-byte.
