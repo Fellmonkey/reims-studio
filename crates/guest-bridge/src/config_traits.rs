@@ -25,6 +25,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("clipboard_policy", &self.clipboard_policy)
             .field("dns_policy", &self.dns_policy)
             .field("windows_feed", &self.windows_feed.is_some())
+            .field("menubar_feed", &self.menubar_feed.is_some())
             .field(
                 "dns_resolver",
                 &self.dns_resolver.as_ref().map_or("none", |_| "some"),
@@ -77,6 +78,7 @@ impl PartialEq for BridgeConfig {
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
             && self.windows_feed == other.windows_feed
+            && self.menubar_feed == other.menubar_feed
             && match (&self.dns_resolver, &other.dns_resolver) {
                 (None, None) => true,
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),

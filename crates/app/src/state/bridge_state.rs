@@ -64,6 +64,9 @@ pub(crate) struct VmBridgeSession {
     /// `/windows` v2 feed attached to this VM's bridge, for in-process
     /// consumers (`StreamEngine`, diagnostics, CLI/MCP read paths).
     pub(crate) windows_feed: Option<crate::bridge::windows::BridgeWindowsFeed>,
+    /// `/menubar` v1 guest AX menu bar feed attached to this VM's bridge,
+    /// for the upcoming native menu bar presentation.
+    pub(crate) menubar_feed: Option<crate::bridge::menubar::BridgeMenubarFeed>,
     /// In-memory app-jobs service of this bridge session (fresh per session,
     /// so a bridge restart starts with empty queues).
     pub(crate) apps_jobs: Option<reims_guest_bridge::AppsJobService>,

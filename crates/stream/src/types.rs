@@ -23,6 +23,25 @@ pub const MAX_FB_BYTES: usize = 5120 * 2160 * 4;
 /// Maximum number of windows in a [`WindowSnapshot`].
 pub const MAX_WINDOWS: usize = 256;
 
+/// Maximum number of top-level menus in a [`MenuBarSnapshot`].
+pub const MAX_MENUBAR_MENUS: usize = 32;
+/// Maximum number of menu item nodes (excluding top-level menus) in a
+/// [`MenuBarSnapshot`].
+pub const MAX_MENUBAR_ITEMS: usize = 512;
+/// Maximum nesting depth of menu item `children` (top-level menu items are
+/// depth 1).
+pub const MAX_MENUBAR_DEPTH: usize = 4;
+/// Maximum byte length of a menu or menu item title.
+pub const MAX_MENUBAR_TITLE_BYTES: usize = 128;
+/// Maximum byte length of a menu item shortcut display string.
+pub const MAX_MENUBAR_SHORTCUT_BYTES: usize = 32;
+/// Maximum byte length of the menu bar feed `bundle` field.
+const MAX_MENUBAR_BUNDLE_BYTES: usize = 128;
+/// Maximum byte length of the menu bar feed `app` field.
+const MAX_MENUBAR_APP_BYTES: usize = 128;
+/// Maximum byte length of the menu bar feed `inst` field (eight hex digits).
+const MAX_MENUBAR_INST_BYTES: usize = 8;
+
 /// Maximum byte length of `bundle` in a [`WindowInfo`].
 const MAX_BUNDLE_BYTES: usize = 128;
 /// Maximum byte length of `app` in a [`WindowInfo`].
@@ -632,6 +651,234 @@ pub enum WindowEvent {
         /// `CGSSpaceID` of the new active Space, or zero when unavailable.
         space_id: u64,
     },
+}
+
+/// Full menu bar snapshot from the `/menubar` v1 guest AX feed.
+///
+/// The wire envelope adds `"v":1` and `"type":"menubar"` around these fields
+/// (validated by the bridge before deserializing this payload struct).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuBarSnapshot {
+    /// Monotonic menu feed sequence; starts at 1 and is independent of the
+    /// `/windows` sequence.
+    pub seq: u64,
+    /// Eight-hex-digit identifier of the `wingeom` helper instance.
+    pub inst: String,
+    /// Guest wall-clock time in Unix milliseconds.
+    pub t: u64,
+    /// Frontmost application process identifier; positive.
+    pub pid: i32,
+    /// Bundle identifier, or an empty string when unknown.
+    pub bundle: String,
+    /// Application name; never empty.
+    pub app: String,
+    /// Top-level menus; at most [`MAX_MENUBAR_MENUS`].
+    pub menus: Vec<MenuBarMenu>,
+    /// Host receive time; not part of the wire format.
+    #[serde(skip)]
+    pub received_at_ms: u64,
+}
+
+/// One top-level menu in a [`MenuBarSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuBarMenu {
+    /// Top-level menu title (empty allowed).
+    pub title: String,
+    /// Whether the menu bar item is enabled.
+    pub enabled: bool,
+    /// Menu items; nested item nodes count toward [`MAX_MENUBAR_ITEMS`].
+    pub items: Vec<MenuItem>,
+}
+
+/// One menu item in a [`MenuBarMenu`] or in another item's `children`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    /// Item title; empty allowed for separators.
+    pub title: String,
+    /// Whether the item is enabled.
+    pub enabled: bool,
+    /// Display shortcut such as `⇧⌘N`, omitted when empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    /// Submenu items, omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<MenuItem>,
+}
+
+/// Reasons a [`MenuBarSnapshot`] fails shape validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MenuBarError {
+    /// The helper instance id is not eight hex digits.
+    #[error("menubar field `inst` must be eight hex digits")]
+    InvalidInst,
+    /// The menu feed sequence starts at 1.
+    #[error("menubar `seq` must be non-zero")]
+    InvalidSeq,
+    /// The frontmost application pid must be positive.
+    #[error("menubar `pid` must be positive, got {pid}")]
+    InvalidPid {
+        /// Reported pid.
+        pid: i32,
+    },
+    /// A menu bar string field exceeds its byte limit.
+    #[error("menubar field `{field}` exceeds {limit} bytes")]
+    StringTooLong {
+        /// Field name.
+        field: &'static str,
+        /// Maximum allowed byte length.
+        limit: usize,
+    },
+    /// A menu bar string field contains a control character.
+    #[error("menubar field `{field}` contains a control character")]
+    ControlCharacter {
+        /// Field name.
+        field: &'static str,
+    },
+    /// A required menu bar string field is empty or whitespace-only.
+    #[error("menubar field `{field}` must not be empty")]
+    EmptyField {
+        /// Field name.
+        field: &'static str,
+    },
+    /// The snapshot contains more than [`MAX_MENUBAR_MENUS`] top-level menus.
+    #[error("too many menus: {count} (max {MAX_MENUBAR_MENUS})")]
+    TooManyMenus {
+        /// Reported top-level menu count.
+        count: usize,
+    },
+    /// The snapshot contains more than [`MAX_MENUBAR_ITEMS`] item nodes.
+    #[error("too many menu items: {count} (max {MAX_MENUBAR_ITEMS})")]
+    TooManyItems {
+        /// Reported item node count at the first overflow.
+        count: usize,
+    },
+    /// Menu item children nest deeper than [`MAX_MENUBAR_DEPTH`].
+    #[error("menu item nesting exceeds depth {MAX_MENUBAR_DEPTH}")]
+    DepthExceeded,
+}
+
+impl MenuBarSnapshot {
+    /// Validates the snapshot shape and returns a normalized copy.
+    ///
+    /// Checks `inst` is eight hex digits, `seq` is non-zero, `pid` is
+    /// positive, `bundle`/`app` fit their byte limits without control
+    /// characters (`app` non-empty), there are at most [`MAX_MENUBAR_MENUS`]
+    /// menus, at most [`MAX_MENUBAR_ITEMS`] item nodes in total (excluding
+    /// top-level menus), nesting is at most [`MAX_MENUBAR_DEPTH`] items deep,
+    /// every title fits [`MAX_MENUBAR_TITLE_BYTES`] without control
+    /// characters, and shortcuts fit [`MAX_MENUBAR_SHORTCUT_BYTES`] without
+    /// control characters; an empty shortcut normalizes to `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MenuBarError`] describing the first violated rule.
+    pub fn normalized(self) -> Result<Self, MenuBarError> {
+        if self.inst.len() != MAX_MENUBAR_INST_BYTES
+            || !self.inst.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(MenuBarError::InvalidInst);
+        }
+        if self.seq == 0 {
+            return Err(MenuBarError::InvalidSeq);
+        }
+        if self.pid <= 0 {
+            return Err(MenuBarError::InvalidPid { pid: self.pid });
+        }
+        check_menubar_string("bundle", &self.bundle, MAX_MENUBAR_BUNDLE_BYTES, true)?;
+        check_menubar_string("app", &self.app, MAX_MENUBAR_APP_BYTES, false)?;
+        if self.menus.len() > MAX_MENUBAR_MENUS {
+            return Err(MenuBarError::TooManyMenus {
+                count: self.menus.len(),
+            });
+        }
+        let mut total_items = 0usize;
+        let mut menus = Vec::with_capacity(self.menus.len());
+        for menu in self.menus {
+            check_menubar_string("menu title", &menu.title, MAX_MENUBAR_TITLE_BYTES, true)?;
+            let items = normalize_menu_items(menu.items, 1, &mut total_items)?;
+            menus.push(MenuBarMenu {
+                title: menu.title,
+                enabled: menu.enabled,
+                items,
+            });
+        }
+        Ok(Self {
+            seq: self.seq,
+            inst: self.inst,
+            t: self.t,
+            pid: self.pid,
+            bundle: self.bundle,
+            app: self.app,
+            menus,
+            received_at_ms: self.received_at_ms,
+        })
+    }
+}
+
+fn check_menubar_string(
+    field: &'static str,
+    value: &str,
+    limit: usize,
+    allow_empty: bool,
+) -> Result<(), MenuBarError> {
+    if value.len() > limit {
+        return Err(MenuBarError::StringTooLong { field, limit });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(MenuBarError::ControlCharacter { field });
+    }
+    if !allow_empty && value.trim().is_empty() {
+        return Err(MenuBarError::EmptyField { field });
+    }
+    Ok(())
+}
+
+fn normalize_menu_items(
+    items: Vec<MenuItem>,
+    depth: usize,
+    total_items: &mut usize,
+) -> Result<Vec<MenuItem>, MenuBarError> {
+    if depth > MAX_MENUBAR_DEPTH {
+        return Err(MenuBarError::DepthExceeded);
+    }
+    let mut normalized = Vec::with_capacity(items.len());
+    for item in items {
+        *total_items = total_items.saturating_add(1);
+        if *total_items > MAX_MENUBAR_ITEMS {
+            return Err(MenuBarError::TooManyItems {
+                count: *total_items,
+            });
+        }
+        check_menubar_string("item title", &item.title, MAX_MENUBAR_TITLE_BYTES, true)?;
+        let shortcut = match item.shortcut {
+            None => None,
+            Some(shortcut) if shortcut.is_empty() => None,
+            Some(shortcut) => {
+                check_menubar_string(
+                    "item shortcut",
+                    &shortcut,
+                    MAX_MENUBAR_SHORTCUT_BYTES,
+                    false,
+                )?;
+                Some(shortcut)
+            }
+        };
+        let children = if item.children.is_empty() {
+            Vec::new()
+        } else {
+            normalize_menu_items(item.children, depth + 1, total_items)?
+        };
+        normalized.push(MenuItem {
+            title: item.title,
+            enabled: item.enabled,
+            shortcut,
+            children,
+        });
+    }
+    Ok(normalized)
 }
 
 fn check_snapshot_string(

@@ -733,6 +733,7 @@ fn launch_hook_enqueues_on_the_vm_service_and_reports_refusals() {
             clipboard_policy_handle: None,
             dns_policy_handle: None,
             windows_feed: None,
+            menubar_feed: None,
             apps_jobs: Some(service.clone()),
             drag_in: None,
         },

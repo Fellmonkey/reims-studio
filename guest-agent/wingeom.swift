@@ -17,6 +17,20 @@
 //   space  {"v":2,"type":"space","space_id":N}
 // `seq` starts at 0 for hello and increments for every emitted line.
 //
+// When Accessibility is trusted (`AXIsProcessTrusted()`), --v2 also emits a
+// separate menu bar feed line (omitted entirely while untrusted):
+//   menubar {"v":1,"type":"menubar","inst":"<same 8 hex>","seq":M,"t":<ms>,
+//            "pid":P,"bundle":"...","app":"...","menus":[{"title":"...",
+//            "enabled":true,"items":[{"title":"...","enabled":true,
+//            "shortcut":"⇧⌘N"?,"children":[...]?}]}]}
+// Menu `seq` starts at 1 and is independent of the window `seq`/tracking.
+// Limits: <=32 menus, <=512 item nodes (excluding top-level menus), item
+// depth <=4, titles <=128 UTF-8 bytes (empty allowed), shortcuts <=32 bytes;
+// encoded menu lines are trimmed to <=64 KiB. The front app menu bar is
+// polled about twice a second with bounded extraction; content changes emit
+// immediately, unchanged content refreshes at least every 2 s, and a front
+// app/pid/menu change reemits.
+//
 // Cadence: NSWorkspace notifications emit their event immediately and
 // trigger an immediate poll; otherwise poll runs at 20 Hz for 2 s after any
 // poll-result change or event, then drops to 4 Hz. Deltas are computed
@@ -231,6 +245,54 @@ struct WingeomMenuBar: Equatable {
     }
 }
 
+struct WingeomMenuItem: Equatable {
+    let title: String
+    let enabled: Bool
+    let shortcut: String?
+    let children: [WingeomMenuItem]
+
+    func jsonObject() -> [String: Any] {
+        var object: [String: Any] = ["title": title, "enabled": enabled]
+        if let shortcut = shortcut, !shortcut.isEmpty {
+            object["shortcut"] = shortcut
+        }
+        if !children.isEmpty {
+            object["children"] = children.map { $0.jsonObject() }
+        }
+        return object
+    }
+}
+
+struct WingeomMenu: Equatable {
+    let title: String
+    let enabled: Bool
+    let items: [WingeomMenuItem]
+
+    func jsonObject() -> [String: Any] {
+        return [
+            "title": title,
+            "enabled": enabled,
+            "items": items.map { $0.jsonObject() },
+        ]
+    }
+}
+
+struct WingeomMenuState: Equatable {
+    let pid: Int32
+    let bundle: String
+    let app: String
+    let menus: [WingeomMenu]
+
+    func jsonObject() -> [String: Any] {
+        return [
+            "pid": Int(pid),
+            "bundle": bundle,
+            "app": app,
+            "menus": menus.map { $0.jsonObject() },
+        ]
+    }
+}
+
 struct WingeomState: Equatable {
     let dispW: Int
     let dispH: Int
@@ -248,6 +310,195 @@ enum DeltaOutcome {
     case skipped
 }
 
+// MARK: - Accessibility menu bar
+
+func axMenuCopyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    if AXUIElementCopyAttributeValue(element, attribute as CFString, &value) != .success {
+        return nil
+    }
+    return value
+}
+
+func axMenuChildren(_ element: AXUIElement) -> [AXUIElement] {
+    guard let raw = axMenuCopyAttribute(element, kAXChildrenAttribute),
+          let children = raw as? [AXUIElement] else {
+        return []
+    }
+    return children
+}
+
+func axMenuText(_ element: AXUIElement, _ attribute: String, maxBytes: Int) -> String {
+    guard let raw = axMenuCopyAttribute(element, attribute),
+          let value = raw as? String else {
+        return ""
+    }
+    return cleanString(value, maxBytes: maxBytes)
+}
+
+func axMenuBool(_ element: AXUIElement, _ attribute: String) -> Bool? {
+    guard let raw = axMenuCopyAttribute(element, attribute) else { return nil }
+    if let number = raw as? NSNumber { return number.boolValue }
+    if let value = raw as? Bool { return value }
+    return nil
+}
+
+func axMenuInt(_ element: AXUIElement, _ attribute: String) -> Int? {
+    guard let raw = axMenuCopyAttribute(element, attribute) else { return nil }
+    if let number = raw as? NSNumber { return number.intValue }
+    return nil
+}
+
+func menuShortcutDisplay(_ element: AXUIElement) -> String? {
+    let rawChar = axMenuText(element, kAXMenuItemCmdCharAttribute, maxBytes: 16)
+    if rawChar.isEmpty { return nil }
+    let modifiers = axMenuInt(element, kAXMenuItemCmdModifiersAttribute) ?? 0
+    var prefix = ""
+    if modifiers & 4 != 0 { prefix += "⌃" }
+    if modifiers & 2 != 0 { prefix += "⌥" }
+    if modifiers & 1 != 0 { prefix += "⇧" }
+    if modifiers & 8 == 0 { prefix += "⌘" }
+    let display = cleanString(prefix + rawChar.uppercased(), maxBytes: 32)
+    return display.isEmpty ? nil : display
+}
+
+func menuItemNode(
+    _ element: AXUIElement,
+    depth: Int,
+    budget: inout Int
+) -> WingeomMenuItem? {
+    if depth > WingeomV2.maxMenuDepth || budget <= 0 { return nil }
+    budget -= 1
+    let title = axMenuText(element, kAXTitleAttribute, maxBytes: WingeomV2.maxMenuTitleBytes)
+    let enabled = axMenuBool(element, kAXEnabledAttribute) ?? true
+    let shortcut = menuShortcutDisplay(element)
+    var children: [WingeomMenuItem] = []
+    if depth < WingeomV2.maxMenuDepth && budget > 0 {
+        children = menuItems(in: element, depth: depth + 1, budget: &budget)
+    }
+    return WingeomMenuItem(
+        title: title,
+        enabled: enabled,
+        shortcut: shortcut,
+        children: children
+    )
+}
+
+func menuItems(
+    in element: AXUIElement,
+    depth: Int,
+    budget: inout Int
+) -> [WingeomMenuItem] {
+    var result: [WingeomMenuItem] = []
+    for child in axMenuChildren(element) {
+        if budget <= 0 { break }
+        let role = axMenuText(child, kAXRoleAttribute, maxBytes: 64)
+        if role == "AXMenu" {
+            result.append(contentsOf: menuItems(in: child, depth: depth, budget: &budget))
+        } else if role == "AXMenuItem" || role.isEmpty {
+            if let item = menuItemNode(child, depth: depth, budget: &budget) {
+                result.append(item)
+            }
+        }
+    }
+    return result
+}
+
+func sampleMenuBar() -> WingeomMenuState? {
+    guard let running = NSWorkspace.shared.frontmostApplication else { return nil }
+    let pid = running.processIdentifier
+    if pid <= 0 { return nil }
+    let bundle = cleanString(running.bundleIdentifier, maxBytes: 128)
+    var app = cleanString(running.localizedName, maxBytes: 128)
+    if app.isEmpty { app = bundle.isEmpty ? "?" : bundle }
+    let application = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetMessagingTimeout(application, 0.5)
+    guard let rawBar = axMenuCopyAttribute(application, kAXMenuBarAttribute) else { return nil }
+    let menuBar = unsafeBitCast(rawBar, to: AXUIElement.self)
+    _ = AXUIElementSetMessagingTimeout(menuBar, 0.5)
+    var budget = WingeomV2.maxMenuItems
+    var menus: [WingeomMenu] = []
+    for barItem in axMenuChildren(menuBar) {
+        if menus.count >= WingeomV2.maxMenus { break }
+        let title = axMenuText(barItem, kAXTitleAttribute, maxBytes: WingeomV2.maxMenuTitleBytes)
+        let enabled = axMenuBool(barItem, kAXEnabledAttribute) ?? true
+        let items = menuItems(in: barItem, depth: 1, budget: &budget)
+        menus.append(WingeomMenu(title: title, enabled: enabled, items: items))
+        if budget <= 0 { break }
+    }
+    return WingeomMenuState(pid: pid, bundle: bundle, app: app, menus: menus)
+}
+
+func menuBarObject(_ state: WingeomMenuState, inst: String, seq: UInt64) -> [String: Any] {
+    var object = state.jsonObject()
+    object["v"] = 1
+    object["type"] = "menubar"
+    object["inst"] = inst
+    object["seq"] = Int(seq)
+    object["t"] = nowMs()
+    return object
+}
+
+func removeLastMenuItem(from items: inout [WingeomMenuItem]) -> Bool {
+    guard !items.isEmpty else { return false }
+    let last = items[items.count - 1]
+    if !last.children.isEmpty {
+        var children = last.children
+        if removeLastMenuItem(from: &children) {
+            items[items.count - 1] = WingeomMenuItem(
+                title: last.title,
+                enabled: last.enabled,
+                shortcut: last.shortcut,
+                children: children
+            )
+            return true
+        }
+    }
+    items.removeLast()
+    return true
+}
+
+func trimLastMenuItem(in menus: inout [WingeomMenu]) -> Bool {
+    guard !menus.isEmpty else { return false }
+    for index in stride(from: menus.count - 1, through: 0, by: -1) {
+        if menus[index].items.isEmpty { continue }
+        var items = menus[index].items
+        if removeLastMenuItem(from: &items) {
+            menus[index] = WingeomMenu(
+                title: menus[index].title,
+                enabled: menus[index].enabled,
+                items: items
+            )
+            return true
+        }
+    }
+    return false
+}
+
+func fitMenuState(
+    _ state: WingeomMenuState,
+    inst: String,
+    seq: UInt64
+) -> WingeomMenuState? {
+    var menus = state.menus
+    while true {
+        let candidate = WingeomMenuState(
+            pid: state.pid,
+            bundle: state.bundle,
+            app: state.app,
+            menus: menus
+        )
+        if let body = encodeObject(menuBarObject(candidate, inst: inst, seq: seq)),
+           body.count + 1 <= WingeomV2.menuLineLimit - 32 {
+            return candidate
+        }
+        if !trimLastMenuItem(in: &menus) {
+            if menus.isEmpty { return nil }
+            menus.removeLast()
+        }
+    }
+}
+
 // MARK: - v2 engine
 
 final class WingeomV2: @unchecked Sendable {
@@ -259,6 +510,14 @@ final class WingeomV2: @unchecked Sendable {
     static let snapInterval: TimeInterval = 30.0
     static let heartbeatInterval: TimeInterval = 1.0
     static let maxWindows = 256
+    static let menuPollInterval: TimeInterval = 0.5
+    static let menuRefreshInterval: TimeInterval = 2.0
+    static let maxMenus = 32
+    static let maxMenuItems = 512
+    static let maxMenuDepth = 4
+    static let maxMenuTitleBytes = 128
+    static let maxMenuShortcutBytes = 32
+    static let menuLineLimit = 64 * 1024
 
     let inst: String
     let agentPid: pid_t
@@ -272,6 +531,10 @@ final class WingeomV2: @unchecked Sendable {
     var timer: Timer?
     var lastDisp: (w: Int, h: Int) = (1, 1)
     var appCache: [Int32: (bundle: String, app: String)] = [:]
+    var menuSeq: UInt64 = 1
+    var lastMenuState: WingeomMenuState?
+    var lastMenuEmitAt: TimeInterval = 0
+    var lastMenuPollAt: TimeInterval = 0
 
     init(agentPid: pid_t) {
         self.agentPid = agentPid
@@ -381,8 +644,45 @@ final class WingeomV2: @unchecked Sendable {
                 }
             }
         }
+        let menuNow = currentTime()
+        if menuNow - lastMenuPollAt >= WingeomV2.menuPollInterval {
+            lastMenuPollAt = menuNow
+            pollMenuBar(now: menuNow)
+        }
         let active = currentTime() - lastChangeAt < WingeomV2.activeWindow
         scheduleNext(after: active ? WingeomV2.activeInterval : WingeomV2.idleInterval)
+    }
+
+    // MARK: Menu bar feed
+
+    func pollMenuBar(now: TimeInterval) {
+        guard AXIsProcessTrusted() else {
+            lastMenuState = nil
+            return
+        }
+        guard let state = sampleMenuBar(),
+              let fitted = fitMenuState(state, inst: inst, seq: menuSeq) else {
+            lastMenuState = nil
+            return
+        }
+        if lastMenuState != fitted || now - lastMenuEmitAt >= WingeomV2.menuRefreshInterval {
+            if sendMenubar(fitted) {
+                lastMenuState = fitted
+                lastMenuEmitAt = now
+            }
+        }
+    }
+
+    func sendMenubar(_ state: WingeomMenuState) -> Bool {
+        guard let body = encodeObject(menuBarObject(state, inst: inst, seq: menuSeq)) else {
+            return false
+        }
+        var line = body
+        line.append(0x0A)
+        if line.count > WingeomV2.menuLineLimit { return false }
+        if !writeAll(line) { exit(0) }
+        menuSeq += 1
+        return true
     }
 
     // MARK: Sampling

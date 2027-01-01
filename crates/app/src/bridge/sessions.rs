@@ -145,6 +145,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         crate::bridge::windows::now_unix_ms(),
     );
     let windows_feed = setup.windows_feed.clone();
+    let menubar_feed = setup.menubar_feed.clone();
     let guest_tools_handle = setup.config.guest_tools_handle();
     let clipboard_policy_handle = setup.config.clipboard_policy_handle();
     let dns_policy_handle = setup.config.dns_policy_handle();
@@ -163,6 +164,7 @@ pub(crate) fn start_for_vm(studio: &mut Studio, vm_name: &str, active: bool) -> 
         clipboard_policy_handle: Some(clipboard_policy_handle.clone()),
         dns_policy_handle: Some(dns_policy_handle.clone()),
         windows_feed: Some(windows_feed),
+        menubar_feed: Some(menubar_feed),
         apps_jobs: setup.apps_jobs.clone(),
         drag_in,
     };
@@ -223,6 +225,30 @@ pub(crate) fn active_windows_feed(
     studio: &Studio,
 ) -> Option<crate::bridge::windows::BridgeWindowsFeed> {
     windows_feed(studio, &studio.vm.name)
+}
+
+/// The `/menubar` v1 AX menu bar feed attached to `vm_name`'s running bridge
+/// session, when the session exists and was built with a feed.
+pub(crate) fn menubar_feed(
+    studio: &Studio,
+    vm_name: &str,
+) -> Option<crate::bridge::menubar::BridgeMenubarFeed> {
+    studio.bridge.vms.get(vm_name)?.menubar_feed.clone()
+}
+
+/// The `/menubar` v1 AX menu bar feed attached to the active VM's bridge
+/// session.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by tests and the upcoming native menu bar presentation"
+    )
+)]
+pub(crate) fn active_menubar_feed(
+    studio: &Studio,
+) -> Option<crate::bridge::menubar::BridgeMenubarFeed> {
+    menubar_feed(studio, &studio.vm.name)
 }
 
 /// The app-jobs service attached to `vm_name`'s running bridge session.

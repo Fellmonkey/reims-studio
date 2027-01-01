@@ -1332,6 +1332,7 @@ mod tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: None,
+                menubar_feed: None,
                 apps_jobs: Some(service),
                 drag_in: None,
             },

@@ -437,6 +437,23 @@ returns `stale`, `age_ms`, `revision` and the merged snapshot). The legacy
 `/active-window` route remains for the dashboard's frontmost app and window
 count.
 
+**Guest menu bar feed.** When Accessibility is trusted, the same `wingeom` v2
+helper also emits separate full-snapshot NDJSON lines
+(`{"v":1,"type":"menubar",...}`) for the frontmost application's AX menu bar
+(title, enabled, optional display shortcut and nested children), bounded to 32
+menus, 512 item nodes, item depth 4, 128-byte titles, 32-byte shortcuts and a
+64 KiB line, with its own menu sequence independent of `/windows`. The guest
+agent recognises the separate envelope and forwards those lines raw to
+`POST /menubar`; they never enter the window tracker or `/windows`. The
+bridge's `MenubarFeed` (128 KiB body cap) accepts strict v1 full snapshots
+only: a new helper instance resets the state, a sequence at or below the last
+accepted one is refused as stale (`409 {"error":"stale_seq"}`), bad JSON or
+schema violations answer `400`, and oversized bodies answer `413`. Freshness
+expires after 3 s and `GET /menubar` returns the snapshot with `stale`,
+`age_ms` and `revision`. The feed is optional on `BridgeConfig`; without one
+both `/menubar` routes answer `503`. The strict `/windows` v2 schema and merge
+rules are unchanged.
+
 **Guest app jobs.** `crates/guest-bridge/src/apps_jobs.rs` implements two
 independent in-memory job channels selected by the bearer-gated routes
 `GET /apps/poll` + `POST /apps/result` (user channel) and

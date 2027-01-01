@@ -13,6 +13,7 @@ mod drop_files;
 mod file_delivery;
 mod headless;
 mod ime;
+pub(crate) mod menubar;
 pub(crate) mod migrate;
 pub(crate) mod service;
 pub(crate) mod sessions;

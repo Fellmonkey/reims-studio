@@ -27,6 +27,7 @@ mod dav;
 mod dav_propfind;
 mod host_drag;
 mod http;
+mod menubar;
 mod server;
 mod windows;
 
@@ -53,6 +54,10 @@ pub use host_drag::{
     HostDragHandler, HostDragPhase, MAX_DRAG_IN_FILES, MAX_HOST_DRAG_BYTES, MAX_HOST_DRAG_PATHS,
 };
 pub use http::base64_encode;
+pub use menubar::{
+    MAX_MENUBAR_BYTES, MENUBAR_STALE_AFTER_MS, MenuBarApply, MenuBarFeed, MenuBarFeedView,
+    MenubarApply, MenubarFeed, MenubarFeedView,
+};
 pub use reims_core::contracts::{
     MAX_FILE_NAME_BYTES, is_clipboard_name_char, is_valid_clipboard_name,
 };
@@ -330,6 +335,10 @@ pub struct BridgeConfig {
     /// `/windows` v2 feed (see [`BridgeConfig::with_windows_feed`]);
     /// `None` makes both `/windows` routes answer `503`.
     pub windows_feed: Option<WindowsFeed>,
+    /// `/menubar` v1 guest AX menu bar feed (see
+    /// [`BridgeConfig::with_menubar_feed`]); `None` makes both `/menubar`
+    /// routes answer `503`.
+    pub menubar_feed: Option<MenubarFeed>,
     /// Allowlisted app-jobs service (see [`BridgeConfig::with_apps_jobs`]);
     /// `None` makes every `/apps/*` route answer `503`.
     pub apps_jobs: Option<AppsJobService>,
@@ -400,6 +409,7 @@ impl BridgeConfig {
             dns_policy: Arc::new(RwLock::new(DnsConfig::off())),
             dns_resolver: None,
             windows_feed: None,
+            menubar_feed: None,
             apps_jobs: None,
         }
     }
@@ -883,6 +893,8 @@ struct State {
     dns_resolver: Option<Arc<dyn DnsResolver>>,
     /// `/windows` v2 feed; `None` answers both `/windows` routes `503`.
     windows_feed: Option<crate::WindowsFeed>,
+    /// `/menubar` v1 feed; `None` answers both `/menubar` routes `503`.
+    menubar_feed: Option<crate::MenubarFeed>,
     /// Allowlisted app-jobs service; `None` answers `/apps/*` routes `503`.
     pub(crate) apps_jobs: Option<AppsJobService>,
 }

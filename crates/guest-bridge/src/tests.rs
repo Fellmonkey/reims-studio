@@ -12,6 +12,7 @@ mod folder_guard;
 mod http_units;
 mod limits;
 mod longpoll;
+mod menubar;
 mod slot_arbitration;
 mod tools;
 mod windows;

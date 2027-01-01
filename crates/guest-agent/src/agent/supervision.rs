@@ -15,10 +15,10 @@
 //! `wingeom` runs as `wingeom --v2` with stdin closed and stdout on a
 //! pipe read by a reader thread: complete NDJSON lines are classified
 //! by [`super::wingeom::WingeomFeed`] and queued in order to a poster
-//! task that sends them to `POST /windows` (and legacy summaries to
-//! `POST /active-window`). A failed or exited helper is respawned on
-//! the agent tick with exponential backoff (1 s doubling up to 30 s,
-//! reset once it has stayed up for 10 s).
+//! task that sends them to `POST /windows`, separate menu bar lines to
+//! `POST /menubar` (and legacy summaries to `POST /active-window`). A failed
+//! or exited helper is respawned on the agent tick with exponential backoff
+//! (1 s doubling up to 30 s, reset once it has stayed up for 10 s).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use super::wingeom::{NdjsonFramer, WindowsPostGate, WingeomFeed};
+use super::wingeom::{MenubarPostGate, NdjsonFramer, WindowsPostGate, WingeomFeed};
 
 /// First respawn delay after a wingeom child died or failed to spawn.
 #[cfg(unix)]
@@ -185,6 +185,8 @@ fn pidfile_helper_alive(pidfile: &Path, bin: &Path) -> bool {
 enum PostItem {
     /// A v2 NDJSON line for `POST /windows`.
     Windows(String),
+    /// A v1 menu bar NDJSON line for `POST /menubar`.
+    Menubar(String),
     /// A legacy `POST /active-window` body (v2 summary or old v1 line).
     ActiveWindow(String),
 }
@@ -207,6 +209,7 @@ fn run_wingeom_reader(
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<PostItem>(WINGEOM_QUEUE_CAPACITY);
     handle.spawn(async move {
         let mut gate = WindowsPostGate::new();
+        let mut menubar_gate = MenubarPostGate::new();
         while let Some(item) = receiver.recv().await {
             match item {
                 PostItem::Windows(line) => {
@@ -216,6 +219,14 @@ fn run_wingeom_reader(
                     }
                     let result = client.post_windows(&line).await;
                     gate.record(now, result.err().and_then(|error| error.status()));
+                }
+                PostItem::Menubar(line) => {
+                    let now = Instant::now();
+                    if !menubar_gate.allow(now) {
+                        continue;
+                    }
+                    let result = client.post_menubar(&line).await;
+                    menubar_gate.record(now, result.err().and_then(|error| error.status()));
                 }
                 PostItem::ActiveWindow(body) => {
                     let _ = client.post_active_window(&body).await;
@@ -238,7 +249,12 @@ fn run_wingeom_reader(
         };
         for line in framer.push(&buffer[..count]) {
             let output = feed.process(&line);
-            if output.post_windows && sender.blocking_send(PostItem::Windows(line)).is_err() {
+            if output.post_windows {
+                if sender.blocking_send(PostItem::Windows(line)).is_err() {
+                    return;
+                }
+            } else if output.post_menubar && sender.blocking_send(PostItem::Menubar(line)).is_err()
+            {
                 return;
             }
             if let Some(summary) = output.active_window

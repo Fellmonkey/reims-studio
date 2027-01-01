@@ -451,3 +451,316 @@ fn window_event_serde_roundtrip() {
     let unknown_type = serde_json::json!({"type": "sleep", "pid": 1});
     assert!(serde_json::from_value::<WindowEvent>(unknown_type).is_err());
 }
+
+fn sample_menu_item(title: &str) -> MenuItem {
+    MenuItem {
+        title: title.to_owned(),
+        enabled: true,
+        shortcut: None,
+        children: Vec::new(),
+    }
+}
+
+fn sample_menubar_snapshot() -> MenuBarSnapshot {
+    MenuBarSnapshot {
+        seq: 1,
+        inst: "3fa9c2d1".to_owned(),
+        t: 1_767_225_600_012,
+        pid: 412,
+        bundle: "com.apple.Terminal".to_owned(),
+        app: "Terminal".to_owned(),
+        menus: vec![
+            MenuBarMenu {
+                title: "File".to_owned(),
+                enabled: true,
+                items: vec![
+                    MenuItem {
+                        title: "New Window".to_owned(),
+                        enabled: true,
+                        shortcut: Some("⇧⌘N".to_owned()),
+                        children: Vec::new(),
+                    },
+                    MenuItem {
+                        title: String::new(),
+                        enabled: false,
+                        shortcut: None,
+                        children: vec![MenuItem {
+                            title: "Open…".to_owned(),
+                            enabled: true,
+                            shortcut: Some("⌘O".to_owned()),
+                            children: Vec::new(),
+                        }],
+                    },
+                ],
+            },
+            MenuBarMenu {
+                title: "Help".to_owned(),
+                enabled: false,
+                items: vec![sample_menu_item("Terminal Help")],
+            },
+        ],
+        received_at_ms: 9_999,
+    }
+}
+
+#[test]
+fn menubar_snapshot_normalizes_and_serializes_wire_shape() {
+    let mut snapshot = sample_menubar_snapshot();
+    snapshot.menus[1].items[0].shortcut = Some(String::new());
+    let normalized = snapshot.normalized().expect("valid menubar snapshot");
+    assert_eq!(normalized.received_at_ms, 9_999);
+    assert!(normalized.menus[1].items[0].shortcut.is_none());
+    assert_eq!(
+        normalized.menus[0].items[1].children[0].shortcut.as_deref(),
+        Some("⌘O")
+    );
+
+    let value = serde_json::to_value(&normalized).unwrap();
+    assert!(value.get("received_at_ms").is_none());
+    assert!(value.get("v").is_none());
+    assert!(value.get("type").is_none());
+    assert_eq!(value["menus"][0]["items"][0]["shortcut"], "⇧⌘N");
+    assert!(
+        value["menus"][0]["items"][0].get("children").is_none(),
+        "empty children are omitted"
+    );
+    assert!(
+        value["menus"][1]["items"][0].get("shortcut").is_none(),
+        "empty shortcut is omitted after normalization"
+    );
+    assert_eq!(
+        value["menus"][0]["items"][1]["children"][0]["title"],
+        "Open…"
+    );
+
+    let back: MenuBarSnapshot = serde_json::from_value(value).unwrap();
+    let mut expected = normalized;
+    expected.received_at_ms = 0;
+    assert_eq!(back, expected);
+
+    let mut minimal: serde_json::Value = serde_json::to_value(&expected).unwrap();
+    minimal["extra"] = serde_json::json!(true);
+    assert!(
+        serde_json::from_value::<MenuBarSnapshot>(minimal).is_err(),
+        "unknown fields are rejected"
+    );
+
+    let mut nested_unknown = serde_json::to_value(&expected).unwrap();
+    nested_unknown["menus"][0]["items"][0]["extra"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<MenuBarSnapshot>(nested_unknown).is_err());
+    let mut menu_unknown = serde_json::to_value(&expected).unwrap();
+    menu_unknown["menus"][0]["extra"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<MenuBarSnapshot>(menu_unknown).is_err());
+}
+
+#[test]
+fn menubar_snapshot_rejects_bad_inst_seq_pid_and_strings() {
+    for inst in ["", "3fa9c2d", "3fa9c2d1a", "zzzzzzzz", "3fa9c2d\u{1}"] {
+        let mut snapshot = sample_menubar_snapshot();
+        snapshot.inst = inst.to_owned();
+        assert_eq!(
+            snapshot.normalized().unwrap_err(),
+            MenuBarError::InvalidInst,
+            "inst {inst:?}"
+        );
+    }
+    let mut upper = sample_menubar_snapshot();
+    upper.inst = "3FA9C2D1".to_owned();
+    assert!(upper.normalized().is_ok(), "hex case is accepted");
+
+    let mut zero_seq = sample_menubar_snapshot();
+    zero_seq.seq = 0;
+    assert_eq!(zero_seq.normalized().unwrap_err(), MenuBarError::InvalidSeq);
+
+    for pid in [0, -1, i32::MIN] {
+        let mut snapshot = sample_menubar_snapshot();
+        snapshot.pid = pid;
+        assert_eq!(
+            snapshot.normalized().unwrap_err(),
+            MenuBarError::InvalidPid { pid }
+        );
+    }
+
+    let mut empty_bundle = sample_menubar_snapshot();
+    empty_bundle.bundle.clear();
+    assert!(empty_bundle.normalized().is_ok(), "bundle may be empty");
+
+    let mut long_bundle = sample_menubar_snapshot();
+    long_bundle.bundle = "b".repeat(129);
+    assert_eq!(
+        long_bundle.normalized().unwrap_err(),
+        MenuBarError::StringTooLong {
+            field: "bundle",
+            limit: 128
+        }
+    );
+    let mut control_bundle = sample_menubar_snapshot();
+    control_bundle.bundle = "com.apple.\tX".to_owned();
+    assert_eq!(
+        control_bundle.normalized().unwrap_err(),
+        MenuBarError::ControlCharacter { field: "bundle" }
+    );
+
+    for app in ["", "   ", "\t"] {
+        let mut snapshot = sample_menubar_snapshot();
+        snapshot.app = app.to_owned();
+        assert!(matches!(
+            snapshot.normalized().unwrap_err(),
+            MenuBarError::EmptyField { field: "app" } | MenuBarError::ControlCharacter { .. }
+        ));
+    }
+    let mut long_app = sample_menubar_snapshot();
+    long_app.app = "a".repeat(129);
+    assert_eq!(
+        long_app.normalized().unwrap_err(),
+        MenuBarError::StringTooLong {
+            field: "app",
+            limit: 128
+        }
+    );
+
+    let mut long_menu_title = sample_menubar_snapshot();
+    long_menu_title.menus[0].title = "m".repeat(129);
+    assert_eq!(
+        long_menu_title.normalized().unwrap_err(),
+        MenuBarError::StringTooLong {
+            field: "menu title",
+            limit: 128
+        }
+    );
+    let mut control_menu_title = sample_menubar_snapshot();
+    control_menu_title.menus[0].title = "Bad\nTitle".to_owned();
+    assert_eq!(
+        control_menu_title.normalized().unwrap_err(),
+        MenuBarError::ControlCharacter {
+            field: "menu title"
+        }
+    );
+
+    let mut long_item_title = sample_menubar_snapshot();
+    long_item_title.menus[0].items[0].title = "i".repeat(129);
+    assert_eq!(
+        long_item_title.normalized().unwrap_err(),
+        MenuBarError::StringTooLong {
+            field: "item title",
+            limit: 128
+        }
+    );
+    let mut control_item_title = sample_menubar_snapshot();
+    control_item_title.menus[0].items[0].title = "Bad\rTitle".to_owned();
+    assert_eq!(
+        control_item_title.normalized().unwrap_err(),
+        MenuBarError::ControlCharacter {
+            field: "item title"
+        }
+    );
+    let mut empty_item_title = sample_menubar_snapshot();
+    empty_item_title.menus[0].items[0].title.clear();
+    assert!(
+        empty_item_title.normalized().is_ok(),
+        "empty titles are allowed for separators"
+    );
+
+    let mut long_shortcut = sample_menubar_snapshot();
+    long_shortcut.menus[0].items[0].shortcut = Some("s".repeat(33));
+    assert_eq!(
+        long_shortcut.normalized().unwrap_err(),
+        MenuBarError::StringTooLong {
+            field: "item shortcut",
+            limit: 32
+        }
+    );
+    let mut control_shortcut = sample_menubar_snapshot();
+    control_shortcut.menus[0].items[0].shortcut = Some("⌘\nN".to_owned());
+    assert_eq!(
+        control_shortcut.normalized().unwrap_err(),
+        MenuBarError::ControlCharacter {
+            field: "item shortcut"
+        }
+    );
+    let mut exact_limits = sample_menubar_snapshot();
+    exact_limits.bundle = "b".repeat(128);
+    exact_limits.app = "a".repeat(128);
+    exact_limits.menus[0].title = "t".repeat(128);
+    exact_limits.menus[0].items[0].title = "i".repeat(128);
+    exact_limits.menus[0].items[0].shortcut = Some("s".repeat(32));
+    assert!(exact_limits.normalized().is_ok(), "limits are inclusive");
+}
+
+#[test]
+fn menubar_snapshot_enforces_menu_item_and_depth_limits() {
+    let mut too_many_menus = sample_menubar_snapshot();
+    too_many_menus.menus = (0..=MAX_MENUBAR_MENUS)
+        .map(|index| MenuBarMenu {
+            title: format!("M{index}"),
+            enabled: true,
+            items: Vec::new(),
+        })
+        .collect();
+    assert_eq!(
+        too_many_menus.normalized().unwrap_err(),
+        MenuBarError::TooManyMenus {
+            count: MAX_MENUBAR_MENUS + 1
+        }
+    );
+    let mut max_menus = sample_menubar_snapshot();
+    max_menus.menus = (0..MAX_MENUBAR_MENUS)
+        .map(|index| MenuBarMenu {
+            title: format!("M{index}"),
+            enabled: true,
+            items: Vec::new(),
+        })
+        .collect();
+    assert!(max_menus.normalized().is_ok(), "menu limit is inclusive");
+
+    let mut too_many_items = sample_menubar_snapshot();
+    too_many_items.menus = vec![MenuBarMenu {
+        title: "File".to_owned(),
+        enabled: true,
+        items: (0..=MAX_MENUBAR_ITEMS)
+            .map(|_| sample_menu_item("item"))
+            .collect(),
+    }];
+    assert_eq!(
+        too_many_items.normalized().unwrap_err(),
+        MenuBarError::TooManyItems {
+            count: MAX_MENUBAR_ITEMS + 1
+        }
+    );
+
+    fn nested_item(depth: usize) -> MenuItem {
+        let mut item = sample_menu_item("level");
+        if depth > 1 {
+            item.children.push(nested_item(depth - 1));
+        }
+        item
+    }
+    let mut at_limit = sample_menubar_snapshot();
+    at_limit.menus = vec![MenuBarMenu {
+        title: "File".to_owned(),
+        enabled: true,
+        items: vec![nested_item(MAX_MENUBAR_DEPTH)],
+    }];
+    assert!(at_limit.normalized().is_ok(), "depth limit is inclusive");
+
+    let mut too_deep = sample_menubar_snapshot();
+    too_deep.menus = vec![MenuBarMenu {
+        title: "File".to_owned(),
+        enabled: true,
+        items: vec![nested_item(MAX_MENUBAR_DEPTH + 1)],
+    }];
+    assert_eq!(
+        too_deep.normalized().unwrap_err(),
+        MenuBarError::DepthExceeded
+    );
+
+    let mut exact_items = sample_menubar_snapshot();
+    exact_items.menus = vec![MenuBarMenu {
+        title: "File".to_owned(),
+        enabled: true,
+        items: (0..MAX_MENUBAR_ITEMS)
+            .map(|_| sample_menu_item("item"))
+            .collect(),
+    }];
+    assert!(exact_items.normalized().is_ok(), "item limit is inclusive");
+}

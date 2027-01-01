@@ -368,6 +368,7 @@ mod tests {
                 clipboard_policy_handle: None,
                 dns_policy_handle: None,
                 windows_feed: Some(wrapper.clone()),
+                menubar_feed: None,
                 apps_jobs: None,
                 drag_in: None,
             },

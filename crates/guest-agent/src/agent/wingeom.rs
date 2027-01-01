@@ -8,14 +8,16 @@
 //! * [`NdjsonFramer`] splits arbitrary stdout chunks into complete lines,
 //!   dropping lines over the 120 KiB wire cap and invalid UTF-8;
 //! * [`WingeomFeed`] validates each v2 envelope and decides what to forward:
-//!   every valid v2 line goes to `POST /windows`, old v1 lines (from a
-//!   pre-v2 helper binary) go to the legacy `POST /active-window` unchanged,
-//!   and snapshots/deltas also produce a compact `POST /active-window`
-//!   summary (front app + window count) when that summary changes;
+//!   every valid v2 line goes to `POST /windows`, separate
+//!   `{"v":1,"type":"menubar",...}` menu bar lines go raw to `POST /menubar`
+//!   without touching the window tracker, old v1 lines (from a pre-v2 helper
+//!   binary) go to the legacy `POST /active-window` unchanged, and
+//!   snapshots/deltas also produce a compact `POST /active-window` summary
+//!   (front app + window count) when that summary changes;
 //! * [`WindowsPostGate`] pauses `POST /windows` for a few seconds when the
 //!   bridge answers `404`/`503` (an older bridge or a disabled feed) so a
 //!   v2 helper does not hammer a missing route while legacy summaries keep
-//!   flowing.
+//!   flowing; [`MenubarPostGate`] applies the same backoff to `/menubar`.
 //!
 //! All state transitions are deterministic, so the fixture sequence
 //! `crates/stream/tests/fixtures/wingeom.ndjson` can be replayed in tests.
@@ -36,6 +38,8 @@ pub const MAX_ACTIVE_WINDOW_BYTES: usize = 16 * 1024;
 pub const MAX_WINDOWS: usize = 256;
 /// Pause applied to `POST /windows` after a `404` or `503` response.
 pub const WINDOWS_UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(5);
+/// Pause applied to `POST /menubar` after a `404` or `503` response.
+pub const MENUBAR_UNSUPPORTED_BACKOFF: Duration = WINDOWS_UNSUPPORTED_BACKOFF;
 
 /// Splits arbitrary stdout byte chunks into complete NDJSON lines.
 ///
@@ -105,6 +109,8 @@ impl NdjsonFramer {
 pub struct FeedOutput {
     /// Forward the raw framed line to `POST /windows`.
     pub post_windows: bool,
+    /// Forward the raw framed line to `POST /menubar`.
+    pub post_menubar: bool,
     /// Optional `POST /active-window` body (v2 summary or legacy v1 line).
     pub active_window: Option<String>,
 }
@@ -145,6 +151,10 @@ impl WindowsPostGate {
     }
 }
 
+/// Gate for `POST /menubar`, sharing the `404`/`503` backoff behaviour of
+/// [`WindowsPostGate`] so an older bridge gets silent backoff.
+pub type MenubarPostGate = WindowsPostGate;
+
 /// Stateful per-line classifier for the helper's stdout stream.
 #[derive(Debug, Default)]
 pub struct WingeomFeed {
@@ -170,11 +180,24 @@ impl WingeomFeed {
             if is_legacy_v1(object) && line.len() <= MAX_ACTIVE_WINDOW_BYTES {
                 return FeedOutput {
                     post_windows: false,
+                    post_menubar: false,
                     active_window: Some(line.to_owned()),
                 };
             }
             return FeedOutput::default();
         };
+        if version.as_u64() == Some(1) {
+            if object.get("type").and_then(Value::as_str) == Some("menubar")
+                && line.len() <= MAX_LINE_BYTES
+            {
+                return FeedOutput {
+                    post_windows: false,
+                    post_menubar: true,
+                    active_window: None,
+                };
+            }
+            return FeedOutput::default();
+        }
         if version.as_u64() != Some(2) {
             return FeedOutput::default();
         }
@@ -198,6 +221,7 @@ impl WingeomFeed {
         };
         let mut output = FeedOutput {
             post_windows: true,
+            post_menubar: false,
             active_window: None,
         };
         let updated = match kind {
