@@ -1,6 +1,47 @@
 use crate::CtlClient;
 use reims_core::prelude::StreamView;
 
+const CLIPBOARD_GUARD_MARKERS: [&str; 6] = [
+    "win32-clipboard",
+    "qemu-vdagent",
+    "virtserialport",
+    "spicevmc",
+    "clipboard",
+    "vdagent",
+];
+
+/// The launcher's `reims-ctl start` argv must never carry QEMU clipboard
+/// plumbing: a `win32-clipboard` QOM `-object`, a vdagent chardev or
+/// virtio-serial port, spicevmc, or any clipboard-related `-device`/`-chardev`.
+fn assert_no_clipboard_args(context: &str, tokens: &[String]) {
+    assert!(!tokens.is_empty(), "{context}: expected at least one token");
+    for (index, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        for marker in CLIPBOARD_GUARD_MARKERS {
+            assert!(
+                !lower.contains(marker),
+                "{context}: clipboard marker {marker:?} in token {index} {token:?}: {tokens:?}"
+            );
+        }
+        assert!(
+            token != "-object" && !token.starts_with("-object=") && !token.starts_with("-object,"),
+            "{context}: -object could activate a QEMU QOM clipboard object: {tokens:?}"
+        );
+        if matches!(token.as_str(), "-device" | "-chardev") {
+            let value = tokens
+                .get(index + 1)
+                .unwrap_or_else(|| panic!("{context}: {token} is missing its value: {tokens:?}"));
+            let value_lower = value.to_ascii_lowercase();
+            for marker in ["clipboard", "vdagent", "virtserialport", "spicevmc"] {
+                assert!(
+                    !value_lower.contains(marker),
+                    "{context}: {token} {value:?} must not configure a clipboard path: {tokens:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The Window start argv is unchanged; the Stream start argv is
 /// `start <name> --headless --extra-args <vnc fragment>` with repeatable
 /// `--env KEY=VALUE` pairs appended after it.
@@ -123,6 +164,57 @@ fn stream_start_argv_does_not_force_a_display_count_flag() {
             "{forbidden} must not be passed for the default single display: {args:?}"
         );
     }
+}
+
+/// The full Stream `reims-ctl start` token list, its embedded QEMU
+/// `--extra-args`, and its `--env` pairs never activate a second clipboard
+/// path (QOM object, vdagent, virtio-serial port, spicevmc or chardev).
+#[test]
+fn stream_start_argv_never_activates_a_second_clipboard_path() {
+    use crate::stream_profile::{StreamEndpoint, StreamFragment};
+    use reims_core::prelude::VmConfig;
+
+    let config = VmConfig::new("vm1");
+    for endpoint in [
+        StreamEndpoint::unix("/tmp/reims/vnc.sock"),
+        StreamEndpoint::unix("C:/Users/me/Reims Studio/vms/vm1/runtime/vnc.sock"),
+        StreamEndpoint::TcpLoopback { port: 5915 },
+    ] {
+        let fragment = StreamFragment::for_endpoint(&endpoint, &config).expect("fragment");
+        let fragment_tokens = super::fragments::split_tokens(&fragment.extra_args);
+        assert_no_clipboard_args("stream fragment --extra-args", &fragment_tokens);
+        for pair in &fragment.env {
+            assert_no_clipboard_args("stream fragment --env", std::slice::from_ref(pair));
+        }
+
+        let args = super::argv::start_stream_args("vm1", &fragment.extra_args, &fragment.env);
+        assert_no_clipboard_args("stream start argv", &args);
+        let extra_index = args
+            .iter()
+            .position(|arg| arg.as_str() == "--extra-args")
+            .expect("--extra-args flag");
+        let extra_value = args.get(extra_index + 1).expect("--extra-args value");
+        assert_no_clipboard_args(
+            "stream start --extra-args value",
+            &super::fragments::split_tokens(extra_value),
+        );
+        for (index, arg) in args.iter().enumerate() {
+            if arg.as_str() == "--env" {
+                let value = args.get(index + 1).expect("--env value");
+                assert_no_clipboard_args("stream start --env value", std::slice::from_ref(value));
+            }
+        }
+    }
+}
+
+/// The Window-profile start argv stays `start <name>` and never gains QEMU
+/// clipboard plumbing; Window starts still use only the launcher/guest-agent
+/// clipboard path.
+#[test]
+fn window_start_argv_never_activates_a_second_clipboard_path() {
+    let args = super::argv::start_args("vm1");
+    assert_eq!(args, vec![String::from("start"), String::from("vm1")]);
+    assert_no_clipboard_args("window start argv", &args);
 }
 
 /// Stopping a VM removes the ephemeral Stream runtime files and leaves the

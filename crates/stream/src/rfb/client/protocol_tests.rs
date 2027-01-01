@@ -1,6 +1,6 @@
 use super::test_support::*;
 use crate::damage::MAX_DAMAGE_RECTS;
-use crate::rfb::{RfbError, RfbEvent};
+use crate::rfb::{ENCODINGS, RfbError, RfbEvent};
 use crate::types::{FrameBuffer, Rect};
 
 fn region_bounds(region: &crate::damage::DamageRegion) -> Rect {
@@ -518,4 +518,121 @@ fn many_raw_rects_keep_damage_region_bounded() {
         }
         other => panic!("unexpected event {other:?}"),
     }
+}
+
+/// The RFB client must not advertise either clipboard extension: the
+/// extended clipboard pseudo-encoding (0xC0A1E5CE) or the
+/// ClipboardAvailability pseudo-encoding (-318). Advertising either would
+/// opt the Stream connection into a second clipboard path beside the
+/// launcher/guest-agent clipboard.
+#[test]
+fn advertised_encodings_exclude_clipboard_extensions() {
+    const VNC_ENCODING_CLIPBOARD_EXT: i32 = -1_063_131_698; // 0xC0A1E5CE
+    const VNC_ENCODING_CLIPBOARD_AVAILABILITY: i32 = -318;
+
+    let (mut client, _) = new_client(test_config(None, false));
+    let events = feed_ok(&mut client, &handshake_none(64, 48, b"F"));
+    assert_eq!(events, vec![ready_event(64, 48, "F")]);
+    let outgoing = client.poll_outgoing();
+    assert_eq!(outgoing, prefix_none());
+
+    let set_encodings_start = outgoing.len() - (4 + 4 * ENCODINGS.len());
+    let set_encodings = &outgoing[set_encodings_start..];
+    assert_eq!(set_encodings[0], 2, "SetEncodings message type");
+    let count = usize::from(u16::from_be_bytes([set_encodings[2], set_encodings[3]]));
+    assert_eq!(count, ENCODINGS.len());
+    assert_eq!(set_encodings.len(), 4 + 4 * count);
+    let advertised: Vec<i32> = set_encodings[4..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| i32::from_be_bytes(*bytes))
+        .collect();
+    assert_eq!(advertised.as_slice(), ENCODINGS.as_slice());
+    for forbidden in [
+        VNC_ENCODING_CLIPBOARD_EXT,
+        VNC_ENCODING_CLIPBOARD_AVAILABILITY,
+    ] {
+        assert!(
+            !advertised.contains(&forbidden),
+            "SetEncodings must not advertise clipboard pseudo-encoding {forbidden}"
+        );
+        assert!(
+            !ENCODINGS.contains(&forbidden),
+            "client encoding list must not include clipboard pseudo-encoding {forbidden}"
+        );
+    }
+}
+
+/// The client never sends ClientCutText (message type 6): the handshake and
+/// normal damage flow produce only SetPixelFormat/SetEncodings and
+/// FramebufferUpdateRequest messages. This guards Stream against becoming a
+/// second clipboard writer.
+#[test]
+fn client_never_sends_client_cut_text_during_connect_and_damage() {
+    let (mut client, frame) = new_client(test_config(None, true));
+    let events = feed_ok(&mut client, &handshake_none(16, 12, b"C"));
+    assert_eq!(events, vec![ready_event(16, 12, "C")]);
+    let connect_outgoing = client.poll_outgoing();
+    let mut expected_connect = prefix_none();
+    expected_connect.extend_from_slice(&fur(false, 16, 12));
+    assert_eq!(connect_outgoing, expected_connect);
+    assert_eq!(
+        connect_outgoing[prefix_none().len()],
+        3,
+        "connect ends with only a FramebufferUpdateRequest, never ClientCutText"
+    );
+
+    let pixels = vec![0x5Au8; 4];
+    let rect = raw_rect_pixels(0, 0, 1, 1, &pixels);
+    let events = feed_ok(&mut client, &fb_update(&[&rect]));
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0], RfbEvent::Damage { full: false, .. }));
+    let outgoing = client.poll_outgoing();
+    assert_eq!(outgoing, fur(true, 16, 12));
+    assert_eq!(outgoing.first(), Some(&3), "only FramebufferUpdateRequest");
+    assert_ne!(outgoing.first(), Some(&6), "never ClientCutText");
+
+    let events = feed_ok(&mut client, &fb_update(&[]));
+    assert!(events.is_empty());
+    let outgoing = client.poll_outgoing();
+    assert_eq!(outgoing, fur(true, 16, 12));
+    assert_eq!(outgoing.first(), Some(&3), "only FramebufferUpdateRequest");
+    assert_ne!(outgoing.first(), Some(&6), "never ClientCutText");
+    assert_eq!(lock_frame(&frame).dims(), (16, 12));
+}
+
+/// Incoming ServerCutText stays an inbound notice only: it decodes to
+/// `RfbEvent::CutText` and produces no outgoing RFB bytes (in particular no
+/// ClientCutText reply and no host clipboard write from the stream crate).
+#[test]
+fn server_cut_text_surfaces_without_outgoing_or_clipboard_write() {
+    let (mut client, frame) = ready_client(16, 12);
+    let payload = b"guest clipboard";
+    let mut message = vec![3u8, 0, 0, 0];
+    message.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+    message.extend_from_slice(payload);
+    let events = feed_in_chunks(&mut client, &message, 3);
+    assert_eq!(
+        events,
+        vec![RfbEvent::CutText(String::from("guest clipboard"))]
+    );
+    assert!(
+        client.poll_outgoing().is_empty(),
+        "ServerCutText must not trigger a ClientCutText reply"
+    );
+    assert!(
+        client.awaiting_update(),
+        "ServerCutText leaves the pending update request untouched"
+    );
+    assert_eq!(lock_frame(&frame).dims(), (16, 12));
+
+    let rect = raw_rect_solid(0, 0, 2, 1, 0x33);
+    let events = feed_ok(&mut client, &fb_update(&[&rect]));
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0], RfbEvent::Damage { full: false, .. }));
+    let outgoing = client.poll_outgoing();
+    assert_eq!(outgoing, fur(true, 16, 12));
+    assert_eq!(outgoing.first(), Some(&3), "only FramebufferUpdateRequest");
+    assert_ne!(outgoing.first(), Some(&6), "never ClientCutText");
 }

@@ -9,6 +9,47 @@ use reims_core::prelude::{DefaultViewMode, Resolution, StreamView, VmConfig};
 use std::collections::HashSet;
 use std::path::Path;
 
+const CLIPBOARD_GUARD_MARKERS: [&str; 6] = [
+    "win32-clipboard",
+    "qemu-vdagent",
+    "virtserialport",
+    "spicevmc",
+    "clipboard",
+    "vdagent",
+];
+
+/// The Stream fragment must not activate any QEMU-side clipboard path:
+/// `win32-clipboard` is a QOM object, vdagent needs a virtio-serial port and
+/// `qemu-vdagent` chardev, and spicevmc is another clipboard channel. The
+/// guest agent + guest bridge remains the only clipboard owner.
+fn assert_no_clipboard_qemu_args(context: &str, tokens: &[String]) {
+    for (index, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        for marker in CLIPBOARD_GUARD_MARKERS {
+            assert!(
+                !lower.contains(marker),
+                "{context}: clipboard marker {marker:?} in token {index} {token:?}: {tokens:?}"
+            );
+        }
+        assert!(
+            token != "-object" && !token.starts_with("-object=") && !token.starts_with("-object,"),
+            "{context}: -object could activate a QEMU QOM clipboard object: {tokens:?}"
+        );
+        if matches!(token.as_str(), "-device" | "-chardev") {
+            let value = tokens
+                .get(index + 1)
+                .unwrap_or_else(|| panic!("{context}: {token} is missing its value: {tokens:?}"));
+            let value_lower = value.to_ascii_lowercase();
+            for marker in ["clipboard", "vdagent", "virtserialport", "spicevmc"] {
+                assert!(
+                    !value_lower.contains(marker),
+                    "{context}: {token} {value:?} must not configure a clipboard path: {tokens:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn vnc_passwords_are_eight_ascii_alphanumerics_and_fresh() {
     let mut seen = HashSet::new();
@@ -123,6 +164,47 @@ fn stream_fragment_quotes_vnc_endpoint_and_enables_detect_zeroes() {
         fragment.env,
         vec![String::from("REIMS_VGPU_HEADLESS_MODE=1920x1080")]
     );
+}
+
+/// The Stream fragment is limited to `-vnc` and the disk tweak; it must never
+/// carry QEMU clipboard objects, virtio-serial/vdagent plumbing, spicevmc or
+/// a clipboard-related chardev. The guest agent + guest bridge stays the
+/// single active clipboard owner in Window and Stream.
+#[test]
+fn stream_fragment_never_activates_a_second_clipboard_path() {
+    let config = VmConfig::new("vm1");
+    for endpoint in [
+        StreamEndpoint::unix("/tmp/reims/vnc.sock"),
+        StreamEndpoint::unix("C:/Users/me/Reims Studio/vms/vm1/runtime/vnc.sock"),
+        StreamEndpoint::TcpLoopback { port: 5915 },
+    ] {
+        let fragment = StreamFragment::for_endpoint(&endpoint, &config).expect("fragment");
+        let qemu_tokens = crate::args::split_args(&fragment.extra_args);
+        assert!(!qemu_tokens.is_empty(), "fragment must contain QEMU args");
+        assert_no_clipboard_qemu_args("stream fragment extra_args", &qemu_tokens);
+        assert_eq!(
+            fragment.env,
+            vec![String::from("REIMS_VGPU_HEADLESS_MODE=1920x1080")]
+        );
+        for pair in &fragment.env {
+            assert_eq!(
+                pair.split_once('=').map(|(key, _)| key),
+                Some(HEADLESS_MODE_ENV),
+                "only the headless cap env pair is allowed: {pair:?}"
+            );
+            let lower = pair.to_ascii_lowercase();
+            for marker in CLIPBOARD_GUARD_MARKERS {
+                assert!(
+                    !lower.contains(marker),
+                    "stream fragment env must not enable clipboard plumbing: {pair:?}"
+                );
+            }
+            assert!(
+                !pair.contains("-object"),
+                "stream fragment env must not pass QEMU args: {pair:?}"
+            );
+        }
+    }
 }
 
 /// The default headless cap is 1920x1080, matching the default guest
