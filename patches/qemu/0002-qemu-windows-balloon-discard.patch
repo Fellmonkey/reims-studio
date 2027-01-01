@@ -1,0 +1,62 @@
+diff --git a/system/physmem.c b/system/physmem.c
+index 0064b62..f187aaf 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4359,6 +4359,42 @@ int qemu_ram_foreach_block(RAMBlockIterFunc func, void *opaque)
+  * Returns: 0 on success, none-0 on failure
+  *
+  */
++#ifdef _WIN32
++typedef DWORD (WINAPI *QemuDiscardVirtualMemoryFn)(PVOID, SIZE_T);
++
++/*
++ * Discard Windows guest RAM pages while keeping the address range committed
++ * and readable as zero on the next access. DiscardVirtualMemory (Windows 8.1
++ * and later) does both and trims the pages from the process working set; when
++ * the API is unavailable, mem-reset plus unlock trims the working set.
++ */
++static int qemu_ram_discard_win32(void *addr, size_t length)
++{
++    static QemuDiscardVirtualMemoryFn discard;
++    static gsize discard_once;
++
++    if (g_once_init_enter(&discard_once)) {
++        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
++
++        if (kernel32) {
++            discard = (QemuDiscardVirtualMemoryFn)(void *)GetProcAddress(
++                kernel32, "DiscardVirtualMemory");
++        }
++        g_once_init_leave(&discard_once, 1);
++    }
++    if (discard) {
++        return discard(addr, length) == 0 ? 0 : -EINVAL;
++    }
++    if (!VirtualAlloc(addr, length, MEM_RESET, PAGE_READWRITE)) {
++        return -EINVAL;
++    }
++    if (!VirtualUnlock(addr, length) && GetLastError() != ERROR_NOT_LOCKED) {
++        return -EINVAL;
++    }
++    return 0;
++}
++#endif
++
+ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+ {
+     int ret = -1;
+@@ -4457,6 +4493,14 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+                              __func__, rb->idstr, offset, length, ret);
+                 goto err;
+             }
++#elif defined(_WIN32)
++            ret = qemu_ram_discard_win32(host_startaddr, length);
++            if (ret) {
++                error_report("%s: Failed to discard range "
++                             "%s:%" PRIx64 " +%zx (%d)",
++                             __func__, rb->idstr, offset, length, ret);
++                goto err;
++            }
+ #else
+             ret = -ENOSYS;
+             error_report("%s: MADVISE not available %s:%" PRIx64 " +%zx (%d)",
