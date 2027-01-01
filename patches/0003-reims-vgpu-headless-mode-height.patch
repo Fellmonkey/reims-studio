@@ -1,0 +1,22 @@
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 09f28dd..96490ca 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -539,14 +539,14 @@ const FALLBACK_MODE: Mode = Mode {
+ };
+ 
+ /// The size `REIMS_VGPU_HEADLESS_MODE` asks a display without a window to offer, `<width>x<height>`:
+-/// each side 640 to 7680, the width rounded down to a multiple of 16 and the height to even as a
+-/// window's first mode is. `None` where the variable is unset, malformed or out of range.
++/// width 640 to 7680, height 360 to 7680, the width rounded down to a multiple of 16 and the
++/// height to even as a window's first mode is. `None` when unset, malformed or out of range.
+ fn env_headless_mode() -> Option<(u16, u16)> {
+     let value = std::env::var("REIMS_VGPU_HEADLESS_MODE").ok()?;
+     let (width, height) = value.trim().split_once(['x', 'X'])?;
+     let width = width.trim().parse::<u16>().ok()?;
+     let height = height.trim().parse::<u16>().ok()?;
+-    ((640..=7680).contains(&width) && (640..=7680).contains(&height)).then_some((width, height))
++    ((640..=7680).contains(&width) && (360..=7680).contains(&height)).then_some((width, height))
+ }
+ 
+ /// The displays `config` makes ([`GraphicsConfig::display_count`]): 0 and 1 are one;

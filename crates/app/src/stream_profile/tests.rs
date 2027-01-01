@@ -1,9 +1,9 @@
 use super::{
-    ENDPOINT_FILE, HEADLESS_MODE_ENV, PASSWORD_FILE, SESSION_VIEW_FILE, StreamEndpoint,
-    StreamFragment, StreamRuntime, capped_headless_resolution, cleanup_stream_runtime,
-    generate_vnc_password, headless_mode_env, headless_mode_resolution, initial_stream_view,
-    read_session_view, read_stream_endpoint, read_stream_password, vnc_socket_path,
-    write_session_view,
+    ENDPOINT_FILE, HEADLESS_MODE_ENV, HEADLESS_MODE_MAX_SIDE, HEADLESS_MODE_MIN_HEIGHT,
+    HEADLESS_MODE_MIN_WIDTH, PASSWORD_FILE, SESSION_VIEW_FILE, StreamEndpoint, StreamFragment,
+    StreamRuntime, capped_headless_resolution, cleanup_stream_runtime, generate_vnc_password,
+    headless_mode_env, headless_mode_resolution, initial_stream_view, read_session_view,
+    read_stream_endpoint, read_stream_password, vnc_socket_path, write_session_view,
 };
 use reims_core::prelude::{DefaultViewMode, Resolution, StreamView, VmConfig};
 use std::collections::HashSet;
@@ -304,6 +304,37 @@ fn headless_mode_falls_back_to_bounded_size_when_shape_cannot_fit() {
     assert!(config.width >= 640);
     assert!(config.height >= 360);
     assert!(config.width <= 7680 && config.height <= 7680);
+}
+
+/// The engine patch queue accepts the launcher's headless minimum shape,
+/// including heights below 640 (the engine's minimum height is 360, not 640).
+#[test]
+fn headless_mode_patch_accepts_launcher_height_minimum() {
+    let patches_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../patches");
+    let mut patch_paths: Vec<_> = std::fs::read_dir(&patches_dir)
+        .expect("read patches directory")
+        .map(|entry| entry.expect("patch directory entry").path())
+        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("patch"))
+        .collect();
+    patch_paths.sort();
+    let patches: Vec<String> = patch_paths
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("read patch file"))
+        .collect();
+    assert!(!patches.is_empty(), "the patch queue must not be empty");
+    assert_eq!(HEADLESS_MODE_MIN_WIDTH, 640);
+    assert_eq!(HEADLESS_MODE_MIN_HEIGHT, 360);
+    assert_eq!(HEADLESS_MODE_MAX_SIDE, 7680);
+    let bounds = format!(
+        "(({HEADLESS_MODE_MIN_WIDTH}..={HEADLESS_MODE_MAX_SIDE}).contains(&width) && \
+         ({HEADLESS_MODE_MIN_HEIGHT}..={HEADLESS_MODE_MAX_SIDE}).contains(&height))"
+    );
+    assert!(
+        patches.iter().any(|patch| patch.contains(bounds.as_str())),
+        "the patch queue must accept the launcher minimum \
+         {HEADLESS_MODE_MIN_WIDTH}x{HEADLESS_MODE_MIN_HEIGHT} and maximum side \
+         {HEADLESS_MODE_MAX_SIDE}: missing {bounds:?}"
+    );
 }
 
 /// The env pair is one unquoted `KEY=VALUE` string.
