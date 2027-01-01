@@ -214,6 +214,24 @@ impl Engine {
                 applied.push(merged);
                 continue;
             }
+            if !placement_geometry_changed(&previous, &placement) {
+                // Metadata-only change (stack position, role, identity or
+                // focus/taskbar flags, e.g. the synthetic menu bar or its
+                // front application): the framebuffer crop did not move, so
+                // apply immediately instead of holding it behind the geometry
+                // settle guard.
+                if self.pending_geometry.remove(&surface).is_some() {
+                    changed_targets = true;
+                }
+                let mut merged = placement;
+                merged.traffic_lights = previous.traffic_lights;
+                if previous.role != merged.role || previous.key != merged.key {
+                    self.traffic_probe.insert(surface);
+                }
+                self.settled_placements.insert(surface, merged.clone());
+                applied.push(merged);
+                continue;
+            }
             let resizing = self.active_resizes.contains(&surface)
                 || self.resize_reconcile.contains_key(&surface);
             if interacting || resizing {

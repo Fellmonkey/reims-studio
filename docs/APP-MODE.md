@@ -16,7 +16,7 @@ Stream profiles needs a stop and start.
 
 | Area | Status |
 |---|---|
-| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with native Windows caption moving, 1:1 anchored live edge/corner resizing with synthetic guest pointer drags, per-window offsets, traffic-light handling and native keyboard/clipboard ergonomics; the guest AX menu bar feed is available in the bridge for the upcoming native menu bar, but the macOS menu bar strip is not presented yet, and focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; clipboard changes still need live verification. |
+| Windows x64 host | Preview. Native Win32 surfaces, input, drag-in/out, pause/resume and live view switching are implemented; controlled from the CLI and the Apps page. App windows are borderless 1:1 surfaces with native Windows caption moving, 1:1 anchored live edge/corner resizing with synthetic guest pointer drags, per-window offsets, traffic-light handling and native keyboard/clipboard ergonomics; the macOS menu bar strip is presented as a synthetic non-activating topmost surface cropped from the master frame with pointer input forwarded to the guest, while the guest AX menu bar feed remains available in the bridge for the upcoming native menu bar, and focus and clipboard reliability changes are covered by tests. Host shortcuts and file associations are implemented but not yet verified live in Windows Explorer; clipboard changes still need live verification. |
 | Linux x86-64 host | Preview implementation. Native presentation backends are implemented and selected from the session environment: Wayland when `WAYLAND_DISPLAY` names a session (`xdg_toplevel` surfaces, `FocusLive` geometry policy) or X11 when only `DISPLAY` is set (MIT-SHM surfaces with a `PutImage` fallback, `Mirror` geometry policy). Live verification on real Linux desktops is still pending. |
 | UI controls | Shipped. The Apps page shows the Stream session status, the Window / App windows / Mac mode view control, gate cards, and the live app library with icons, install/uninstall dialogs and progress banners; Settings has **App windows** (including the package helper toggle), **Power** and **Shortcuts and file types** cards; profile changes that need a restart are confirmed in a dialog. |
 | Guest app management | **Wired end to end.** The launcher attaches a fresh app-job service to every bridge session, owns the per-VM app registry (`runtime/apps.json`) and icon cache, and drives the Apps page, `--launch-app`, `--install-app` and the `app` CLI commands through guest `list_apps`, `launch`, `install`, `uninstall`, `raise_window` and root `install_pkg` jobs. Apps under `/System/Applications` and related system roots are listed read-only; `.pkg` installs need the opt-in package helper. Live checks on Windows covered `app sync`/`app list`, `.app` install, open (including a system app) and uninstall; real `.dmg`/`.pkg` installs, the package helper flow, host shortcuts/file associations and Linux shortcuts still need live verification. |
@@ -384,14 +384,17 @@ leaves `apps.json` and both icon caches alone.
 - **App windows** creates one native host window per visible guest application
   window, with owned surfaces for sheets and popups; ownerless app panels (an
   app's sole sign-in or HUD panel such as FaceTime or the guest clipboard panel)
-  are promoted to application windows instead of being left unbounded, and the
-  macOS menu bar strip is not presented yet as a separate surface: the guest
-  AX menu bar feed exists in the bridge for the upcoming native menu bar, while
-  host menu bar presentation is still pending. Window titles
-  appear when macOS grants Screen Recording permission; otherwise windows are
-  identified by application name.
+  are promoted to application windows instead of being left unbounded. When the
+  guest snapshot carries a valid `menubar` slot, App windows also presents the
+  macOS menu bar strip as a synthetic non-activating topmost surface cropped
+  from the master framebuffer; it is not focusable and not in the host taskbar,
+  and pointer clicks/drags forward guest coordinates to the menu bar. The guest
+  AX menu bar feed exists in the bridge for the upcoming native menu bar.
+  Window titles appear when macOS grants Screen Recording permission; otherwise
+  windows are identified by application name.
 - **Mac mode** presents the full guest display in one native window, including
-  the login screen before a user signs in.
+  the login screen before a user signs in and the real macOS menu bar strip (no
+  separate synthetic strip is added).
 - A view switch reconfigures the presented surfaces in place without
   restarting QEMU, resetting the QMP multiplexer or reconnecting RFB.
 - On Windows (`Native` geometry policy), App windows map guest points

@@ -2,10 +2,10 @@
 
 use reims_stream::layout::{
     DORMANT_TTL_MS, MAX_DORMANT_SURFACES, MAX_LIVE_SURFACES, SurfaceLifecycle, SurfaceLimits,
-    SurfaceRegistry, WindowTree,
+    SurfaceRegistry, WindowRole, WindowTree,
 };
 use reims_stream::types::{
-    MENUBAR_SURFACE_ID, MenuBarSlot, StreamView, WindowInfo, WindowSnapshot, app_surface_id,
+    MENUBAR_SURFACE_ID, MenuBarSlot, Rect, StreamView, WindowInfo, WindowSnapshot, app_surface_id,
 };
 
 fn window(id: u32, pid: i32, x: i32, minimized: bool) -> WindowInfo {
@@ -69,7 +69,7 @@ fn create_events_and_stable_sync() {
         }),
     );
     let events = registry.sync(&tree, 100);
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 3);
     let surfaces: Vec<u64> = events
         .iter()
         .map(|event| match event {
@@ -77,18 +77,45 @@ fn create_events_and_stable_sync() {
             other => panic!("unexpected event {other:?}"),
         })
         .collect();
-    assert_eq!(surfaces, vec![app_surface_id(10), app_surface_id(20)]);
+    assert_eq!(
+        surfaces,
+        vec![MENUBAR_SURFACE_ID, app_surface_id(10), app_surface_id(20)]
+    );
     if let SurfaceLifecycle::Create(state) = &events[0] {
         assert!(!state.host_created);
         assert!(state.last_visible);
+        assert_eq!(state.surface, MENUBAR_SURFACE_ID);
+        assert_eq!(state.key.window_id, 0);
+        assert_eq!(state.key.pid, 100);
+        assert_eq!(
+            state.role,
+            WindowRole::MenuBar {
+                front_pid: 100,
+                bundle: "com.example.App".to_owned(),
+                app: "App".to_owned(),
+            }
+        );
+        assert_eq!(state.last_bounds, Rect::new(0, 0, 1440, 24));
         assert_eq!(state.last_z, 0);
         assert_eq!(state.last_emitted_ms, 100);
-        assert_eq!(state.key.pid, 100);
+    }
+    if let SurfaceLifecycle::Create(state) = &events[1] {
+        assert_eq!(state.surface, app_surface_id(10));
+        assert_eq!(state.last_z, 1);
     }
     let stored = registry.state(app_surface_id(10)).unwrap();
     assert!(stored.host_created);
+    assert_eq!(stored.last_z, 1);
     assert!(registry.is_live(app_surface_id(10)));
-    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(registry.is_live(MENUBAR_SURFACE_ID));
+    let menu = registry
+        .state(MENUBAR_SURFACE_ID)
+        .expect("menu bar tracked");
+    assert_eq!(menu.surface, MENUBAR_SURFACE_ID);
+    assert_eq!(menu.key.window_id, 0);
+    assert!(menu.host_created);
+    assert!(menu.last_visible);
+    assert_eq!(menu.last_z, 0);
     assert!(!registry.is_empty());
 
     // Unchanged tree: no events on the next sync.
@@ -360,23 +387,148 @@ fn explicit_close_removes_live_and_dormant_surfaces() {
     registry.sync(&tree(Vec::new(), None), 20);
     assert!(registry.close(app_surface_id(10)));
     assert!(registry.state(app_surface_id(10)).is_none());
-    assert!(!registry.close(MENUBAR_SURFACE_ID));
+    assert!(!registry.close(999));
 }
 
 #[test]
-fn menu_bar_slot_never_creates_a_surface() {
+fn menubar_surface_is_created_and_follows_slot_lifecycle() {
     let mut registry = registry();
     let slot = Some(MenuBarSlot {
         h: 24,
         x0: 0,
         x1: 1440,
     });
-    let app_windows = tree(vec![window(10, 100, 0, false)], slot);
-    let events = registry.sync(&app_windows, 0);
-    assert_eq!(events.len(), 1);
-    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
-    assert!(registry.is_live(app_surface_id(10)));
+    let with_bar = tree(vec![window(10, 100, 0, false)], slot);
+    let events = registry.sync(&with_bar, 0);
+    assert_eq!(events.len(), 2);
+    match &events[0] {
+        SurfaceLifecycle::Create(state) => {
+            assert_eq!(state.surface, MENUBAR_SURFACE_ID);
+            assert_eq!(state.key.window_id, 0);
+            assert_eq!(state.key.pid, 100);
+            assert_eq!(
+                state.role,
+                WindowRole::MenuBar {
+                    front_pid: 100,
+                    bundle: "com.example.App".to_owned(),
+                    app: "App".to_owned(),
+                }
+            );
+            assert_eq!(state.last_bounds, Rect::new(0, 0, 1440, 24));
+            assert_eq!(state.last_z, 0);
+            assert!(!state.host_created);
+            assert!(state.last_visible);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert!(matches!(&events[1], SurfaceLifecycle::Create(state)
+            if state.surface == app_surface_id(10) && state.last_z == 1));
+    assert!(registry.is_live(MENUBAR_SURFACE_ID));
+    let state = registry
+        .state(MENUBAR_SURFACE_ID)
+        .expect("menu bar tracked");
+    assert_eq!(state.surface, MENUBAR_SURFACE_ID);
+    assert_eq!(state.key.window_id, 0);
+    assert!(state.host_created);
+    assert!(state.last_visible);
+    assert_eq!(state.last_z, 0);
 
+    // Stable while the slot remains.
+    assert!(registry.sync(&with_bar, 50).is_empty());
+    assert!(registry.is_live(MENUBAR_SURFACE_ID));
+
+    // Slot disappears: hide to dormant, app window moves to z = 0.
+    let without_bar = tree(vec![window(10, 100, 0, false)], None);
+    let events = registry.sync(&without_bar, 100);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], SurfaceLifecycle::Hide(MENUBAR_SURFACE_ID));
+    match &events[1] {
+        SurfaceLifecycle::Update(state) => {
+            assert_eq!(state.surface, app_surface_id(10));
+            assert_eq!(state.last_z, 0);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
+    let state = registry.state(MENUBAR_SURFACE_ID).expect("dormant entry");
+    assert!(!state.last_visible);
+    assert!(state.host_created);
+    assert_eq!(state.last_emitted_ms, 100);
+    assert_eq!(state.key.window_id, 0);
+
+    // Still absent: no events while dormant.
+    assert!(registry.sync(&without_bar, 150).is_empty());
+    assert!(registry.state(MENUBAR_SURFACE_ID).is_some());
+
+    // Slot returns: reuse the same surface with Show, app window returns to z = 1.
+    let events = registry.sync(&with_bar, 200);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], SurfaceLifecycle::Show(MENUBAR_SURFACE_ID));
+    match &events[1] {
+        SurfaceLifecycle::Update(state) => {
+            assert_eq!(state.surface, app_surface_id(10));
+            assert_eq!(state.last_z, 1);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert!(registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(registry.state(MENUBAR_SURFACE_ID).unwrap().last_visible);
+}
+
+#[test]
+fn menubar_close_and_dormant_expiry_remove_the_surface() {
+    let slot = Some(MenuBarSlot {
+        h: 24,
+        x0: 0,
+        x1: 1440,
+    });
+    let with_bar = tree(vec![window(10, 100, 0, false)], slot);
+    let without_bar = tree(vec![window(10, 100, 0, false)], None);
+
+    // Explicit close of a live menu bar surface.
+    let mut registry = registry();
+    registry.sync(&with_bar, 0);
+    assert!(registry.close(MENUBAR_SURFACE_ID));
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(registry.state(MENUBAR_SURFACE_ID).is_none());
+    assert!(!registry.close(MENUBAR_SURFACE_ID));
+    let events = registry.sync(&with_bar, 10);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SurfaceLifecycle::Create(state) if state.surface == MENUBAR_SURFACE_ID
+    )));
+
+    // Explicit close of a dormant menu bar surface.
+    registry.sync(&without_bar, 20);
+    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(registry.state(MENUBAR_SURFACE_ID).is_some());
+    assert!(registry.close(MENUBAR_SURFACE_ID));
+    assert!(registry.state(MENUBAR_SURFACE_ID).is_none());
+
+    // TTL expiry closes a dormant menu bar surface.
+    let mut ttl = SurfaceRegistry::new(SurfaceLimits {
+        max_live: MAX_LIVE_SURFACES,
+        max_dormant: MAX_DORMANT_SURFACES,
+        dormant_ttl_ms: 100,
+    });
+    ttl.sync(&with_bar, 0);
+    let events = ttl.sync(&without_bar, 50);
+    assert!(events.contains(&SurfaceLifecycle::Hide(MENUBAR_SURFACE_ID)));
+    let events = ttl.sync(&without_bar, 150);
+    assert!(
+        events.contains(&SurfaceLifecycle::Close(MENUBAR_SURFACE_ID)),
+        "events {events:?}"
+    );
+    assert!(ttl.state(MENUBAR_SURFACE_ID).is_none());
+}
+
+#[test]
+fn menubar_surface_absent_in_mac_mode_and_for_invalid_slot() {
+    let slot = Some(MenuBarSlot {
+        h: 24,
+        x0: 0,
+        x1: 1440,
+    });
     let mac_tree = WindowTree::build(
         &WindowSnapshot {
             seq: 2,
@@ -384,24 +536,36 @@ fn menu_bar_slot_never_creates_a_surface() {
             disp: [1440, 900],
             scale: 2.0,
             front_pid: None,
-            menubar: Some(MenuBarSlot {
-                h: 24,
-                x0: 0,
-                x1: 1440,
-            }),
+            menubar: slot,
             windows: vec![window(10, 100, 0, false)],
             received_at_ms: 0,
         },
         StreamView::MacMode,
     );
-    let events = registry.sync(&mac_tree, 50);
-    assert!(events.is_empty());
-    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
-    assert!(registry.is_live(app_surface_id(10)));
+    assert!(mac_tree.node(MENUBAR_SURFACE_ID).is_none());
+    let mut mac_registry = registry();
+    let events = mac_registry.sync(&mac_tree, 0);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        SurfaceLifecycle::Create(state) if state.surface == app_surface_id(10)
+    ));
+    assert!(!mac_registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(mac_registry.state(MENUBAR_SURFACE_ID).is_none());
 
-    let events = registry.sync(&app_windows, 100);
-    assert!(events.is_empty());
-    assert!(!registry.is_live(MENUBAR_SURFACE_ID));
+    let invalid_tree = tree(
+        vec![window(10, 100, 0, false)],
+        Some(MenuBarSlot {
+            h: 0,
+            x0: 0,
+            x1: 1440,
+        }),
+    );
+    let mut invalid_registry = registry();
+    let events = invalid_registry.sync(&invalid_tree, 0);
+    assert_eq!(events.len(), 1);
+    assert!(!invalid_registry.is_live(MENUBAR_SURFACE_ID));
+    assert!(invalid_registry.state(MENUBAR_SURFACE_ID).is_none());
 }
 
 #[test]

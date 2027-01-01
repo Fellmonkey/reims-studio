@@ -206,9 +206,12 @@ is exposed on an AF_UNIX socket (`vms/<name>/runtime/vnc.sock`, with a
 temp-dir fallback when the path exceeds `sun_path`) protected by a per-launch
 password, and the launcher reads the framebuffer over RFB and presents native
 host surfaces. **App windows** shows one host surface per visible guest
-application window (plus owned sheet/popup surfaces); the guest menu bar strip
-is not presented as a surface; **Mac mode** shows the whole guest desktop in one
-surface. `default_view_mode`
+application window (plus owned sheet/popup surfaces) and, when the snapshot
+carries a valid `menubar` slot, a synthetic topmost non-activating menu bar
+surface (`MENUBAR_SURFACE_ID`) cropped from the master frame with pointer input
+forwarded to the guest; **Mac mode** shows the whole guest desktop in one
+surface (including the menu bar strip, with no synthetic menu bar node).
+`default_view_mode`
 in `vm.toml` (`window` default, `app_windows` or `mac_mode`) stores the
 preference for the next start; `stream start [app_windows|mac_mode]` overrides
 it for one start without rewriting `vm.toml`. Inside Stream, App windows and
@@ -452,7 +455,9 @@ schema violations answer `400`, and oversized bodies answer `413`. Freshness
 expires after 3 s and `GET /menubar` returns the snapshot with `stale`,
 `age_ms` and `revision`. The feed is optional on `BridgeConfig`; without one
 both `/menubar` routes answer `503`. The strict `/windows` v2 schema and merge
-rules are unchanged.
+rules are unchanged. App windows presents the menu bar strip itself as a
+synthetic surface cropped from the master frame independently of this AX feed,
+which remains available for a future native menu bar.
 
 **Guest app jobs.** `crates/guest-bridge/src/apps_jobs.rs` implements two
 independent in-memory job channels selected by the bearer-gated routes

@@ -697,8 +697,8 @@ local/696	Fully occluded cache fills disappeared after damage and expose	fully_o
 local/697	Invalidating one window's damage cleared clean pixels of other cached windows	invalidate_window_region_only_touches_the_target_window
 local/698	Invalidating a window region left damaged pending capture batches intact	invalidate_window_region_drops_and_trims_pending_batches
 local/699	Focusing a non-front sibling window of a multi-window app did not raise that guest window	focus_cycles_sibling_guest_windows_until_the_target_is_frontmost
-local/700	App windows still created a separate host surface for the macOS menu bar strip	menubar_strip_is_absent_in_both_views
-local/701	Menu bar slots still produced a menu bar lifecycle surface in the registry	menu_bar_slot_never_creates_a_surface
+local/700	App windows did not present the synthetic topmost menu bar strip while Mac mode added none	app_windows_inserts_synthetic_menubar_at_front
+local/701	The registry did not create and lifecycle-track the menu bar surface while the slot existed	menubar_surface_is_created_and_follows_slot_lifecycle
 local/702	Active host moves waited for the geometry settle guard or re-exposed the moved window on every step	active_move_applies_guest_geometry_immediately_without_exposing_the_moved_window
 local/703	Moving a window natively left the host offset anchored to a synthetic guest drag instead of updating the offset from the Windows move loop	native_move_offset_follows_host_origin_without_synthetic_guest_drag
 local/704	Native resize could not track left and top edges because the 1:1 frame had no anchored placement for those edges	native_resize_anchors_follow_dragged_edges

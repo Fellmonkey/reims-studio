@@ -3,6 +3,7 @@
 mod flow;
 mod harness;
 mod input;
+mod menubar;
 mod occlusion;
 mod pause;
 mod presentation;

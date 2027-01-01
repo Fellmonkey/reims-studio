@@ -162,12 +162,14 @@ Sequence summary:
 Expected `WindowTree::build` for `AppWindows` (useful for integration
 assertions):
 
+- A valid snapshot `menubar` slot creates one synthetic `MenuBar` node at the
+  front (`z = 0`, `surface = MENUBAR_SURFACE_ID`, `window_id = 0`, layer 25)
+  with bounds `(x0, 0, x1 - x0, h)` and the resolved front-application
+  identity in `AppWindows`; `MacMode` adds no synthetic menu bar node because
+  its full-display desktop includes the real strip.
 - `Dock` (1050) and `Control Center` (1051) are classified/filtered out.
 - 1045 (layer 3, pid 512) attaches as `Sheet { owner: app_surface_id(1043),
   owner_pid: 512 }`.
-- The snapshot `menubar` slot never creates a `MenuBar`/`MENUBAR_SURFACE_ID`
-  node in either view; the tree contains only application windows (and their
-  owned sheets/popups).
 - 1052 (Calculator) stays in the tree as an `App` node with `minimized=true`,
   `on_screen=false`, `visible=false`.
 - `title` falls back to `app` whenever omitted.

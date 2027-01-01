@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use crate::types::{
-    Rect, Size, StreamView, SurfaceId, WindowEvent, WindowInfo, WindowSnapshot, app_surface_id,
+    MENUBAR_SURFACE_ID, MenuBarSlot, Rect, Size, StreamView, SurfaceId, WindowEvent, WindowInfo,
+    WindowSnapshot, app_surface_id,
 };
 
 /// Bundle identifiers (or prefixes ending in `*`) of macOS system processes whose
@@ -255,13 +256,24 @@ impl WindowTree {
     ///   as a system overlay;
     /// - `layer > 200` is dropped as system.
     ///
-    /// The guest menu bar is never presented as a surface in any view; both
-    /// [`StreamView::AppWindows`] and [`StreamView::MacMode`] build the same
-    /// application window tree.
+    /// In [`StreamView::AppWindows`], a present and valid snapshot `menubar`
+    /// slot (`h > 0`, `x0 < x1`, `x1 <= display width`, `h <= display height`)
+    /// inserts a synthetic [`WindowRole::MenuBar`] node at the front of the
+    /// tree (`z = 0`, `surface = MENUBAR_SURFACE_ID`, `window_id = 0`,
+    /// `layer = 25`) with bounds `Rect::new(x0, 0, x1 - x0, h)`. Its identity
+    /// fields come from the front application using the same priority rule as
+    /// [`FrontApp::resolve`] (first visible [`WindowRole::App`] node, otherwise
+    /// the snapshot header `front_pid` with metadata from the frontmost known
+    /// window of that pid, otherwise `-1`/empty strings). An invalid or missing
+    /// slot inserts no menu bar node.
+    ///
+    /// [`StreamView::MacMode`] never inserts a synthetic menu bar node: its
+    /// full-display desktop surface already contains the real menu bar strip.
+    ///
     /// Hidden windows (not on screen or minimized) remain in the tree with
     /// `visible = false`. Nodes are re-indexed so `z` equals the index.
     #[must_use]
-    pub fn build(snapshot: &WindowSnapshot, _view: StreamView) -> Self {
+    pub fn build(snapshot: &WindowSnapshot, view: StreamView) -> Self {
         let display_points = Size {
             w: snapshot.disp[0],
             h: snapshot.disp[1],
@@ -318,6 +330,42 @@ impl WindowTree {
                 minimized: window.minimized,
                 visible: window.on_screen && !window.minimized,
             });
+        }
+
+        if view == StreamView::AppWindows
+            && let Some(slot) = snapshot.menubar
+            && menubar_slot_valid(slot, display_points)
+        {
+            let (front_pid, bundle, app) = menubar_front_app(&nodes, snapshot.front_pid);
+            nodes.insert(
+                0,
+                WindowNode {
+                    key: WindowKey {
+                        window_id: 0,
+                        pid: front_pid,
+                        bundle: bundle.clone(),
+                        app: app.clone(),
+                    },
+                    surface: MENUBAR_SURFACE_ID,
+                    layer: 25,
+                    z: 0,
+                    role: WindowRole::MenuBar {
+                        front_pid,
+                        bundle,
+                        app,
+                    },
+                    title: None,
+                    bounds: Rect::new(
+                        i32::try_from(slot.x0).unwrap_or(i32::MAX),
+                        0,
+                        i32::try_from(slot.x1.saturating_sub(slot.x0)).unwrap_or(i32::MAX),
+                        i32::try_from(slot.h).unwrap_or(i32::MAX),
+                    ),
+                    on_screen: true,
+                    minimized: false,
+                    visible: true,
+                },
+            );
         }
 
         for (index, node) in nodes.iter_mut().enumerate() {
@@ -391,6 +439,38 @@ fn classify(window: &WindowInfo) -> Classified {
         return Classified::Popup;
     }
     Classified::Filtered
+}
+
+fn menubar_slot_valid(slot: MenuBarSlot, display: Size) -> bool {
+    slot.h > 0 && slot.x0 < slot.x1 && slot.x1 <= display.w && slot.h <= display.h
+}
+
+/// Resolves the front-application identity for the synthetic menu bar using
+/// the same priority rule as [`FrontApp::resolve`] (without an activation
+/// event): first visible App node, then the snapshot header pid with metadata
+/// from the frontmost known window of that pid, then unknown.
+fn menubar_front_app(
+    nodes: &[WindowNode],
+    snapshot_front_pid: Option<i32>,
+) -> (i32, String, String) {
+    if let Some(node) = nodes
+        .iter()
+        .filter(|node| matches!(node.role, WindowRole::App) && node.visible)
+        .min_by_key(|node| node.z)
+    {
+        return (node.key.pid, node.key.bundle.clone(), node.key.app.clone());
+    }
+    let Some(pid) = snapshot_front_pid else {
+        return (-1, String::new(), String::new());
+    };
+    let known = nodes
+        .iter()
+        .filter(|node| node.key.pid == pid)
+        .min_by_key(|node| node.z);
+    match known {
+        Some(node) => (pid, node.key.bundle.clone(), node.key.app.clone()),
+        None => (pid, String::new(), String::new()),
+    }
 }
 
 fn spans_display(window: &WindowInfo, display: Size) -> bool {
