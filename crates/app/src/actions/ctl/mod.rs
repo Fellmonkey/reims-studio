@@ -30,6 +30,7 @@ mod network;
 mod probe;
 mod registration;
 mod socket;
+mod stop;
 mod vm_config;
 
 pub(crate) use registration::{
@@ -81,8 +82,7 @@ const CTL_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// shutdown waits take minutes on a slow disk.
 const CTL_ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Deadline for the arm64 `--ipsw` create: the tool may download and convert
-/// a full installer before it returns.
+/// Deadline for arm64 `--ipsw` create: the tool may download and convert an installer.
 const CTL_ARM_CREATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Maps a bounded-runner failure onto the control-plane error.

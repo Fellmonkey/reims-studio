@@ -222,6 +222,13 @@ pub(super) fn start_flag_support(help_text: &str) -> StartFlagSupport {
     }
 }
 
+/// Whether a `stop --help` text advertises `--timeout` — the same substring
+/// logic the other flag probes use. Engines without it keep the legacy plain
+/// stop (no bounded stop request) and the launcher's shorter QMP grace.
+pub(super) fn stop_help_supports_timeout(help_text: &str) -> bool {
+    help_text.contains("--timeout")
+}
+
 /// The stream-netdev decision with its two inputs supplied: a pure seam so
 /// the manifest/probe interaction is testable without a real QEMU binary.
 /// The manifest can only *assert* stream support (by listing the
@@ -243,6 +250,7 @@ enum HelpProbe {
     Set,
     Usb,
     Start,
+    Stop,
 }
 
 impl HelpProbe {
@@ -252,6 +260,7 @@ impl HelpProbe {
             Self::Set => super::argv::set_help_args(),
             Self::Usb => super::argv::usb_help_args(),
             Self::Start => super::argv::start_help_args(),
+            Self::Stop => super::argv::stop_help_args(),
         }
     }
 }
@@ -272,6 +281,8 @@ struct CachedHelp {
     usb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop: Option<String>,
 }
 
 impl CachedHelp {
@@ -284,6 +295,7 @@ impl CachedHelp {
             set: None,
             usb: None,
             start: None,
+            stop: None,
         }
     }
 
@@ -293,6 +305,7 @@ impl CachedHelp {
             HelpProbe::Set => self.set.as_deref(),
             HelpProbe::Usb => self.usb.as_deref(),
             HelpProbe::Start => self.start.as_deref(),
+            HelpProbe::Stop => self.stop.as_deref(),
         }
     }
 
@@ -302,6 +315,7 @@ impl CachedHelp {
             HelpProbe::Set => self.set = Some(text),
             HelpProbe::Usb => self.usb = Some(text),
             HelpProbe::Start => self.start = Some(text),
+            HelpProbe::Stop => self.stop = Some(text),
         }
     }
 }
@@ -449,6 +463,19 @@ impl CtlClient {
     /// The `reims-ctl start` flags the installed bundle advertises.
     pub(super) fn start_flag_support(&self) -> StartFlagSupport {
         start_flag_support(&self.start_help_text())
+    }
+
+    /// The effective `stop --help` text. Like `start`, stop's flags follow
+    /// the cached `--help` probe; the manifest's `reims-ctl-*` namespace
+    /// describes create/set/usb flags only.
+    pub(super) fn stop_help_text(&self) -> String {
+        self.probe_help_text(HelpProbe::Stop)
+    }
+
+    /// Whether `reims-ctl stop` accepts `--timeout <SECONDS>`; an older
+    /// engine without it keeps the legacy plain stop argv.
+    pub(super) fn stop_timeout_supported(&self) -> bool {
+        stop_help_supports_timeout(&self.stop_help_text())
     }
 
     /// Whether `reims-ctl start` accepts `--headless`, `--extra-args` and

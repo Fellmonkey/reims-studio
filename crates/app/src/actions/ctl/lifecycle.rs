@@ -48,7 +48,7 @@ pub(super) enum TimeoutReconciliation {
 
 /// Outcome of the best-effort QMP `quit` fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QmpQuit {
+pub(super) enum QmpQuit {
     /// `quit` was written; QEMU may already be gone.
     Sent,
     /// Another operation (a suspend migration) owned the QMP socket, so
@@ -60,7 +60,7 @@ enum QmpQuit {
 
 impl QmpQuit {
     /// Honest clause for the caller's still-running error.
-    fn describe(self) -> &'static str {
+    pub(super) fn describe(self) -> &'static str {
         match self {
             Self::Sent => "the QMP quit was sent",
             Self::SkippedBusy => "the QMP quit was skipped: another operation owns the QMP socket",
@@ -375,7 +375,7 @@ impl CtlClient {
     /// (`stream.endpoint`, `stream.password`, `session.view`, VNC socket);
     /// `apps.json` and `app-icons/` stay. Best effort on teardown: the VM is
     /// already stopped and cleanup must not replace the stop result.
-    fn clear_stream_runtime(&self, name: &str) {
+    pub(super) fn clear_stream_runtime(&self, name: &str) {
         let _ = crate::stream_profile::cleanup_stream_runtime(&self.root, name);
     }
 
@@ -444,86 +444,6 @@ impl CtlClient {
             )));
         }
         Ok(())
-    }
-
-    /// Stops a VM: graceful `reims-ctl stop` first, QMP `quit` as fallback.
-    ///
-    /// `reims-ctl stop` sends ACPI power-down and waits out the VM's full
-    /// `stop_timeout_secs` (90 s by default) before powering off; a guest
-    /// that ignores ACPI (installer, Recovery) makes Stop feel hung next to
-    /// closing the QEMU window by hand. Give the graceful path a short
-    /// grace period, then quit over QMP — the same teardown as closing the
-    /// window, minus the wait.
-    ///
-    /// # Errors
-    ///
-    /// Returns the tool's stderr when it refuses to stop the VM, or when the
-    /// VM is still alive after both paths.
-    pub(crate) fn stop(&self, name: &str) -> AppResult<String> {
-        /// Grace period for ACPI shutdown before the QMP `quit` fallback.
-        const STOP_GRACE: Duration = Duration::from_secs(8);
-        let Some(pid) = self.qemu_pid(name) else {
-            // No pidfile to poll: keep the tool's own bounded wait.
-            let output = self
-                .output_bounded(super::argv::stop_args(name), super::CTL_ACTION_TIMEOUT)
-                .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
-            return if output.status.success() {
-                crate::vm::close_network_session(name);
-                self.clear_stream_runtime(name);
-                Ok(stdout(&output))
-            } else {
-                Err(AppError::Ctl(stderr(&output)))
-            };
-        };
-        let mut child = self
-            .command()
-            .args(super::argv::stop_args(name))
-            .spawn()
-            .map_err(|error| AppError::Ctl(format!("cannot stop VM: {error}")))?;
-        let mut quit = None;
-        let deadline = Instant::now() + STOP_GRACE;
-        loop {
-            if child.try_wait().ok().flatten().is_some()
-                || !reims_platform::qemu_process_is_alive(pid)
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                quit = Some(self.qmp_quit(name));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        // Reap the stop child with a bound so a lingering `reims-ctl stop`
-        // cannot outlive the VM it was stopping.
-        let reap_deadline = Instant::now() + Duration::from_secs(15);
-        while child.try_wait().ok().flatten().is_none() && Instant::now() < reap_deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let output = reap_killed(&mut child);
-        if !wait_qemu_dead(pid, Duration::from_secs(5)) {
-            let quit = quit.map_or("the QMP quit fallback was not reached", QmpQuit::describe);
-            return Err(AppError::Ctl(format!(
-                "VM did not stop after graceful shutdown and QMP quit ({quit})"
-            )));
-        }
-        // QEMU is gone: its packetbridge listeners and Stream runtime files
-        // must not outlive it.
-        crate::vm::close_network_session(name);
-        self.clear_stream_runtime(name);
-        match output {
-            Some(output) if output.status.success() => Ok(stdout(&output)),
-            Some(output) => {
-                let text = combined(&output);
-                let text = text.trim();
-                if text.is_empty() {
-                    Ok(String::from("VM stopped"))
-                } else {
-                    Ok(text.to_owned())
-                }
-            }
-            None => Ok(String::from("VM stopped")),
-        }
     }
 
     /// Powers a VM off at once: `reims-ctl stop --force`, QMP `quit` as
@@ -704,7 +624,7 @@ impl CtlClient {
     /// used on purpose: when this thread (a stop flow) already owns the
     /// socket, the quit nests instead of mis-reporting another owner, so
     /// only another thread's ownership yields [`QmpQuit::SkippedBusy`].
-    fn qmp_quit(&self, name: &str) -> QmpQuit {
+    pub(super) fn qmp_quit(&self, name: &str) -> QmpQuit {
         let socket = qmp_socket_path(&self.root, name);
         let Some(_owner) = crate::qmp::QmpSocketOwner::acquire_timeout(Duration::ZERO, &socket)
         else {

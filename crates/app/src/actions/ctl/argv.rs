@@ -209,9 +209,26 @@ pub(crate) fn start_stream_args(name: &str, extra_args: &str, env: &[String]) ->
     args
 }
 
-/// `reims-ctl stop <name>`.
+/// `reims-ctl stop <name>`: the legacy plain stop for engines whose
+/// `stop --help` does not advertise `--timeout`.
 pub(crate) fn stop_args(name: &str) -> Vec<String> {
     vec![String::from("stop"), name.to_owned()]
+}
+
+/// `reims-ctl stop <name> --timeout <timeout_secs>`: the bounded graceful
+/// stop. `timeout_secs` must be positive because the tool treats zero as no
+/// limit and then sends no stop request at all.
+pub(crate) fn stop_timeout_args(name: &str, timeout_secs: u64) -> Vec<String> {
+    assert!(
+        timeout_secs > 0,
+        "reims-ctl stop --timeout must be positive"
+    );
+    vec![
+        String::from("stop"),
+        name.to_owned(),
+        String::from("--timeout"),
+        timeout_secs.to_string(),
+    ]
 }
 
 /// `reims-ctl stop <name> --force`.
@@ -246,6 +263,11 @@ pub(crate) fn set_help_args() -> [&'static str; 2] {
 /// `reims-ctl start --help`.
 pub(crate) fn start_help_args() -> [&'static str; 2] {
     ["start", "--help"]
+}
+
+/// `reims-ctl stop --help`.
+pub(crate) fn stop_help_args() -> [&'static str; 2] {
+    ["stop", "--help"]
 }
 
 /// `reims-ctl usb --help`.
