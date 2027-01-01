@@ -20,7 +20,12 @@ separation is structural rather than a convention.
 ## Planned layers
 
 - `crates/proto` (`yav-proto`): Gate 0 wire contract types and validation.
-- `guest/`: guest-side Rust/Swift tooling built on the contract (later waves).
+- `guest/`: guest-side Rust/Swift tooling built on the contract (later waves),
+  including the Swift probe and the `guest/trim` service-trim helper.
+- `bench/`: standard-library-only resource measurement harness and deterministic
+  tests (`resource_bench.py`, `test_resource_bench.py`).
+- `VALIDATION.md`: Gate 0-3 measurement plan, forecast budgets and live guest
+  procedure.
 
 ## Testing
 
@@ -28,6 +33,8 @@ Run the workspace tests from the repository root:
 
 ```sh
 cargo test --manifest-path yav/Cargo.toml
+python -m unittest discover -s yav/bench -v
+python -m unittest discover -s yav/guest/trim -v
 ```
 
 The workspace keeps its own `yav/Cargo.lock`, separate from the root

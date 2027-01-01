@@ -1,0 +1,334 @@
+# yav validation and resource measurement plan
+
+This document defines the resource-consumption measurement plan for Gates 0-3
+of the yav workspace: which metrics are collected, what the forecast scenarios
+and provisional budgets are, how to run the live guest procedure, and how the
+`yav/bench` tooling and its CI tests fit together.
+
+**Every numeric range in this document is a forecast or provisional target to
+verify with live runs. None of them is a measured fact from this repository.**
+The unit tests under `yav/bench` use deterministic synthetic fixtures to guard
+the parsers, comparison rules and host sampling; real guest numbers require the
+live procedure below.
+
+## Metric inventory
+
+| Layer | Metric | Source | Harness / report field |
+| --- | --- | --- | --- |
+| Guest memory | Free/active/inactive/speculative/wired/purgeable/compressor bytes, page size, total RAM | `vm_stat`, `sysctl hw.memsize` | `guest.memory.vm_stat.*`, `guest.memory.hw_memsize_bytes` |
+| Guest swap | Total/used/free swap bytes | `sysctl vm.swapusage` | `guest.memory.swap_total_bytes`, `guest.memory.swap_used_bytes`, `guest.memory.swap_free_bytes` |
+| Guest processes | RSS sum, VSZ sum, process count, top-N processes by RSS | `ps -axo pid,rss,vsz,comm` | `guest.ps.rss_sum_bytes`, `guest.ps.vsz_sum_bytes`, `guest.ps.process_count`, `guest.ps.top_rss` |
+| Guest GPU | VRAM bytes, `IOAccelerator` presence, filtered raw lines | `ioreg -l -w 0` filtered | `guest.gpu.vram_bytes` (also `guest.memory.vram_bytes`), `guest.gpu.accelerator_present`, `guest.gpu.entries` |
+| Guest cryptex regions | `__DATA_CONST` dirty bytes and cryptex-backed subset | `vmmap` / `vmmap -summary` | `guest.cryptexd.data_const_dirty_bytes`, `guest.cryptexd.cryptex_data_const_dirty_bytes` |
+| Guest launchd | Disabled override count, total entries | `launchctl print-disabled system` | `guest.launchd.disabled_count`, `guest.launchd.entries_total` |
+| Host processes | QEMU and launcher working set/RSS, private/commit bytes, peak working set | `host-sample` (Windows ctypes / Linux procfs) | `summary.working_set_bytes`, `summary.rss_bytes`, `summary.private_bytes`, `summary.peak_working_set_bytes` |
+| Idle CPU | Host and guest CPU percentage over a quiet window | OS process/CPU accounting, recorded with each run | Recorded alongside JSON reports (not in schema v1) |
+| Frame latency/stutter | Capture interval p50/p95/p99, frame gap count and sizes | `yav_probe capture-window --json` | Probe JSON (`interval_stats`, `gaps`, `gap_count`) |
+| Boot/wake/start time | Wall time from launch, wake or restore to first successful probe/request | Host stopwatch plus probe output | Workload log |
+| Disk/reflink | Image/snapshot size, clone time, allocated disk delta, shared extents | Host filesystem tools | Workload log |
+| AX/SCStream/MCP tasks | Per-call latency, tree sizes, alias pass/fail, task wall time and token consumption | `yav_probe --json` plus client/agent logs | Task results |
+| CoW fork (Linux) | PSS/RSS delta per forked idle worker, shared vs private pages, fork time | `/proc/<pid>/smaps_rollup`, `host-sample` | Fork benchmark log |
+
+## Scenarios and provisional budgets
+
+All values below are **targets to verify**, not measured results. Calibrate
+budgets from a recorded baseline, write the chosen threshold into the run
+check file before measuring, and never tighten a threshold after seeing the
+result.
+
+| Scenario | Gate | Metrics | Forecast target / provisional budget (verify) |
+| --- | --- | --- | --- |
+| Stock idle baseline | 0 | Guest memory, RSS sum, process count, swap, VRAM, launchd, host working set | Idle guest around 2-3 GiB plus host QEMU/launcher around 0.5-0.8 GiB, roughly 3.6-5.7 GiB combined; idle VRAM around 200-400 MiB |
+| Service trim (`minimal`, `webkit`, `swift`, `full`) | 0 | Same as baseline plus `disabled_count` | `launchd.disabled_count` rises by the effective profile labels; guest memory/RSS sum should decrease or at least not regress. Trim has been observed to cut memory up to about 4.4x on other platforms; treat 4.4x as an upper-bound reference, not a promise. Retest per profile and macOS release |
+| Cryptexd / `__DATA_CONST` duplicates | 0-2 | `cryptexd.data_const_dirty_bytes`, cryptex-backed subset | Duplicate regions may add about 50-90 MiB per process; measure per target process and keep raw `vmmap` output |
+| Paused + balloon | 1 | Host QEMU working set/RSS, guest memory/swap, capture stutter | Combined total forecast around 3.0-3.7 GiB; candidate acceptance threshold: host working set drops by at least 10% and at least 256 MiB against paused-idle baseline (calibrate from baseline) with zero stutter-kill events |
+| Hibernated | 1 | Host QEMU working set, host CPU, wake latency, guest state | Host working set near 0 (target below 50 MiB or process exit), host CPU around 0% over a 10 s window, wake forecast around 4-6 s; fail if wake exceeds 6 s or guest state/services are broken |
+| Active browser + agent session | 1-2 | Guest memory/RSS sum, VRAM, frame latency/stutter, cryptex regions, AX/MCP task time and tokens | VRAM and memory rise with workload; keep zero capture gaps above the probe threshold (`max(2 x frame interval, 100 ms)`), AX/MCP p50 latency and token use within +20% of recorded baseline (candidate) |
+| CoW fork on Linux | 3 | Incremental PSS/RSS per forked worker, shared pages, fork time | Candidate target: incremental PSS per idle worker at or below 25% of its standalone RSS; calibrate after the first baseline and verify shared pages stay shared |
+| Disk/reflink and cold start | 3 | Clone wall time and allocated bytes vs full copy; boot/restore time to ready | Reflink/CoW clone should be near-constant time and space compared with a full copy; snapshot restore should be no slower than cold boot for the same image (verify and record both) |
+
+## Raw guest snapshot files
+
+`parse-guest` reads one directory per guest sample. Documented file names:
+
+- `vm_stat.txt` (required): `vm_stat` output.
+- `sysctl.txt` (required): `sysctl hw.memsize vm.swapusage` output.
+- `ps.txt` (required): `ps -axo pid,rss,vsz,comm` output (RSS/VSZ in KiB).
+- `ioreg.txt` (optional): filtered `ioreg -l -w 0` VRAM/GPU lines.
+- `vmmap-cryptexd.txt` (optional): `vmmap` output for cryptexd filtered to
+  `__DATA_CONST|cryptex` (preferred source when present).
+- `vmmap-summary.txt` (optional): `vmmap -summary` output for cryptexd (fallback
+  source; reported numbers may be region totals rather than per-region dirty).
+- `disabled.txt` (optional): `launchctl print-disabled system` output.
+
+Missing optional files produce warnings and `null` metrics, never a crash.
+Malformed numeric lines are skipped with warnings; present required files that
+are malformed still produce a report with warnings and unavailable fields.
+Missing required files or an invalid raw directory exit nonzero with a clear
+error.
+
+## Live guest collection procedure
+
+Run inside the macOS guest (admin shell) for each sample directory
+`<snapshot>`. This is the command list printed by
+`python yav/guest/trim/service_trim.py --audit`:
+
+```sh
+mkdir -p "$SNAPSHOT"
+vm_stat > "$SNAPSHOT/vm_stat.txt"
+sysctl hw.memsize vm.swapusage > "$SNAPSHOT/sysctl.txt"
+ps -axo pid,rss,vsz,comm > "$SNAPSHOT/ps.txt"
+ioreg -l -w 0 | grep -E 'IOAccelerator|VRAM|IOGPU|Paravirt' > "$SNAPSHOT/ioreg.txt"
+CRYPTEX_PID=$(pgrep -x cryptexd | head -n 1)
+if [ -n "$CRYPTEX_PID" ]; then
+  vmmap "$CRYPTEX_PID" | grep -E '__DATA_CONST|cryptex' > "$SNAPSHOT/vmmap-cryptexd.txt"
+  vmmap -summary "$CRYPTEX_PID" > "$SNAPSHOT/vmmap-summary.txt"
+fi
+launchctl print-disabled system > "$SNAPSHOT/disabled.txt"
+```
+
+If cryptexd is absent, omit the two vmmap files; the parser warns and leaves
+the cryptex metric `null`. For per-process `__DATA_CONST` duplicate checks,
+capture `vmmap <pid> | grep -E '__DATA_CONST|cryptex'` for each process under
+test as well and keep those raw files with the run.
+
+On the host, sample the QEMU and launcher processes (match names
+case-insensitively; `--name` is repeatable and accepts names with or without
+`.exe`):
+
+```sh
+python yav/bench/resource_bench.py host-sample \
+  --name qemu-system-aarch64 --name launcher \
+  --samples 3 --interval 30 --json > host-baseline.json
+```
+
+Substitute the actual launcher executable name, or use `--pid` for an exact
+process. `host-sample` reports per-sample values plus median/mean/min/max in
+`summary` and per-process `metrics`.
+
+## Gate 0 procedure (service trim)
+
+1. **Prepare.** Start from a clean guest snapshot. Record the macOS build
+   (`sw_vers`), host/engine/launcher versions, boot/settle time, and the
+   SHA-256 of every plist used. Leave the guest idle: no capture, file transfer
+   or agent task in flight during sampling.
+2. **Baseline samples (median of 3, 30 s apart).** Collect the raw guest files
+   three times into `runs/baseline-1`, `runs/baseline-2`, `runs/baseline-3`,
+   waiting 30 s between collections after the same settle interval. For each:
+
+   ```sh
+   python yav/bench/resource_bench.py parse-guest \
+     --raw runs/baseline-1 --out runs/baseline-1.json
+   ```
+
+   Keep all raw files. Select the median sample by `guest.ps.rss_sum_bytes`
+   (or compare all three against the after runs) rather than cherry-picking the
+   best sample. Collect host samples with the same 30 s cadence.
+3. **Generate the plist on the host.** Choose `minimal`, `webkit`, `swift` or
+   `full` and inspect labels with
+   `python yav/guest/trim/service_trim.py --list-profiles`. Generate XML:
+
+   ```sh
+   python yav/guest/trim/service_trim.py --profile minimal --dry-run > disabled.plist
+   ```
+
+   If merging with the guest's current `disabled.plist` (copy it out first),
+   pass `--existing <file>` so unrelated entries are preserved.
+4. **Install in the guest as root.** Back up the original, install the new
+   file, keep owner `root:wheel` and mode `0644`, then reboot:
+
+   ```sh
+   cp /var/db/com.apple.xpc.launchd/disabled.plist /var/db/com.apple.xpc.launchd/disabled.plist.bak
+   cp disabled.plist /var/db/com.apple.xpc.launchd/disabled.plist
+   chown root:wheel /var/db/com.apple.xpc.launchd/disabled.plist
+   chmod 0644 /var/db/com.apple.xpc.launchd/disabled.plist
+   reboot
+   ```
+
+5. **Re-measure after reboot.** Wait the same settle interval, collect three
+   guest snapshots 30 s apart into `runs/<profile>-1..3`, sample host memory
+   again, and parse each directory to JSON.
+6. **Compare and check.** Write a run check file (thresholds chosen and
+   recorded before the run). Example:
+
+   ```json
+   {
+     "checks": [
+       {"metric": "guest.launchd.disabled_count", "direction": "increase", "min_delta": 1},
+       {"metric": "guest.ps.rss_sum_bytes", "direction": "decrease", "min_percent": 3},
+       {"metric": "guest.memory.swap_used_bytes", "max": 0},
+       {"metric": "guest.gpu.vram_bytes", "max": 1073741824}
+     ]
+   }
+   ```
+
+   Compare the median baseline report with the median trimmed report:
+
+   ```sh
+   python yav/bench/resource_bench.py compare \
+     --before runs/baseline-median.json --after runs/minimal-median.json \
+     --check runs/gate0-checks.json --json
+   ```
+
+   Record the delta and percent change for every metric, not only checks. A
+   profile may legitimately show no memory change on a given macOS release; the
+   raw logs decide. Do not claim a win without before/after raw logs.
+7. **Revert.** Restore `disabled.plist.bak` (or the original file), reboot, and
+   confirm the baseline returns within measurement noise. Archive raw
+   directories, parsed JSON, host samples and check files.
+
+Gate 0 acceptance: compare exits 0 on the recorded checks, `disabled_count`
+reflects the labels launchd actually recorded, required session services still
+work, host working set has not regressed, and the raw evidence is archived.
+
+## Gate 1: pause/balloon and hibernate
+
+### Pause + balloon
+
+1. Measure idle baseline host working set and guest vm_stat/swap with the Gate
+   0 procedure.
+2. Pause the guest workload and engage the memory balloon; let it settle.
+3. Sample host memory with `host-sample` (median of at least 3 samples) and
+   collect a guest snapshot; compare against baseline.
+4. Candidate acceptance thresholds (targets, verify against baseline): host
+   QEMU working set drops by at least 10% and at least 256 MiB, combined
+   footprint approaches the 3.0-3.7 GiB forecast range, swap used does not grow
+   unbounded, and guest stays responsive.
+5. **Stutter kill-switch.** While the balloon is engaged, run a 60 s capture
+   and input soak (`yav_probe capture-window --seconds 60 --fps 60 --json` plus
+   `alias-test` and representative AX/input calls). The kill-switch triggers if
+   any frame gap exceeds the probe threshold `max(2 x frame interval, 100 ms)`,
+   if a capture/AX/input call returns an error or exceeds 2x its baseline
+   latency (candidate), or if the soak times out. On trigger, balloon pressure
+   must release automatically and host working set must recover; acceptance
+   requires zero trigger events.
+
+### Hibernate
+
+1. Record running guest state and service checks (window list, a capture, an AX
+   dump) before hibernating.
+2. Hibernate the guest; sample host QEMU working set and CPU over a quiet 10 s
+   window. Forecast targets to verify: working set near 0 (below 50 MiB or
+   process exit) and CPU around 0%.
+3. Measure wake latency from the wake command to the first successful guest
+   probe. Forecast wake 4-6 s; fail if it exceeds 6 s or the guest does not
+   answer.
+4. After wake, repeat the pre-hibernate checks (windows, capture/alias, AX) and
+   confirm guest memory metrics match the pre-hibernate snapshot within noise.
+   Record any state loss as a failure, not as noise.
+
+## Gate 2: AX, SCStream and MCP task benchmarks
+
+Use the Gate 0 idle measurement as the environmental baseline and record
+macOS build, window size, frame rate and permission state with every run.
+
+```sh
+./yav_probe windows --json
+./yav_probe capture-window <windowID> --seconds 10 --fps 60 --json
+./yav_probe alias-test <windowID> --frames 120 --fps 60 --json
+./yav_probe ax-dump --pid <pid> --max-depth 6 --max-nodes 400 --json
+./yav_probe ax-menu --pid <pid> --json
+./yav_probe ax-press --pid <pid> --role AXButton --title "OK" --json
+./yav_probe ax-resize --pid <pid> --width 1280 --height 800 --json
+./yav_probe bg-input --pid <pid> --kind key --keycode 36 --json
+```
+
+Check exact flags with `./yav_probe --help` and the guest README.
+
+- **SCStream:** capture interval p50/p95/p99, gap count and gap durations from
+  the probe JSON; first-frame latency measured externally. Candidate budget:
+  zero gaps above the probe threshold and p95/p99 no worse than the recorded
+  baseline by more than 20% (calibrate from baseline).
+- **IOSurface/Metal alias:** `alias-test` must report `ok: true`,
+  `alias_failed: 0`, `cpu_copy_performed: false`, and the expected pool depth.
+- **AX:** wall time per `ax-dump`/`ax-menu`/`ax-press`/`ax-resize`/`bg-input`
+  call, node/child counts, and success flags. Candidate budget: p50 latency
+  within +20% of baseline, zero permission or timeout regressions.
+- **MCP tasks:** per task, record wall time, request/response counts and token
+  consumption from client logs. Candidate budget: task time and tokens within
+  +20% of the baseline run; record failures and retries separately.
+
+Every Gate 2 run keeps its probe JSON, task log excerpts and computed summary
+together so latency/token changes can be tied to the exact build.
+
+## Gate 3: Linux CoW fork and disk/reflink benchmarks
+
+- **CoW fork:** start a warmed worker process, record baseline
+  `/proc/<pid>/smaps_rollup` (`Pss`, `Private_*`, `Shared_*`, `Anonymous`) and
+  `host-sample --pid`. Fork N (for example 16) idle workers, recording fork
+  wall time, per-worker incremental PSS/RSS, shared pages, and parent growth.
+  Candidate target: incremental PSS per idle worker at or below 25% of its
+  standalone RSS (calibrate after the first baseline). Fail if memory is copied
+  eagerly, the parent footprint doubles, or workers swap.
+- **Disk/reflink and boot/start:** measure a full image/snapshot copy against a
+  reflink/CoW clone of the same base (wall time, allocated bytes, shared
+  extents). Reflink clone time and allocation should stay near constant versus
+  a full copy. Measure cold boot and snapshot restore wall time to the first
+  successful ready probe; record both and set a regression budget after the
+  baseline.
+
+## `yav/bench` command reference and CI guard
+
+Run from the repository root (standard library only; no third-party deps):
+
+```sh
+# Normalize one raw guest snapshot; required files are vm_stat/sysctl/ps.
+python yav/bench/resource_bench.py parse-guest --raw DIR --out guest.json
+
+# Compare two reports; optional checks exit 0 on pass and 1 on failure.
+python yav/bench/resource_bench.py compare --before before.json --after after.json --check checks.json --json
+
+# Sample host memory for pids/names or the current process.
+python yav/bench/resource_bench.py host-sample --pid PID --samples 3 --interval 1 --json
+python yav/bench/resource_bench.py host-sample --name qemu-system-aarch64 --samples 3 --interval 30 --json
+
+# Convenience benchmark of the current Python process.
+python yav/bench/resource_bench.py bench --samples 5 --interval 0.2 --json
+```
+
+Exit codes: `0` success, `1` runtime/check failure, `2` usage or invalid check
+configuration. Report schemas: `yav.bench.guest.v1`, `yav.bench.compare.v1`,
+`yav.bench.host.v1`, `yav.bench.bench.v1`.
+
+Check rule semantics:
+
+- `min`/`max` bound the after value.
+- With `direction` (`decrease` or `increase`), movement must be in that
+  direction; `min_percent`/`max_percent` and `min_delta`/`max_delta` bound the
+  progress magnitude in that direction.
+- Without `direction`, percent/delta bounds apply to the signed change
+  (`after - before`, percent relative to `|before|`).
+- A metric missing from either report or non-numeric fails the check with an
+  explicit reason. A percent rule against a zero baseline fails cleanly.
+
+Host sampling notes: Windows uses ctypes `OpenProcess` + `GetProcessMemoryInfo`
+(working set, peak working set, private/commit `PagefileUsage`, page faults);
+Linux reads `/proc/<pid>/status` (`VmRSS`, `VmHWM`, `RssAnon`, `VmSize`,
+`RssFile`, `VmSwap`). `rss_bytes` mirrors `working_set_bytes` for cross-platform
+comparison. Name lookup matches executable basenames case-insensitively
+(including a missing/extra `.exe` and interpreter version suffixes). Sampling
+other processes can fail with permissions; such errors are recorded per
+process.
+
+Deterministic CI tests (no macOS VM required; run on Windows and Linux):
+
+```sh
+python -m unittest discover -s yav/bench -v
+python -m ruff check yav/bench
+python -m compileall yav/bench
+```
+
+The tests cover synthetic realistic guest fixtures (all parsers, units,
+missing optional files, malformed lines), every compare rule passing and
+failing, missing metrics, host sampling of the current process including
+aggregation and name lookup, the `bench` command, and CLI help/errors. CI
+should run these alongside the existing guest trim tests; live guest runs are
+required for real measurements.
+
+Limitations: synthetic fixtures cannot cover every macOS release's output
+variation, so unknown lines are skipped with warnings and raw files are kept;
+`host-sample` does not collect CPU percentages, frame timing or disk metrics
+(those are recorded separately in the procedures above); `host-sample` supports
+Windows and Linux hosts only; the `vmmap-summary.txt` fallback uses the last
+parseable size token on `__DATA_CONST` rows, so prefer full `vmmap` output with
+bracketed virtual/resident/dirty/swap columns when available.
