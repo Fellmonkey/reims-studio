@@ -1,0 +1,86 @@
+name: Build yav probe
+
+# The Gate 0 probe (yav/guest/yav_probe.swift) is a diagnostic CLI for macOS
+# guests: window capture statistics, Accessibility tree/menu/press/resize and
+# background input checks. It is not embedded in the launcher; this workflow
+# builds it as a universal Mach-O (arm64e + x86_64, macOS 14.0 deployment
+# target) so one artifact covers both guest architectures. Run manually, or on
+# pushes and pull requests touching the probe or this workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - yav/guest/**
+      - .github/workflows/build-yav-probe.yml
+  pull_request:
+    paths:
+      - yav/guest/**
+      - .github/workflows/build-yav-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build yav_probe (universal)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compile universal slices
+        shell: bash
+        run: |
+          set -euo pipefail
+          # arm64e is requested for the Apple Silicon slice; if the installed
+          # swiftc rejects that target, fall back to arm64 and record it in the log.
+          if swiftc -O -swift-version 5 -target arm64e-apple-macosx14.0 \
+              yav/guest/yav_probe.swift -o yav_probe.arm64e; then
+            ARM_SLICE=yav_probe.arm64e
+            echo "Compiled arm64e slice"
+          else
+            echo "::warning::swiftc rejected arm64e-apple-macosx14.0; building arm64 slice instead"
+            swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 \
+              yav/guest/yav_probe.swift -o yav_probe.arm64
+            ARM_SLICE=yav_probe.arm64
+          fi
+          swiftc -O -swift-version 5 -target x86_64-apple-macosx14.0 \
+            yav/guest/yav_probe.swift -o yav_probe.x86_64
+          lipo -create "$ARM_SLICE" yav_probe.x86_64 -output yav_probe
+          chmod +x yav_probe
+          file yav_probe
+          lipo -info yav_probe
+          # Verify the expected pair (arm64e, or the arm64 fallback, plus x86_64).
+          ARCHS="$(lipo -archs yav_probe)"
+          echo "lipo -archs: ${ARCHS}"
+          case " ${ARCHS} " in
+            *" arm64e x86_64 "*|*" x86_64 arm64e "*|*" arm64 x86_64 "*|*" x86_64 arm64 "*) ;;
+            *)
+              echo "::error::unexpected universal architectures: ${ARCHS}"
+              exit 1
+              ;;
+          esac
+
+      - name: Ad-hoc sign and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --force --sign - yav_probe
+          codesign --verify --strict yav_probe
+          file yav_probe
+
+      - name: Smoke-run help and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./yav_probe --help > /dev/null
+          ./yav_probe --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: yav-probe-universal
+          path: yav_probe
+          if-no-files-found: error
