@@ -20,7 +20,7 @@ Raw guest files (directory passed to parse-guest):
   vm_stat.txt          output of ``vm_stat`` (optional page-size header)
   sysctl.txt           output of ``sysctl hw.memsize vm.swapusage``
   ps.txt               output of ``ps -axo pid,rss,vsz,comm`` (KiB units)
-  ioreg.txt            optional ``ioreg -l -w 0`` VRAM/GPU excerpts
+  ioreg.txt            optional ``ioreg -l -w 0`` VRAM/GPU excerpts (total and vramFreeBytes)
   vmmap-cryptexd.txt   optional ``vmmap`` output for cryptexd
   vmmap-summary.txt    optional ``vmmap -summary`` output for the target PID
   disabled.txt         optional ``launchctl print-disabled system`` output
@@ -413,6 +413,10 @@ def parse_ps(text: str, top_n: int = 10) -> tuple[dict[str, Any], list[str]]:
 
 _IOREG_KV_RE = re.compile(r'"([^"]+)"\s*=\s*(.+?)\s*$')
 _IOREG_NUM_RE = re.compile(r"^[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?)\s*$")
+_IOREG_VRAM_FREE_RE = re.compile(
+    r'"vramFreeBytes"\s*=\s*([+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?))',
+    re.IGNORECASE,
+)
 
 
 def _implied_size_unit(key: str) -> tuple[str | None, int | None]:
@@ -449,10 +453,20 @@ def _parse_ioreg_number(raw_value: str) -> int | float | None:
 
 
 def parse_ioreg(text: str) -> tuple[dict[str, Any], list[str]]:
-    """Parse numeric key = value lines from filtered ``ioreg`` output."""
+    """Parse numeric key = value lines from filtered ``ioreg`` output.
+
+    VRAM totals come from top-level numeric VRAM keys; embedded metadata
+    dictionaries are not parsed as top-level entries. ``vramFreeBytes`` may
+    appear either as a top-level key or inside an embedded
+    ``PerformanceStatistics`` dictionary, so it is scanned across each line.
+    When multiple occurrences exist, the first numeric value is used and a
+    warning is emitted if the values disagree. Used VRAM is derived from the
+    selected total minus free only when both are present and non-negative.
+    """
     warnings: list[str] = []
     entries: list[dict[str, Any]] = []
     matched_lines: list[str] = []
+    vram_free_values: list[int] = []
     truncated_entries = False
     accelerator_present = "ioaccelerator" in text.lower()
 
@@ -465,6 +479,17 @@ def parse_ioreg(text: str) -> tuple[dict[str, Any], list[str]]:
             if len(bounded) > MAX_IOREG_LINE_CHARS:
                 bounded = bounded[: MAX_IOREG_LINE_CHARS - 3] + "..."
             matched_lines.append(bounded)
+        for free_match in _IOREG_VRAM_FREE_RE.finditer(line):
+            free_numeric = _parse_ioreg_number(free_match.group(1))
+            if free_numeric is None:
+                continue
+            free_bytes = int(round(free_numeric))
+            if free_bytes < 0:
+                warnings.append(
+                    f"ioreg.txt:{line_no}: negative vramFreeBytes value skipped"
+                )
+                continue
+            vram_free_values.append(free_bytes)
         match = _IOREG_KV_RE.search(line)
         if match is None:
             continue
@@ -532,9 +557,29 @@ def parse_ioreg(text: str) -> tuple[dict[str, Any], list[str]]:
     else:
         warnings.append("ioreg.txt: no numeric VRAM total/size entry found")
 
+    vram_free_bytes: int | None = None
+    if vram_free_values:
+        vram_free_bytes = vram_free_values[0]
+        if len(set(vram_free_values)) > 1:
+            warnings.append(
+                "ioreg.txt: multiple distinct vramFreeBytes values found; "
+                f"using first ({vram_free_bytes})"
+            )
+
+    vram_used_bytes: int | None = None
+    if (
+        vram_bytes is not None
+        and vram_free_bytes is not None
+        and vram_bytes >= 0
+        and vram_free_bytes >= 0
+    ):
+        vram_used_bytes = vram_bytes - vram_free_bytes
+
     result: dict[str, Any] = {
         "accelerator_present": accelerator_present,
         "vram_bytes": vram_bytes,
+        "vram_free_bytes": vram_free_bytes,
+        "vram_used_bytes": vram_used_bytes,
         "vram_source_key": vram_source_key,
         "entries": entries,
         "entries_truncated": truncated_entries,
@@ -554,15 +599,22 @@ def parse_vmmap(text: str, filename: str = "vmmap.txt") -> tuple[dict[str, Any],
     """Parse ``__DATA_CONST`` sizes and cryptex references from vmmap output.
 
     Bracketed region lines use the third size column (virtual, resident,
-    dirty, swapped) as dirty bytes. Unbracketed summary lines use the last
-    parseable size token on a ``__DATA_CONST`` row.
+    dirty, swapped) as dirty bytes. Unbracketed summary rows (for example
+    ``vmmap -summary`` or the summary table at the end of full ``vmmap``
+    output) use the third size column after the region label (virtual,
+    resident, dirty, ...) and ignore the trailing region count. When a file
+    contains both bracketed detail rows and an unbracketed summary row, only
+    the detail rows are counted. The cryptex subset is always taken from
+    bracketed cryptex detail rows.
     """
     warnings: list[str] = []
-    data_const_bytes = 0
-    data_const_lines = 0
+    detail_bytes = 0
+    detail_lines = 0
+    summary_bytes = 0
+    summary_lines = 0
     cryptex_line_count = 0
-    cryptex_data_const_bytes = 0
-    cryptex_data_const_lines = 0
+    cryptex_detail_bytes = 0
+    cryptex_detail_lines = 0
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
@@ -576,7 +628,6 @@ def parse_vmmap(text: str, filename: str = "vmmap.txt") -> tuple[dict[str, Any],
             continue
 
         parse_line = _SIZE_WITH_SPACE_RE.sub(r"\1", line)
-        dirty: int | None = None
         bracket = _BRACKET_RE.search(parse_line)
         if bracket is not None:
             tokens = bracket.group(1).split()
@@ -591,39 +642,54 @@ def parse_vmmap(text: str, filename: str = "vmmap.txt") -> tuple[dict[str, Any],
                     f"{filename}:{line_no}: malformed __DATA_CONST dirty size {tokens[2]!r}; skipped"
                 )
                 continue
+            detail_bytes += dirty
+            detail_lines += 1
+            if is_cryptex:
+                cryptex_detail_bytes += dirty
+                cryptex_detail_lines += 1
         else:
-            candidates: list[int] = []
-            for position, token in enumerate(parse_line.split()):
-                if position == 0 and "__data_const" in token.lower():
-                    continue
-                parsed = parse_size(token.strip(";()[]"))
-                if parsed is not None:
-                    candidates.append(parsed)
-            if not candidates:
+            tokens = parse_line.split()
+            label_index = next(
+                (index for index, token in enumerate(tokens) if "__data_const" in token.lower()),
+                None,
+            )
+            if label_index is not None:
+                tokens = tokens[label_index + 1 :]
+            if len(tokens) < 3:
                 warnings.append(
-                    f"{filename}:{line_no}: __DATA_CONST line has no parseable size; skipped"
+                    f"{filename}:{line_no}: __DATA_CONST summary line has fewer than 3 size columns; skipped"
                 )
                 continue
-            dirty = candidates[-1]
+            dirty_token = tokens[2].strip(";()[]")
+            dirty = parse_size(dirty_token)
+            if dirty is None:
+                warnings.append(
+                    f"{filename}:{line_no}: malformed __DATA_CONST summary dirty size {tokens[2]!r}; skipped"
+                )
+                continue
+            summary_bytes += dirty
+            summary_lines += 1
 
-        data_const_bytes += dirty
-        data_const_lines += 1
-        if is_cryptex:
-            cryptex_data_const_bytes += dirty
-            cryptex_data_const_lines += 1
-
-    if data_const_lines == 0:
+    if detail_lines:
+        data_const_bytes = detail_bytes
+        data_const_lines = detail_lines
+    elif summary_lines:
+        data_const_bytes = summary_bytes
+        data_const_lines = summary_lines
+    else:
+        data_const_bytes = None
+        data_const_lines = 0
         warnings.append(f"{filename}: no __DATA_CONST sizes parsed")
 
     result: dict[str, Any] = {
         "present": True,
-        "data_const_dirty_bytes": data_const_bytes if data_const_lines else None,
+        "data_const_dirty_bytes": data_const_bytes,
         "data_const_line_count": data_const_lines,
         "cryptex_line_count": cryptex_line_count,
         "cryptex_data_const_dirty_bytes": (
-            cryptex_data_const_bytes if cryptex_data_const_lines else (0 if data_const_lines else None)
+            cryptex_detail_bytes if cryptex_detail_lines else (0 if data_const_lines else None)
         ),
-        "cryptex_data_const_line_count": cryptex_data_const_lines,
+        "cryptex_data_const_line_count": cryptex_detail_lines,
     }
     return result, warnings
 
@@ -667,6 +733,8 @@ def _empty_ioreg() -> dict[str, Any]:
     return {
         "accelerator_present": None,
         "vram_bytes": None,
+        "vram_free_bytes": None,
+        "vram_used_bytes": None,
         "vram_source_key": None,
         "entries": [],
         "entries_truncated": False,
@@ -792,6 +860,8 @@ def parse_guest_directory(raw_dir: str | Path, top_n: int = 10) -> dict[str, Any
     memory = dict(sysctl)
     memory["vm_stat"] = vm_stat
     memory["vram_bytes"] = gpu["vram_bytes"]
+    memory["vram_free_bytes"] = gpu["vram_free_bytes"]
+    memory["vram_used_bytes"] = gpu["vram_used_bytes"]
 
     guest = {
         "memory": memory,

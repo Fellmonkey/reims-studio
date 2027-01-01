@@ -18,7 +18,7 @@ live procedure below.
 | Guest memory | Free/active/inactive/speculative/wired/purgeable/compressor bytes, page size, total RAM | `vm_stat`, `sysctl hw.memsize` | `guest.memory.vm_stat.*`, `guest.memory.hw_memsize_bytes` |
 | Guest swap | Total/used/free swap bytes | `sysctl vm.swapusage` | `guest.memory.swap_total_bytes`, `guest.memory.swap_used_bytes`, `guest.memory.swap_free_bytes` |
 | Guest processes | RSS sum, VSZ sum, process count, top-N processes by RSS | `ps -axo pid,rss,vsz,comm` | `guest.ps.rss_sum_bytes`, `guest.ps.vsz_sum_bytes`, `guest.ps.process_count`, `guest.ps.top_rss` |
-| Guest GPU | VRAM bytes, `IOAccelerator` presence, filtered raw lines | `ioreg -l -w 0` filtered | `guest.gpu.vram_bytes` (also `guest.memory.vram_bytes`), `guest.gpu.accelerator_present`, `guest.gpu.entries` |
+| Guest GPU | VRAM total/free/used bytes, `IOAccelerator` presence, filtered raw lines | `ioreg -l -w 0` filtered | `guest.gpu.vram_bytes`, `guest.gpu.vram_free_bytes`, `guest.gpu.vram_used_bytes` (also mirrored under `guest.memory.vram_*`), `guest.gpu.accelerator_present`, `guest.gpu.entries` |
 | Guest cryptex regions | `__DATA_CONST` dirty bytes and cryptex-backed subset | `vmmap` / `vmmap -summary` | `guest.cryptexd.data_const_dirty_bytes`, `guest.cryptexd.cryptex_data_const_dirty_bytes` |
 | Guest launchd | Disabled override count, total entries | `launchctl print-disabled system` | `guest.launchd.disabled_count`, `guest.launchd.entries_total` |
 | Host processes | QEMU and launcher working set/RSS, private/commit bytes, peak working set | `host-sample` (Windows ctypes / Linux procfs) | `summary.working_set_bytes`, `summary.rss_bytes`, `summary.private_bytes`, `summary.peak_working_set_bytes` |

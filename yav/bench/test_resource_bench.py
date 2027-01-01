@@ -69,15 +69,31 @@ IOREG_TEXT = """+-o IOGPUController <class IOGPUController, id 0x100000123, regi
   | |   "model" = <"Paravirtualized GPU">
 """
 
+# Compact synthetic excerpt matching live filtered ioreg output: the real
+# accelerator total appears twice, while embedded compatibility metadata
+# carries a different total plus vramFreeBytes in two identical entries.
+IOREG_LIVE_SHAPE_TEXT = """    | |   | |   "VRAM,totalMB" = 4218
+    | |   | | |   "VRAM,totalMB" = 4218
+    | | |   "Entries" = ({"IOName"="IOAccelerator","IOClass"="IOAccelerator","PerformanceStatistics"={"vramFreeBytes"=15728640},"VRAM,totalMB"=16384})
+    | | |       "IOCompatibilityProperties" = {"IOName"="IOAccelerator","PerformanceStatistics"={"vramFreeBytes"=15728640},"VRAM,totalMB"=16384}
+"""
+
 VMMAP_CRYPTEXD_TEXT = """__DATA_CONST               10a100000-10a140000    [  256K   256K   32K    0K] r--/rw- SM=COW  /usr/lib/dyld
 __DATA_CONST               10a140000-10a180000    [  256K   256K   16K    0K] r--/rw- SM=COW  /System/Cryptexes/OS/System/Library/Frameworks/Foo.framework/Foo
 cryptex region             10a180000-10a1c0000    [  512K   512K   24K    0K] r--/rw- SM=COW  /System/Cryptexes/OS/usr/lib/libbar.dylib
 """
 
+# Compact synthetic excerpt matching live vmmap output: bracketed detail rows
+# plus the unbracketed summary row whose trailing 531 is a region count.
+VMMAP_LIVE_COMBINED_TEXT = """__DATA_CONST                1030c7000-1030cd000    [   24K    24K     4K     0K] r--/rw- SM=COW          /usr/libexec/cryptexd
+__DATA_CONST                10a100000-10a140000    [  256K   256K     0K     0K] r--/rw- SM=COW          /usr/lib/dyld
+__DATA_CONST                      69.7M    33.3M       4K       0K       0K       0K       0K      531
+"""
+
 VMMAP_SUMMARY_TEXT = """REGION TYPE                        VIRTUAL SIZE
 ===========                        ============
-__DATA_CONST                           1024K
-TOTAL                                  2048K
+__DATA_CONST                      69.7M    33.3M       4K       0K       0K       0K       0K      531
+TOTAL                              1.5G   395.3M    1240K       0K       0K      20K       0K     2114
 """
 
 DISABLED_TEXT = """disabled services = {
@@ -273,6 +289,8 @@ Pages negative: -3.
         self.assertEqual(warnings, [])
         self.assertTrue(parsed["accelerator_present"])
         self.assertEqual(parsed["vram_bytes"], 2147483648)
+        self.assertIsNone(parsed["vram_free_bytes"])
+        self.assertIsNone(parsed["vram_used_bytes"])
         self.assertEqual(parsed["vram_source_key"], "VRAM,totalBytes")
         self.assertEqual(len(parsed["entries"]), 2)
         by_key = {entry["key"]: entry for entry in parsed["entries"]}
@@ -304,7 +322,35 @@ Pages negative: -3.
             '  | |   "IOAccelerator" = <class IOAccelerator>\n'
         )
         self.assertIsNone(missing["vram_bytes"])
+        self.assertIsNone(missing["vram_free_bytes"])
+        self.assertIsNone(missing["vram_used_bytes"])
         self.assertTrue(any("no numeric VRAM" in item for item in missing_warnings))
+
+    def test_ioreg_live_shape_vram_free_and_used(self) -> None:
+        parsed, warnings = resource_bench.parse_ioreg(IOREG_LIVE_SHAPE_TEXT)
+        self.assertEqual(warnings, [])
+        total = 4218 * 1024**2
+        self.assertEqual(parsed["vram_bytes"], total)
+        self.assertEqual(parsed["vram_source_key"], "VRAM,totalMB")
+        self.assertEqual(parsed["vram_free_bytes"], 15728640)
+        self.assertEqual(parsed["vram_used_bytes"], total - 15728640)
+        # Embedded metadata total (16384) must not replace the accelerator total.
+        self.assertNotEqual(parsed["vram_bytes"], 16384 * 1024**2)
+
+    def test_ioreg_vram_free_distinct_values_warn_and_first_wins(self) -> None:
+        text = """  | |   "VRAM,totalMB" = 512
+  | |   "PerformanceStatistics" = {"vramFreeBytes"=1048576}
+  | |   "PerformanceStatistics" = {"vramFreeBytes"=2097152}
+"""
+        parsed, warnings = resource_bench.parse_ioreg(text)
+        self.assertEqual(parsed["vram_bytes"], 512 * 1024**2)
+        self.assertEqual(parsed["vram_free_bytes"], 1048576)
+        self.assertEqual(parsed["vram_used_bytes"], 512 * 1024**2 - 1048576)
+        self.assertTrue(any("multiple distinct vramFreeBytes" in item for item in warnings))
+
+        only_free, _ = resource_bench.parse_ioreg('  | |   "vramFreeBytes" = 4096\n')
+        self.assertEqual(only_free["vram_free_bytes"], 4096)
+        self.assertIsNone(only_free["vram_used_bytes"])
 
     def test_vmmap_bracketed_dirty_column_and_cryptex_subset(self) -> None:
         parsed, warnings = resource_bench.parse_vmmap(
@@ -322,7 +368,8 @@ Pages negative: -3.
             VMMAP_SUMMARY_TEXT, filename="vmmap-summary.txt"
         )
         self.assertEqual(warnings, [])
-        self.assertEqual(parsed["data_const_dirty_bytes"], 1024 * 1024)
+        self.assertEqual(parsed["data_const_dirty_bytes"], 4 * 1024)
+        self.assertEqual(parsed["data_const_line_count"], 1)
         self.assertEqual(parsed["cryptex_data_const_dirty_bytes"], 0)
 
         mixed = """__DATA_CONST 1000-2000 [ 2M 2M 0.5M 0K] r--/rw- /usr/lib/foo
@@ -344,6 +391,33 @@ __DATA_CONST 6000-7000 [ 64K 64K 2 MiB 0K] r--/rw- /usr/lib/spaced
         empty, empty_warnings = resource_bench.parse_vmmap("", filename="empty.txt")
         self.assertIsNone(empty["data_const_dirty_bytes"])
         self.assertTrue(any("no __DATA_CONST sizes parsed" in item for item in empty_warnings))
+
+    def test_vmmap_combined_detail_and_summary_prefers_detail(self) -> None:
+        parsed, warnings = resource_bench.parse_vmmap(
+            VMMAP_LIVE_COMBINED_TEXT, filename="vmmap-cryptexd.txt"
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(parsed["data_const_dirty_bytes"], 4096)
+        self.assertEqual(parsed["data_const_line_count"], 2)
+        self.assertEqual(parsed["cryptex_data_const_dirty_bytes"], 4096)
+        self.assertEqual(parsed["cryptex_data_const_line_count"], 1)
+        self.assertEqual(parsed["cryptex_line_count"], 1)
+
+    def test_vmmap_summary_only_ignores_region_count_and_warns_malformed(self) -> None:
+        text = """__DATA_CONST                      69.7M    33.3M       4K       0K       0K       0K       0K      531
+__DATA_CONST                      69.7M    33.3M     bogus       0K       0K       0K       0K      531
+__DATA_CONST                      69.7M    33.3M
+__DATA_CONST                               4K
+"""
+        parsed, warnings = resource_bench.parse_vmmap(
+            text, filename="vmmap-summary.txt"
+        )
+        self.assertEqual(parsed["data_const_dirty_bytes"], 4096)
+        self.assertEqual(parsed["data_const_line_count"], 1)
+        self.assertEqual(parsed["cryptex_data_const_dirty_bytes"], 0)
+        self.assertEqual(len(warnings), 3)
+        self.assertTrue(any("malformed" in item for item in warnings))
+        self.assertTrue(any("fewer than 3" in item for item in warnings))
 
     def test_disabled_counts_boolean_and_word_styles(self) -> None:
         parsed, warnings = resource_bench.parse_disabled(DISABLED_TEXT)
@@ -394,18 +468,53 @@ __DATA_CONST 6000-7000 [ 64K 64K 2 MiB 0K] r--/rw- /usr/lib/spaced
         self.assertEqual(guest["memory"]["swap_used_bytes"], int(512.5 * 1024**2))
         self.assertEqual(guest["memory"]["hw_memsize_bytes"], 8589934592)
         self.assertEqual(guest["memory"]["vram_bytes"], 2147483648)
+        self.assertIsNone(guest["memory"]["vram_free_bytes"])
+        self.assertIsNone(guest["memory"]["vram_used_bytes"])
         self.assertEqual(guest["ps"]["process_count"], 3)
         self.assertEqual(guest["ps"]["rss_sum_bytes"], (4096 + 10240 + 2048) * 1024)
         self.assertIsInstance(guest["ps"]["top_rss"], list)
         self.assertEqual(guest["gpu"]["vram_bytes"], 2147483648)
+        self.assertIsNone(guest["gpu"]["vram_free_bytes"])
+        self.assertIsNone(guest["gpu"]["vram_used_bytes"])
         self.assertTrue(guest["gpu"]["accelerator_present"])
         self.assertEqual(guest["cryptexd"]["data_const_dirty_bytes"], (32 + 16) * 1024)
         self.assertEqual(guest["cryptexd"]["data_const_source"], "vmmap-cryptexd.txt")
         self.assertEqual(
             guest["cryptexd"]["cryptex_data_const_dirty_bytes"], 16 * 1024
         )
-        self.assertEqual(guest["cryptexd"]["files"]["vmmap-summary.txt"]["data_const_dirty_bytes"], 1024 * 1024)
+        self.assertEqual(guest["cryptexd"]["files"]["vmmap-summary.txt"]["data_const_dirty_bytes"], 4 * 1024)
         self.assertEqual(guest["launchd"]["disabled_count"], 3)
+
+    def test_parse_guest_live_shape_vram_and_combined_vmmap(self) -> None:
+        files = base_guest_files()
+        files.update(
+            {
+                "ioreg.txt": IOREG_LIVE_SHAPE_TEXT,
+                "vmmap-cryptexd.txt": VMMAP_LIVE_COMBINED_TEXT,
+                "vmmap-summary.txt": VMMAP_SUMMARY_TEXT,
+                "disabled.txt": DISABLED_TEXT,
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = write_files(Path(tmp) / "raw", files)
+            report = resource_bench.parse_guest_directory(raw)
+        self.assertEqual(len(report["warnings"]), 1)
+        self.assertIn("both vmmap files parsed", report["warnings"][0])
+        guest = report["guest"]
+        total = 4218 * 1024**2
+        self.assertEqual(guest["gpu"]["vram_bytes"], total)
+        self.assertEqual(guest["gpu"]["vram_free_bytes"], 15728640)
+        self.assertEqual(guest["gpu"]["vram_used_bytes"], total - 15728640)
+        self.assertEqual(guest["memory"]["vram_bytes"], total)
+        self.assertEqual(guest["memory"]["vram_free_bytes"], 15728640)
+        self.assertEqual(guest["memory"]["vram_used_bytes"], total - 15728640)
+        self.assertEqual(guest["cryptexd"]["data_const_dirty_bytes"], 4096)
+        self.assertEqual(guest["cryptexd"]["data_const_source"], "vmmap-cryptexd.txt")
+        self.assertEqual(guest["cryptexd"]["cryptex_data_const_dirty_bytes"], 4096)
+        self.assertEqual(
+            guest["cryptexd"]["files"]["vmmap-summary.txt"]["data_const_dirty_bytes"],
+            4096,
+        )
 
     def test_parse_guest_summary_fallback_when_cryptexd_file_missing(self) -> None:
         files = base_guest_files()
@@ -413,7 +522,7 @@ __DATA_CONST 6000-7000 [ 64K 64K 2 MiB 0K] r--/rw- /usr/lib/spaced
         with tempfile.TemporaryDirectory() as tmp:
             raw = write_files(Path(tmp) / "raw", files)
             report = resource_bench.parse_guest_directory(raw)
-        self.assertEqual(report["guest"]["cryptexd"]["data_const_dirty_bytes"], 1024 * 1024)
+        self.assertEqual(report["guest"]["cryptexd"]["data_const_dirty_bytes"], 4 * 1024)
         self.assertEqual(
             report["guest"]["cryptexd"]["data_const_source"], "vmmap-summary.txt"
         )
@@ -430,8 +539,12 @@ __DATA_CONST 6000-7000 [ 64K 64K 2 MiB 0K] r--/rw- /usr/lib/spaced
         self.assertEqual(report["guest"]["memory"]["vm_stat"]["free_bytes"], 12345 * 16384)
         self.assertEqual(report["guest"]["ps"]["process_count"], 3)
         self.assertIsNone(report["guest"]["gpu"]["vram_bytes"])
+        self.assertIsNone(report["guest"]["gpu"]["vram_free_bytes"])
+        self.assertIsNone(report["guest"]["gpu"]["vram_used_bytes"])
         self.assertIsNone(report["guest"]["gpu"]["accelerator_present"])
         self.assertIsNone(report["guest"]["memory"]["vram_bytes"])
+        self.assertIsNone(report["guest"]["memory"]["vram_free_bytes"])
+        self.assertIsNone(report["guest"]["memory"]["vram_used_bytes"])
         self.assertIsNone(report["guest"]["cryptexd"]["data_const_dirty_bytes"])
         self.assertIsNone(report["guest"]["cryptexd"]["data_const_source"])
         self.assertIsNone(report["guest"]["launchd"]["disabled_count"])
