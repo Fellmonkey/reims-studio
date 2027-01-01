@@ -768,3 +768,9 @@ local/767	Menubar HTTP snapshot omitted menu bar fields or freshness metadata	ht
 local/768	Menubar watch subscription or shared handle equality broke	menubar_subscribe_receives_the_latest_view_and_shared_handles_stay_equal
 local/769	Bridge session accessors did not expose the attached menubar feed	session_accessors_expose_the_attached_menubar_feed
 local/770	Bridge setup did not attach a menubar feed handle	bridge_setup_attaches_a_menubar_feed_handle
+local/771	Menu bar identity did not fall back from a missing front window to the header pid or unknown	menubar_identity_falls_back_to_header_pid_or_unknown
+local/772	Explicit close or dormant expiry did not remove the menu bar surface	menubar_close_and_dormant_expiry_remove_the_surface
+local/773	Mac mode or an invalid menubar slot still added a synthetic menu bar surface	menubar_surface_absent_in_mac_mode_and_for_invalid_slot
+local/774	The menu bar plan was not cropped from the master frame or Mac mode gained a synthetic node	menubar_plan_is_cropped_from_master_and_mac_mode_has_only_desktop
+local/775	Menu bar slot presence disturbed slotless windows or stayed hidden when the slot appeared	menubar_follows_snapshot_slot_presence_without_affecting_slotless_windows
+local/776	Menu bar pointer events did not forward guest coordinates or raised focus	menubar_pointer_events_forward_guest_coordinates_without_focus_raise
