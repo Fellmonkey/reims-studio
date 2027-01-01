@@ -56,11 +56,12 @@ concurrency:
 env:
   VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
   QEMU_REPO: https://github.com/steelbrain/qemu-reims-vgpu.git
-  # VGPU_REF is pinned to upstream master (11e90c2c, 2027-01-01), which carries
+  # VGPU_REF is pinned to upstream master (95761eed4, 2027-01-01), which carries
   # the headless_modes field the pinned QEMU compiles against, includes the
   # merged 01.01.2027 PRs (#452, #457, #444, #447, #443, #446, #448, #451,
-  # #454, #453, #456), pins metal2vulkan 8ae20d2afb and vendors QEMU a5c3a4f942.
-  VGPU_REF: ${{ vars.VGPU_REF || '11e90c2c120b6a3ff67822f4a6b861ef03e5a244' }}
+  # #454, #453, #456, #468 Windows volume keys), pins metal2vulkan 8ae20d2afb
+  # and vendors QEMU a5c3a4f942.
+  VGPU_REF: ${{ vars.VGPU_REF || '95761eed42437066d215ce39e9322d7bca1bbf9d' }}
   # Upstream's vendor/qemu submodule tracks steelbrain/reims-vgpu-v11.2.0;
   # pin its head for reproducible Linux builds.
   QEMU_REF: ${{ vars.QEMU_REF || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
@@ -79,7 +80,7 @@ env:
   # master/development bundles therefore ship suspend and window streaming;
   # the patched channel keeps the upstream pins above and applies patches/.
   # Override either ref with VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT when
-  # the fork heads move. The forks lag upstream master 11e90c2c: the two Rust
+  # the fork heads move. The forks lag upstream master 95761eed4: the two Rust
   # fork-only commits are in patches/, while the QEMU and metal2vulkan fork
   # changes live outside the patch queue (docs/ENGINE.md, "The patch queue").
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git

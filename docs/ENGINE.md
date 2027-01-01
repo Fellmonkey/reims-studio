@@ -24,7 +24,7 @@ set the variable to move a pin without editing the workflow.
 | `QEMU_REF_DEVELOPMENT` | QEMU commit the master and development channels build instead of `QEMU_REF`/`QEMU_REF_WINDOWS` (used for both the Windows and Linux legs) | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
 
 Current upstream defaults (2027-01-01): `VGPU_REF` is
-`steelbrain/reims-vgpu` master `11e90c2c120b6a3ff67822f4a6b861ef03e5a244`,
+`steelbrain/reims-vgpu` master `95761eed42437066d215ce39e9322d7bca1bbf9d`,
 which pins `metal2vulkan` `8ae20d2afb38519216390d3154bf9636be8f1fe8` and its
 `vendor/qemu` submodule at `a5c3a4f942d9f9c649c1658268393b822487323e`;
 `QEMU_REF` and `QEMU_REF_WINDOWS` both default to that v11.2.0 commit,
@@ -32,7 +32,7 @@ because `steelbrain/reims-vgpu-v11.2.0` now carries the Windows WHPX fixes
 as well as the Linux changes (the older `steelbrain/reims-vgpu-rebase-2`
 head is `3e434b7019b061ab4b2eed68b9add8427e598f3b`). That upstream master
 head contains the merged 2027-01-01 PRs (#452, #457, #444, #447, #443,
-#446, #448, #451, #454, #453, #456).
+#446, #448, #451, #454, #453, #456, #468 Windows volume keys).
 
 The master and development channels build the Fellmonkey engine forks
 instead of the steelbrain pins above: `reims-vgpu` `feat/window-stream`
@@ -45,7 +45,7 @@ upstream `bd15c439e` for the NVIDIA capture-replay driver-bug row) and
 `c6443b7fef` plus the VNC refresh latency patch and 1 ms USB keyboard
 polling, `abda115eac`). The master/development `win64` and `linux64` bundles
 therefore ship suspend and the Stream display profile (`window-stream`).
-`patched` keeps the upstream pins above. Upstream `11e90c2c` already carries
+`patched` keeps the upstream pins above. Upstream `95761eed4` already carries
 the headless display-mode configuration (PR #452), but not the fork's env
 override, Windows pool gate, `metal2vulkan` row or the QEMU VNC/keyboard
 commit; the fork branches have not been rebased onto it yet. The two Rust
@@ -459,13 +459,18 @@ no longer be published as `patched`. Both platforms run the same step, and
 build inputs.
 
 The queue holds the two fork-only `reims-vgpu` commits, verified to apply to
-the pinned upstream `11e90c2c`:
+the pinned upstream `95761eed4`, plus a follow-up height-range patch:
 
 - `patches/0001-reims-vgpu-headless-mode-env.patch` (`562e53aef`):
   `REIMS_VGPU_HEADLESS_MODE` overrides the headless display size per start.
 - `patches/0002-reims-vgpu-windows-pool-suspend.patch` (`7db90e7d8`):
   removes the non-Linux gate on `replay_identity` so a Windows host may
   suspend.
+- `patches/0003-reims-vgpu-headless-mode-height.patch` follows `0001` and
+  widens the headless override height to `360..=7680` (width stays
+  `640..=7680`), matching the launcher's 640x360 minimum. Fork channels keep
+  reverse-skipping `0001` and `0002` and apply `0003` over the fork head;
+  `patched` applies `0003` after `0001`.
 
 Both are already in the Fellmonkey `feat/window-stream` fork checkout
 (master/development) and skipped there by the reverse check. The rest of the
@@ -478,7 +483,7 @@ fork delta cannot use this queue:
   or a separate QEMU patch step, not `patches/*.patch`.
 - The Fellmonkey `metal2vulkan` pin (`1a6b95ccb`, based on upstream
   `bd15c439e`) is a Cargo dependency of another repository, and upstream
-  `reims-vgpu` `11e90c2c` pins `steelbrain/metal2vulkan` `8ae20d2afb`. Upstream
+  `reims-vgpu` `95761eed4` pins `steelbrain/metal2vulkan` `8ae20d2afb`. Upstream
   still applies the NVIDIA capture-replay driver-bug row to every driver
   version; the fork's `e61cdf639` starts the row at `620.70.06`, so moving
   master/development to upstream without updating that dependency would lose
@@ -573,7 +578,7 @@ planned (D-12); until then the block above is the source.
 - The `patched` channel now has a non-empty `patches/` queue and passes the
   empty-queue guard, but it still builds the upstream pins, advertises only
   `host-drop`, and has not been published. Master/development remain on the
-  older-based Fellmonkey fork heads; moving them onto upstream `11e90c2c`
+  older-based Fellmonkey fork heads; moving them onto upstream `95761eed4`
   still needs the QEMU fork commit and the `metal2vulkan` row handled outside
   `patches/`.
 - `scripts/ci/check_rebuild.py` should watch `engine-meta.toml`; it does not

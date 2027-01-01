@@ -733,3 +733,4 @@ local/732	Normal VM stop could still hard-quit QEMU without first asking the gue
 local/733	Older engines without stop --timeout lost their legacy plain stop path	legacy_engine_without_timeout_keeps_the_plain_stop_argv
 local/734	A hung reims-ctl stop child raced the launcher QMP quit fallback and could duplicate the stop	hung_stop_falls_back_to_one_qmp_quit_without_duplicating_stop
 local/735	A stop that powered the VM off unasked with exit status 3 was treated as a failed stop	stop_powered_off_unasked_exit_three_is_a_completed_stop
+local/736	The engine headless-mode override rejected heights 360..639 that the launcher can emit, silently ignoring the per-start size	headless_mode_patch_accepts_launcher_height_minimum
