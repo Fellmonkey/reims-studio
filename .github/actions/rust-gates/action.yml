@@ -73,7 +73,9 @@ runs:
       run: |
         set -euo pipefail
         cargo fmt --all -- --check
+        cargo fmt --manifest-path yav/Cargo.toml --all -- --check
         cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        cargo clippy --manifest-path yav/Cargo.toml --all-targets --locked -- -D warnings
 
     - name: Tests and docs
       if: inputs.gates == 'true'
@@ -92,7 +94,10 @@ runs:
         echo "REIMS_NEXTEST_LIST=$REIMS_NEXTEST_LIST" >> "$GITHUB_ENV"
         cargo nextest run --workspace --profile ci --locked
         cargo test --workspace --doc --locked
+        cargo test --manifest-path yav/Cargo.toml --locked
+        cargo test --manifest-path yav/Cargo.toml --doc --locked
         RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+        RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path yav/Cargo.toml --no-deps --locked
 
     - name: Dependency policy
       if: inputs.gates == 'true'

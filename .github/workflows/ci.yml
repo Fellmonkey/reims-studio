@@ -148,6 +148,13 @@ jobs:
         shell: bash
         run: python -m unittest discover -s scripts/tests -v
 
+      - name: Guest trim helper tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m compileall yav/guest/trim
+          python -m unittest discover -s yav/guest/trim -v
+
   macos-check:
     # PR-visible coverage for the macOS guest agent: `macos.rs` only
     # builds for a macOS target, which neither the Linux nor the Windows
