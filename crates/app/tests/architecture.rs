@@ -651,11 +651,11 @@ fn package_name(cargo_toml: &str) -> Option<String> {
     None
 }
 
-/// Workspace member directories from the root `[workspace]` `members`
-/// array, in both the one-line and multi-line spellings (comments and
-/// trailing commas dropped).
-fn workspace_members(workspace_toml: &str) -> Vec<String> {
-    let mut members = Vec::new();
+/// One string-array key (`members`, `exclude`, ...) from the root
+/// `[workspace]` table, in both the one-line and multi-line spellings
+/// (comments and trailing commas dropped).
+fn workspace_array(workspace_toml: &str, key: &str) -> Vec<String> {
+    let mut entries = Vec::new();
     let mut in_workspace = false;
     let mut collecting = false;
     let mut array = String::new();
@@ -672,13 +672,13 @@ fn workspace_members(workspace_toml: &str) -> Vec<String> {
                 continue;
             }
             let code = trimmed.split('#').next().unwrap_or("").trim();
-            let Some(rest) = code.strip_prefix("members") else {
+            let Some((lhs, rhs)) = code.split_once('=') else {
                 continue;
             };
-            let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            if lhs.trim() != key {
                 continue;
-            };
-            array.push_str(rest);
+            }
+            array.push_str(rhs);
             collecting = true;
         }
         if let Some(end) = array.find(']') {
@@ -686,13 +686,24 @@ fn workspace_members(workspace_toml: &str) -> Vec<String> {
             for piece in list.split(',') {
                 let piece = piece.trim().trim_matches('"').trim_matches('\'');
                 if !piece.is_empty() {
-                    members.push(piece.to_owned());
+                    entries.push(piece.to_owned());
                 }
             }
             break;
         }
     }
-    members
+    entries
+}
+
+/// Workspace member directories from the root `[workspace]` `members`
+/// array.
+fn workspace_members(workspace_toml: &str) -> Vec<String> {
+    workspace_array(workspace_toml, "members")
+}
+
+/// Workspace excluded paths from the root `[workspace]` `exclude` array.
+fn workspace_exclude(workspace_toml: &str) -> Vec<String> {
+    workspace_array(workspace_toml, "exclude")
 }
 
 /// Compares a workspace's real internal dependency edges against the
@@ -1822,5 +1833,286 @@ fn cli_help_and_dispatch_agree() {
         "dispatch serves commands missing from the help list (add them or \
          document them in prose):\n{}",
         unlisted.join("\n")
+    );
+}
+
+/// Files under `yav/` that the independence guard inspects: Cargo manifests
+/// plus Rust and Swift sources, skipping build output and VCS metadata.
+/// Documentation such as the README is deliberately not scanned, so prose
+/// about the boundary cannot trip the guard.
+fn yav_boundary_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.join("yav")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let skip = path
+                    .file_name()
+                    .is_some_and(|name| name == "target" || name == ".git");
+                if !skip {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
+            let is_source = path
+                .extension()
+                .is_some_and(|ext| ext == "rs" || ext == "swift");
+            if is_manifest || is_source {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Studio-crate references that must never appear under `yav/`: crate names
+/// in hyphen/snake spellings and path dependencies into the studio crates
+/// directory.
+const YAV_FORBIDDEN_STUDIO_REFERENCES: &[&str] = &[
+    "reims_app",
+    "reims-app",
+    "reims_platform",
+    "reims-platform",
+    "reims_engine_mgr",
+    "reims_engine-mgr",
+    "reims-engine-mgr",
+    "reims_packetbridge",
+    "reims-packetbridge",
+    "crates/app",
+    "crates/platform",
+    "crates/engine-mgr",
+    "crates/packetbridge",
+];
+
+/// Every forbidden studio reference found in one boundary file's text.
+fn yav_studio_reference_offenders(text: &str) -> Vec<&'static str> {
+    YAV_FORBIDDEN_STUDIO_REFERENCES
+        .iter()
+        .copied()
+        .filter(|needle| text.contains(needle))
+        .collect()
+}
+
+/// Whether a dependency-table line targets a `yav` / `yav-*` package, either
+/// as a normal key, a renamed `package = "yav-…"` value, or a path through
+/// the nested `yav/` directory.
+fn dependency_line_targets_yav(line: &str) -> bool {
+    let code = line.split('#').next().unwrap_or("").trim();
+    if code.is_empty() {
+        return false;
+    }
+    let Some((key, value)) = code.split_once('=') else {
+        return false;
+    };
+    let key = key.trim().trim_matches('"').trim_matches('\'').trim();
+    if key == "yav" || key.starts_with("yav-") || key.starts_with("yav_") {
+        return true;
+    }
+    let compact: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+        .collect();
+    if compact.contains("yav-") || compact.contains("yav_") {
+        return true;
+    }
+    compact
+        .split(['/', '\\', ',', '{', '}', '='])
+        .any(|segment| segment == "yav")
+}
+
+/// Whether a dependency subtable header names a `yav-*` package, e.g.
+/// `[dependencies.yav-proto]` or
+/// `[target.'cfg(unix)'.dev-dependencies.yav-proto]`.
+fn dependency_header_targets_yav(header: &str) -> bool {
+    let normalized = normalize_header(header);
+    let is_dependency_subtable = normalized.starts_with("[dependencies.")
+        || normalized.starts_with("[dev-dependencies.")
+        || normalized.starts_with("[build-dependencies.")
+        || (normalized.starts_with("[target.")
+            && (normalized.contains(".dependencies.")
+                || normalized.contains(".dev-dependencies.")
+                || normalized.contains(".build-dependencies.")));
+    if !is_dependency_subtable {
+        return false;
+    }
+    let inner = normalized.trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split('.')
+        .skip_while(|segment| !segment.ends_with("dependencies"))
+        .skip(1)
+        .any(|segment| {
+            let name = segment.trim_matches(['\'', '"']);
+            name == "yav" || name.starts_with("yav-")
+        })
+}
+
+/// Whether a Cargo manifest carries any dependency edge targeting `yav` or
+/// a `yav-*` package: dependency-table lines or dependency subtables.
+fn manifest_depends_on_yav(cargo_toml: &str) -> bool {
+    dependencies_section(cargo_toml)
+        .lines()
+        .any(dependency_line_targets_yav)
+        || cargo_toml
+            .lines()
+            .any(|line| dependency_header_targets_yav(line.trim()))
+}
+
+#[test]
+fn yav_workspace_stays_independent_of_studio_crates() {
+    let root = workspace_root();
+    let files = yav_boundary_files(&root);
+    assert!(
+        !files.is_empty(),
+        "no yav/ manifests or sources found; the independence guard needs the workspace"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|path| path.file_name().is_some_and(|name| name == "Cargo.toml")),
+        "no yav/ Cargo.toml manifest found"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "rs")),
+        "no yav/ Rust source found"
+    );
+    let mut bad = Vec::new();
+    for path in &files {
+        let text = read(path);
+        for needle in yav_studio_reference_offenders(&text) {
+            bad.push(format!("{}: {needle}", relative(&root, path)));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "yav/ references a studio crate or path (the yav workspace must stay independent):\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn yav_reference_guard_catches_studio_imports_and_manifests() {
+    for offending in [
+        "use reims_app::state;",
+        "use reims_app::runtime::Runner;",
+        "use reims_platform::cpu;",
+        "reims-app = { path = \"../app\" }",
+        "reims_platform = { path = \"../platform\" }",
+        "reims-engine-mgr = \"0.6\"",
+        "reims_engine_mgr = \"0.6\"",
+        "reims_packetbridge = \"0.6\"",
+        "reims-packetbridge = { path = \"../packetbridge\" }",
+        "path = \"../../crates/app\"",
+        "path = \"../../crates/platform\"",
+        "path = \"../../crates/engine-mgr\"",
+        "path = \"../../crates/packetbridge\"",
+    ] {
+        assert!(
+            !yav_studio_reference_offenders(offending).is_empty(),
+            "guard missed synthetic offending text: {offending}"
+        );
+    }
+    for clean in [
+        "name = \"yav-proto\"",
+        "repository = \"https://github.com/Fellmonkey/reims-studio\"",
+        "use yav_proto::Envelope;",
+        "serde = { version = \"1.0.230\", features = [\"derive\"] }",
+    ] {
+        assert!(
+            yav_studio_reference_offenders(clean).is_empty(),
+            "guard false-positive on clean text: {clean}"
+        );
+    }
+    // Dependency lines: direct key, renamed package, workspace inheritance
+    // and a path through yav/ are all edges.
+    for offending in [
+        "yav-proto = { path = \"../../yav/crates/proto\" }",
+        "proto = { package = \"yav-proto\", path = \"../../yav/crates/proto\" }",
+        "yav-proto.workspace = true",
+        "proto = { path = \"../yav/crates/proto\" }",
+    ] {
+        assert!(
+            dependency_line_targets_yav(offending),
+            "dependency parser missed synthetic yav edge: {offending}"
+        );
+    }
+    for untainted in [
+        "serde = { version = \"1.0.230\", features = [\"derive\"] }",
+        "serde_json = \"1.0.157\"",
+        "proto = { path = \"../proto\" }",
+        "# yav-proto is documented in the README",
+    ] {
+        assert!(
+            !dependency_line_targets_yav(untainted),
+            "dependency parser false-positive: {untainted}"
+        );
+    }
+    // `[dependencies.yav-proto]` subtables and target-scoped spellings.
+    assert!(manifest_depends_on_yav(
+        "[package]\nname = \"studio\"\n[dependencies.yav-proto]\npath = \"../../yav/crates/proto\"\n"
+    ));
+    assert!(manifest_depends_on_yav(
+        "[target.'cfg(unix)'.dev-dependencies.yav-proto]\npath = \"../../yav/crates/proto\"\n"
+    ));
+    assert!(!manifest_depends_on_yav(
+        "[package]\nname = \"reims-core\"\n[dependencies]\nserde = \"1\"\n"
+    ));
+    // Exclude parsing mirrors members parsing for the root boundary.
+    assert_eq!(
+        workspace_exclude("[workspace]\nmembers = [\"crates/core\"]\nexclude = [\"yav\"]\n"),
+        vec!["yav"]
+    );
+    assert_eq!(
+        workspace_exclude("[workspace]\nexclude = [\n  \"yav\", # independent\n]\n"),
+        vec!["yav"]
+    );
+    assert!(workspace_exclude("[workspace]\nmembers = [\"crates/core\"]\n").is_empty());
+}
+
+#[test]
+fn root_workspace_excludes_yav_and_members_do_not_depend_on_yav() {
+    let root = workspace_root();
+    let workspace_toml = read(&root.join("Cargo.toml"));
+    let members = workspace_members(&workspace_toml);
+    assert!(
+        !members.is_empty(),
+        "no workspace members parsed from the root Cargo.toml"
+    );
+    for member in &members {
+        assert!(
+            member != "yav" && !member.starts_with("yav/") && !member.starts_with("yav\\"),
+            "root workspace members must not include yav: {member}"
+        );
+    }
+    let exclude = workspace_exclude(&workspace_toml);
+    assert!(
+        exclude
+            .iter()
+            .any(|entry| entry.trim_end_matches(['/', '\\']) == "yav"),
+        "root workspace exclude must contain yav: {exclude:?}"
+    );
+    assert!(
+        !manifest_depends_on_yav(&workspace_toml),
+        "root Cargo.toml declares a yav dependency edge"
+    );
+    let mut bad = Vec::new();
+    for dir in &members {
+        let manifest_rel = format!("{dir}/Cargo.toml");
+        let cargo_toml = read(&root.join(&manifest_rel));
+        if manifest_depends_on_yav(&cargo_toml) {
+            bad.push(manifest_rel);
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "studio crates must not depend on yav packages:\n{}",
+        bad.join("\n")
     );
 }
