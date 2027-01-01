@@ -797,8 +797,13 @@ guest agent:
   use the tray red-dot badge, tooltip suffix, status notice and log line
   instead of an OS notification.
 - `headless_max_res` is accepted, validated and editable in Settings
-  (640..=5120 by 360..=2160, default 1920x1080), but the launcher does not pass
-  a per-start headless size override yet.
+  (640..=5120 by 360..=2160, default 1920x1080), and every Stream start passes
+  it as the per-launch `REIMS_VGPU_HEADLESS_MODE=<W>x<H>` environment pair: the
+  configured guest resolution is capped without enlarging a smaller one, and
+  larger resolutions are clamped while preserving their shape. The override is
+  read by the `master`/`development` fork engines and the `patched` queue's
+  headless-mode patch; engines that ignore the variable keep their configured
+  guest resolution as before. Window-profile starts are unchanged.
 - Custom smart-modifier settings and terminal lists, per-VM key bindings and
   the CLI `--keymap` override are not applied to streamed windows yet.
 - Window titles require Screen Recording permission in the guest; without it

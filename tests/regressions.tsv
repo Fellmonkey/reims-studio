@@ -721,3 +721,15 @@ local/720	Continuous animation frames kept streaming after geometry settled and 
 local/721	During a live resize, the uncovered strip was filled with the title-bar colour instead of the window's dominant background	resize_fill_matches_the_dominant_content_colour_not_the_titlebar
 local/722	Background windows consumed live master frames while another window was resized, allowing stale slices to bleed into them	active_resize_streams_resized_surface_while_background_stays_frozen
 local/723	Mac mode and the login Sign in desktop were painted 1:1 cropped instead of fit-scaled, so the password field and pointer coordinates no longer aligned	fit_scaled_desktop_stretches_instead_of_cropping
+local/724	Stream starts ignored headless_max_res instead of passing a per-start REIMS_VGPU_HEADLESS_MODE cap	headless_mode_preserves_shape_when_clamping
+local/725	Headless resolution policy enlarged smaller configured resolutions or failed to apply the default cap	headless_mode_does_not_enlarge_a_smaller_configured_resolution
+local/726	The headless mode env was not passed as a separate unquoted --env argv pair	stream_start_argv_passes_headless_mode_env_as_one_separate_pair
+local/727	Stream starts could force an unnecessary display-count flag for the default single display	stream_start_argv_does_not_force_a_display_count_flag
+local/728	udmabuf list_limit below 32768 had no Doctor finding or reversible fix	udmabuf_list_limit_warns_below_target_passes_at_or_above_and_skips_unknown
+local/729	The udmabuf.list_limit Doctor fix did not write sysfs and persist options udmabuf list_limit=32768	udmabuf_list_limit_fix_raises_parameter_and_persists_in_modprobe
+local/730	The udmabuf list_limit manifest record lost its target or accepted zero	udmabuf_list_limit_manifest_records_target_and_rejects_zero
+local/731	Normal VM stop did not pass a positive reims-ctl stop --timeout, so the guest never received the driver stop request	stop_argv_uses_positive_timeout_and_keeps_legacy_and_force_forms
+local/732	Normal VM stop could still hard-quit QEMU without first asking the guest to shut down through reims-ctl	normal_stop_passes_a_positive_timeout_to_reims_ctl
+local/733	Older engines without stop --timeout lost their legacy plain stop path	legacy_engine_without_timeout_keeps_the_plain_stop_argv
+local/734	A hung reims-ctl stop child raced the launcher QMP quit fallback and could duplicate the stop	hung_stop_falls_back_to_one_qmp_quit_without_duplicating_stop
+local/735	A stop that powered the VM off unasked with exit status 3 was treated as a failed stop	stop_powered_off_unasked_exit_three_is_a_completed_stop
