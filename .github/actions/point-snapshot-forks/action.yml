@@ -1,6 +1,7 @@
 name: Point master/development at the snapshot forks
 description: >-
-  Re-point the engine source variables at the Fellmonkey engine forks and
+  Re-point the engine source variables at the development engine sources (the
+  Fellmonkey reims-vgpu fork and the development QEMU repository/pin) and
   contribute the channel capabilities for the master and development channels
   (vm-suspend, plus window-stream when the window-stream input is true). The
   calling step keeps its own `if:` channel guard; this action only writes the
@@ -9,7 +10,7 @@ description: >-
   later step may set ENGINE_CAPABILITIES in its own env (that would shadow
   $GITHUB_ENV and drop the channel capabilities again).
 
-# The fork repositories/revisions are workflow-level env vars in
+# The development repositories/revisions are workflow-level env vars in
 # build-engines.yml; they are passed in as inputs (mapped back to the same
 # env names below) so the shell contract here never depends on env
 # inheritance through a composite action.
@@ -22,10 +23,10 @@ inputs:
     description: Pinned revision of the reims-vgpu snapshot fork.
     required: true
   qemu-repo-development:
-    description: Repository carrying the engine QEMU changes.
+    description: Repository carrying the engine QEMU sources (the fork-only QEMU patches live in patches/qemu/).
     required: true
   qemu-ref-development:
-    description: Pinned revision of the QEMU fork.
+    description: Pinned revision of the development QEMU repository (upstream v11.2.0 pin by default).
     required: true
   window-stream:
     description: Advertise window-stream on the built bundles (x64 only until Stream is verified on ARM).

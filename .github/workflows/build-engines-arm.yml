@@ -69,13 +69,16 @@ env:
   VGPU_REF: ${{ vars.VGPU_REF || '95761eed42437066d215ce39e9322d7bca1bbf9d' }}
   QEMU_REF: ${{ vars.QEMU_REF || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
   # The ARM host builds one QEMU target, so there is no Windows QEMU pin here.
-  # master/development build the Fellmonkey engine forks; patched keeps the
-  # upstream pins and applies patches/. Keep these fork pins and comments in
-  # sync with build-engines.yml.
+  # master/development build the Fellmonkey reims-vgpu fork but take QEMU from
+  # upstream steelbrain/qemu-reims-vgpu at the same upstream v11.2.0 pin as
+  # QEMU_REF; the fork-only QEMU commit abda115eac lives in patches/qemu/ and
+  # apply-patch-queue applies it (an old fork checkout reverse-skips it).
+  # patched keeps the upstream pins and applies patches/ and patches/qemu/.
+  # Keep these pins and comments in sync with build-engines.yml.
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
-  QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
+  QEMU_REPO_DEVELOPMENT: https://github.com/steelbrain/qemu-reims-vgpu.git
   VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '4c35c212da1a40ff80c507a3ad9bea6b8f59cef6' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '4062e64c696d02e0aac330de1df6464348bbd231' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
   NIGHTLY: nightly-2026-11-03
 
 jobs:
@@ -132,9 +135,9 @@ jobs:
           printf 'CHANNEL=%s\n' "$channel" >> "$GITHUB_ENV"
 
       # The master and development channels build the Fellmonkey
-      # device-snapshot forks; later steps (and the build job, which repeats
-      # this) then read the fork repositories/refs instead of the steelbrain
-      # pins.
+      # reims-vgpu fork and pick up the development QEMU repository/pin
+      # through the same action; later steps (and the build job, which repeats
+      # this) then read those repositories/refs instead of the upstream pins.
       - name: Point master/development at the snapshot forks
         if: ${{ env.CHANNEL == 'development' || env.CHANNEL == 'master' }}
         uses: ./.github/actions/point-snapshot-forks
@@ -272,9 +275,10 @@ jobs:
             -c rustfmt -c clippy --no-self-update
           rustup default "$NIGHTLY"
 
-      # Same patch-queue contract as build-engines.yml (CI-11): applied on
-      # every channel, idempotently, so a future upstream merge of the fixes
-      # is a no-op.
+      # Same patch-queue contract as build-engines.yml (CI-11): patches/*.patch
+      # to upstream/reims-vgpu and patches/qemu/*.patch to its vendor/qemu
+      # checkout, applied on every channel and idempotently, so a future
+      # upstream merge of the fixes is a no-op.
       - name: Apply the patch queue
         uses: ./.github/actions/apply-patch-queue
         with:

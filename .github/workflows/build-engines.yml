@@ -70,23 +70,29 @@ env:
   # shares the upstream pin; the variable stays as a Windows-only override.
   # The older steelbrain/reims-vgpu-rebase-2 head is 3e434b7019.
   QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
-  # The master and development channels build the Fellmonkey forks:
-  # reims-vgpu `feat/window-stream` (based on upstream edc165b3cf plus the
-  # Windows pool suspend gate, the REIMS_VGPU_HEADLESS_MODE per-start headless
-  # size override, and a pin to the Fellmonkey metal2vulkan fork 1a6b95ccb
-  # synced with upstream bd15c439e for the NVIDIA capture-replay driver-bug row)
-  # and qemu-reims-vgpu `feat/window-stream` (upstream reims-vgpu-v11.2.0
-  # c6443b7fef plus VNC refresh latency and 1 ms USB keyboard polling). The
-  # master/development bundles therefore ship suspend and window streaming;
-  # the patched channel keeps the upstream pins above and applies patches/.
-  # Override either ref with VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT when
-  # the fork heads move. The forks lag upstream master 95761eed4: the two Rust
-  # fork-only commits are in patches/, while the QEMU and metal2vulkan fork
-  # changes live outside the patch queue (docs/ENGINE.md, "The patch queue").
+  # The master and development channels build the Fellmonkey reims-vgpu fork:
+  # `feat/window-stream` (based on upstream edc165b3cf plus the Windows pool
+  # suspend gate, the REIMS_VGPU_HEADLESS_MODE per-start headless size
+  # override, and a pin to the Fellmonkey metal2vulkan fork 1a6b95ccb synced
+  # with upstream bd15c439e for the NVIDIA capture-replay driver-bug row).
+  # QEMU no longer comes from a Fellmonkey fork branch: it uses the upstream
+  # steelbrain repo at the same upstream v11.2.0 pin as QEMU_REF, and the
+  # fork-only QEMU commit abda115eac (VNC refresh latency and 1 ms USB keyboard
+  # polling) lives in patches/qemu/ where apply-patch-queue applies it (an
+  # old fork checkout such as 4062e64c reverse-skips it). The master/development
+  # bundles therefore ship suspend and window streaming; the patched channel
+  # keeps the upstream pins above and applies patches/ and patches/qemu/.
+  # Override the fork ref with VGPU_REF_DEVELOPMENT when the fork head moves;
+  # QEMU_REF_DEVELOPMENT stays overridable for operators but defaults to the
+  # same upstream pin (point it at that upstream SHA or delete the variable if
+  # it still names the old fork head). The reims-vgpu fork lags upstream master
+  # 95761eed4: the two Rust fork-only commits are in patches/, while the
+  # metal2vulkan fork change lives outside the patch queue (docs/ENGINE.md,
+  # "The patch queue").
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
-  QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
+  QEMU_REPO_DEVELOPMENT: https://github.com/steelbrain/qemu-reims-vgpu.git
   VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '4c35c212da1a40ff80c507a3ad9bea6b8f59cef6' }}
-  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || '4062e64c696d02e0aac330de1df6464348bbd231' }}
+  QEMU_REF_DEVELOPMENT: ${{ vars.QEMU_REF_DEVELOPMENT || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
   # One place for the engine toolchain; the Windows triple is appended where it
   # is needed. Bump both this value and rust-toolchain.toml deliberately.
   NIGHTLY: nightly-2026-11-03
@@ -144,9 +150,9 @@ jobs:
           printf 'CHANNEL=%s\n' "$channel" >> "$GITHUB_ENV"
 
       # The master and development channels build the Fellmonkey
-      # device-snapshot forks; later steps (and the build jobs, which repeat
-      # this) then read the fork repositories/refs instead of the steelbrain
-      # pins.
+      # reims-vgpu fork and pick up the development QEMU repository/pin
+      # through the same action; later steps (and the build jobs, which repeat
+      # this) then read those repositories/refs instead of the upstream pins.
       - name: Point master/development at the snapshot forks
         if: ${{ env.CHANNEL == 'development' || env.CHANNEL == 'master' }}
         uses: ./.github/actions/point-snapshot-forks
@@ -290,10 +296,12 @@ jobs:
           Get-ChildItem 'C:\msys64\var\cache\pacman\pkg' -Filter '*.pkg.tar.zst' -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
 
-      # The patch queue applies to every channel. Application is idempotent: a
-      # patch whose changes are already present in the pinned checkout is
-      # skipped instead of failing (CI-11), so the fork checkout on
-      # master/development skips the same patches the patched upstream applies.
+      # The patch queue applies to every channel: patches/*.patch to
+      # upstream/reims-vgpu and patches/qemu/*.patch to its vendor/qemu
+      # checkout. Application is idempotent: a patch whose changes are already
+      # present in the pinned checkout is skipped instead of failing (CI-11),
+      # so the fork checkout on master/development skips the patches it
+      # already carries.
       - name: Apply the patch queue
         uses: ./.github/actions/apply-patch-queue
         with:
@@ -450,8 +458,10 @@ jobs:
             -c rustfmt -c clippy --no-self-update
           rustup default "$NIGHTLY"
 
-      # Same patch-queue contract as Windows (CI-11): applied on every channel,
-      # idempotently, so a future upstream merge of the fixes is a no-op.
+      # Same patch-queue contract as Windows (CI-11): patches/*.patch to
+      # upstream/reims-vgpu and patches/qemu/*.patch to its vendor/qemu
+      # checkout, applied on every channel and idempotently, so a future
+      # upstream merge of the fixes is a no-op.
       - name: Apply the patch queue
         uses: ./.github/actions/apply-patch-queue
         with:
