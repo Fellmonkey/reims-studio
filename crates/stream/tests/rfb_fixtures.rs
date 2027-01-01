@@ -199,7 +199,7 @@ fn assert_events(actual: &[RfbEvent], expected: &[ExpectedEvent], context: &str)
                 assert_eq!(name, expected_name, "{label}");
             }
             (
-                RfbEvent::Damage { region, full },
+                RfbEvent::Damage { region, full, .. },
                 ExpectedEvent::Damage {
                     full: expected_full,
                     bounds,

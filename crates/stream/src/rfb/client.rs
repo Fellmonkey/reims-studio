@@ -49,6 +49,7 @@ pub struct RfbClient {
     pending_damage: DamageRegion,
     update_had_raw: bool,
     update_full: bool,
+    frame_seq: u64,
     screens: Vec<ScreenLayout>,
     multi_screen: bool,
 }
@@ -81,6 +82,7 @@ impl RfbClient {
             pending_damage: DamageRegion::empty(),
             update_had_raw: false,
             update_full: false,
+            frame_seq: 0,
             screens: Vec::new(),
             multi_screen: false,
         }
@@ -213,6 +215,13 @@ impl RfbClient {
     #[must_use]
     pub fn cursor(&self) -> Option<&CursorImage> {
         self.cursor.as_ref()
+    }
+
+    /// Returns the sequence of the last emitted damage frame (`0` before the
+    /// first pixel-damage update in this connection).
+    #[must_use]
+    pub fn frame_seq(&self) -> u64 {
+        self.frame_seq
     }
 
     fn fail(&mut self, error: RfbError) -> RfbError {
@@ -353,10 +362,14 @@ impl RfbClient {
     fn complete_update(&mut self, events: &mut Vec<RfbEvent>) {
         self.awaiting_update = false;
         if self.update_had_raw || self.update_full {
+            if self.update_had_raw {
+                self.frame_seq = self.frame_seq.saturating_add(1);
+            }
             let region = std::mem::take(&mut self.pending_damage);
             events.push(RfbEvent::Damage {
                 region,
                 full: self.update_full,
+                frame_seq: self.frame_seq,
             });
         }
         self.reset_update();
@@ -405,6 +418,7 @@ impl fmt::Debug for RfbClient {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("server_name", &self.server_name)
+            .field("frame_seq", &self.frame_seq)
             .field("awaiting_update", &self.awaiting_update)
             .field("pending_full", &self.pending_full)
             .field("requests_enabled", &self.config.requests_enabled)

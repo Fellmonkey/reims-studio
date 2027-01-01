@@ -63,6 +63,19 @@ pub enum CursorCommand {
 pub struct PresentPlan {
     /// Monotonic plan revision.
     pub revision: u64,
+    /// Diagnostic correlation metadata: RFB damage frame sequence that
+    /// produced this plan.
+    ///
+    /// Backends may ignore it and must not change presentation behavior based
+    /// on it. `0` before any damage frame; a new RFB connection restarts the
+    /// sequence.
+    pub frame_seq: u64,
+    /// Diagnostic correlation metadata: guest window geometry snapshot
+    /// sequence (`WindowSnapshot.seq`).
+    ///
+    /// Backends may ignore it and must not change presentation behavior based
+    /// on it. `None` before the first window snapshot.
+    pub geometry_seq: Option<u64>,
     /// Active stream view.
     pub view: StreamView,
     /// Front-to-back placements with their desired order.

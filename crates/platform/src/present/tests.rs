@@ -376,6 +376,8 @@ fn win32_backend_starts_presents_a_tiny_frame_and_shuts_down() {
     };
     let plan = PresentPlan {
         revision: 1,
+        frame_seq: 1,
+        geometry_seq: Some(1),
         view: StreamView::AppWindows,
         placements: vec![placement],
         blits: vec![SurfaceBlits {

@@ -85,6 +85,8 @@ pub(super) enum RfbNotice {
         region: DamageRegion,
         /// `true` when the desktop size changed or the whole frame is new.
         full: bool,
+        /// Monotonic damage frame sequence from the RFB client.
+        frame_seq: u64,
     },
     /// A cursor pseudo-rectangle arrived.
     Cursor(CursorImage),
@@ -304,7 +306,15 @@ impl Connection {
                             RfbEvent::Ready { width, height, .. } => {
                                 RfbNotice::Ready { width, height }
                             }
-                            RfbEvent::Damage { region, full } => RfbNotice::Damage { region, full },
+                            RfbEvent::Damage {
+                                region,
+                                full,
+                                frame_seq,
+                            } => RfbNotice::Damage {
+                                region,
+                                full,
+                                frame_seq,
+                            },
                             RfbEvent::Cursor(image) => RfbNotice::Cursor(image),
                             RfbEvent::Bell => RfbNotice::Bell,
                             RfbEvent::CutText(text) => RfbNotice::CutText(text),

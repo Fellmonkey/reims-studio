@@ -240,6 +240,8 @@ mod tests {
         };
         PresentPlan {
             revision,
+            frame_seq: revision,
+            geometry_seq: Some(revision),
             view: StreamView::AppWindows,
             placements: Vec::new(),
             blits: vec![SurfaceBlits {

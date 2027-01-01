@@ -186,6 +186,16 @@ pub enum RfbEvent {
         region: DamageRegion,
         /// `true` when the desktop size changed / the whole frame is invalid.
         full: bool,
+        /// Monotonic damage frame sequence within this client connection.
+        ///
+        /// Starts at `1` for the first `FramebufferUpdate` carrying Raw pixel
+        /// damage and increments once per such update, so all rectangles in
+        /// one update share the sequence. It saturates at `u64::MAX`.
+        /// Cursor-only, empty, bell, cut-text and desktop-size-only updates do
+        /// not advance it; a desktop-size-only damage event reports the
+        /// current sequence unchanged. A new client (reconnect) restarts at
+        /// `0` before its first damage update.
+        frame_seq: u64,
     },
     /// A RichCursor (-239) or AlphaCursor (-314) pseudo-rectangle arrived.
     Cursor(CursorImage),

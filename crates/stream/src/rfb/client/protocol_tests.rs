@@ -36,7 +36,7 @@ fn raw_rects_stream_into_frame_and_emit_damage() {
     let events = feed_in_chunks(&mut client, &update, 1);
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(!full);
             assert_eq!(region_bounds(region), Rect::new(1, 1, 3, 3));
             assert!(region.contains_point(1, 1));
@@ -101,7 +101,7 @@ fn desktop_size_resizes_and_resets_frame() {
     let events = feed_ok(&mut client, &fb_update(&[&resize]));
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(full);
             assert_eq!(region.rects(), &[Rect::new(0, 0, 4, 3)]);
         }
@@ -126,7 +126,7 @@ fn desktop_size_resizes_and_resets_frame() {
     let events = feed_ok(&mut client, &fb_update(&[&resize, &patch]));
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(full);
             assert_eq!(region.rects(), &[Rect::new(0, 0, 2, 2)]);
         }
@@ -182,7 +182,7 @@ fn raw_then_desktop_size_in_one_update_keeps_full_damage() {
     let events = feed_ok(&mut client, &fb_update(&[&raw, &resize]));
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(full);
             assert_eq!(region.rects(), &[Rect::new(0, 0, 4, 3)]);
         }
@@ -201,7 +201,7 @@ fn extended_desktop_size_applies_status_zero_and_tracks_layout() {
     let events = feed_in_chunks(&mut client, &update, 1);
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(full);
             assert_eq!(region.rects(), &[Rect::new(0, 0, 6, 5)]);
         }
@@ -238,7 +238,7 @@ fn extended_desktop_size_multi_screen_and_payload_validation() {
     let events = feed_ok(&mut client, &fb_update(&[&rect]));
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(full);
             assert_eq!(region.rects(), &[Rect::new(0, 0, 10, 8)]);
         }
@@ -456,7 +456,7 @@ fn thousands_of_raw_rects_parse_into_one_update() {
     let events = feed_ok(&mut client, &fb_update(&refs));
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(!full);
             assert!(!region.is_empty());
             assert!(region.len() <= MAX_DAMAGE_RECTS);
@@ -494,6 +494,145 @@ fn empty_update_with_requests_disabled_sends_nothing() {
 }
 
 #[test]
+fn frame_seq_increments_once_per_damage_update_and_shares_across_rects() {
+    let (mut client, _) = ready_client(8, 6);
+    assert_eq!(client.frame_seq(), 0);
+
+    let first = fb_update(&[
+        &raw_rect_solid(0, 0, 2, 2, 0x11),
+        &raw_rect_solid(2, 2, 2, 2, 0x22),
+    ]);
+    let events = feed_in_chunks(&mut client, &first, 1);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        RfbEvent::Damage {
+            full: false,
+            frame_seq: 1,
+            ..
+        }
+    ));
+    assert_eq!(client.frame_seq(), 1);
+
+    let second = fb_update(&[
+        &raw_rect_solid(0, 0, 1, 1, 0x33),
+        &raw_rect_solid(1, 1, 1, 1, 0x44),
+        &raw_rect_solid(2, 2, 1, 1, 0x55),
+    ]);
+    let events = feed_ok(&mut client, &second);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        RfbEvent::Damage {
+            full: false,
+            frame_seq: 2,
+            ..
+        }
+    ));
+    assert_eq!(client.frame_seq(), 2);
+}
+
+#[test]
+fn frame_seq_unchanged_by_non_damage_updates() {
+    let (mut client, _) = ready_client(8, 6);
+    let events = feed_ok(
+        &mut client,
+        &fb_update(&[&raw_rect_solid(0, 0, 2, 2, 0x11)]),
+    );
+    assert!(matches!(&events[0], RfbEvent::Damage { frame_seq: 1, .. }));
+
+    let cursor = rich_cursor_rect(0, 0, 1, 1, &[1, 2, 3, 4], &[0x80]);
+    let events = feed_ok(&mut client, &fb_update(&[&cursor]));
+    assert!(matches!(&events[0], RfbEvent::Cursor(_)));
+    assert_eq!(client.frame_seq(), 1);
+
+    assert_eq!(feed_ok(&mut client, &[2]), vec![RfbEvent::Bell]);
+    assert_eq!(client.frame_seq(), 1);
+
+    let mut cut = vec![3u8, 0, 0, 0];
+    cut.extend_from_slice(&2u32.to_be_bytes());
+    cut.extend_from_slice(b"hi");
+    assert_eq!(
+        feed_ok(&mut client, &cut),
+        vec![RfbEvent::CutText(String::from("hi"))]
+    );
+    assert_eq!(client.frame_seq(), 1);
+
+    let events = feed_ok(&mut client, &fb_update(&[]));
+    assert!(events.is_empty());
+    assert_eq!(client.frame_seq(), 1);
+
+    let layout_only = ext_desktop_size_rect(1, 1, 6, 5, &[(1, 0, 0, 6, 5, 0)]);
+    let events = feed_ok(&mut client, &fb_update(&[&layout_only]));
+    assert!(events.is_empty());
+    assert_eq!(client.frame_seq(), 1);
+
+    let resize = desktop_size_rect(4, 3);
+    let events = feed_ok(&mut client, &fb_update(&[&resize]));
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        RfbEvent::Damage {
+            full,
+            frame_seq,
+            region,
+        } => {
+            assert!(full);
+            assert_eq!(*frame_seq, 1, "desktop size must not advance frame_seq");
+            assert_eq!(region.rects(), &[Rect::new(0, 0, 4, 3)]);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert_eq!(client.frame_seq(), 1);
+
+    let events = feed_ok(
+        &mut client,
+        &fb_update(&[&raw_rect_solid(0, 0, 2, 2, 0x22)]),
+    );
+    assert!(matches!(&events[0], RfbEvent::Damage { frame_seq: 2, .. }));
+    assert_eq!(client.frame_seq(), 2);
+}
+
+#[test]
+fn frame_seq_resets_with_new_client_and_saturates() {
+    let (mut first, _) = ready_client(8, 6);
+    let raw = raw_rect_solid(0, 0, 2, 2, 0x11);
+    assert!(matches!(
+        &feed_ok(&mut first, &fb_update(&[&raw]))[0],
+        RfbEvent::Damage { frame_seq: 1, .. }
+    ));
+    assert!(matches!(
+        &feed_ok(&mut first, &fb_update(&[&raw]))[0],
+        RfbEvent::Damage { frame_seq: 2, .. }
+    ));
+    assert_eq!(first.frame_seq(), 2);
+
+    let (mut reconnected, _) = ready_client(8, 6);
+    assert_eq!(reconnected.frame_seq(), 0);
+    let events = feed_ok(&mut reconnected, &fb_update(&[&raw]));
+    assert!(matches!(&events[0], RfbEvent::Damage { frame_seq: 1, .. }));
+
+    let (mut saturated, _) = ready_client(8, 6);
+    saturated.frame_seq = u64::MAX - 1;
+    let events = feed_ok(&mut saturated, &fb_update(&[&raw]));
+    assert!(matches!(
+        &events[0],
+        RfbEvent::Damage {
+            frame_seq: u64::MAX,
+            ..
+        }
+    ));
+    let events = feed_ok(&mut saturated, &fb_update(&[&raw]));
+    assert!(matches!(
+        &events[0],
+        RfbEvent::Damage {
+            frame_seq: u64::MAX,
+            ..
+        }
+    ));
+    assert_eq!(saturated.frame_seq(), u64::MAX);
+}
+
+#[test]
 fn many_raw_rects_keep_damage_region_bounded() {
     let (mut client, _) = ready_client(64, 64);
     let mut rects = Vec::new();
@@ -507,7 +646,7 @@ fn many_raw_rects_keep_damage_region_bounded() {
     let events = feed_ok(&mut client, &fb_update(&refs));
     assert_eq!(events.len(), 1);
     match &events[0] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(!full);
             assert!(region.len() <= MAX_DAMAGE_RECTS);
             for index in 0..40u16 {

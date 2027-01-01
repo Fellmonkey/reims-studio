@@ -168,7 +168,7 @@ fn cursor_and_damage_event_order_in_mixed_update() {
         })
     );
     match &events[1] {
-        RfbEvent::Damage { region, full } => {
+        RfbEvent::Damage { region, full, .. } => {
             assert!(!full);
             assert_eq!(damage_bounds(region), Rect::new(2, 2, 1, 1));
         }

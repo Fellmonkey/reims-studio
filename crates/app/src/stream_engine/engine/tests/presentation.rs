@@ -163,6 +163,183 @@ fn guest_move_waits_for_settle_then_resyncs_surfaces() {
 }
 
 #[test]
+fn rfb_damage_advances_plan_frame_seq_once_per_update_not_per_rect() {
+    let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
+    let surface = app_surface_id(42);
+    rig.windows.send_snapshot(presentation_snapshot(
+        1,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    let initial = rig
+        .backend
+        .wait_present(T, |plan| placements_with_surface(plan, surface))
+        .expect("initial plan");
+    assert_eq!(initial.frame_seq, 1, "first RFB damage frame starts at 1");
+    assert_eq!(initial.geometry_seq, Some(1));
+
+    let fb = placement(&initial, surface)
+        .expect("initial placement")
+        .fb_rect;
+    assert!(
+        fb.w >= 6 && fb.h >= 6,
+        "window sample frame too small: {fb:?}"
+    );
+    let x0 = u16::try_from(fb.x).expect("fb.x");
+    let y0 = u16::try_from(fb.y).expect("fb.y");
+    let third_w = u16::try_from(fb.w / 3).expect("third width").max(1);
+    let third_h = u16::try_from(fb.h / 3).expect("third height").max(1);
+    let rects = [
+        (x0, y0, third_w, third_h, 0xCC),
+        (x0 + third_w, y0 + third_h, third_w, third_h, 0xDD),
+    ];
+    rig.rfb.queue_update_rects(&rects);
+    let first_damage = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > initial.revision && plan.frame_seq == initial.frame_seq + 1
+        })
+        .expect("first damage plan");
+    assert_eq!(
+        first_damage.frame_seq,
+        initial.frame_seq + 1,
+        "two rects in one update advance frame_seq once"
+    );
+    assert_eq!(first_damage.geometry_seq, Some(1));
+    assert!(
+        first_damage
+            .blits
+            .iter()
+            .any(|blits| blits.surface == surface && !blits.ops.is_empty()),
+        "damage inside the window reaches the surface blits"
+    );
+
+    rig.rfb.queue_update(x0, y0, third_w, third_h, 0xEE);
+    let second_damage = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > first_damage.revision && plan.frame_seq == first_damage.frame_seq + 1
+        })
+        .expect("second damage plan");
+    assert_eq!(second_damage.frame_seq, first_damage.frame_seq + 1);
+    assert_eq!(second_damage.geometry_seq, Some(1));
+
+    rig.windows.send_snapshot(presentation_snapshot(
+        7,
+        vec![app_window(42, 260, 80, 400, 300)],
+        Some(501),
+    ));
+    rig.rfb.queue_update(13, 5, 4, 4, 0xAA);
+    let updated = rig
+        .backend
+        .wait_present(T, |plan| {
+            plan.revision > second_damage.revision
+                && plan.geometry_seq == Some(7)
+                && placement(plan, surface).is_some_and(|p| p.visible_rect.x == 260)
+        })
+        .expect("plan with updated geometry seq");
+    assert_eq!(updated.geometry_seq, Some(7));
+    assert!(updated.frame_seq > second_damage.frame_seq);
+    rig.shutdown();
+}
+
+#[test]
+fn presentation_plan_geometry_seq_is_none_until_first_snapshot() {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use reims_platform::present::{GeometryPolicy, PresentBackend};
+    use reims_stream::damage::DamageRegion;
+    use reims_stream::types::{FrameBuffer, StreamView};
+
+    use super::harness::{FakeQmp, fake_backend, host_geometry};
+    use crate::stream_engine::engine::rfb_io::{RfbCommand, RfbNotice};
+    use crate::stream_engine::engine::runtime::{Engine, EngineInput, EngineStartup};
+    use crate::stream_engine::engine::{
+        RfbEndpoint, RfbTarget, StreamEngineConfig, window_feed_channel,
+    };
+    use crate::stream_engine::qmp_mux::QmpMux;
+
+    let root = tempfile::tempdir().expect("engine root tempdir");
+    let qmp = FakeQmp::start();
+    let mux = QmpMux::spawn(qmp.socket()).expect("spawn QMP mux");
+    let (mut backend, backend_handle) = fake_backend();
+    let drag: reims_platform::present::DragSink = Arc::new(|_| false);
+    let present = backend
+        .start(host_geometry(), drag)
+        .expect("start fake backend");
+    let frame = Arc::new(Mutex::new(FrameBuffer::new(64, 48)));
+    let (sender, source) = window_feed_channel();
+    let config = StreamEngineConfig::new(
+        root.path(),
+        "vm",
+        StreamView::AppWindows,
+        host_geometry(),
+        RfbTarget::Direct {
+            endpoint: RfbEndpoint::Unix(root.path().join("unused.sock")),
+            password: None,
+        },
+    )
+    .with_window_source(Box::new(source));
+    let (rfb_tx, rfb_commands) = mpsc::channel::<RfbCommand>();
+    let rfb_thread = std::thread::spawn(move || while rfb_commands.recv().is_ok() {});
+    let (notice_tx, rfb_notices) = mpsc::channel();
+    let (_wake_tx, inputs) = mpsc::channel::<EngineInput>();
+    let (effects, _effects_rx) = mpsc::channel();
+    let mut engine = Engine::new(EngineStartup {
+        config,
+        qmp: mux,
+        present,
+        policy: GeometryPolicy::Mirror,
+        frame,
+        rfb_tx,
+        rfb_thread,
+        rfb_notices,
+        inputs,
+        effects,
+        snapshots: Arc::new(Mutex::new(None)),
+        rfb_password: None,
+        password_missing: false,
+    });
+    engine.surfaces_visible = true;
+    engine.frame_dirty = true;
+    engine.force_present = true;
+    engine.maybe_present(0);
+    let initial = backend_handle
+        .wait_present(T, |_| true)
+        .expect("initial plan without snapshot");
+    assert_eq!(initial.geometry_seq, None);
+    assert_eq!(initial.frame_seq, 0);
+
+    sender.send_snapshot(presentation_snapshot(
+        3,
+        vec![app_window(42, 100, 80, 400, 300)],
+        Some(501),
+    ));
+    engine.poll_window_source(1);
+    engine.maybe_present(2);
+    let with_snapshot = backend_handle
+        .wait_present(T, |plan| plan.revision > initial.revision)
+        .expect("plan after snapshot");
+    assert_eq!(with_snapshot.geometry_seq, Some(3));
+    assert_eq!(with_snapshot.frame_seq, 0);
+
+    notice_tx
+        .send(RfbNotice::Damage {
+            region: DamageRegion::from_rect(Rect::new(0, 0, 64, 48)),
+            full: true,
+            frame_seq: 1,
+        })
+        .expect("send damage notice");
+    engine.drain_rfb_notices(3);
+    engine.maybe_present(4);
+    let damaged = backend_handle
+        .wait_present(T, |plan| plan.revision > with_snapshot.revision)
+        .expect("plan after damage");
+    assert_eq!(damaged.frame_seq, 1);
+    assert_eq!(damaged.geometry_seq, Some(3));
+}
+
+#[test]
 fn pending_geometry_waits_for_settle_then_full_resync() {
     let mut rig = Rig::start(FakeRfbAuth::VncNoCheck);
     let surface = app_surface_id(42);

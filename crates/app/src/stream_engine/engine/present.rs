@@ -346,6 +346,7 @@ impl Engine {
         for notice in notices {
             match notice {
                 RfbNotice::Connected => {
+                    self.frame_seq = 0;
                     self.emit(EngineEffect::RfbConnected);
                     self.reset_cursor();
                     self.feed_session(SessionEvent::RfbConnected, now);
@@ -355,8 +356,12 @@ impl Engine {
                     self.feed_session(SessionEvent::RfbReady { width, height }, now);
                     self.feed_syncing_facts(now);
                 }
-                RfbNotice::Damage { region, full } => {
-                    self.on_damage(region, full, now);
+                RfbNotice::Damage {
+                    region,
+                    full,
+                    frame_seq,
+                } => {
+                    self.on_damage(region, full, frame_seq, now);
                 }
                 RfbNotice::Cursor(image) => {
                     self.cursor = CursorCommand::Set(image.clone());
@@ -392,7 +397,8 @@ impl Engine {
         }
     }
 
-    fn on_damage(&mut self, region: DamageRegion, full: bool, now: u64) {
+    fn on_damage(&mut self, region: DamageRegion, full: bool, frame_seq: u64, now: u64) {
+        self.frame_seq = frame_seq;
         let (fb_w, fb_h) = {
             let guard = lock_frame(&self.frame);
             (guard.width, guard.height)
@@ -788,6 +794,8 @@ impl Engine {
         self.plan_revision = self.plan_revision.saturating_add(1);
         let plan = PresentPlan {
             revision: self.plan_revision,
+            frame_seq: self.frame_seq,
+            geometry_seq: self.window_snapshot.as_ref().map(|snapshot| snapshot.seq),
             view: presentation_view,
             placements: plan_placements.clone(),
             blits,

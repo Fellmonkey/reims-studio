@@ -253,12 +253,14 @@ pub(crate) enum FakeRfbAuth {
     MalformedBanner,
 }
 
+type RawRectSpec = (u16, u16, u16, u16, u8);
+
 #[derive(Default)]
 struct RfbShared {
     connections: usize,
     full_requests: usize,
     incremental_requests: usize,
-    queue: VecDeque<(u16, u16, u16, u16, u8)>,
+    queue: VecDeque<Vec<RawRectSpec>>,
     close_requested: bool,
 }
 
@@ -332,7 +334,11 @@ impl FakeRfbServer {
     }
 
     pub(crate) fn queue_update(&self, x: u16, y: u16, w: u16, h: u16, fill: u8) {
-        lock(&self.shared).queue.push_back((x, y, w, h, fill));
+        self.queue_update_rects(&[(x, y, w, h, fill)]);
+    }
+
+    pub(crate) fn queue_update_rects(&self, rects: &[RawRectSpec]) {
+        lock(&self.shared).queue.push_back(rects.to_vec());
     }
 
     pub(crate) fn drop_connection(&self) {
@@ -415,29 +421,24 @@ fn send_cursor_update(stream: &mut Stream) -> io::Result<()> {
     write_bytes(stream, &out)
 }
 
-fn send_raw_update(
-    stream: &mut Stream,
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    fill: u8,
-) -> io::Result<()> {
+fn send_raw_update(stream: &mut Stream, rects: &[RawRectSpec]) -> io::Result<()> {
     let mut out = Vec::new();
     out.push(0);
     out.push(0);
-    out.extend_from_slice(&1_u16.to_be_bytes());
-    out.extend_from_slice(&x.to_be_bytes());
-    out.extend_from_slice(&y.to_be_bytes());
-    out.extend_from_slice(&w.to_be_bytes());
-    out.extend_from_slice(&h.to_be_bytes());
-    out.extend_from_slice(&0_i32.to_be_bytes());
-    let pixels = usize::from(w) * usize::from(h) * 4;
-    out.resize(out.len() + pixels, fill);
+    out.extend_from_slice(&u16::try_from(rects.len()).unwrap_or(0).to_be_bytes());
+    for &(x, y, w, h, fill) in rects {
+        out.extend_from_slice(&x.to_be_bytes());
+        out.extend_from_slice(&y.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&0_i32.to_be_bytes());
+        let pixels = usize::from(w) * usize::from(h) * 4;
+        out.resize(out.len() + pixels, fill);
+    }
     write_bytes(stream, &out)
 }
 
-fn pop_update(shared: &Mutex<RfbShared>) -> Option<(u16, u16, u16, u16, u8)> {
+fn pop_update(shared: &Mutex<RfbShared>) -> Option<Vec<RawRectSpec>> {
     lock(shared).queue.pop_front()
 }
 
@@ -544,19 +545,19 @@ fn serve_rfb_connection(
             let incremental = message[1] != 0;
             if incremental {
                 lock(shared).incremental_requests += 1;
-                if let Some((x, y, w, h, color)) = pop_update(shared) {
-                    send_raw_update(&mut stream, x, y, w, h, color)?;
+                if let Some(rects) = pop_update(shared) {
+                    send_raw_update(&mut stream, &rects)?;
                 } else {
                     awaiting_incremental = true;
                 }
             } else {
                 lock(shared).full_requests += 1;
                 awaiting_incremental = false;
-                send_raw_update(&mut stream, 0, 0, width, height, fill)?;
+                send_raw_update(&mut stream, &[(0, 0, width, height, fill)])?;
             }
         }
-        if awaiting_incremental && let Some((x, y, w, h, color)) = pop_update(shared) {
-            send_raw_update(&mut stream, x, y, w, h, color)?;
+        if awaiting_incremental && let Some(rects) = pop_update(shared) {
+            send_raw_update(&mut stream, &rects)?;
             awaiting_incremental = false;
         }
     }

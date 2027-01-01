@@ -201,6 +201,7 @@ pub(super) struct Engine {
     pub(super) start: Instant,
     pub(super) last_windows_rx_ms: Option<u64>,
     pub(super) last_rfb_frame_ms: Option<u64>,
+    pub(super) frame_seq: u64,
     pub(super) windows_stale: bool,
     pub(super) idle_power: IdlePower,
     pub(super) snapshot_revision: u64,
@@ -321,6 +322,7 @@ impl Engine {
             start: Instant::now(),
             last_windows_rx_ms: None,
             last_rfb_frame_ms: None,
+            frame_seq: 0,
             windows_stale: false,
             idle_power: IdlePower::new(),
             snapshot_revision: 0,
@@ -524,6 +526,7 @@ impl Engine {
         self.resize_reconcile.clear();
         self.force_present = false;
         self.damage = DamageRegion::empty();
+        self.frame_seq = 0;
         self.pending_input.clear();
         self.frame = Arc::new(Mutex::new(FrameBuffer::new(0, 0)));
     }
