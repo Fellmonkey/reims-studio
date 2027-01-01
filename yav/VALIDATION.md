@@ -203,6 +203,44 @@ work, host working set has not regressed, and the raw evidence is archived.
    must release automatically and host working set must recover; acceptance
    requires zero trigger events.
 
+#### Host-side reclaim primitive (pre-balloon benchmark)
+
+The guest balloon kext (`YavBalloon`) and its QEMU hand-off are not wired up
+yet. Until they are, `yav/bench/reclaim_bench.py` benchmarks only the host
+reclaim primitive that the balloon's returned pages will use:
+
+```sh
+python yav/bench/reclaim_bench.py --json
+python yav/bench/reclaim_bench.py --method discard --json   # Windows comparison
+python yav/bench/reclaim_bench.py --list-primitives
+```
+
+- **Windows default** (`mem-reset`): `VirtualAlloc(addr, size, MEM_RESET,
+  PAGE_READWRITE)` followed by `VirtualUnlock(addr, size)`. `MEM_RESET` alone
+  marks the pages but does not trim the working set; the paired
+  `VirtualUnlock` triggers the trim and returns `FALSE` with
+  `ERROR_NOT_LOCKED` (158) for pages that were not `VirtualLock`ed, which the
+  benchmark records as expected. `MEM_RESET` leaves contents undefined (not
+  zeroed) and keeps pages committed, so private bytes/PagefileUsage stay flat
+  while working set drops. `DiscardVirtualMemory` (`--method discard`) is
+  measured only for comparison.
+- **Linux default** (`madvise`): private anonymous `mmap` followed by
+  `madvise(addr, size, MADV_DONTNEED)`; pages drop immediately and read back
+  as zero on next access.
+- **Output** (`yav.bench.reclaim.v1`): per-round before/after resident bytes
+  (working set on Windows, `VmRSS` on Linux), dropped bytes and percent, peak,
+  API return codes, median summary and `success`. Exit 0 only when every
+  round's reclaim call and post-reclaim read/write check pass and the median
+  drop meets `--min-drop-percent` (default 20%); exit 1 otherwise; exit 2 on
+  usage or unsupported platform/primitive.
+- **Live Windows host check** (32 MiB, 3 rounds, one run): working set dropped from
+  54,800,384 to 21,245,952 bytes (median drop 33,554,432 bytes, 61.23%) with
+  private bytes unchanged at 46,821,376; the `DiscardVirtualMemory`
+  comparison dropped 61.29%. This is a host-side sanity check of the reclaim
+  call only: it does not show guest memory returned by a balloon or a real
+  QEMU VM working-set drop. Gate 1 acceptance still depends on `YavBalloon` +
+  QEMU integration and the host-sample procedure above.
+
 ### Hibernate
 
 1. Record running guest state and service checks (window list, a capture, an AX

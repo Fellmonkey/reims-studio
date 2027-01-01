@@ -22,8 +22,9 @@ separation is structural rather than a convention.
 - `crates/proto` (`yav-proto`): Gate 0 wire contract types and validation.
 - `guest/`: guest-side Rust/Swift tooling built on the contract (later waves),
   including the Swift probe and the `guest/trim` service-trim helper.
-- `bench/`: standard-library-only resource measurement harness and deterministic
-  tests (`resource_bench.py`, `test_resource_bench.py`).
+- `bench/`: standard-library-only resource measurement harness, host-side
+  memory reclaim benchmark, and deterministic tests (`resource_bench.py`,
+  `reclaim_bench.py` and their `test_*.py` files).
 - `VALIDATION.md`: Gate 0-3 measurement plan, forecast budgets and live guest
   procedure.
 
