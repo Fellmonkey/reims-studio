@@ -56,27 +56,32 @@ concurrency:
 env:
   VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
   QEMU_REPO: https://github.com/steelbrain/qemu-reims-vgpu.git
-  # VGPU_REF is pinned to a current upstream head that carries the
-  # headless_modes field the pinned Windows QEMU (rebase-2) compiles against.
-  VGPU_REF: ${{ vars.VGPU_REF || '2d9abe049b8c4fc7717fabd8cb6893d875b9c7b1' }}
-  # Upstream has no `reims-graphics` branch; the QEMU changes live on
-  # `steelbrain/reims-vgpu`. Pin that branch's commit for reproducibility.
-  QEMU_REF: ${{ vars.QEMU_REF || '91ce80c21e447543ae4002243cdcbb3dea89b646' }}
-  # Only the rebase-2 branch enables reims-vgpu on Windows hosts; its head
-  # carries the Win10 WHPX fixes (throwaway-partition TSC probe, WHvResetPartition
-  # guard, coroutine-fiber commit, Win32 I/O fixes).
-  QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'c352e26fb7d62e2b20cb826d4b0552f8e511190f' }}
+  # VGPU_REF is pinned to upstream master (11e90c2c, 2027-01-01), which carries
+  # the headless_modes field the pinned QEMU compiles against, includes the
+  # merged 01.01.2027 PRs (#452, #457, #444, #447, #443, #446, #448, #451,
+  # #454, #453, #456), pins metal2vulkan 8ae20d2afb and vendors QEMU a5c3a4f942.
+  VGPU_REF: ${{ vars.VGPU_REF || '11e90c2c120b6a3ff67822f4a6b861ef03e5a244' }}
+  # Upstream's vendor/qemu submodule tracks steelbrain/reims-vgpu-v11.2.0;
+  # pin its head for reproducible Linux builds.
+  QEMU_REF: ${{ vars.QEMU_REF || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
+  # The v11.2.0 branch also carries the Windows WHPX fixes (throwaway-partition
+  # TSC probe, WHvResetPartition guard, full-state save/restore), so Windows
+  # shares the upstream pin; the variable stays as a Windows-only override.
+  # The older steelbrain/reims-vgpu-rebase-2 head is 3e434b7019.
+  QEMU_REF_WINDOWS: ${{ vars.QEMU_REF_WINDOWS || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
   # The master and development channels build the Fellmonkey forks:
-  # reims-vgpu `feat/window-stream` (upstream master plus the Windows
-  # capture-replay metal2vulkan pin, the Windows pool suspend gate and the
-  # REIMS_VGPU_HEADLESS_MODE per-start headless size override) and
-  # qemu-reims-vgpu `feat/window-stream` (upstream reims-vgpu-v11.2.0 plus
-  # VNC refresh latency and 1 ms USB keyboard polling), instead of the
-  # steelbrain pins above, so suspend and window streaming ship in the
-  # default channel. Override either ref with a repository variable
-  # (VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT) when they move; the
-  # patched channel keeps the steelbrain pins. When these changes land
-  # upstream, drop the fork-pointing steps and restore the pins above.
+  # reims-vgpu `feat/window-stream` (based on upstream edc165b3cf plus the
+  # Windows pool suspend gate, the REIMS_VGPU_HEADLESS_MODE per-start headless
+  # size override, and a pin to the Fellmonkey metal2vulkan fork 1a6b95ccb
+  # synced with upstream bd15c439e for the NVIDIA capture-replay driver-bug row)
+  # and qemu-reims-vgpu `feat/window-stream` (upstream reims-vgpu-v11.2.0
+  # c6443b7fef plus VNC refresh latency and 1 ms USB keyboard polling). The
+  # master/development bundles therefore ship suspend and window streaming;
+  # the patched channel keeps the upstream pins above and applies patches/.
+  # Override either ref with VGPU_REF_DEVELOPMENT / QEMU_REF_DEVELOPMENT when
+  # the fork heads move. The forks lag upstream master 11e90c2c: the two Rust
+  # fork-only commits are in patches/, while the QEMU and metal2vulkan fork
+  # changes live outside the patch queue (docs/ENGINE.md, "The patch queue").
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
   QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
   VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '4c35c212da1a40ff80c507a3ad9bea6b8f59cef6' }}
@@ -284,10 +289,10 @@ jobs:
           Get-ChildItem 'C:\msys64\var\cache\pacman\pkg' -Filter '*.pkg.tar.zst' -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
 
-      # The patch queue applies to every channel so Win10/WHPX fixes ship in
-      # master builds too. Application is idempotent: a patch whose changes are
-      # already present in the pinned checkout is skipped instead of failing, so
-      # a future upstream merge of these fixes removes the conflict (CI-11).
+      # The patch queue applies to every channel. Application is idempotent: a
+      # patch whose changes are already present in the pinned checkout is
+      # skipped instead of failing (CI-11), so the fork checkout on
+      # master/development skips the same patches the patched upstream applies.
       - name: Apply the patch queue
         uses: ./.github/actions/apply-patch-queue
         with:
@@ -304,7 +309,7 @@ jobs:
           # `qemu-system-x86_64`; the Windows meson target is
           # `qemu-system-x86_64.exe`. Only this throwaway checkout is edited; the
           # upstream repository is untouched and nothing here is committed.
-          # Candidate for patches/ once the patch queue is in use.
+          # Kept out of patches/: the queue also runs on Linux, which has no .exe.
           sed -i 's/ qemu-system-x86_64$/ qemu-system-x86_64.exe/' Makefile
           rustc --version
           rm -rf build/qemu

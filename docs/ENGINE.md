@@ -18,25 +18,43 @@ set the variable to move a pin without editing the workflow.
 | Variable | Meaning | Default |
 |---|---|---|
 | `VGPU_REF` | `reims-vgpu` commit (40-hex SHA) or branch | pinned SHA in `build-engines.yml` |
-| `QEMU_REF` | QEMU fork commit used for the Linux bundle | pinned SHA |
-| `QEMU_REF_WINDOWS` | QEMU fork commit used for the Windows bundle (the `rebase-2` branch enables WHPX) | pinned SHA |
+| `QEMU_REF` | QEMU commit used for the Linux bundle | pinned SHA |
+| `QEMU_REF_WINDOWS` | QEMU commit used for the Windows bundle | pinned SHA |
 | `VGPU_REF_DEVELOPMENT` | `reims-vgpu` commit the master and development channels build instead of `VGPU_REF` | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
 | `QEMU_REF_DEVELOPMENT` | QEMU commit the master and development channels build instead of `QEMU_REF`/`QEMU_REF_WINDOWS` (used for both the Windows and Linux legs) | pinned SHA in `build-engines.yml` (Fellmonkey `feat/window-stream` head) |
 
+Current upstream defaults (2027-01-01): `VGPU_REF` is
+`steelbrain/reims-vgpu` master `11e90c2c120b6a3ff67822f4a6b861ef03e5a244`,
+which pins `metal2vulkan` `8ae20d2afb38519216390d3154bf9636be8f1fe8` and its
+`vendor/qemu` submodule at `a5c3a4f942d9f9c649c1658268393b822487323e`;
+`QEMU_REF` and `QEMU_REF_WINDOWS` both default to that v11.2.0 commit,
+because `steelbrain/reims-vgpu-v11.2.0` now carries the Windows WHPX fixes
+as well as the Linux changes (the older `steelbrain/reims-vgpu-rebase-2`
+head is `3e434b7019b061ab4b2eed68b9add8427e598f3b`). That upstream master
+head contains the merged 2027-01-01 PRs (#452, #457, #444, #447, #443,
+#446, #448, #451, #454, #453, #456).
+
 The master and development channels build the Fellmonkey engine forks
 instead of the steelbrain pins above: `reims-vgpu` `feat/window-stream`
-(upstream master plus the Windows pool suspend gate, the
-`REIMS_VGPU_HEADLESS_MODE` per-start headless size override, and the
-Fellmonkey `metal2vulkan` fork synced with upstream `bd15c439e` for the
-NVIDIA capture-replay driver-bug row) and `qemu-reims-vgpu`
-`feat/window-stream` (upstream `steelbrain/reims-vgpu-v11.2.0` plus the VNC
-refresh latency patch and 1 ms USB keyboard polling). The master/development
-`win64` and `linux64` bundles therefore ship suspend and the Stream display
-profile (`window-stream`). `patched` keeps the steelbrain pins above. When
-these changes land upstream, drop the fork-pointing steps and restore the
-steelbrain pins as the defaults. Both workflows keep the same pin block;
-update `build-engines.yml` and `build-engines-arm.yml` together when a fork
-pin moves.
+(based on upstream `edc165b3cf`, not current master, plus three fork-only
+commits: the Windows pool suspend gate `7db90e7d8`, the
+`REIMS_VGPU_HEADLESS_MODE` per-start headless size override `562e53aef`,
+and a pin to the Fellmonkey `metal2vulkan` fork `1a6b95ccb` synced with
+upstream `bd15c439e` for the NVIDIA capture-replay driver-bug row) and
+`qemu-reims-vgpu` `feat/window-stream` (upstream `steelbrain/reims-vgpu-v11.2.0`
+`c6443b7fef` plus the VNC refresh latency patch and 1 ms USB keyboard
+polling, `abda115eac`). The master/development `win64` and `linux64` bundles
+therefore ship suspend and the Stream display profile (`window-stream`).
+`patched` keeps the upstream pins above. Upstream `11e90c2c` already carries
+the headless display-mode configuration (PR #452), but not the fork's env
+override, Windows pool gate, `metal2vulkan` row or the QEMU VNC/keyboard
+commit; the fork branches have not been rebased onto it yet. The two Rust
+fork commits are in `patches/` (see [The patch queue](#the-patch-queue)),
+while the QEMU and `metal2vulkan` fork changes cannot travel through the
+queue. When these changes land upstream, drop the fork-pointing steps and
+restore the upstream pins as the defaults. Both workflows keep the same pin
+block; update `build-engines.yml` and `build-engines-arm.yml` together when
+a pin moves.
 
 Manifest `capabilities` by channel and target (the launcher reads the
 installed bundle's `manifest.json`; the published index does not carry
@@ -102,8 +120,9 @@ this list):
 - `vm-suspend` is advertised only where the device-snapshot support
   actually ships — the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel
-  keeps the steelbrain pins, whose graphics device blocks migration, so
-  it advertises no `vm-suspend` and suspend stays unavailable there.
+  keeps the upstream pins and applies `patches/`, but does not run the
+  fork capability step, so it advertises only `host-drop` and suspend
+  stays unavailable there.
 - Advertising `vm-suspend` declares that support; it does not decide
   exactness on a given GPU/host. At VM start the engine runs its own
   empirical capture-replay probe (five guarded copies) and keeps
@@ -119,7 +138,7 @@ this list):
   keyboard polling, and the QEMU keymaps packaged under
   `share/qemu/keymaps/` so `-vnc` starts without an extra `-L`. Only the
   `master` and `development` x64 bundles (`win64`, `linux64`) advertise it;
-  `patched` keeps the steelbrain pins and does not, and ARM beta bundles
+  `patched` keeps the upstream pins and does not, and ARM beta bundles
   keep `vm-suspend` only until the Stream path is verified on ARM hardware.
 - `win32-native-aio` is **not emitted by any leg of `build-engines.yml`
   today** (the table above is the operator fact, not a plan). The
@@ -189,10 +208,10 @@ Settings → Engine updates). The candidate is the newest subscribed build
 strictly newer than the VM's recorded engine, compared by `built_at` /
 engine-id timestamp — a build from an unsubscribed channel is never
 offered, and the master catalog fallback never masquerades as another
-channel's update. Because `patched` is unpublished (and fails while
-`patches/` is empty, see Known gaps), subscribing to it currently never
-produces an offer; it will start working unchanged once that channel
-publishes.
+channel's update. Because `patched` is unpublished (its queue now has
+patches, but no `engines-patched` release is published, see Known gaps),
+subscribing to it currently never produces an offer; it will start working
+unchanged once that channel publishes.
 
 ### Engine/launcher version compatibility
 
@@ -435,14 +454,41 @@ with `git apply --check` first. Application is idempotent: a patch whose changes
 are already present in the pinned checkout is skipped, so a future upstream
 merge of the same fixes is a no-op instead of a conflict. The guard still fails
 a `patched` run when `patches/` is missing or empty, so an unpatched engine can
-no longer be published as `patched`. Both platforms run the same step.
+no longer be published as `patched`. Both platforms run the same step, and
+`scripts/ci/check_rebuild.py` fingerprints `patches` with the other local
+build inputs.
+
+The queue holds the two fork-only `reims-vgpu` commits, verified to apply to
+the pinned upstream `11e90c2c`:
+
+- `patches/0001-reims-vgpu-headless-mode-env.patch` (`562e53aef`):
+  `REIMS_VGPU_HEADLESS_MODE` overrides the headless display size per start.
+- `patches/0002-reims-vgpu-windows-pool-suspend.patch` (`7db90e7d8`):
+  removes the non-Linux gate on `replay_identity` so a Windows host may
+  suspend.
+
+Both are already in the Fellmonkey `feat/window-stream` fork checkout
+(master/development) and skipped there by the reverse check. The rest of the
+fork delta cannot use this queue:
+
+- The QEMU `feat/window-stream` commit `abda115eac` (VNC refresh latency and
+  1 ms USB keyboard polling) lives in `qemu-reims-vgpu`. `apply-patch-queue`
+  patches only `upstream/reims-vgpu`; the commit applies cleanly to upstream
+  `a5c3a4f942` as a QEMU patch, but carrying it needs a QEMU fork branch pin
+  or a separate QEMU patch step, not `patches/*.patch`.
+- The Fellmonkey `metal2vulkan` pin (`1a6b95ccb`, based on upstream
+  `bd15c439e`) is a Cargo dependency of another repository, and upstream
+  `reims-vgpu` `11e90c2c` pins `steelbrain/metal2vulkan` `8ae20d2afb`. Upstream
+  still applies the NVIDIA capture-replay driver-bug row to every driver
+  version; the fork's `e61cdf639` starts the row at `620.70.06`, so moving
+  master/development to upstream without updating that dependency would lose
+  capture replay on older NVIDIA drivers.
 
 The Windows WHPX fixes (throwaway-partition TSC probe, `WHvResetPartition`
-guard) came from upstream `steelbrain/reims-vgpu-rebase-2` and are pinned via
-`QEMU_REF_WINDOWS`; the queue is currently empty. The VNC refresh latency and
-1 ms USB keyboard polling changes for master/development live in the pinned
-`qemu-reims-vgpu` `feat/window-stream` fork branch rather than `patches/`, so
-the queue stays empty and the QEMU pin records them.
+guard, full-state save/restore) are in upstream `steelbrain/reims-vgpu-v11.2.0`
+`a5c3a4f942`, which pins both `QEMU_REF` and `QEMU_REF_WINDOWS`. The VNC
+refresh latency and 1 ms USB keyboard polling changes for master/development
+live in the pinned `qemu-reims-vgpu` `feat/window-stream` fork branch.
 
 ## Upstream mutations in CI
 
@@ -524,7 +570,11 @@ planned (D-12); until then the block above is the source.
   comparison step fails loudly until it does.
 - Version constants and the nightly bump (`NIGHTLY`) are edited by hand. They
   are outside dependabot's reach.
-- The `patched` channel exists for a future review gate and fails by design
-  while the queue is empty.
+- The `patched` channel now has a non-empty `patches/` queue and passes the
+  empty-queue guard, but it still builds the upstream pins, advertises only
+  `host-drop`, and has not been published. Master/development remain on the
+  older-based Fellmonkey fork heads; moving them onto upstream `11e90c2c`
+  still needs the QEMU fork commit and the `metal2vulkan` row handled outside
+  `patches/`.
 - `scripts/ci/check_rebuild.py` should watch `engine-meta.toml`; it does not
   yet, so a change to that file alone does not trigger a rebuild.

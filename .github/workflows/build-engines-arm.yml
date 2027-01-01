@@ -63,11 +63,15 @@ concurrency:
 env:
   VGPU_REPO: https://github.com/steelbrain/reims-vgpu.git
   QEMU_REPO: https://github.com/steelbrain/qemu-reims-vgpu.git
-  VGPU_REF: ${{ vars.VGPU_REF || '2d9abe049b8c4fc7717fabd8cb6893d875b9c7b1' }}
-  QEMU_REF: ${{ vars.QEMU_REF || '91ce80c21e447543ae4002243cdcbb3dea89b646' }}
+  # Same upstream pins as build-engines.yml: master 11e90c2c (metal2vulkan
+  # 8ae20d2afb, vendor/qemu submodule steelbrain/reims-vgpu-v11.2.0
+  # a5c3a4f942) and the v11.2.0 QEMU head.
+  VGPU_REF: ${{ vars.VGPU_REF || '11e90c2c120b6a3ff67822f4a6b861ef03e5a244' }}
+  QEMU_REF: ${{ vars.QEMU_REF || 'a5c3a4f942d9f9c649c1658268393b822487323e' }}
   # The ARM host builds one QEMU target, so there is no Windows QEMU pin here.
   # master/development build the Fellmonkey engine forks; patched keeps the
-  # steelbrain pins.
+  # upstream pins and applies patches/. Keep these fork pins and comments in
+  # sync with build-engines.yml.
   VGPU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/reims-vgpu.git
   QEMU_REPO_DEVELOPMENT: https://github.com/Fellmonkey/qemu-reims-vgpu.git
   VGPU_REF_DEVELOPMENT: ${{ vars.VGPU_REF_DEVELOPMENT || '4c35c212da1a40ff80c507a3ad9bea6b8f59cef6' }}
