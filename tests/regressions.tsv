@@ -743,3 +743,8 @@ local/742	Window start argv could gain QEMU clipboard flags	window_start_argv_ne
 local/743	RFB client could advertise extended-clipboard or clipboard-availability encodings	advertised_encodings_exclude_clipboard_extensions
 local/744	RFB client could send ClientCutText during connect or normal damage flow	client_never_sends_client_cut_text_during_connect_and_damage
 local/745	Incoming ServerCutText could trigger an outgoing RFB clipboard reply or host clipboard write	server_cut_text_surfaces_without_outgoing_or_clipboard_write
+local/746	The RFB client advanced damage sequence per rectangle or on cursor/desktop-size/bell/cut-text updates instead of once per pixel-damage update	frame_seq_increments_once_per_damage_update_and_shares_across_rects
+local/747	The RFB damage sequence advanced on cursor/bell/cut-text/desktop-size-only updates	frame_seq_unchanged_by_non_damage_updates
+local/748	The RFB damage sequence did not reset for a new client or saturate at the maximum	frame_seq_resets_with_new_client_and_saturates
+local/749	Presentation plans lacked the RFB damage frame sequence needed to correlate host presentation with guest updates	rfb_damage_advances_plan_frame_seq_once_per_update_not_per_rect
+local/750	Presentation plans had no geometry snapshot sequence and could not distinguish pre-snapshot plans from sequenced ones	presentation_plan_geometry_seq_is_none_until_first_snapshot

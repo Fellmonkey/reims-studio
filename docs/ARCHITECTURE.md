@@ -213,7 +213,7 @@ in `vm.toml` (`window` default, `app_windows` or `mac_mode`) stores the
 preference for the next start; `stream start [app_windows|mac_mode]` overrides
 it for one start without rewriting `vm.toml`. Inside Stream, App windows and
 Mac mode switch in place with no QEMU restart and no RFB reconnect; changing
-between the Window and Stream profiles needs a stop and start. The start gate
+between the Window and Stream profiles needs a stop and start. Snapshot stream plans carry two diagnostic correlation fields alongside the platform-facing plan: `frame_seq` (RFB damage sequence, one step per `FramebufferUpdate` with pixel damage, shared by all rectangles of that update; unrelated RFB messages do not advance it and a new connection restarts it) and `geometry_seq` (the guest `/windows` snapshot sequence, `None` before the first snapshot); backends may ignore them and the strict `/windows` v2 wire schema is unchanged. The start gate
 is the `window-stream` manifest capability plus the probed `reims-ctl start`
 flags (`--headless`, `--extra-args`, `--env`); there is no silent fallback to
 the Window profile. The per-start fragment adds `--env
