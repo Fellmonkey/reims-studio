@@ -1,0 +1,167 @@
+diff --git a/hmp-commands.hx b/hmp-commands.hx
+index f0b8d89..2267427 100644
+--- a/hmp-commands.hx
++++ b/hmp-commands.hx
+@@ -1416,6 +1416,20 @@ SRST
+   Request VM to change its memory allocation to *value* (in MB).
+ ERST
+ 
++    {
++        .name       = "reclaim-zero",
++        .args_type  = "",
++        .params     = "",
++        .help       = "discard all-zero guest RAM pages while the VM is stopped",
++        .cmd        = hmp_reclaim_zero,
++    },
++
++SRST
++``reclaim-zero``
++  Discard guest RAM pages that are entirely zero while the VM is stopped;
++  discarded pages read as zero and return their host memory to the system.
++ERST
++
+     {
+         .name       = "set_link",
+         .args_type  = "name:s,up:b",
+diff --git a/include/monitor/hmp.h b/include/monitor/hmp.h
+index ef53e87..3c97f28 100644
+--- a/include/monitor/hmp.h
++++ b/include/monitor/hmp.h
+@@ -214,6 +214,7 @@ void hmp_info_registers(MonitorHMP *hmp, const QDict *qdict);
+ void hmp_gva2gpa(MonitorHMP *hmp, const QDict *qdict);
+ void hmp_gpa2hva(MonitorHMP *hmp, const QDict *qdict);
+ void hmp_gpa2hpa(MonitorHMP *hmp, const QDict *qdict);
++void hmp_reclaim_zero(MonitorHMP *hmp, const QDict *qdict);
+ 
+ void hmp_dump_skeys(MonitorHMP *hmp, const QDict *qdict);
+ void hmp_info_skeys(MonitorHMP *hmp, const QDict *qdict);
+diff --git a/include/system/physmem.h b/include/system/physmem.h
+index c47b378..2f17b92 100644
+--- a/include/system/physmem.h
++++ b/include/system/physmem.h
+@@ -103,4 +103,6 @@ bool physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
+                                         ram_addr_t length);
+ int ram_block_rebind(Error **errp);
+ 
++uint64_t qemu_ram_discard_zero_pages(uint64_t *pages);
++
+ #endif
+diff --git a/monitor/hmp-cmds.c b/monitor/hmp-cmds.c
+index 9b1b94f..b43374a 100644
+--- a/monitor/hmp-cmds.c
++++ b/monitor/hmp-cmds.c
+@@ -39,6 +39,8 @@
+ #include "system/device_tree.h"
+ #include "system/hw_accel.h"
+ #include "system/memory.h"
++#include "system/physmem.h"
++#include "system/runstate.h"
+ #include "system/system.h"
+ #include "system/tcg.h"
+ #include "disas/disas.h"
+@@ -744,6 +746,21 @@ void hmp_gpa2hva(MonitorHMP *hmp, const QDict *qdict)
+     memory_region_unref(mr);
+ }
+ 
++void hmp_reclaim_zero(MonitorHMP *hmp, const QDict *qdict)
++{
++    uint64_t pages = 0;
++    uint64_t bytes;
++
++    if (runstate_is_running()) {
++        monitor_hmp_printf(hmp, "reclaim-zero: stop the VM first\n");
++        return;
++    }
++    bytes = qemu_ram_discard_zero_pages(&pages);
++    monitor_hmp_printf(hmp,
++                       "reclaim-zero: discarded %" PRIu64 " bytes in %" PRIu64
++                       " pages\n", bytes, pages);
++}
++
+ void hmp_gva2gpa(MonitorHMP *hmp, const QDict *qdict)
+ {
+     vaddr addr = qdict_get_int(qdict, "addr");
+diff --git a/system/physmem.c b/system/physmem.c
+index 0064b62..28a990d 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4790,3 +4790,79 @@ void *gpa2hva(MemoryRegion **p_mr, hwaddr addr, uint64_t size, Error **errp)
+     *p_mr = mrs.mr;
+     return qemu_map_ram_ptr(mrs.mr->ram_block, mrs.offset_within_region);
+ }
++
++/*
++ * Discard guest RAM pages that are entirely zero, leaving them readable as
++ * zero on the next access.  The VM must be stopped (no vCPU or device DMA
++ * touching guest memory) while this runs.  Pages are discarded in contiguous
++ * runs so the platform reclaim call is made once per run.  Returns the bytes
++ * discarded and stores the page count in *pages when non-NULL.
++ */
++uint64_t qemu_ram_discard_zero_pages(uint64_t *pages)
++{
++    uint64_t bytes = 0;
++    uint64_t count = 0;
++    size_t page_size = qemu_real_host_page_size();
++    RAMBlock *rb;
++
++    if (!page_size || page_size % sizeof(uint64_t)) {
++        if (pages) {
++            *pages = 0;
++        }
++        return 0;
++    }
++
++    qemu_mutex_lock_ramlist();
++    RAMBLOCK_FOREACH(rb) {
++        uint64_t off;
++        uint64_t run_start = 0;
++        uint64_t run_len = 0;
++        uint64_t scan_len;
++        uint8_t *host = rb->host;
++
++        if (!host || !rb->mr || !memory_region_is_ram(rb->mr) ||
++            memory_region_is_ram_device(rb->mr) ||
++            memory_region_is_rom(rb->mr) ||
++            memory_region_is_romd(rb->mr) ||
++            (rb->flags & RAM_READONLY) ||
++            rb->page_size != page_size || rb->used_length < page_size) {
++            continue;
++        }
++        scan_len = rb->used_length & ~(uint64_t)(page_size - 1);
++        for (off = 0; off < scan_len; off += page_size) {
++            const uint64_t *words = (const uint64_t *)(host + off);
++            size_t n = page_size / sizeof(uint64_t);
++            size_t i;
++            bool zero = true;
++
++            for (i = 0; i < n; i++) {
++                if (words[i]) {
++                    zero = false;
++                    break;
++                }
++            }
++            if (zero) {
++                if (!run_len) {
++                    run_start = off;
++                }
++                run_len += page_size;
++            } else if (run_len) {
++                if (!ram_block_discard_range(rb, run_start, run_len)) {
++                    bytes += run_len;
++                    count += run_len / page_size;
++                }
++                run_len = 0;
++            }
++        }
++        if (run_len && !ram_block_discard_range(rb, run_start, run_len)) {
++            bytes += run_len;
++            count += run_len / page_size;
++        }
++    }
++    qemu_mutex_unlock_ramlist();
++
++    if (pages) {
++        *pages = count;
++    }
++    return bytes;
++}
