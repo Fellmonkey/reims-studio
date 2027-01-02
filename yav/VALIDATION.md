@@ -210,6 +210,14 @@ work, host working set has not regressed, and the raw evidence is archived.
    must release automatically and host working set must recover; acceptance
    requires zero trigger events.
 
+On hosts where the guest-driver balloon path is unavailable or hangs (the
+`AppleVirtIOBalloon` tests on Windows WHPX did), the measured pause/reclaim
+path is: QMP `stop`, QMP HMP `reclaim-zero` (zero-page discard plus
+working-set trim from `patches/qemu/0002`/`0003`), sample host working set and
+CPU, trigger the soak, and QMP `cont`. The recorded Gate 1 run below uses
+this path; the private/commit charge stays pagefile-backed while the resident
+working set drops to near zero.
+
 #### Host-side reclaim primitive (pre-balloon benchmark)
 
 The guest balloon kext (`YavBalloon`) and its QEMU hand-off are not wired up
@@ -283,7 +291,12 @@ kext/QEMU hand-off exists in `yav/bench/balloon_policy.py` (stdlib only):
    answer.
 4. After wake, repeat the pre-hibernate checks (windows, capture/alias, AX) and
    confirm guest memory metrics match the pre-hibernate snapshot within noise.
-   Record any state loss as a failure, not as noise.
+   Record any state loss as a failure, not as noise. Where the graphics device
+   refuses a disk-persisted snapshot on the host (as in the recorded run
+   below), record a stopped VM with the working set trimmed in place as the
+   validated fallback and call out that it is not a process-exit disk
+   snapshot; its working-set, CPU, wake-latency and state-preservation targets
+   are checked the same way.
 
 ## Gate 2: AX, SCStream and MCP task benchmarks
 

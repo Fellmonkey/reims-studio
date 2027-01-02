@@ -117,11 +117,14 @@ and the SHA-256 of the plist used. Keep all raw command output with the run.
    confirms which labels launchd actually recorded; some labels may be absent
    from the running OS and simply have no effect. On macOS releases with SIP
    engaged, launchd prunes overrides for many protected Apple jobs and refuses
-   `launchctl bootout` with error 150; for the `full` profile install
-   `post_boot_stop.sh` with `yav-service-trim.plist` (a local LaunchDaemon
-   that runs the stop pass every 30 s and kills only optional agents and
-   widget extensions, never session/window/input/security services) before
-   measuring. The retained jobs and the stop pass are recorded with the run.
+   `launchctl bootout` with error 150; for the `full` profile copy
+   `post_boot_stop.sh` to `/Library/Application Support/Reims/yav-service-trim.sh`
+   and `yav-service-trim.plist` to
+   `/Library/LaunchDaemons/studio.reims.yav-service-trim.plist` (a local
+   LaunchDaemon that runs the stop pass every 30 s and kills only optional
+   agents and widget extensions, never session/window/input/security services)
+   before measuring. The retained jobs and the stop pass are recorded with
+   the run.
 5. **Compare raw values.** Compare idle RAM (`vm_stat` free/active/wired/
    compressor pages, `ps` RSS sums), VRAM/GPU lines, `__DATA_CONST` dirty pages
    and cryptex-backed region sizes, and process footprints. Treat differences
