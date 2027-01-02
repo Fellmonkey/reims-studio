@@ -37,18 +37,19 @@ index ef53e87..3c97f28 100644
  void hmp_dump_skeys(MonitorHMP *hmp, const QDict *qdict);
  void hmp_info_skeys(MonitorHMP *hmp, const QDict *qdict);
 diff --git a/include/system/physmem.h b/include/system/physmem.h
-index c47b378..54a01e4 100644
+index c47b378..baa0a65 100644
 --- a/include/system/physmem.h
 +++ b/include/system/physmem.h
-@@ -103,4 +103,6 @@ bool physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
+@@ -103,4 +103,7 @@ bool physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
                                          ram_addr_t length);
  int ram_block_rebind(Error **errp);
  
 +uint64_t qemu_ram_discard_zero_pages(uint64_t min_run_bytes, uint64_t *pages);
++int qemu_ram_trim_working_set(void);
 +
  #endif
 diff --git a/monitor/hmp-cmds.c b/monitor/hmp-cmds.c
-index 9b1b94f..e88811f 100644
+index 9b1b94f..d0e471d 100644
 --- a/monitor/hmp-cmds.c
 +++ b/monitor/hmp-cmds.c
 @@ -39,6 +39,8 @@
@@ -60,7 +61,7 @@ index 9b1b94f..e88811f 100644
  #include "system/system.h"
  #include "system/tcg.h"
  #include "disas/disas.h"
-@@ -744,6 +746,26 @@ void hmp_gpa2hva(MonitorHMP *hmp, const QDict *qdict)
+@@ -744,6 +746,33 @@ void hmp_gpa2hva(MonitorHMP *hmp, const QDict *qdict)
      memory_region_unref(mr);
  }
  
@@ -78,20 +79,27 @@ index 9b1b94f..e88811f 100644
 +        return;
 +    }
 +    bytes = qemu_ram_discard_zero_pages((uint64_t)min_kb * 1024, &pages);
-+    monitor_hmp_printf(hmp,
-+                       "reclaim-zero: discarded %" PRIu64 " bytes in %" PRIu64
-+                       " pages (runs at least %" PRId64 " KiB)\n",
-+                       bytes, pages, min_kb);
++    if (qemu_ram_trim_working_set() == 0) {
++        monitor_hmp_printf(hmp,
++                           "reclaim-zero: discarded %" PRIu64 " bytes in %" PRIu64
++                           " pages (runs at least %" PRId64 " KiB), working set trimmed\n",
++                           bytes, pages, min_kb);
++    } else {
++        monitor_hmp_printf(hmp,
++                           "reclaim-zero: discarded %" PRIu64 " bytes in %" PRIu64
++                           " pages (runs at least %" PRId64 " KiB), working-set trim failed\n",
++                           bytes, pages, min_kb);
++    }
 +}
 +
  void hmp_gva2gpa(MonitorHMP *hmp, const QDict *qdict)
  {
      vaddr addr = qdict_get_int(qdict, "addr");
 diff --git a/system/physmem.c b/system/physmem.c
-index 0064b62..ca6aab0 100644
+index 0064b62..3b38826 100644
 --- a/system/physmem.c
 +++ b/system/physmem.c
-@@ -4790,3 +4790,88 @@ void *gpa2hva(MemoryRegion **p_mr, hwaddr addr, uint64_t size, Error **errp)
+@@ -4790,3 +4790,107 @@ void *gpa2hva(MemoryRegion **p_mr, hwaddr addr, uint64_t size, Error **errp)
      *p_mr = mrs.mr;
      return qemu_map_ram_ptr(mrs.mr->ram_block, mrs.offset_within_region);
  }
@@ -179,4 +187,23 @@ index 0064b62..ca6aab0 100644
 +        *pages = count;
 +    }
 +    return bytes;
++}
++
++/*
++ * Trim this process's working set after pages were discarded, so the pages
++ * leave the process's resident set as well as its backing store.  On Windows
++ * the shared section view that carries guest RAM can have pages held in
++ * another view (a device's mapped surface range); a working-set trim drops
++ * those from the process's resident set too and lets the system reclaim the
++ * physical pages.  A guest that later touches them faults them back as zero.
++ */
++int qemu_ram_trim_working_set(void)
++{
++#ifdef _WIN32
++    if (!SetProcessWorkingSetSize(GetCurrentProcess(),
++                                  (SIZE_T)-1, (SIZE_T)-1)) {
++        return -EINVAL;
++    }
++#endif
++    return 0;
 +}
