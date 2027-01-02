@@ -24,8 +24,8 @@ separation is structural rather than a convention.
   including the Swift probe and the `guest/trim` service-trim helper.
 - `bench/`: standard-library-only resource measurement harness, host-side
   memory reclaim benchmark, balloon trigger/stutter policy simulator, and
-  deterministic tests (`resource_bench.py`, `reclaim_bench.py`,
-  `balloon_policy.py` and their `test_*.py` files).
+  Gate 2 probe/MCP task benchmark (`resource_bench.py`, `reclaim_bench.py`,
+  `balloon_policy.py`, `task_bench.py` and their `test_*.py` files).
 - `VALIDATION.md`: Gate 0-3 measurement plan, forecast budgets and live guest
   procedure.
 

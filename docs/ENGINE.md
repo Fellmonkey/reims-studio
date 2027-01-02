@@ -126,11 +126,12 @@ this list):
   the files where they were: nothing is copied to a host folder behind the
   person's back. The old `REIMS_DRAG_OUT_DIR` name is no longer read.
 - `vm-suspend` is advertised only where the device-snapshot support
-  actually ships — the master/development fork builds above (QEMU
+  actually ships - the master/development fork builds above (QEMU
   VMState/WHPX suspend plus gated capture-replay). The `patched` channel
-  keeps the upstream pins and applies `patches/` and `patches/qemu/` (the QEMU
-  patch only changes VNC refresh latency and USB keyboard polling, not snapshot
-  support), but does not run the fork capability step, so it advertises only
+  keeps the upstream pins and applies `patches/` and `patches/qemu/` (the
+  Windows QEMU patches add `DiscardVirtualMemory` guest-page reclaim and the
+  stopped-VM `reclaim-zero` monitor command; they do not add VMState snapshot
+  support), does not run the fork capability step, so it advertises only
   `host-drop` and suspend stays unavailable there.
 - Advertising `vm-suspend` declares that support; it does not decide
   exactness on a given GPU/host. At VM start the engine runs its own
@@ -492,8 +493,8 @@ the pinned upstream `95761eed4`, plus a follow-up height-range patch:
   reverse-skipping `0001` and `0002` and apply `0003` over the fork head;
   `patched` applies `0003` after `0001`.
 
-The QEMU queue holds the one fork-only QEMU commit, carried independently of
-the Fellmonkey `qemu-reims-vgpu` fork branch:
+The QEMU queue carries the fork-only QEMU commit and the Windows page-reclaim
+patches independently of the Fork QEMU branch:
 
 - `patches/qemu/0001-qemu-vnc-refresh-latency-usb-polling.patch`
   (`abda115eac`, "Add VNC refresh latency and 1 ms USB keyboard polling"): on
@@ -505,6 +506,20 @@ the Fellmonkey `qemu-reims-vgpu` fork branch:
   Master/development now build upstream `a5c3a4f942` and forward-apply this
   patch; a checkout that already carries the fork commit (for example an
   operator pin still at `4062e64c`) reverse-checks and skips it.
+- `patches/qemu/0002-qemu-windows-balloon-discard.patch`: routes Windows
+  guest RAM discard through `DiscardVirtualMemory` with a
+  `VirtualAlloc(MEM_RESET)` + `VirtualUnlock` fallback, so a stopped VM can
+  return discarded guest pages to the host without the Unix `madvise` path.
+- `patches/qemu/0003-qemu-zero-page-reclaim.patch`: adds the HMP
+  `reclaim-zero [min_kb]` command for a stopped VM. It scans guest RAM blocks
+  page by page and discards contiguous all-zero runs of at least `min_kb`
+  KiB (256 KiB default) while the guest is stopped via QMP `stop`; short runs
+  are left alone because per-run discard calls dominate scan time. Discarded
+  pages read back as zero. The command is a host-side reclaim primitive; it
+  does not replace a guest balloon driver. Live measurement on the WHPX host
+  showed the scan completing in ~2.45 s (1.55 GB reported discarded) without a
+  matching host working-set drop, so the paused-reclaim acceptance target is
+  not met with this path on that host.
 
 The two `reims-vgpu` Rust fork commits are already in the Fellmonkey
 `feat/window-stream` fork checkout (master/development) and skipped there by

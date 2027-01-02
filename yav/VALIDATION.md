@@ -352,11 +352,28 @@ python yav/bench/resource_bench.py host-sample --name qemu-system-aarch64 --samp
 
 # Convenience benchmark of the current Python process.
 python yav/bench/resource_bench.py bench --samples 5 --interval 0.2 --json
+
+# Gate 2 task reports: normalize probe JSON, parse MCP JSONL, compare +-20%.
+python yav/bench/task_bench.py probe --manifest probe-manifest.json --out probe.json
+python yav/bench/task_bench.py mcp --file transcript.jsonl --out mcp.json
+python yav/bench/task_bench.py compare --baseline baseline.json --candidate candidate.json --json
 ```
 
-Exit codes: `0` success, `1` runtime/check failure, `2` usage or invalid check
-configuration. Report schemas: `yav.bench.guest.v1`, `yav.bench.compare.v1`,
-`yav.bench.host.v1`, `yav.bench.bench.v1`.
+`task_bench.py` emits `yav.bench.tasks.v1` reports. Probe manifests
+list `kind` and `file` entries plus optional external `elapsed_ms` and
+`exit_code`; capture percentiles come from `stats.wall_intervals_ms` or
+`stats.pts_intervals_ms`, alias checks require a successful no-copy aliasing
+summary, and AX/input calls compare p50 wall time. MCP transcripts are JSONL
+JSON-RPC records; per-task markers can carry `task`, `ts_ms`, `elapsed_ms`,
+request/response counts and token usage, while token estimates fall back to
+`ceil(response_chars / 4)`. Compare enforces zero capture gaps above the probe
+threshold, alias correctness, AX p50 and MCP time/token regressions within the
+configured percentage (default 20%), and exits 0 on pass, 1 on a regression or
+runtime error, and 2 on usage/config errors.
+
+Exit codes for the resource harness: `0` success, `1` runtime/check failure, `2`
+usage or invalid check configuration. Report schemas: `yav.bench.guest.v1`,
+`yav.bench.compare.v1`, `yav.bench.host.v1`, `yav.bench.bench.v1`.
 
 Check rule semantics:
 
@@ -446,3 +463,86 @@ development baseline, not a clean-snapshot baseline; values are directional.
 - `stream pause` (QMP stop) left QEMU working set unchanged (9021.3 to
   9021.1 MiB) and private bytes unchanged, confirming that automatic balloon
   reclaim is still needed (Gate 1).
+
+### Gate 0 clean trim re-measurement (2027-01-01)
+
+A second, cleaner Gate 0 measurement used the merged `minimal` profile
+(`--profile minimal --existing`, 25 candidate entries) in the same macOS
+26.7.3 x86_64 guest (4 vCPUs, 8 GiB RAM) on a Windows WHPX host:
+
+- Baseline (three 30 s-spaced guest snapshots; 30 s host samples): 488-492
+  processes, RSS sum median 6,151,430,144 B (range 6,151,430,144-6,165,733,376
+  B), launchd disabled count 3, swap used 0, total VRAM 4,422,893,568 B, free
+  VRAM 15,728,640 B, cryptexd `__DATA_CONST` dirty 4096 B; host QEMU working
+  set median 9,374,552,064 B.
+- After installing the merged profile, rebooting and disabling user agents:
+  launchd recorded 19 disabled entries (not 25; launchd pruned six
+  SIP-protected system labels and refused bootout of protected agents with
+  error 150), 499-500 processes, RSS sum median 6,157,070,336 B (+5,640,192 B,
+  +0.0917%), swap 0, VRAM and cryptexd unchanged; host QEMU working set median
+  9,389,748,224 B (+0.16%). User agents such as media analysis, photo
+  analysis and Bird still ran.
+- The pre-recorded comparison checks passed (exit 0): disabled count increased
+  by at least 1, RSS sum changed by at most 1%, swap stayed 0, and VRAM stayed
+  below 4,831,838,208 B. The trim produced no meaningful memory reduction on
+  this macOS release; raw before/after directories and host samples are
+  archived with the run. The original `disabled.plist` and
+  `disabled.501.plist` were restored to their original SHA-256 values and the
+  guest rebooted.
+
+### Gate 1 live reclaim and hibernate findings (2027-01-01)
+
+- **Balloon device:** attaching `AppleVirtIOBalloon` (the macOS guest driver)
+  succeeded and the device matched, but every QMP `balloon` target tested
+  (1 GiB and 64 MiB) wedged QMP and made QEMU spin; the VM had to be
+  force-killed. The guest-driver balloon path is not usable as-is.
+- **Windows host reclaim primitive:** `yav/bench/reclaim_bench.py` passed live
+  on Windows (32 MiB: working set 54,800,384 to 21,245,952 B, 61.23% median
+  drop; `DiscardVirtualMemory` comparison 61.29%; private bytes unchanged).
+  The QEMU patch queue adds `DiscardVirtualMemory` fallback support and the
+  stopped-VM `reclaim-zero` monitor command for returning all-zero guest page
+  runs after QMP `stop`. The first live attempt with a page-by-page discard
+  call stalled QMP for minutes; the command now skips runs shorter than 256
+  KiB by default to avoid per-run discard overhead.
+- **Paused reclaim live measure:** after the guest allocated and freed 1 GiB of
+  zeroed pages, QMP `stop` -> `reclaim-zero` -> `cont` completed in 2.45 s and
+  the command reported discarding 1,548,283,904 B in 377,999 pages (minimum run
+  256 KiB). The host QEMU working-set median was 9,180,557,312 B while paused
+  before the scan and 9,150,091,264 B after it (-30,466,048 B, -0.33%; private
+  bytes 2,489,663,488 -> 2,489,647,104 B), missing the >=10% and >=256 MiB
+  target; after `cont` the guest answered a shell probe and working set was
+  9,180,852,224 B. The paused reclaim acceptance target is therefore not met
+  on this host with this discard path.
+- **Hibernate:** `reims-ctl suspend` refuses a Windows host ("suspend works
+  only on Linux in this version"). Direct QMP stopped-VM migration with the
+  stock fork-built engine passed the host GPU driver check but was refused by
+  the virtual graphics device while the logged-in desktop held app-owned
+  no-copy GPU buffers (observed 253 GPU objects and 127 no-copy buffers on a
+  clean desktop, and 84 no-copy buffers with no Terminal window); the engine
+  built from upstream pins additionally refused on the NVIDIA driver ("their
+  driver can't restore graphics memory"). In both cases QMP `migrate
+  file:<path>` returned `status: failed` and wrote 0 bytes. Hibernate/wake
+  latency and post-wake state checks remain blocked on this host and GPU
+  configuration; no near-zero host working set was observed.
+
+### Gate 2 live probe and MCP tasks (2027-01-01)
+
+Both live probe and MCP baselines were compared against a candidate build
+using `yav/bench/task_bench.py` with fixed +20% budgets, zero capture-gap and
+alias correctness rules; both comparisons exited 0:
+
+- **Probe:** a 10 s, 60 fps Safari WebGL window capture at 1056x759 delivered 3
+  frames with 2 distinct checksums, 0 gaps and wall interval p50/p95/p99 of
+  15.079 ms; `alias-test` passed 3/3 frames with `alias_failed: 0`, 3 unique
+  surfaces, max 3 concurrent alias textures and `cpu_copy_performed: false`;
+  `ax-dump`, `ax-menu`, `ax-press`, `ax-resize` and `bg-input` each ran five
+  repeats. The combined manifest comparison evaluated 126 checks and passed
+  (`passed: true`).
+- **MCP:** a live MCP JSONL transcript against the launcher's `--mcp` mode
+  measured `mcp_initialize` at 31.611 ms baseline / 16.288 ms candidate
+  (235,086 response characters, 58,772 estimated tokens) and
+  `mcp_local_tools` at 531.403 ms / 530.621 ms (903,720 characters, 225,930
+  estimated tokens, 160 requests, 0 errors); the comparison passed.
+- The capture delivered only 3 frames over 10 s despite the WebGL animation,
+  so frame-density evidence is weak even though the interval/gap checks
+  passed; keep the raw transcript and probe JSON with the run.
