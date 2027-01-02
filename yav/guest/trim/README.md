@@ -26,7 +26,7 @@ observations to test, not a promise of memory savings on every macOS release.
 | `minimal` | Most conservative trim for any idle-measurement run | software update and App Store update checks, photo/media analysis, cloud sync |
 | `webkit` | Browser-rendering test guest where indexing adds idle churn | `minimal` + Spotlight/metadata indexing, Quick Look helpers, suggestion daemons |
 | `swift` | Automation and probe runs (capture/AX/background input) | `minimal` + suggestions, analytics/telemetry, location, Siri/assistant, Apple Intelligence, background learning, push/messaging agents |
-| `full` | Research profile with the widest safe candidate list | union of all groups, adding diagnostics telemetry, continuity/AirPlay, media/news/music/books, home/weather, personal sync, Time Machine, time-sync extras, App Store, Find My and speech synthesis; still excludes every protected service |
+| `full` | Research profile with the widest safe candidate list | union of all groups, adding diagnostics telemetry, continuity/AirPlay, media/news/music/books, home/weather, personal sync, Time Machine, time-sync extras, App Store, Find My, speech synthesis, widget/wallpaper and input-menu extras; still excludes every protected service |
 
 Profile candidates are drawn from the system launchd label listing of a live
 macOS 26.7.3 guest. `live_26_7_3_labels.txt` records the selected labels as a
@@ -115,7 +115,13 @@ and the SHA-256 of the plist used. Keep all raw command output with the run.
 4. **Reboot and re-measure.** After boot, wait for the same idle interval and
    repeat every baseline command exactly. `launchctl print-disabled system`
    confirms which labels launchd actually recorded; some labels may be absent
-   from the running OS and simply have no effect.
+   from the running OS and simply have no effect. On macOS releases with SIP
+   engaged, launchd prunes overrides for many protected Apple jobs and refuses
+   `launchctl bootout` with error 150; for the `full` profile install
+   `post_boot_stop.sh` with `yav-service-trim.plist` (a local LaunchDaemon
+   that runs the stop pass every 30 s and kills only optional agents and
+   widget extensions, never session/window/input/security services) before
+   measuring. The retained jobs and the stop pass are recorded with the run.
 5. **Compare raw values.** Compare idle RAM (`vm_stat` free/active/wired/
    compressor pages, `ps` RSS sums), VRAM/GPU lines, `__DATA_CONST` dirty pages
    and cryptex-backed region sizes, and process footprints. Treat differences

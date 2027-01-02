@@ -368,6 +368,21 @@ _SPEECH_SYNTHESIS = [
     "com.apple.speech.synthesisserver",
 ]
 
+_WIDGETS_WALLPAPER_AND_INPUT = [
+    # Widget hosts, wallpaper/extension daemons, the input menu indicator and
+    # Safari background agents. Disabling these in the full profile frees the
+    # idle widget stack and optional agents while the session stays usable.
+    "com.apple.chronod",
+    "com.apple.wallpaper",
+    "com.apple.wallpaper.agent",
+    "com.apple.wallpaper.export",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.TextInputSwitcher",
+    "com.apple.AppSSOAgent",
+    "com.apple.SafariNotificationAgent",
+    "com.apple.SafariBookmarksSyncAgent",
+]
+
 # Each profile is the sorted, de-duplicated union of the groups named below.
 _PROFILE_GROUPS: dict[str, tuple[tuple[str, ...], ...]] = {
     "minimal": (
@@ -412,6 +427,7 @@ _PROFILE_GROUPS: dict[str, tuple[tuple[str, ...], ...]] = {
         tuple(_APP_STORE),
         tuple(_FIND_MY),
         tuple(_SPEECH_SYNTHESIS),
+        tuple(_WIDGETS_WALLPAPER_AND_INPUT),
     ),
 }
 
@@ -437,8 +453,8 @@ PROFILE_DESCRIPTIONS: dict[str, str] = {
     "full": (
         "Widest safe candidate list: union of all groups, adding diagnostics telemetry, "
         "continuity/AirPlay, media/news/music/books, home/weather, personal sync, Time Machine, "
-        "time-sync extras, App Store, Find My and speech synthesis. Excludes every protected core "
-        "service; research profile, not a vendor preset."
+        "time-sync extras, App Store, Find My, speech synthesis, widgets/wallpaper and input-menu "
+        "extras. Excludes every protected core service; research profile, not a vendor preset."
     ),
 }
 

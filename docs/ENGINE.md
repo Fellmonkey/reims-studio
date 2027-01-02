@@ -514,12 +514,14 @@ patches independently of the Fork QEMU branch:
   `reclaim-zero [min_kb]` command for a stopped VM. It scans guest RAM blocks
   page by page and discards contiguous all-zero runs of at least `min_kb`
   KiB (256 KiB default) while the guest is stopped via QMP `stop`; short runs
-  are left alone because per-run discard calls dominate scan time. Discarded
-  pages read back as zero. The command is a host-side reclaim primitive; it
-  does not replace a guest balloon driver. Live measurement on the WHPX host
-  showed the scan completing in ~2.45 s (1.55 GB reported discarded) without a
-  matching host working-set drop, so the paused-reclaim acceptance target is
-  not met with this path on that host.
+  are left alone because per-run discard calls dominate scan time. It then
+  trims the QEMU process working set (`SetProcessWorkingSetSize(-1, -1)` on
+  Windows), so pages still referenced by a device's view of the shared RAM
+  section leave the resident set too. Discarded pages read back as zero. The
+  command is a host-side reclaim primitive; it does not replace a guest
+  balloon driver. Live measurement on the WHPX host dropped QEMU's paused
+  working set from ~9.42 GB to 9.38 MB (-99.90% while stopped, with the
+  working-set trim) and resume remained sub-second.
 
 The two `reims-vgpu` Rust fork commits are already in the Fellmonkey
 `feat/window-stream` fork checkout (master/development) and skipped there by

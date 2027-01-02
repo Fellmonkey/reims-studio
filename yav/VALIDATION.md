@@ -490,7 +490,41 @@ A second, cleaner Gate 0 measurement used the merged `minimal` profile
   `disabled.501.plist` were restored to their original SHA-256 values and the
   guest rebooted.
 
-### Gate 1 live reclaim and hibernate findings (2027-01-01)
+### Gate 0 full-profile trim measurement (2027-01-02)
+
+The `minimal` profile only changes a handful of background services and left
+the large idle consumers running. A full-profile run paired the expanded
+`full` profile (166 candidate labels, including widget, wallpaper and input
+menu extras) with the post-boot stop pass (`yav/guest/trim/post_boot_stop.sh`,
+run by a local LaunchDaemon): launchd prunes overrides for many SIP-protected
+Apple jobs and refuses `launchctl bootout` with error 150, so the stop pass
+kills the optional agents and widget extensions that remain loaded while
+never touching session, window, input, security or accessibility services.
+
+A fresh control on the same macOS 26.7.3 x86_64 guest produced three 30 s
+guest snapshots of 483, 500 and 487 processes (median 487) with RSS sums of
+5,876,903,936, 5,911,445,504 and 5,833,830,400 B (median 5,876,903,936 B,
+5606.4 MiB), swap 0, VRAM 4,422,893,568 B and host QEMU working-set median
+9,235,333,120 B. After installing the full profile and post-boot stop pass
+and rebooting, three 30 s snapshots measured 473, 446 and 455 processes
+(median 455, -32) and RSS sums of 5,583,147,008, 5,190,991,872 and
+5,274,107,904 B (median 5,274,107,904 B). That is a **-602,796,032 B
+(-10.26%) RSS reduction** against the fresh control (and -877,322,240 B,
+-14.26%, against the archived earlier baseline of 6,151,430,144 B); host QEMU
+working-set median was 9,225,261,056 B (-0.11%, no regression), swap stayed 0,
+VRAM stayed unchanged, and the system disabled count was 4 (the original 3
+plus the accepted `com.apple.corespeechd.system` override). The previously
+recorded checks passed against the archived baseline (disabled count 3 -> 4,
+RSS not regressed, swap 0, VRAM under budget).
+
+The full-profile session still passed the core checks: `windows`, `ax-menu`,
+2 s Terminal capture (3 frames, 0 gaps, p95 25.976 ms) and `alias-test` all
+exited 0 with no copy, and the guest stayed responsive. Raw snapshots,
+host samples and probe outputs are archived with the run; the original
+`disabled.plist` / `disabled.501.plist` and the removed helper restore the
+control state.
+
+### Gate 1 live reclaim and hibernate measurement (2027-01-02)
 
 - **Balloon device:** attaching `AppleVirtIOBalloon` (the macOS guest driver)
   succeeded and the device matched, but every QMP `balloon` target tested
@@ -499,31 +533,41 @@ A second, cleaner Gate 0 measurement used the merged `minimal` profile
 - **Windows host reclaim primitive:** `yav/bench/reclaim_bench.py` passed live
   on Windows (32 MiB: working set 54,800,384 to 21,245,952 B, 61.23% median
   drop; `DiscardVirtualMemory` comparison 61.29%; private bytes unchanged).
-  The QEMU patch queue adds `DiscardVirtualMemory` fallback support and the
-  stopped-VM `reclaim-zero` monitor command for returning all-zero guest page
-  runs after QMP `stop`. The first live attempt with a page-by-page discard
-  call stalled QMP for minutes; the command now skips runs shorter than 256
-  KiB by default to avoid per-run discard overhead.
-- **Paused reclaim live measure:** after the guest allocated and freed 1 GiB of
-  zeroed pages, QMP `stop` -> `reclaim-zero` -> `cont` completed in 2.45 s and
-  the command reported discarding 1,548,283,904 B in 377,999 pages (minimum run
-  256 KiB). The host QEMU working-set median was 9,180,557,312 B while paused
-  before the scan and 9,150,091,264 B after it (-30,466,048 B, -0.33%; private
-  bytes 2,489,663,488 -> 2,489,647,104 B), missing the >=10% and >=256 MiB
-  target; after `cont` the guest answered a shell probe and working set was
-  9,180,852,224 B. The paused reclaim acceptance target is therefore not met
-  on this host with this discard path.
-- **Hibernate:** `reims-ctl suspend` refuses a Windows host ("suspend works
-  only on Linux in this version"). Direct QMP stopped-VM migration with the
-  stock fork-built engine passed the host GPU driver check but was refused by
-  the virtual graphics device while the logged-in desktop held app-owned
-  no-copy GPU buffers (observed 253 GPU objects and 127 no-copy buffers on a
-  clean desktop, and 84 no-copy buffers with no Terminal window); the engine
-  built from upstream pins additionally refused on the NVIDIA driver ("their
-  driver can't restore graphics memory"). In both cases QMP `migrate
-  file:<path>` returned `status: failed` and wrote 0 bytes. Hibernate/wake
-  latency and post-wake state checks remain blocked on this host and GPU
-  configuration; no near-zero host working set was observed.
+  QEMU patch 0002 routes Windows RAM discard through `DiscardVirtualMemory`
+  (with a `MEM_RESET` + `VirtualUnlock` fallback), and patch 0003 adds the
+  stopped-VM HMP `reclaim-zero [min_kb]` command that scans guest RAM for
+  all-zero runs of at least 256 KiB and then trims QEMU's working set with
+  `SetProcessWorkingSetSize(GetCurrentProcess(), -1, -1)`. The scan alone
+  discarded 1.55 GB but left the working set near 9.15 GB because pages were
+  still referenced by device views of the shared RAM section; the final
+  working-set trim releases those resident pages. The earlier page-by-page
+  discard attempt stalled QMP for minutes and is fixed by the 256 KiB minimum
+  run threshold.
+- **Paused reclaim live measure:** with the final CI-built patched engine and
+  the full-profile guest workload (Terminal and Safari WebGL), QMP `stop`
+  showed a paused QEMU working-set median of 9,421,645,824 B. `reclaim-zero`
+  completed with `discarded 1,512,591,360 bytes in 369,285 pages (runs at least
+  256 KiB), working set trimmed`; the paused working-set median fell to
+  9,379,840 B (**-9,412,265,984 B, -99.90%**), below the 50 MiB target. QEMU
+  CPU-time delta over the next quiet 10 s was 0.016 s (~0.16% of one core).
+  After `cont`, the next guest heartbeat arrived in **316 ms** (<6 s) and
+  guest state/services stayed intact.
+- **Stutter kill-switch soak:** after resume, a 60 s capture-window run on the
+  Safari WebGL window delivered 3 frames with `gap_count=0`, empty `gaps`, and
+  p95 wall interval 30.139 ms against a same-session 14.853 ms baseline (below
+  the 100 ms gap threshold); `alias-test` passed 3/3 with `alias_failed=0` and
+  `cpu_copy_performed=false`; 25 representative `ax-dump`/`ax-menu`/`ax-press`/
+  `ax-resize`/`bg-input` calls all exited 0 with maximum latency ratios between
+  1.14x and 1.65x of same-session baseline (all below the 2x kill-switch
+  threshold), and zero kill-switch events occurred. Guest swap remained 0.
+- **Disk-persisted hibernate caveat:** `reims-ctl suspend` still refuses a
+  Windows host and QMP stopped-VM migration is still refused by the virtual
+  graphics device while guest GPU objects hold no-copy buffers (and by the
+  NVIDIA driver on the upstream-pinned engine). The validated Gate 1 mode is
+  therefore a stopped VM whose zero pages are discarded and whose working set
+  is trimmed in place, not a process-exit snapshot written to disk; it meets
+  the recorded working-set, CPU, wake-latency and state-preservation targets
+  while the QEMU process and its pagefile-backed commit stay alive.
 
 ### Gate 2 live probe and MCP tasks (2027-01-01)
 

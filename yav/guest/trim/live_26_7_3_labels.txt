@@ -4,12 +4,15 @@
 com.apple.AMPLibraryAgent
 com.apple.AirPlayUIAgent
 com.apple.AirPlayXPCHelper
+com.apple.AppSSOAgent
 com.apple.BiomeAgent
 com.apple.CallHistoryPluginHelper
 com.apple.CallHistorySyncHelper
 com.apple.CloudSettingsSyncAgent
 com.apple.CoreLocationAgent
 com.apple.DictationIM
+com.apple.SafariBookmarksSyncAgent
+com.apple.SafariNotificationAgent
 com.apple.SecureBackupDaemon
 com.apple.Siri.agent
 com.apple.SiriTTSTrainingAgent
@@ -18,6 +21,8 @@ com.apple.Spotlight
 com.apple.StatusKitAgent
 com.apple.SubmitDiagInfo
 com.apple.TMHelperAgent
+com.apple.TextInputMenuAgent
+com.apple.TextInputSwitcher
 com.apple.UpdateSettings
 com.apple.UserPictureSyncAgent
 com.apple.amp.mediasharingd
@@ -39,6 +44,7 @@ com.apple.bookassetd
 com.apple.bookdatastored
 com.apple.callhistoryd
 com.apple.callintelligenced
+com.apple.chronod
 com.apple.cloudd
 com.apple.cloudpaird
 com.apple.cloudphotod
@@ -155,6 +161,9 @@ com.apple.timezoneupdates.tznotify
 com.apple.translationd
 com.apple.tzlinkd
 com.apple.videosubscriptionsd
+com.apple.wallpaper
+com.apple.wallpaper.agent
+com.apple.wallpaper.export
 com.apple.weatherd
 com.apple.wifianalyticsd
 com.apple.wifivelocityd
